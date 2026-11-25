@@ -1,0 +1,4571 @@
+
+import { useEffect, useRef, useState } from 'react'
+
+import {
+  LayoutDashboard, Send, Users, Radio, Search,
+  Bot, BarChart3, Settings, Plus, Bell,
+  ChevronDown, Activity, ArrowUpRight,
+  ArrowDownRight, MessageSquare, Zap,
+  Globe, Clock, Menu, X, ShieldCheck,
+  Server, Target, RefreshCw, Trash2,
+  Smartphone, AlertCircle
+} from 'lucide-react'
+
+import {
+  AreaChart, Area, XAxis, YAxis,
+  CartesianGrid, Tooltip, ResponsiveContainer
+} from 'recharts'
+
+const API_URL = 'http://127.0.0.1:8000'
+
+const navigation = [
+  { title: 'OVERVIEW', items: [
+    { name: 'Dashboard', icon: LayoutDashboard },
+    { name: 'Analytics', icon: BarChart3 },
+  ]},
+  { title: 'TELEGRAM', items: [
+    { name: 'Accounts', icon: Users },
+    { name: 'Channels & Chats', icon: Radio },
+    { name: 'Neuro Commenting', icon: MessageSquare },
+    { name: 'Parser', icon: Search },
+    { name: 'Campaigns', icon: Send },
+  ]},
+  { title: 'TOOLS', items: [
+    { name: 'AI Assistant', icon: Bot },
+    { name: 'Task Manager', icon: Target },
+    { name: 'Activity Monitor', icon: Activity },
+  ]},
+]
+
+const chartData = [
+  { day: 'Mon', messages: 120, leads: 32 },
+  { day: 'Tue', messages: 210, leads: 48 },
+  { day: 'Wed', messages: 180, leads: 39 },
+  { day: 'Thu', messages: 320, leads: 72 },
+  { day: 'Fri', messages: 260, leads: 61 },
+  { day: 'Sat', messages: 390, leads: 95 },
+  { day: 'Sun', messages: 340, leads: 83 },
+]
+
+function Sidebar({ active, setActive, mobileOpen, setMobileOpen }) {
+  return (
+    <>
+      {mobileOpen && (
+        <div
+          className="fixed inset-0 z-40 bg-black/70 lg:hidden"
+          onClick={() => setMobileOpen(false)}
+        />
+      )}
+
+      <aside className={`fixed inset-y-0 left-0 z-50 flex w-64 flex-col border-r border-white/[0.06] bg-[#0d100e] transition-transform lg:static lg:translate-x-0 ${
+        mobileOpen ? 'translate-x-0' : '-translate-x-full'
+      }`}>
+        <div className="flex h-[76px] items-center justify-between border-b border-white/[0.06] px-6">
+          <div className="flex items-center gap-3">
+            <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-[#a3ff12] text-black">
+              <Send size={19} />
+            </div>
+            <div>
+              <div className="text-lg font-bold tracking-tight text-white">
+                Gram<span className="text-[#a3ff12]">GPT</span>
+              </div>
+              <div className="text-[10px] tracking-[2px] text-gray-500">
+                CONTROL CENTER
+              </div>
+            </div>
+          </div>
+          <button
+            onClick={() => setMobileOpen(false)}
+            className="text-gray-500 lg:hidden"
+          >
+            <X size={20}/>
+          </button>
+        </div>
+
+        <div className="flex-1 overflow-y-auto px-4 py-6">
+          {navigation.map(group => (
+            <div key={group.title} className="mb-7">
+              <div className="mb-3 px-3 text-[10px] font-bold tracking-[2px] text-gray-600">
+                {group.title}
+              </div>
+              <div className="space-y-1">
+                {group.items.map(item => {
+                  const Icon = item.icon
+                  const selected = active === item.name
+
+                  return (
+                    <button
+                      key={item.name}
+                      onClick={() => {
+                        setActive(item.name)
+                        setMobileOpen(false)
+                      }}
+                      className={`flex w-full items-center gap-3 rounded-xl px-3 py-3 text-left text-[13px] transition ${
+                        selected
+                          ? 'bg-[#a3ff12]/10 font-semibold text-[#a3ff12]'
+                          : 'text-gray-400 hover:bg-white/[0.04] hover:text-white'
+                      }`}
+                    >
+                      <Icon size={17}/>
+                      <span>{item.name}</span>
+                      {selected && (
+                        <span className="ml-auto h-1.5 w-1.5 rounded-full bg-[#a3ff12]"/>
+                      )}
+                    </button>
+                  )
+                })}
+              </div>
+            </div>
+          ))}
+        </div>
+
+        <div className="border-t border-white/[0.06] p-4">
+          <button
+            onClick={() => setActive('Settings')}
+            className={`flex w-full items-center gap-3 rounded-xl px-3 py-3 text-sm ${
+              active === 'Settings'
+                ? 'bg-[#a3ff12]/10 text-[#a3ff12]'
+                : 'text-gray-400 hover:bg-white/[0.04]'
+            }`}
+          >
+            <Settings size={17}/> Settings
+          </button>
+
+          <div className="mt-4 flex items-center gap-3 rounded-xl bg-white/[0.03] p-3">
+            <div className="flex h-9 w-9 items-center justify-center rounded-full bg-[#a3ff12]/15 text-sm font-bold text-[#a3ff12]">
+              G
+            </div>
+            <div className="min-w-0 flex-1">
+              <div className="text-xs font-semibold text-white">Local Workspace</div>
+              <div className="text-[10px] text-gray-500">Personal edition</div>
+            </div>
+            <div className="h-2 w-2 rounded-full bg-[#a3ff12]"/>
+          </div>
+        </div>
+      </aside>
+    </>
+  )
+}
+
+function StatCard({ title, value, change, icon: Icon, positive = true, note }) {
+  return (
+    <div className="rounded-2xl border border-white/[0.07] bg-[#111512] p-5 transition hover:border-[#a3ff12]/25">
+      <div className="flex items-center justify-between">
+        <span className="text-xs font-medium text-gray-400">{title}</span>
+        <div className="rounded-xl bg-[#a3ff12]/10 p-2.5 text-[#a3ff12]">
+          <Icon size={18}/>
+        </div>
+      </div>
+      <div className="mt-5 flex items-end justify-between gap-2">
+        <div className="text-3xl font-bold tracking-tight text-white">{value}</div>
+        {change && (
+          <span className={`flex items-center gap-1 rounded-lg px-2 py-1 text-[10px] font-semibold ${
+            positive ? 'bg-[#a3ff12]/10 text-[#a3ff12]' : 'bg-red-400/10 text-red-400'
+          }`}>
+            {positive ? <ArrowUpRight size={12}/> : <ArrowDownRight size={12}/>}
+            {change}
+          </span>
+        )}
+      </div>
+      <div className="mt-2 text-[11px] text-gray-600">{note}</div>
+    </div>
+  )
+}
+
+function Dashboard({ apiData, apiStatus, setActive }) {
+  return (
+    <div className="space-y-6">
+      <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
+        <StatCard title="Telegram accounts" value={apiData?.accounts ?? '0'} icon={Users} note="Saved accounts" />
+        <StatCard title="Active campaigns" value={apiData?.active_campaigns ?? '0'} icon={Send} note="Currently running" />
+        <StatCard title="Messages sent" value={apiData?.messages_sent ?? '0'} icon={MessageSquare} note="Total messages" />
+        <StatCard title="Total leads" value={apiData?.leads ?? '0'} icon={Target} note="Collected leads" />
+      </div>
+
+      <div className="grid gap-5 xl:grid-cols-3">
+        <div className="rounded-2xl border border-white/[0.07] bg-[#111512] p-5 xl:col-span-2">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h3 className="font-semibold text-white">Activity overview</h3>
+              <p className="mt-1 text-xs text-gray-500">Sample data · Last 7 days</p>
+            </div>
+            <div className="flex gap-4 text-[11px] text-gray-400">
+              <span className="flex items-center gap-2"><i className="h-2 w-2 rounded-full bg-[#a3ff12]"/> Messages</span>
+              <span className="flex items-center gap-2"><i className="h-2 w-2 rounded-full bg-[#547a37]"/> Leads</span>
+            </div>
+          </div>
+          <div className="mt-6 h-[260px]">
+            <ResponsiveContainer width="100%" height="100%">
+              <AreaChart data={chartData}>
+                <defs>
+                  <linearGradient id="messagesFill" x1="0" y1="0" x2="0" y2="1">
+                    <stop offset="0%" stopColor="#a3ff12" stopOpacity={0.2}/>
+                    <stop offset="100%" stopColor="#a3ff12" stopOpacity={0}/>
+                  </linearGradient>
+                </defs>
+                <CartesianGrid stroke="#ffffff0b" vertical={false}/>
+                <XAxis dataKey="day" stroke="#666" tickLine={false} axisLine={false} fontSize={11}/>
+                <YAxis stroke="#666" tickLine={false} axisLine={false} fontSize={11}/>
+                <Tooltip contentStyle={{ background: '#171c18', border: '1px solid #ffffff18', borderRadius: 12, color: '#fff' }}/>
+                <Area type="monotone" dataKey="messages" stroke="#a3ff12" strokeWidth={2} fill="url(#messagesFill)"/>
+                <Area type="monotone" dataKey="leads" stroke="#547a37" strokeWidth={2} fill="transparent"/>
+              </AreaChart>
+            </ResponsiveContainer>
+          </div>
+        </div>
+
+        <div className="rounded-2xl border border-white/[0.07] bg-[#111512] p-5">
+          <h3 className="font-semibold text-white">System status</h3>
+          <p className="mt-1 text-xs text-gray-500">Live connection status</p>
+          <div className="mt-6 space-y-5">
+            {[
+              { label: 'API Server', status: apiStatus ? 'Connected' : 'Disconnected', icon: Server, ok: apiStatus },
+              { label: 'Database', status: 'Connected', icon: Globe, ok: apiStatus },
+              { label: 'Telegram', status: 'Not connected', icon: Send, ok: false },
+            ].map(item => {
+              const Icon = item.icon
+              return (
+                <div key={item.label} className="flex items-center gap-3">
+                  <div className="rounded-lg bg-white/[0.04] p-2 text-gray-400"><Icon size={16}/></div>
+                  <div className="flex-1">
+                    <div className="text-xs font-medium text-white">{item.label}</div>
+                    <div className="mt-1 text-[10px] text-gray-500">{item.status}</div>
+                  </div>
+                  <div className={`h-2 w-2 rounded-full ${item.ok ? 'bg-[#a3ff12]' : 'bg-gray-600'}`}/>
+                </div>
+              )
+            })}
+          </div>
+          <div className="mt-7 rounded-xl border border-[#a3ff12]/10 bg-[#a3ff12]/[0.04] p-3">
+            <div className="flex items-center gap-2 text-xs font-semibold text-[#a3ff12]"><ShieldCheck size={15}/> Local environment</div>
+            <p className="mt-2 text-[11px] leading-relaxed text-gray-500">Your workspace is running locally on this computer.</p>
+          </div>
+        </div>
+      </div>
+
+      <div className="grid gap-5 lg:grid-cols-2">
+        <div className="rounded-2xl border border-white/[0.07] bg-[#111512] p-5">
+          <div className="flex items-center justify-between">
+            <h3 className="font-semibold text-white">Quick actions</h3>
+            <Zap size={17} className="text-[#a3ff12]"/>
+          </div>
+          <div className="mt-4 grid grid-cols-2 gap-3">
+            {[
+              { label: 'Add account', icon: Plus, page: 'Accounts' },
+              { label: 'Find channels', icon: Search, page: 'Parser' },
+              { label: 'Create campaign', icon: Send, page: 'Campaigns' },
+              { label: 'AI assistant', icon: Bot, page: 'AI Assistant' },
+            ].map(action => {
+              const Icon = action.icon
+              return (
+                <button
+                  key={action.label}
+                  onClick={() => setActive(action.page)}
+                  className="flex items-center gap-3 rounded-xl border border-white/[0.06] bg-white/[0.02] p-4 text-left text-xs text-gray-300 transition hover:border-[#a3ff12]/30 hover:bg-[#a3ff12]/[0.04]"
+                >
+                  <Icon size={17} className="text-[#a3ff12]"/>{action.label}
+                </button>
+              )
+            })}
+          </div>
+        </div>
+        <div className="rounded-2xl border border-white/[0.07] bg-[#111512] p-5">
+          <div className="flex items-center justify-between">
+            <h3 className="font-semibold text-white">Recent activity</h3>
+            <Clock size={17} className="text-gray-500"/>
+          </div>
+          <div className="mt-5 flex flex-col items-center justify-center py-7 text-center">
+            <div className="rounded-full bg-white/[0.04] p-4 text-gray-500"><Activity size={22}/></div>
+            <p className="mt-3 text-xs font-medium text-gray-300">No activity yet</p>
+            <p className="mt-1 text-[11px] text-gray-600">Your events will appear here</p>
+          </div>
+        </div>
+      </div>
+    </div>
+  )
+}
+
+
+const accountRoleOptions = [
+  ['monitoring', 'Моніторинг'],
+  ['recruiting', 'Рекрутинг'],
+  ['none', 'Без ролі'],
+]
+
+function AccountRoleOptions() {
+  return accountRoleOptions.map(([value, label]) => <option key={value} value={value}>{label}</option>)
+}
+
+const chatTypeLabels = {
+  channel: 'Канал', supergroup: 'Супергрупа', group: 'Група', private: 'Приватний чат',
+}
+const chatRightLabels = {
+  can_read: 'Читання', can_send_text: 'Надсилання тексту', can_post: 'Публікація',
+  is_admin: 'Адміністратор', is_creator: 'Власник', can_delete_messages: 'Видалення повідомлень',
+}
+const localDate = value => value ? new Intl.DateTimeFormat('uk', {
+  dateStyle: 'short', timeStyle: 'short',
+}).format(new Date(value)) : '—'
+
+function AccountChatsPanel({ account, onClose }) {
+  const [snapshot, setSnapshot] = useState(null)
+  const [syncing, setSyncing] = useState(false)
+  const [error, setError] = useState('')
+  const route = `${API_URL}/api/accounts/${account.id}/chats`
+  const canSync = account.status === 'connected' && account.enabled !== false &&
+    ['monitoring', 'recruiting'].includes(account.role)
+
+  useEffect(() => {
+    const controller = new AbortController()
+    async function readSnapshot() {
+      try {
+        const response = await fetch(route, { signal: controller.signal })
+        if (!response.ok) throw new Error()
+        setSnapshot(await response.json())
+      } catch {
+        if (!controller.signal.aborted) setError('Не вдалося завантажити збережені чати.')
+      }
+    }
+    readSnapshot()
+    return () => controller.abort()
+  }, [route])
+
+  async function sync() {
+    setSyncing(true)
+    setError('')
+    try {
+      const response = await fetch(`${route}/sync`, { method: 'POST' })
+      if (!response.ok) {
+        const messages = {
+          409: 'Перевірте роль, активність і авторизацію акаунта. Можливо, стан змінився під час синхронізації.',
+          429: 'Telegram тимчасово обмежив запити.',
+          504: 'Час очікування Telegram вичерпано.',
+        }
+        throw new Error(messages[response.status] ?? 'Не вдалося синхронізувати чати.')
+      }
+      setSnapshot(await response.json())
+    } catch (error) {
+      setError(error.message)
+    } finally {
+      setSyncing(false)
+    }
+  }
+
+  return (
+    <Section title={`Чати акаунта ${account.name}`} badge={
+      <button type="button" aria-label="Закрити список чатів" onClick={onClose} className="text-gray-400 hover:text-white">
+        <X size={18} />
+      </button>
+    }>
+      <div className="flex flex-wrap items-center gap-3 text-sm text-gray-300">
+        <button type="button" disabled={!canSync || syncing || (!snapshot && !error)} onClick={sync}
+          className="rounded-xl bg-[#a3ff12] px-3 py-2 font-semibold text-black disabled:opacity-40">
+          {syncing ? 'Синхронізація…' : 'Синхронізувати чати'}
+        </button>
+        <span>Остання синхронізація {localDate(snapshot?.last_synced_at)}</span>
+      </div>
+      {!canSync && <p className="text-sm text-gray-400">Для синхронізації потрібні підключення, активність і роль акаунта.</p>}
+      {!snapshot && !error && !syncing && <p role="status" className="text-sm text-gray-400">Завантаження збережених чатів…</p>}
+      {error && <p role="alert" className="text-sm text-red-300">{error}</p>}
+      {snapshot?.chats.length === 0 && <p className="text-sm text-gray-400">Збережених чатів поки немає.</p>}
+      <ul className="divide-y divide-white/10">
+        {snapshot?.chats.map(chat => (
+          <li key={chat.telegram_chat_id} className="flex flex-wrap items-start justify-between gap-3 py-3 text-sm text-gray-300">
+            <div>
+              <p className="font-medium text-white">{chat.title}</p>
+              <p className="text-xs text-gray-400">{chat.username ? `@${chat.username} · ` : ''}{chatTypeLabels[chat.chat_type] ?? chat.chat_type} · {chat.telegram_chat_id}</p>
+            </div>
+            <div>
+              <p className={chat.active ? 'text-green-300' : 'text-gray-400'}>{chat.active ? 'Доступний' : 'Доступ втрачено'}</p>
+              <p className="text-xs text-gray-400">Востаннє доступний {localDate(chat.last_seen_at)}</p>
+              {chat.rights && <dl className="mt-1 grid grid-cols-2 gap-x-3 text-xs">
+                {Object.entries(chatRightLabels).filter(([key]) => Object.hasOwn(chat.rights, key)).map(([key, label]) => (
+                  <div key={key} className="contents">
+                    <dt>{label}</dt><dd>{chat.rights[key] == null ? 'Невідомо' : chat.rights[key] ? 'Так' : 'Ні'}</dd>
+                  </div>
+                ))}
+              </dl>}
+            </div>
+          </li>
+        ))}
+      </ul>
+    </Section>
+  )
+}
+
+function AccountsPage() {
+  const [accounts, setAccounts] = useState([])
+  const [loading, setLoading] = useState(true)
+  const [error, setError] = useState('')
+  const [modalOpen, setModalOpen] = useState(false)
+  const [name, setName] = useState('')
+  const [phone, setPhone] = useState('')
+  const [saving, setSaving] = useState(false)
+  const [selectedIds, setSelectedIds] = useState([])
+  const [roleFilter, setRoleFilter] = useState('all')
+  const [activityFilter, setActivityFilter] = useState('all')
+  const [bulkRole, setBulkRole] = useState('')
+  const [editingAccounts, setEditingAccounts] = useState(false)
+  const [chatAccountId, setChatAccountId] = useState(null)
+
+  // Telegram authorization
+  const [authAccount, setAuthAccount] = useState(null)
+  const [authStep, setAuthStep] = useState('')
+  const [authCode, setAuthCode] = useState('')
+  const [authPassword, setAuthPassword] = useState('')
+  const [authLoading, setAuthLoading] = useState(false)
+  const [authError, setAuthError] = useState('')
+
+  async function loadAccounts() {
+    setLoading(true)
+    setError('')
+
+    try {
+      const response = await fetch(`${API_URL}/api/accounts`)
+      if (!response.ok) throw new Error('Could not load accounts')
+
+      const data = await response.json()
+      setAccounts(data)
+      setSelectedIds(current => current.filter(id => data.some(account => account.id === id)))
+      return true
+    } catch (err) {
+      setError(err.message || 'API connection error')
+      return false
+    } finally {
+      setLoading(false)
+    }
+  }
+
+  useEffect(() => {
+    loadAccounts()
+  }, [])
+
+  async function updateAccounts(path, body) {
+    setEditingAccounts(true)
+    setError('')
+    try {
+      const response = await fetch(`${API_URL}/api/accounts${path}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      })
+      const result = await response.json().catch(() => null)
+      if (response.status === 409) {
+        const refreshed = await loadAccounts()
+        setError(refreshed
+          ? 'Конфлікт призначення: роль уже змінилася. Список оновлено.'
+          : 'Конфлікт призначення: не вдалося оновити список. Спробуйте оновити його вручну.')
+        return false
+      }
+      if (!response.ok) {
+        const detail = result?.detail
+        const message = typeof detail === 'string' ? detail
+          : detail?.missing_account_ids ? `Акаунти не знайдено: ${detail.missing_account_ids.join(', ')}`
+          : Array.isArray(detail) ? detail.map(item => item.msg).join('; ') : ''
+        throw new Error(message || `Не вдалося змінити акаунти (HTTP ${response.status}).`)
+      }
+      const changed = new Map((Array.isArray(result) ? result : [result]).map(account => [account.id, account]))
+      setAccounts(current => current.map(account => ({ ...account, ...changed.get(account.id) })))
+      return true
+    } catch (err) {
+      setError(err.message || 'Помилка з’єднання з API.')
+      return false
+    } finally {
+      setEditingAccounts(false)
+    }
+  }
+
+  async function applyBulkRole() {
+    const roles = new Set(accounts.filter(account => selectedIds.includes(account.id)).map(account => account.role ?? null))
+    const body = { account_ids: selectedIds, role: bulkRole === 'none' ? null : bulkRole }
+    if (roles.size === 1) body.expected_role = roles.values().next().value
+    if (await updateAccounts('/roles', body)) setBulkRole('')
+  }
+
+  async function addAccount(event) {
+    event.preventDefault()
+    setSaving(true)
+    setError('')
+
+    try {
+      const response = await fetch(`${API_URL}/api/accounts`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          name: name.trim(),
+          phone: phone.trim()
+        })
+      })
+
+      const data = await response.json()
+
+      if (!response.ok) {
+        throw new Error(data.detail || 'Could not add account')
+      }
+
+      setName('')
+      setPhone('')
+      setModalOpen(false)
+      await loadAccounts()
+    } catch (err) {
+      setError(err.message || 'Something went wrong')
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  async function deleteAccount(id) {
+    if (!window.confirm('Delete this account from GramGPT?')) return
+
+    try {
+      const response = await fetch(`${API_URL}/api/accounts/${id}`, {
+        method: 'DELETE'
+      })
+
+      const data = await response.json()
+
+      if (!response.ok) {
+        throw new Error(data.detail || 'Could not delete account')
+      }
+
+      await loadAccounts()
+    } catch (err) {
+      setError(err.message || 'Delete failed')
+    }
+  }
+
+  // Request a Telegram login code
+  async function connectAccount(account) {
+    setAuthAccount(account)
+    setAuthStep('connecting')
+    setAuthCode('')
+    setAuthPassword('')
+    setAuthError('')
+    setAuthLoading(true)
+
+    try {
+      const response = await fetch(
+        `${API_URL}/api/accounts/${account.id}/connect`,
+        { method: 'POST' }
+      )
+
+      const data = await response.json()
+
+      if (!response.ok) {
+        throw new Error(data.detail || 'Could not connect Telegram')
+      }
+
+      if (data.status === 'code_sent') {
+        setAuthStep('code')
+      } else if (data.status === 'already_authorized') {
+        setAuthStep('success')
+        await loadAccounts()
+      } else {
+        throw new Error('Unexpected Telegram response')
+      }
+    } catch (err) {
+      setAuthStep('error')
+      setAuthError(err.message || 'Telegram connection failed')
+    } finally {
+      setAuthLoading(false)
+    }
+  }
+
+  // Verify the code received from Telegram
+  async function verifyCode(event) {
+    event.preventDefault()
+    if (!authAccount) return
+
+    setAuthLoading(true)
+    setAuthError('')
+
+    try {
+      const response = await fetch(
+        `${API_URL}/api/accounts/${authAccount.id}/verify`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ code: authCode.trim() })
+        }
+      )
+
+      const data = await response.json()
+
+      if (!response.ok) {
+        throw new Error(data.detail || 'Code verification failed')
+      }
+
+      if (data.status === 'password_required') {
+        setAuthStep('password')
+      } else if (data.status === 'authorized') {
+        setAuthStep('success')
+        setAuthCode('')
+        await loadAccounts()
+      } else {
+        throw new Error('Unexpected Telegram response')
+      }
+    } catch (err) {
+      setAuthError(err.message || 'Invalid code')
+    } finally {
+      setAuthLoading(false)
+    }
+  }
+
+  // Verify Telegram two-step verification password
+  async function verifyPassword(event) {
+    event.preventDefault()
+    if (!authAccount) return
+
+    setAuthLoading(true)
+    setAuthError('')
+
+    try {
+      const response = await fetch(
+        `${API_URL}/api/accounts/${authAccount.id}/password`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ password: authPassword })
+        }
+      )
+
+      const data = await response.json()
+
+      if (!response.ok) {
+        throw new Error(data.detail || 'Password verification failed')
+      }
+
+      if (data.status === 'authorized') {
+        setAuthStep('success')
+        setAuthCode('')
+        setAuthPassword('')
+        await loadAccounts()
+      } else {
+        throw new Error('Unexpected Telegram response')
+      }
+    } catch (err) {
+      setAuthError(err.message || 'Invalid password')
+    } finally {
+      setAuthLoading(false)
+    }
+  }
+
+  function closeAuthModal() {
+    if (authLoading) return
+
+    setAuthAccount(null)
+    setAuthStep('')
+    setAuthCode('')
+    setAuthPassword('')
+    setAuthError('')
+  }
+
+  const connected = accounts.filter(
+    account => account.status === 'connected'
+  ).length
+  const visibleAccounts = accounts.filter(account =>
+    (roleFilter === 'all' || (account.role ?? 'none') === roleFilter) &&
+    (activityFilter === 'all' || (account.enabled !== false) === (activityFilter === 'enabled')),
+  )
+  const controlsDisabled = loading || editingAccounts
+  const chatAccount = accounts.find(account => account.id === chatAccountId)
+  const filterClass = 'rounded-xl border border-white/10 bg-[#111512] px-3 py-2 text-xs text-gray-200 disabled:opacity-50'
+  const selectionButton = 'rounded-xl border border-white/10 px-3 py-2 text-xs text-gray-200 hover:bg-white/5 disabled:opacity-40'
+
+  return (
+    <div className="space-y-6">
+      <div className="grid gap-4 sm:grid-cols-3">
+        <StatCard
+          title="Total accounts"
+          value={accounts.length}
+          icon={Users}
+          note="Saved in your database"
+        />
+        <StatCard
+          title="Connected"
+          value={connected}
+          icon={ShieldCheck}
+          note="Authorized Telegram accounts"
+        />
+        <StatCard
+          title="Not connected"
+          value={accounts.length - connected}
+          icon={Smartphone}
+          note="Awaiting authorization"
+        />
+      </div>
+
+      <dl className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+        {[
+          ...accountRoleOptions.map(([role, label]) => [label, accounts.filter(account => (account.role ?? 'none') === role).length]),
+          ['Вимкнені', accounts.filter(account => account.enabled === false).length],
+        ].map(([label, count]) => (
+          <div key={label} className="rounded-2xl border border-white/[0.07] bg-[#111512] px-4 py-3">
+            <dt className="text-xs text-gray-400">{label}</dt>
+            <dd className="mt-1 text-xl font-semibold text-white">{count}</dd>
+          </div>
+        ))}
+      </dl>
+
+      <div className="rounded-2xl border border-white/[0.07] bg-[#111512] p-5">
+        <div className="flex flex-wrap items-center justify-between gap-4">
+          <div>
+            <h2 className="text-lg font-semibold text-white">
+              Telegram accounts
+            </h2>
+            <p className="mt-1 text-xs text-gray-500">
+              Manage accounts stored in your local workspace.
+            </p>
+          </div>
+
+          <div className="flex gap-2">
+            <button
+              onClick={loadAccounts}
+              disabled={controlsDisabled}
+              className="flex items-center gap-2 rounded-xl border border-white/[0.08] px-4 py-2.5 text-xs text-gray-300 hover:bg-white/[0.04]"
+            >
+              <RefreshCw size={15} /> Refresh
+            </button>
+
+            <button
+              onClick={() => {
+                setError('')
+                setModalOpen(true)
+              }}
+              className="flex items-center gap-2 rounded-xl bg-[#a3ff12] px-4 py-2.5 text-xs font-bold text-black hover:bg-[#b5ff45]"
+            >
+              <Plus size={16} /> Add account
+            </button>
+          </div>
+        </div>
+
+        {error && (
+          <div role="alert" className="mt-5 flex items-center gap-2 rounded-xl border border-red-400/20 bg-red-400/5 p-3 text-xs text-red-300">
+            <AlertCircle size={16} /> {error}
+          </div>
+        )}
+
+        <div className="mt-5 flex flex-wrap items-end gap-3">
+          <label className="grid gap-1 text-xs text-gray-400">
+            Роль
+            <select className={filterClass} value={roleFilter} onChange={event => setRoleFilter(event.target.value)}>
+              <option value="all">Усі ролі</option>
+              <AccountRoleOptions />
+            </select>
+          </label>
+          <label className="grid gap-1 text-xs text-gray-400">
+            Активність
+            <select className={filterClass} value={activityFilter} onChange={event => setActivityFilter(event.target.value)}>
+              <option value="all">Усі акаунти</option>
+              <option value="enabled">Увімкнені</option>
+              <option value="disabled">Вимкнені</option>
+            </select>
+          </label>
+        </div>
+
+        <div className="mt-4 flex flex-wrap items-center gap-2 rounded-xl border border-white/[0.07] p-3">
+          <button type="button" className={selectionButton} disabled={controlsDisabled || !accounts.length}
+            onClick={() => setSelectedIds(accounts.map(account => account.id))}>Вибрати всі акаунти</button>
+          <button type="button" className={selectionButton} disabled={controlsDisabled || !selectedIds.length}
+            onClick={() => setSelectedIds([])}>Скасувати вибір</button>
+          <span className="mr-auto text-xs text-gray-400" aria-live="polite">Вибрано: {selectedIds.length}</span>
+          <select aria-label="Роль для вибраних акаунтів" className={filterClass}
+            value={bulkRole} disabled={controlsDisabled || !selectedIds.length} onChange={event => setBulkRole(event.target.value)}>
+            <option value="" disabled>Роль для вибраних</option>
+            <AccountRoleOptions />
+          </select>
+          <button type="button" className={selectionButton}
+            disabled={controlsDisabled || !selectedIds.length || !bulkRole} onClick={applyBulkRole}>Застосувати роль</button>
+        </div>
+
+        <div className="mt-4 overflow-x-auto">
+          <table className="w-full min-w-[850px] text-left">
+            <thead>
+              <tr className="border-b border-white/[0.07] text-[10px] uppercase tracking-wider text-gray-500">
+                <th className="px-3 py-4 font-medium"><span className="sr-only">Вибір акаунта</span></th>
+                <th className="px-3 py-4 font-medium">Account</th>
+                <th className="px-3 py-4 font-medium">Phone</th>
+                <th className="px-3 py-4 font-medium">Status</th>
+                <th className="px-3 py-4 font-medium">Роль</th>
+                <th className="px-3 py-4 font-medium">Активність</th>
+                <th className="px-3 py-4 text-right font-medium">Actions</th>
+              </tr>
+            </thead>
+
+            <tbody>
+              {loading ? (
+                <tr>
+                  <td colSpan="7" className="py-12 text-center text-sm text-gray-500">
+                    Loading accounts...
+                  </td>
+                </tr>
+              ) : visibleAccounts.length === 0 ? (
+                <tr>
+                  <td colSpan="7" className="py-12 text-center text-sm text-gray-500">
+                    {accounts.length ? 'Немає акаунтів за цими фільтрами.' : 'No accounts yet. Add your first account.'}
+                  </td>
+                </tr>
+              ) : (
+                visibleAccounts.map(account => (
+                  <tr
+                    key={account.id}
+                    className="border-b border-white/[0.04] last:border-0 hover:bg-white/[0.02]"
+                  >
+                    <td className="px-3 py-4">
+                      <input type="checkbox" className="accent-[#a3ff12]" aria-label={`Вибрати ${account.name}`}
+                        checked={selectedIds.includes(account.id)} disabled={controlsDisabled}
+                        onChange={event => {
+                          const checked = event.target.checked
+                          setSelectedIds(ids => checked ? [...ids, account.id] : ids.filter(id => id !== account.id))
+                        }} />
+                    </td>
+                    <td className="px-3 py-4">
+                      <div className="flex items-center gap-3">
+                        <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-[#a3ff12]/10 text-[#a3ff12]">
+                          <Send size={16} />
+                        </div>
+                        <div>
+                          <div className="text-sm font-medium text-white">
+                            {account.name}
+                          </div>
+                          <div className="text-[10px] text-gray-600">
+                            ID: {account.id}
+                          </div>
+                        </div>
+                      </div>
+                    </td>
+
+                    <td className="px-3 py-4 text-xs text-gray-300">
+                      {account.phone}
+                    </td>
+
+                    <td className="px-3 py-4">
+                      <span
+                        className={`rounded-lg px-2.5 py-1 text-[10px] font-medium ${
+                          account.status === 'connected'
+                            ? 'bg-[#a3ff12]/10 text-[#a3ff12]'
+                            : 'bg-yellow-400/10 text-yellow-300'
+                        }`}
+                      >
+                        {account.status === 'connected'
+                          ? 'Connected'
+                          : 'Not connected'}
+                      </span>
+                    </td>
+
+                    <td className="px-3 py-4">
+                      <select className={filterClass} aria-label={`Роль: ${account.name}`}
+                        value={account.role ?? 'none'} disabled={controlsDisabled}
+                        onChange={event => updateAccounts(`/${account.id}/role`, {
+                          role: event.target.value === 'none' ? null : event.target.value,
+                          expected_role: account.role ?? null,
+                        })}>
+                        <AccountRoleOptions />
+                      </select>
+                    </td>
+                    <td className="px-3 py-4">
+                      <label className="inline-flex items-center gap-2 text-xs text-gray-300">
+                        <input type="checkbox" role="switch" className="accent-[#a3ff12]"
+                          aria-label={`Активність: ${account.name}`} checked={account.enabled !== false}
+                          disabled={controlsDisabled}
+                          onChange={event => updateAccounts(`/${account.id}/enabled`, { enabled: event.target.checked })} />
+                        {account.enabled === false ? 'Вимкнено' : 'Увімкнено'}
+                      </label>
+                    </td>
+                    <td className="px-3 py-4">
+                      <div className="flex items-center justify-end gap-2">
+                        <button type="button" onClick={() => setChatAccountId(account.id)}
+                          className="rounded-lg px-2 py-1 text-xs text-gray-300 hover:bg-white/10">
+                          Чати
+                        </button>
+                        {account.status !== 'connected' && (
+                          <button
+                            onClick={() => connectAccount(account)}
+                            disabled={controlsDisabled || account.enabled === false}
+                            className="rounded-lg bg-[#a3ff12] px-3 py-2 text-[10px] font-bold text-black hover:bg-[#b5ff45] disabled:opacity-40"
+                          >
+                            <span className="flex items-center gap-1.5">
+                              <Smartphone size={13} />
+                              Connect
+                            </span>
+                          </button>
+                        )}
+
+                        <button
+                          onClick={() => deleteAccount(account.id)}
+                          disabled={controlsDisabled}
+                          className="rounded-lg p-2 text-gray-500 hover:bg-red-400/10 hover:text-red-400"
+                          title="Delete account"
+                        >
+                          <Trash2 size={16} />
+                        </button>
+                      </div>
+                    </td>
+                  </tr>
+                ))
+              )}
+            </tbody>
+          </table>
+        </div>
+
+        <div className="mt-4 text-[10px] text-gray-600">
+          Showing {visibleAccounts.length} of {accounts.length} account(s)
+        </div>
+      </div>
+
+      {chatAccount && <AccountChatsPanel account={chatAccount} key={chatAccount.id} onClose={() => setChatAccountId(null)} />}
+
+      {/* Add account modal */}
+      {modalOpen && (
+        <div
+          className="fixed inset-0 z-[100] flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm"
+          onMouseDown={event => {
+            if (event.target === event.currentTarget) {
+              setModalOpen(false)
+            }
+          }}
+        >
+          <div className="w-full max-w-md rounded-2xl border border-white/10 bg-[#111512] p-6 shadow-2xl">
+            <div className="flex items-center justify-between">
+              <div>
+                <h2 className="text-lg font-semibold text-white">
+                  Add Telegram account
+                </h2>
+                <p className="mt-1 text-xs text-gray-500">
+                  Save an account to your workspace.
+                </p>
+              </div>
+
+              <button
+                onClick={() => setModalOpen(false)}
+                className="text-gray-500 hover:text-white"
+              >
+                <X size={20} />
+              </button>
+            </div>
+
+            <form onSubmit={addAccount} className="mt-6 space-y-4">
+              <div>
+                <label className="mb-2 block text-xs text-gray-400">
+                  Account name
+                </label>
+                <input
+                  required
+                  value={name}
+                  onChange={event => setName(event.target.value)}
+                  placeholder="e.g. Main account"
+                  className="w-full rounded-xl border border-white/10 bg-[#090b0a] px-4 py-3 text-sm text-white outline-none placeholder:text-gray-600 focus:border-[#a3ff12]/50"
+                />
+              </div>
+
+              <div>
+                <label className="mb-2 block text-xs text-gray-400">
+                  Phone number
+                </label>
+                <input
+                  required
+                  type="tel"
+                  value={phone}
+                  onChange={event => setPhone(event.target.value)}
+                  placeholder="+48123456789"
+                  className="w-full rounded-xl border border-white/10 bg-[#090b0a] px-4 py-3 text-sm text-white outline-none placeholder:text-gray-600 focus:border-[#a3ff12]/50"
+                />
+              </div>
+
+              <p className="text-[11px] leading-relaxed text-gray-500">
+                This saves the account details. You can connect it to Telegram
+                after adding it.
+              </p>
+
+              {error && (
+                <p className="text-xs text-red-400">{error}</p>
+              )}
+
+              <div className="flex gap-3 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setModalOpen(false)}
+                  className="flex-1 rounded-xl border border-white/10 px-4 py-3 text-xs text-gray-300 hover:bg-white/[0.04]"
+                >
+                  Cancel
+                </button>
+
+                <button
+                  type="submit"
+                  disabled={saving}
+                  className="flex-1 rounded-xl bg-[#a3ff12] px-4 py-3 text-xs font-bold text-black disabled:opacity-50"
+                >
+                  {saving ? 'Saving...' : 'Save account'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Telegram authorization modal */}
+      {authAccount && (
+        <div className="fixed inset-0 z-[110] flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm">
+          <div className="w-full max-w-md rounded-2xl border border-white/10 bg-[#111512] p-6 shadow-2xl">
+            <div className="flex items-center justify-between">
+              <div>
+                <h2 className="text-lg font-semibold text-white">
+                  Telegram authorization
+                </h2>
+                <p className="mt-1 text-xs text-gray-500">
+                  {authAccount.name} · {authAccount.phone}
+                </p>
+              </div>
+
+              <button
+                onClick={closeAuthModal}
+                disabled={authLoading}
+                className="text-gray-500 hover:text-white disabled:opacity-40"
+              >
+                <X size={20} />
+              </button>
+            </div>
+
+            {authStep === 'connecting' && (
+              <div className="py-10 text-center">
+                <RefreshCw size={28} className="mx-auto animate-spin text-[#a3ff12]" />
+                <p className="mt-4 text-sm text-white">
+                  Requesting Telegram login code...
+                </p>
+                <p className="mt-2 text-xs text-gray-500">
+                  Please wait.
+                </p>
+              </div>
+            )}
+
+            {authStep === 'code' && (
+              <form onSubmit={verifyCode} className="mt-6 space-y-4">
+                <div className="rounded-xl border border-[#a3ff12]/10 bg-[#a3ff12]/[0.04] p-3">
+                  <p className="text-xs leading-relaxed text-gray-300">
+                    Telegram has sent a login code. Check your Telegram app
+                    and enter the code below.
+                  </p>
+                </div>
+
+                <div>
+                  <label className="mb-2 block text-xs text-gray-400">
+                    Login code
+                  </label>
+                  <input
+                    required
+                    autoFocus
+                    autoComplete="one-time-code"
+                    value={authCode}
+                    onChange={event => setAuthCode(event.target.value)}
+                    placeholder="Enter Telegram code"
+                    className="w-full rounded-xl border border-white/10 bg-[#090b0a] px-4 py-3 text-sm text-white outline-none placeholder:text-gray-600 focus:border-[#a3ff12]/50"
+                  />
+                </div>
+
+                {authError && (
+                  <p className="text-xs text-red-400">{authError}</p>
+                )}
+
+                <button
+                  type="submit"
+                  disabled={authLoading || !authCode.trim()}
+                  className="w-full rounded-xl bg-[#a3ff12] px-4 py-3 text-xs font-bold text-black disabled:opacity-50"
+                >
+                  {authLoading ? 'Checking...' : 'Verify code'}
+                </button>
+              </form>
+            )}
+
+            {authStep === 'password' && (
+              <form onSubmit={verifyPassword} className="mt-6 space-y-4">
+                <div className="rounded-xl border border-[#a3ff12]/10 bg-[#a3ff12]/[0.04] p-3">
+                  <p className="text-xs leading-relaxed text-gray-300">
+                    This Telegram account has two-step verification enabled.
+                    Enter your Telegram 2FA password.
+                  </p>
+                </div>
+
+                <div>
+                  <label className="mb-2 block text-xs text-gray-400">
+                    Two-step verification password
+                  </label>
+                  <input
+                    required
+                    autoFocus
+                    type="password"
+                    autoComplete="current-password"
+                    value={authPassword}
+                    onChange={event => setAuthPassword(event.target.value)}
+                    placeholder="Enter your 2FA password"
+                    className="w-full rounded-xl border border-white/10 bg-[#090b0a] px-4 py-3 text-sm text-white outline-none placeholder:text-gray-600 focus:border-[#a3ff12]/50"
+                  />
+                </div>
+
+                {authError && (
+                  <p className="text-xs text-red-400">{authError}</p>
+                )}
+
+                <button
+                  type="submit"
+                  disabled={authLoading || !authPassword}
+                  className="w-full rounded-xl bg-[#a3ff12] px-4 py-3 text-xs font-bold text-black disabled:opacity-50"
+                >
+                  {authLoading ? 'Checking...' : 'Verify password'}
+                </button>
+              </form>
+            )}
+
+            {authStep === 'success' && (
+              <div className="py-8 text-center">
+                <div className="mx-auto flex h-14 w-14 items-center justify-center rounded-full bg-[#a3ff12]/10 text-[#a3ff12]">
+                  <ShieldCheck size={30} />
+                </div>
+                <h3 className="mt-4 text-lg font-semibold text-white">
+                  Telegram connected!
+                </h3>
+                <p className="mt-2 text-xs text-gray-400">
+                  The account has been authorized successfully.
+                </p>
+                <button
+                  onClick={closeAuthModal}
+                  className="mt-6 w-full rounded-xl bg-[#a3ff12] px-4 py-3 text-xs font-bold text-black"
+                >
+                  Done
+                </button>
+              </div>
+            )}
+
+            {authStep === 'error' && (
+              <div className="mt-6 space-y-4">
+                <div className="rounded-xl border border-red-400/20 bg-red-400/5 p-3">
+                  <p className="text-xs text-red-300">
+                    {authError || 'Telegram connection failed.'}
+                  </p>
+                </div>
+                <button
+                  onClick={closeAuthModal}
+                  className="w-full rounded-xl border border-white/10 px-4 py-3 text-xs text-gray-300 hover:bg-white/[0.04]"
+                >
+                  Close
+                </button>
+              </div>
+            )}
+
+            <p className="mt-5 text-[10px] leading-relaxed text-gray-600">
+              Never share your Telegram login code or 2FA password with anyone.
+              They are sent only to your local backend for authorization.
+            </p>
+          </div>
+        </div>
+      )}
+    </div>
+  )
+}
+
+function Section({ title, description, children, badge }) {
+  return (
+    <section className="rounded-2xl border border-white/10 bg-[#111827] p-5 space-y-4">
+      <div className="flex items-start justify-between gap-3">
+        <div>
+          <h2 className="text-lg font-semibold text-white">{title}</h2>
+          {description && (
+            <p className="text-sm text-gray-400 mt-1">{description}</p>
+          )}
+        </div>
+        {badge && badge}
+      </div>
+      {children}
+    </section>
+  )
+}
+
+function Field({ label, children, hint }) {
+  return (
+    <div className="space-y-2">
+      <label className="text-sm font-medium text-gray-300">{label}</label>
+      {children}
+      {hint && <p className="text-xs text-gray-500">{hint}</p>}
+    </div>
+  )
+}
+
+function Toggle({ label, checked, onChange, description }) {
+  return (
+    <label className="flex items-center justify-between gap-4 cursor-pointer">
+      <div>
+        <div className="text-sm text-gray-200">{label}</div>
+        {description && (
+          <p className="text-xs text-gray-500 mt-1">{description}</p>
+        )}
+      </div>
+      <input
+        type="checkbox"
+        checked={checked}
+        onChange={(e) => onChange(e.target.checked)}
+        className="h-4 w-4 accent-violet-500"
+      />
+    </label>
+  )
+}
+
+async function queueRequest(route, options) {
+  const response = await fetch(`${API_URL}/api/classification-queue/${route}`, options)
+  if (!response.ok) throw new Error(`HTTP ${response.status}`)
+  return response.json()
+}
+
+function AIAnalysisPanel({ channels }) {
+  const [queue, setQueue] = useState(null)
+  const [settings, setSettings] = useState(null)
+  const [busy, setBusy] = useState(false)
+  const [pollError, setPollError] = useState(false)
+  const [actionError, setActionError] = useState(false)
+  const revision = useRef(0)
+
+  useEffect(() => {
+    const controller = new AbortController()
+    async function poll() {
+      const started = revision.current
+      try {
+        const [status, counts, auto] = await Promise.all(
+          ['status', 'counts', 'auto-analysis'].map(route => queueRequest(route, { signal: controller.signal })),
+        )
+        if (controller.signal.aborted || revision.current !== started) return
+        setQueue({ status, counts, auto })
+        setPollError(false)
+      } catch {
+        if (!controller.signal.aborted && revision.current === started) setPollError(true)
+      }
+    }
+    poll()
+    const timer = setInterval(poll, 5000)
+    return () => {
+      controller.abort()
+      clearInterval(timer)
+    }
+  }, [])
+
+  async function change(route, data) {
+    revision.current += 1
+    setBusy(true)
+    setActionError(false)
+    try {
+      const result = await queueRequest(route, data === undefined ? { method: 'POST' } : {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(data),
+      })
+      setQueue(current => {
+        if (route === 'auto-analysis') return { ...current, auto: result }
+        if (route === 'settings') return { ...current, status: { ...current.status, settings: result } }
+        return { ...current, status: result }
+      })
+      if (route === 'settings') setSettings(null)
+    } catch {
+      setActionError(true)
+    } finally {
+      revision.current += 1
+      setBusy(false)
+    }
+  }
+
+  const { status, counts, auto } = queue ?? {}
+  const selectedIds = auto?.allowed_chat_ids ?? []
+  const missingIds = selectedIds.filter(id => !channels.some(channel => channel.telegram_chat_id === id))
+  const disabled = busy || pollError || !queue
+  const values = settings ?? status?.settings
+  const button = 'rounded-xl border border-white/15 px-3 py-2 text-sm text-white hover:bg-white/10 disabled:opacity-40'
+
+  function selectSource(id, checked) {
+    const allowed_chat_ids = checked ? [...selectedIds, id] : selectedIds.filter(item => item !== id)
+    change('auto-analysis', { ...auto, allowed_chat_ids })
+  }
+
+  return (
+    <Section title="Автоматичний AI-аналіз" badge={
+      <span role="status" className={status?.running && !status.paused ? 'text-sm text-green-400' : 'text-sm text-gray-400'}>
+        {!status ? 'Невідомо' : status.running ? (status.paused ? 'На паузі' : 'Працює') :
+          (status.paused ? 'Зупинено · на паузі' : 'Зупинено')}
+      </span>
+    }>
+      <fieldset disabled={disabled} className="space-y-3 disabled:opacity-60">
+        <Toggle label="Аналізувати нові повідомлення" checked={auto?.enabled ?? false}
+          onChange={enabled => change('auto-analysis', { ...auto, enabled })} />
+        <fieldset className="space-y-2">
+          <legend className="text-sm font-medium text-gray-300">Дозволені джерела</legend>
+          {channels.length === 0 && <p className="text-sm text-gray-400">У списку ще немає чатів.</p>}
+          <div className="grid gap-2 sm:grid-cols-2">
+            {channels.map(channel => (
+              <label key={channel.id} className="flex items-center gap-2 text-sm text-gray-300">
+                <input type="checkbox" className="accent-violet-500"
+                  disabled={!Number.isSafeInteger(channel.telegram_chat_id)}
+                  checked={selectedIds.includes(channel.telegram_chat_id)}
+                  onChange={event => selectSource(channel.telegram_chat_id, event.target.checked)} />
+                <span>@{channel.username}</span>
+                {channel.telegram_chat_id == null && <span className="text-xs text-gray-400">Chat ID ще не визначено</span>}
+              </label>
+            ))}
+            {missingIds.map(id => (
+              <label key={`external-${id}`} className="flex items-center gap-2 text-sm text-gray-400">
+                <input type="checkbox" checked className="accent-violet-500" onChange={() => selectSource(id, false)} />
+                Chat ID {id} · поза списком
+              </label>
+            ))}
+          </div>
+        </fieldset>
+      </fieldset>
+      <div className="flex flex-wrap gap-2">
+        <button type="button" className={button} disabled={disabled || status.running}
+          onClick={() => change('start')}>Запустити чергу</button>
+        <button type="button" className={button} disabled={disabled || !status.running}
+          onClick={() => change('stop')}>Зупинити чергу</button>
+        <button type="button" className={button} disabled={disabled || !status.paused}
+          onClick={() => change('resume')}>Відновити обробку</button>
+      </div>
+      <dl className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+        {Object.entries({ pending: 'У черзі', processing: 'В обробці', completed: 'Проаналізовано', failed: 'Помилки' })
+          .map(([key, label]) => (
+            <div key={key} className="rounded-xl bg-white/5 p-3">
+              <dt className="text-xs text-gray-400">{label}</dt>
+              <dd className="text-lg font-semibold text-white">{counts?.[key] ?? '—'}</dd>
+            </div>
+          ))}
+      </dl>
+      {values && (
+        <form className="flex flex-wrap items-end gap-3" onSubmit={event => {
+          event.preventDefault()
+          change('settings', Object.fromEntries(Object.entries(values).map(([key, value]) => [key, Number(value)])))
+        }}>
+          {[
+            ['concurrency', 'Паралельність', 1, 32, 1],
+            ['timeout', 'Тайм-аут, с', Number.MIN_VALUE, 300, 'any'],
+            ['max_retries', 'Повторні спроби', 0, 20, 1],
+          ].map(([key, label, min, max, step]) => (
+            <label key={key} className="space-y-1 text-sm text-gray-300">
+              <span className="block">{label}</span>
+              <input type="number" required min={min} max={max} step={step} value={values[key]} disabled={disabled}
+                className="w-32 rounded-xl border border-white/10 bg-black/20 px-3 py-2 text-white"
+                onChange={event => setSettings({ ...values, [key]: event.target.value })} />
+            </label>
+          ))}
+          <button type="submit" className={button} disabled={disabled || !settings}>Зберегти налаштування AI</button>
+        </form>
+      )}
+      {pollError && <p role="status" className="text-sm text-red-300">Не вдалося оновити стан AI-черги.</p>}
+      {actionError && <p role="alert" className="text-sm text-red-300">Не вдалося застосувати зміни до AI-черги.</p>}
+    </Section>
+  )
+}
+
+function PostClassification({ result }) {
+  if (!result) return null
+  return (
+    <dl className="mt-3 grid grid-cols-2 gap-2 rounded-xl border border-white/10 bg-white/5 p-3 text-sm sm:grid-cols-4">
+      <div><dt className="text-gray-400">Шукає роботу</dt><dd>{result.is_job_seeker ? 'Так' : 'Ні'}</dd></div>
+      <div><dt className="text-gray-400">Професія</dt><dd>{result.occupation ?? '—'}</dd></div>
+      <div><dt className="text-gray-400">Країна</dt><dd>{result.country ?? '—'}</dd></div>
+      <div><dt className="text-gray-400">Впевненість AI</dt><dd>{new Intl.NumberFormat('uk', { style: 'percent' }).format(result.confidence)}</dd></div>
+    </dl>
+  )
+}
+
+function NeuroCommentingPage() {
+  const [monitorRunning, setMonitorRunning] = useState(false)
+  const [monitoredPosts, setMonitoredPosts] = useState([])
+  const [generatedComments, setGeneratedComments] = useState({})
+  const [generatingCommentId, setGeneratingCommentId] = useState(null)
+  const [accounts, setAccounts] = useState([])
+  const [selectedAccounts, setSelectedAccounts] = useState([])
+const [publisherAccountId, setPublisherAccountId] = useState(
+  () => localStorage.getItem('gramgpt_publisher_account') || ''
+)
+
+const [newCoordinatorGroup, setNewCoordinatorGroup] = useState('')
+const [coordinatorGroups, setCoordinatorGroups] = useState([])
+
+const [coordinatorActivity, setCoordinatorActivity] = useState([])
+
+async function loadCoordinatorActivity() {
+  try {
+    const response = await fetch(
+      `${API_URL}/api/coordinator/activity`
+    )
+
+    if (!response.ok) {
+      throw new Error('Не вдалося завантажити журнал')
+    }
+
+    const data = await response.json()
+    setCoordinatorActivity(data)
+  } catch (error) {
+    console.error('Coordinator activity:', error)
+  }
+}
+
+const [addingCoordinatorGroup, setAddingCoordinatorGroup] = useState(false)
+
+const [coordinatorSettings, setCoordinatorSettings] = useState(() => {
+  try {
+    const saved = localStorage.getItem('gramgpt_coordinator_settings')
+
+    return saved
+      ? JSON.parse(saved)
+      : {
+          enabled: false,
+          maxPostsPerGroupPerDay: 2,
+          preventDuplicates: true,
+          requireApproval: true
+        }
+  } catch {
+    return {
+      enabled: false,
+      maxPostsPerGroupPerDay: 2,
+      preventDuplicates: true,
+      requireApproval: true
+    }
+  }
+})
+
+useEffect(() => {
+  localStorage.setItem(
+    'gramgpt_coordinator_settings',
+    JSON.stringify(coordinatorSettings)
+  )
+}, [coordinatorSettings])
+
+
+useEffect(() => {
+  async function loadCoordinatorSettings() {
+    try {
+      const response = await fetch(
+        `${API_URL}/api/coordinator/settings`
+      )
+
+      if (!response.ok) {
+        throw new Error('Не вдалося завантажити налаштування')
+      }
+
+      const settings = await response.json()
+      setCoordinatorSettings(settings)
+    } catch (error) {
+      console.error(
+        'Помилка завантаження Account Coordinator:',
+        error
+      )
+    }
+  }
+
+  loadCoordinatorSettings()
+}, [])
+
+
+
+useEffect(() => {
+  async function loadCoordinatorGroups() {
+    try {
+      const response = await fetch(
+        `${API_URL}/api/coordinator/groups`
+      )
+
+      if (!response.ok) {
+        throw new Error('Не вдалося завантажити Telegram-групи')
+      }
+
+      const groups = await response.json()
+      setCoordinatorGroups(groups)
+    } catch (error) {
+      console.error(
+        'Помилка завантаження Telegram-груп:',
+        error
+      )
+    }
+  }
+
+  loadCoordinatorGroups()
+}, [])
+
+
+async function toggleCoordinatorGroup(groupId, enabled) {
+  try {
+    const response = await fetch(
+      `${API_URL}/api/coordinator/groups/${groupId}/status`,
+      {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json'
+        },
+        body: JSON.stringify({ enabled })
+      }
+    )
+
+    const result = await response.json()
+
+    if (!response.ok) {
+      throw new Error(
+        typeof result.detail === 'string'
+          ? result.detail
+          : 'Не вдалося змінити статус групи'
+      )
+    }
+
+    setCoordinatorGroups(previous =>
+      previous.map(group =>
+        group.id === groupId
+          ? { ...group, enabled: result.enabled }
+          : group
+      )
+    )
+  } catch (error) {
+    window.alert(`Помилка: ${error.message}`)
+  }
+}
+
+async function assignCoordinatorGroup(groupId, accountId) {
+  try {
+    const response = await fetch(
+      `${API_URL}/api/coordinator/groups/${groupId}/assign`,
+      {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json'
+        },
+        body: JSON.stringify({
+          account_id: accountId ? Number(accountId) : null
+        })
+      }
+    )
+
+    const result = await response.json()
+
+    if (!response.ok) {
+      throw new Error(
+        typeof result.detail === 'string'
+          ? result.detail
+          : 'Не вдалося призначити акаунт'
+      )
+    }
+
+    setCoordinatorGroups(previous =>
+      previous.map(group =>
+        group.id === groupId
+          ? {
+              ...group,
+              assigned_account_id: result.assigned_account_id
+            }
+          : group
+      )
+    )
+  } catch (error) {
+    window.alert(`Помилка: ${error.message}`)
+  }
+}
+
+async function addCoordinatorGroup() {
+  const username = newCoordinatorGroup.trim()
+
+  if (!username) {
+    window.alert('Введи username або посилання на Telegram-групу')
+    return
+  }
+
+  setAddingCoordinatorGroup(true)
+
+  try {
+    const response = await fetch(
+      `${API_URL}/api/coordinator/groups`,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json'
+        },
+        body: JSON.stringify({ username })
+      }
+    )
+
+    const result = await response.json()
+
+    if (!response.ok) {
+      throw new Error(
+        typeof result.detail === 'string'
+          ? result.detail
+          : 'Не вдалося додати групу'
+      )
+    }
+
+    setCoordinatorGroups(previous => [result, ...previous])
+    setNewCoordinatorGroup('')
+
+    window.alert('Telegram-групу успішно додано')
+  } catch (error) {
+    window.alert(`Помилка: ${error.message}`)
+  } finally {
+    setAddingCoordinatorGroup(false)
+  }
+}
+
+async function saveCoordinatorSettings() {
+  try {
+    const response = await fetch(
+      `${API_URL}/api/coordinator/settings`,
+      {
+        method: 'PUT',
+        headers: {
+          'Content-Type': 'application/json'
+        },
+        body: JSON.stringify(coordinatorSettings)
+      }
+    )
+
+    if (!response.ok) {
+      throw new Error('Не вдалося зберегти налаштування')
+    }
+
+    window.alert('Налаштування координатора збережено')
+  } catch (error) {
+    window.alert(`Помилка: ${error.message}`)
+  }
+}
+
+const [recruiterScenario, setRecruiterScenario] = useState(
+  () => localStorage.getItem('gramgpt_recruiter_scenario') || 'monitor'
+)
+
+useEffect(() => {
+  localStorage.setItem('gramgpt_recruiter_scenario', recruiterScenario)
+}, [recruiterScenario])
+
+const [recruiterAccountId, setRecruiterAccountId] = useState(
+  () => localStorage.getItem('gramgpt_recruiter_account') || ''
+)
+
+useEffect(() => {
+  localStorage.setItem(
+    'gramgpt_publisher_account',
+    publisherAccountId
+  )
+}, [publisherAccountId])
+
+useEffect(() => {
+  localStorage.setItem(
+    'gramgpt_recruiter_account',
+    recruiterAccountId
+  )
+}, [recruiterAccountId])
+  const [channelsText, setChannelsText] = useState('')
+  const [channelValidation, setChannelValidation] = useState('')
+  const [validatedChannels, setValidatedChannels] = useState([]) 
+  const [databaseChannels, setDatabaseChannels] = useState([])
+  const [channelsLoading, setChannelsLoading] = useState(false)
+  const [channelPosts, setChannelPosts] = useState([])
+  const [postsLoading, setPostsLoading] = useState(false)
+  const [selectedChannelId, setSelectedChannelId] = useState(null)
+  const [keywordsText, setKeywordsText] = useState('')
+  const [channelSource, setChannelSource] = useState('manual')
+  const [commentMode, setCommentMode] = useState('random')
+  const [probability, setProbability] = useState(30)
+  const [workMode, setWorkMode] = useState('quantity')
+  const [maxComments, setMaxComments] = useState(100)
+  const [maxPerAccount, setMaxPerAccount] = useState(0)
+  const [maxPerChannel, setMaxPerChannel] = useState(0)
+  const [minWords, setMinWords] = useState(0)
+  const [postMode, setPostMode] = useState('new')
+  const [promptMode, setPromptMode] = useState('ai')
+  const [promptType, setPromptType] = useState('positive')
+  const [commentLength, setCommentLength] = useState('short')
+  const [customPrompt, setCustomPrompt] = useState('')
+  const [myPrompts, setMyPrompts] = useState([])
+  const [languageMode, setLanguageMode] = useState('manual')
+  const [manualLanguage, setManualLanguage] = useState('ru')
+  const [workingHours, setWorkingHours] = useState('always')
+  const [autoResponder, setAutoResponder] = useState(false)
+  const [autoResponderText, setAutoResponderText] = useState('')
+  const [neuroDialogues, setNeuroDialogues] = useState(false)
+  const [minDelay, setMinDelay] = useState(30)
+  const [recommendedDelay, setRecommendedDelay] = useState(120)
+  const [maxDelay, setMaxDelay] = useState(156)
+  const [floodWait, setFloodWait] = useState(120)
+  const [floodCount, setFloodCount] = useState(3)
+  const [stickers, setStickers] = useState(false)
+  const [imageComment, setImageComment] = useState(false)
+  const [writeAsChannel, setWriteAsChannel] = useState(false)
+  const [deleteControl, setDeleteControl] = useState(false)
+  const [specialSettings, setSpecialSettings] = useState(false)
+  const [presetName, setPresetName] = useState('')
+  const [editingPresetId, setEditingPresetId] = useState(null)
+  const [presets, setPresets] = useState([])
+  const [selectedPresetIds, setSelectedPresetIds] = useState([])
+  const [presetSearch, setPresetSearch] = useState('')
+  const [presetSort, setPresetSort] = useState('newest')
+  const [presetListOpen, setPresetListOpen] = useState(true)
+  const [importPreview, setImportPreview] = useState(null)
+  const [runs, setRuns] = useState([])
+  const [searchAccount, setSearchAccount] = useState('')
+  const [countryFilter, setCountryFilter] = useState('all')
+  const [roleFilter, setRoleFilter] = useState('all')
+  const [accountId, setAccountId] = useState('')
+  const [postLink, setPostLink] = useState('')
+  const [comments, setComments] = useState([])
+  const [loadingComments, setLoadingComments] = useState(false)
+  const [error, setError] = useState('')
+  const [importMessage, setImportMessage] = useState('')
+  const [applySuccessMessage, setApplySuccessMessage] = useState('')
+
+  const promptOptions = [
+    { value: 'positive', label: 'Positive comment' },
+    { value: 'intimate', label: 'Intimate' },
+    { value: 'emotional', label: 'Emotional response' },
+    { value: 'question', label: 'Question to author' },
+    { value: 'review', label: 'Short review' },
+    { value: 'analytical', label: 'Analytical approach' },
+  ]
+
+  useEffect(() => {
+    async function loadAccounts() {
+      try {
+        const response = await fetch(`${API_URL}/api/accounts`)
+        if (!response.ok) throw new Error('Не вдалося завантажити акаунти')
+
+        const data = await response.json()
+        setAccounts(data)
+
+        const connected = data.filter(
+          account => account.status === 'connected'
+        )
+
+        if (connected.length > 0) {
+          setAccountId(String(connected[0].id))
+        }
+      } catch (err) {
+        setError(err.message)
+      }
+    }
+
+    loadAccounts()
+
+    async function loadPresets() {
+      try {
+        const response = await fetch(`${API_URL}/api/neuro-presets`)
+
+        if (!response.ok) {
+          throw new Error('Не вдалося завантажити пресети')
+        }
+
+        const data = await response.json()
+        setPresets(data)
+      } catch (err) {
+        setError(err.message)
+      }
+    }
+
+    loadPresets()
+  }, [])
+
+  const connectedAccounts = accounts.filter(
+    account => account.status === 'connected'
+  )
+
+  const filteredAccounts = connectedAccounts.filter(account => {
+    const search = searchAccount.toLowerCase()
+    const matchesSearch =
+      String(account.id).includes(search) ||
+      (account.phone || '').toLowerCase().includes(search) ||
+      (account.name || '').toLowerCase().includes(search)
+
+    return matchesSearch
+  })
+
+  const channels = channelsText
+    .split('\n')
+    .map(channel => channel.trim())
+    .filter(Boolean)
+
+  function toggleAccount(id) {
+    setSelectedAccounts(previous =>
+      previous.includes(id)
+        ? previous.filter(item => item !== id)
+        : [...previous, id]
+    )
+  }
+
+const publisherAccount = connectedAccounts.find(
+  account => String(account.id) === publisherAccountId
+)
+
+const recruiterAccount = connectedAccounts.find(
+  account => String(account.id) === recruiterAccountId
+)
+
+const accountsReady =
+  Boolean(publisherAccount) &&
+  Boolean(recruiterAccount) &&
+  publisherAccountId !== recruiterAccountId
+
+function AccountRoleSelector() {
+  return (
+    <div className="grid gap-4 md:grid-cols-2">
+      <div>
+        <label className="mb-2 block text-sm text-white">
+          Account 1 — Test / Publisher
+        </label>
+
+        <select
+          value={publisherAccountId}
+          onChange={event => {
+            const newId = event.target.value
+            setPublisherAccountId(newId)
+
+            if (newId === recruiterAccountId) {
+              setRecruiterAccountId('')
+            }
+          }}
+          className="w-full rounded-xl border border-white/10 bg-[#111827] p-3 text-white"
+        >
+          <option value="">Вибери акаунт</option>
+
+          {connectedAccounts.map(account => (
+            <option key={account.id} value={String(account.id)}>
+              {account.name || account.phone}
+            </option>
+          ))}
+        </select>
+      </div>
+
+      <div>
+        <label className="mb-2 block text-sm text-white">
+          Account 2 — Recruiter / Monitor
+        </label>
+
+        <select
+          value={recruiterAccountId}
+          onChange={event => setRecruiterAccountId(event.target.value)}
+          className="w-full rounded-xl border border-white/10 bg-[#111827] p-3 text-white"
+        >
+          <option value="">Вибери акаунт</option>
+
+          {connectedAccounts
+            .filter(account => String(account.id) !== publisherAccountId)
+            .map(account => (
+              <option key={account.id} value={String(account.id)}>
+                {account.name || account.phone}
+              </option>
+            ))}
+        </select>
+      </div>
+    </div>
+  )
+}
+  function selectAllAccounts() {
+    setSelectedAccounts(filteredAccounts.map(account => account.id))
+  }
+
+  function removeAllAccounts() {
+    setSelectedAccounts([])
+  }
+
+  function handleImport(event) {
+    const file = event.target.files?.[0]
+    if (!file) return
+
+    const reader = new FileReader()
+
+    reader.onload = () => {
+      try {
+        const data = JSON.parse(reader.result)
+        const importedAccounts = Array.isArray(data)
+          ? data
+          : data.accounts || []
+
+        const matched = importedAccounts
+          .map(item => {
+            const found = accounts.find(
+              account =>
+                String(account.id) === String(item.id) ||
+                account.phone === item.phone
+            )
+            return found?.id
+          })
+          .filter(Boolean)
+
+        setSelectedAccounts(matched)
+        setImportMessage(
+          `Імпортовано. Знайдено акаунтів у базі: ${matched.length}`
+        )
+      } catch {
+        setImportMessage('Помилка: файл має бути коректним JSON')
+      }
+    }
+
+    reader.readAsText(file)
+    event.target.value = ''
+  }
+
+async function savePreset(nameOverride, forceCreate = false) {
+  const nameToSave =
+    typeof nameOverride === 'string'
+      ? nameOverride.trim()
+      : presetName.trim()
+
+  if (!nameToSave) {
+    setError('Введи назву пресету')
+    return
+  }
+
+  const settings = {
+    selectedAccounts,
+    channelsText,
+    keywordsText,
+    channelSource,
+    commentMode,
+    probability,
+    workMode,
+    maxComments,
+    maxPerAccount,
+    maxPerChannel,
+    minWords,
+    postMode,
+    promptMode,
+    promptType,
+    customPrompt,
+    myPrompts,
+    languageMode,
+    manualLanguage,
+    workingHours,
+    autoResponder,
+    autoResponderText,
+    neuroDialogues,
+    minDelay,
+    recommendedDelay,
+    maxDelay,
+    floodWait,
+    floodCount,
+    stickers,
+    imageComment,
+    writeAsChannel,
+    deleteControl,
+    specialSettings
+  }
+
+  try {
+    const isEditing = !forceCreate && editingPresetId !== null
+
+    const url = isEditing
+      ? `${API_URL}/api/neuro-presets/${editingPresetId}`
+      : `${API_URL}/api/neuro-presets`
+
+    const response = await fetch(url, {
+      method: isEditing ? 'PUT' : 'POST',
+      headers: {
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify({
+        name: nameToSave,
+        settings
+      })
+    })
+
+    if (!response.ok) {
+      throw new Error('Не вдалося зберегти пресет')
+    }
+
+    const savedPreset = await response.json()
+
+    if (isEditing) {
+      setPresets(prev =>
+        prev.map(p =>
+          p.id === savedPreset.id ? savedPreset : p
+        )
+      )
+    } else {
+      setPresets(prev => [...prev, savedPreset])
+    }
+
+    setPresetName('')
+    setEditingPresetId(null)
+    setError('')
+    setImportMessage(
+      isEditing
+        ? 'Пресет успішно оновлено'
+        : 'Новий пресет успішно створено'
+    )
+  } catch (err) {
+    setError(err.message)
+  }
+}
+function exportPresets() {
+  const data = JSON.stringify(presets, null, 2)
+
+  const blob = new Blob([data], {
+    type: 'application/json'
+  })
+
+  const url = URL.createObjectURL(blob)
+  const link = document.createElement('a')
+
+  link.href = url
+  link.download = 'gramgpt-presets.json'
+  link.click()
+
+  URL.revokeObjectURL(url)
+
+  setImportMessage('Пресети успішно експортовано')
+}
+function exportSelectedPresets() {
+  if (selectedPresetIds.length === 0) {
+    setError('Спочатку вибери пресети для експорту')
+    return
+  }
+
+  const selectedPresets = presets.filter(preset =>
+    selectedPresetIds.includes(preset.id)
+  )
+
+  const data = JSON.stringify(selectedPresets, null, 2)
+
+  const blob = new Blob([data], {
+    type: 'application/json'
+  })
+
+  const url = URL.createObjectURL(blob)
+  const link = document.createElement('a')
+
+  link.href = url
+  link.download = 'gramgpt-selected-presets.json'
+  link.click()
+
+  URL.revokeObjectURL(url)
+
+  setImportMessage(
+    `Експортовано пресетів: ${selectedPresets.length}`
+  )
+  setError('')
+}
+function toggleAllPresets() {
+  if (selectedPresetIds.length === presets.length) {
+    setSelectedPresetIds([])
+  } else {
+    setSelectedPresetIds(presets.map(preset => preset.id))
+  }
+}
+async function importPresets(event) {
+  const file = event.target.files?.[0]
+
+  if (!file) return
+
+  try {
+    const text = await file.text()
+    const importedPresets = JSON.parse(text)
+
+    if (!Array.isArray(importedPresets)) {
+      throw new Error('Некоректний формат файлу')
+    }
+
+    const existingNames = new Set(
+      presets.map(preset => preset.name.trim().toLowerCase())
+    )
+
+    const validPresets = []
+    let skippedCount = 0
+
+    for (const preset of importedPresets) {
+      if (
+        typeof preset.name !== 'string' ||
+        !preset.name.trim() ||
+        typeof preset.settings !== 'object' ||
+        preset.settings === null ||
+        Array.isArray(preset.settings)
+      ) {
+        skippedCount++
+        continue
+      }
+
+      const normalizedName = preset.name.trim().toLowerCase()
+
+      if (existingNames.has(normalizedName)) {
+        skippedCount++
+        continue
+      }
+
+      existingNames.add(normalizedName)
+
+      validPresets.push({
+        name: preset.name.trim(),
+        settings: preset.settings
+      })
+    }
+
+    setImportPreview({
+      presets: validPresets,
+      skippedCount
+    })
+
+    setError('')
+    setImportMessage('')
+
+  } catch (err) {
+    setError(err.message || 'Не вдалося прочитати файл')
+    setImportPreview(null)
+  } finally {
+    event.target.value = ''
+  }
+}
+async function confirmImportPresets() {
+  if (!importPreview || importPreview.presets.length === 0) {
+    setImportPreview(null)
+    return
+  }
+
+  try {
+    let importedCount = 0
+
+    for (const preset of importPreview.presets) {
+      const response = await fetch(`${API_URL}/api/neuro-presets`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json'
+        },
+        body: JSON.stringify(preset)
+      })
+
+      if (!response.ok) {
+        throw new Error('Помилка імпорту пресета')
+      }
+
+      const savedPreset = await response.json()
+
+      setPresets(prev => [...prev, savedPreset])
+      importedCount++
+    }
+
+    setImportMessage(
+      `Імпортовано: ${importedCount}. Пропущено: ${importPreview.skippedCount}.`
+    )
+
+    setError('')
+    setImportPreview(null)
+
+  } catch (err) {
+    setError(err.message || 'Не вдалося імпортувати пресети')
+  }
+}
+async function duplicatePreset(preset) {
+  const newName = `${preset.name} (copy)`
+
+  try {
+    const response = await fetch(`${API_URL}/api/neuro-presets`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify({
+        name: newName,
+        settings: preset.settings
+      })
+    })
+
+    if (!response.ok) {
+      throw new Error('Не вдалося скопіювати пресет')
+    }
+
+    const savedPreset = await response.json()
+
+    setPresets(prev => [...prev, savedPreset])
+    setImportMessage(`Створено копію: ${newName}`)
+    setError('')
+  } catch (err) {
+    setError(err.message)
+  }
+}
+function editPreset(preset) {
+  applyPreset(preset)
+  setPresetName(preset.name)
+  setEditingPresetId(preset.id)
+  setImportMessage(`Редагуєш пресет "${preset.name}"`)
+}
+
+async function loadChannelPosts(channel) {
+  const account = accounts.find(
+    item => item.status === 'connected'
+  )
+
+  if (!account) {
+    window.alert('Спочатку підключи Telegram-акаунт')
+    return
+  }
+
+  setSelectedChannelId(channel.id)
+  setChannelPosts([])
+  setPostsLoading(true)
+
+  try {
+    const response = await fetch(
+      `${API_URL}/api/channels/${channel.id}/posts?account_id=${account.id}&limit=10`
+    )
+
+    if (!response.ok) {
+      const data = await response.json().catch(() => ({}))
+      throw new Error(data.detail || 'Не вдалося отримати дописи')
+    }
+
+    const data = await response.json()
+    setChannelPosts(data.posts)
+  } catch (error) {
+    window.alert(error.message)
+  } finally {
+    setPostsLoading(false)
+  }
+}
+
+async function deleteDatabaseChannel(channel) {
+  const confirmed = window.confirm(
+    `Видалити канал @${channel.username} з бази даних?`
+  )
+
+  if (!confirmed) return
+
+  try {
+    const response = await fetch(
+      `${API_URL}/api/channels/${channel.id}`,
+      { method: 'DELETE' }
+    )
+
+    if (!response.ok) {
+      throw new Error('Не вдалося видалити канал')
+    }
+
+    await loadDatabaseChannels()
+  } catch (error) {
+    window.alert(error.message)
+  }
+}
+
+async function loadDatabaseChannels(quiet = false) {
+  if (!quiet) setChannelsLoading(true)
+
+  try {
+    const response = await fetch(`${API_URL}/api/channels`)
+
+    if (!response.ok) {
+      throw new Error('Не вдалося завантажити канали')
+    }
+
+    const data = await response.json()
+    setDatabaseChannels(data)
+  } catch (error) {
+    if (quiet) return
+    console.error('Помилка завантаження каналів:', error)
+    setError(error.message)
+  } finally {
+    if (!quiet) setChannelsLoading(false)
+  }
+}
+
+async function saveChannelsToDatabase() {
+  if (validatedChannels.length === 0) {
+    setChannelValidation('Спочатку натисни «Перевірити канали».')
+    return
+  }
+
+  setChannelsLoading(true)
+
+  let saved = 0
+  let existing = 0
+  let failed = 0
+
+  try {
+    for (const channel of validatedChannels) {
+      try {
+        const response = await fetch(`${API_URL}/api/channels`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json'
+          },
+          body: JSON.stringify({
+            username: channel.replace(/^@/, '')
+          })
+        })
+
+        if (response.ok) {
+          saved++
+        } else {
+          const data = await response.json().catch(() => ({}))
+
+          if (data.detail === 'Channel already exists') {
+            existing++
+          } else {
+            failed++
+          }
+        }
+      } catch {
+        failed++
+      }
+    }
+
+    setChannelValidation(
+      `Збережено: ${saved}. Уже в базі: ${existing}. Помилок: ${failed}.`
+    )
+
+    await loadDatabaseChannels()
+  } finally {
+    setChannelsLoading(false)
+  }
+}
+
+function validateChannels() {
+  const lines = channelsText
+    .split(/\r?\n/)
+    .map(line => line.trim())
+    .filter(Boolean)
+
+  const valid = []
+  const invalid = []
+  const seen = new Set()
+
+  lines.forEach(line => {
+    const match =
+      line.match(/^(?:https?:\/\/)?(?:www\.)?t\.me\/([A-Za-z][A-Za-z0-9_]{4,31})\/?$/i) ||
+      line.match(/^@?([A-Za-z][A-Za-z0-9_]{4,31})$/)
+
+    if (!match) {
+      invalid.push(line)
+      return
+    }
+
+    const username = match[1].toLowerCase()
+
+    if (!seen.has(username)) {
+      seen.add(username)
+      valid.push(`@${match[1]}`)
+    }
+  })
+  setValidatedChannels(valid)
+
+  setChannelValidation(
+    `Розпізнано каналів: ${valid.length}. Некоректних рядків: ${invalid.length}.`
+  )
+}
+function applyPreset(preset) {
+  const settings = preset.settings || preset
+
+  setSelectedAccounts(settings.selectedAccounts || [])
+  setChannelsText(settings.channelsText || '')
+  setKeywordsText(settings.keywordsText || '')
+  setChannelSource(settings.channelSource || 'manual')
+  setCommentMode(settings.commentMode || 'random')
+  setProbability(settings.probability ?? 30)
+  setWorkMode(settings.workMode || 'quantity')
+  setMaxComments(settings.maxComments ?? 100)
+  setMaxPerAccount(settings.maxPerAccount ?? 0)
+  setMaxPerChannel(settings.maxPerChannel ?? 0)
+  setMinWords(settings.minWords ?? 0)
+  setPostMode(settings.postMode || 'new')
+  setPromptMode(settings.promptMode || 'system')
+  setPromptType(settings.promptType || 'positive')
+  setCustomPrompt(settings.customPrompt || '')
+  setMyPrompts(settings.myPrompts || [])
+  setLanguageMode(settings.languageMode || 'auto')
+  setManualLanguage(settings.manualLanguage || '')
+  setWorkingHours(settings.workingHours || 'always')
+  setAutoResponder(settings.autoResponder ?? false)
+  setAutoResponderText(settings.autoResponderText || '')
+  setNeuroDialogues(settings.neuroDialogues ?? false)
+  setMinDelay(settings.minDelay ?? 30)
+  setRecommendedDelay(settings.recommendedDelay ?? 120)
+  setMaxDelay(settings.maxDelay ?? 120)
+  setFloodWait(settings.floodWait ?? 120)
+  setFloodCount(settings.floodCount ?? 3)
+  setStickers(settings.stickers ?? false)
+  setImageComment(settings.imageComment ?? false)
+  setWriteAsChannel(settings.writeAsChannel ?? false)
+  setDeleteControl(settings.deleteControl ?? false)
+  setSpecialSettings(settings.specialSettings ?? false)
+
+  setPresetListOpen(false)
+  setError('')
+  setApplySuccessMessage(`Налаштування пресету «${preset.name}» успішно застосовано`)
+}
+
+async function deletePreset(id) {
+  const confirmed = window.confirm(
+    'Ти впевнена, що хочеш видалити цей пресет?'
+  )
+
+  if (!confirmed) return
+
+  try {
+    const response = await fetch(`${API_URL}/api/neuro-presets/${id}`, {
+      method: 'DELETE'
+    })
+
+    if (!response.ok) {
+      throw new Error('Не вдалося видалити пресет')
+    }
+
+    setPresets(prev => prev.filter(preset => preset.id !== id))
+    setError('')
+    setImportMessage('Пресет успішно видалено')
+  } catch (err) {
+    setError(err.message)
+  }
+}
+async function deleteSelectedPresets() {
+  if (selectedPresetIds.length === 0) {
+    setError('Спочатку вибери пресети для видалення')
+    return
+  }
+
+  const confirmed = window.confirm(
+    `Ти впевнена, що хочеш видалити ${selectedPresetIds.length} вибраних пресетів?`
+  )
+
+  if (!confirmed) return
+
+  try {
+    for (const id of selectedPresetIds) {
+      const response = await fetch(`${API_URL}/api/neuro-presets/${id}`, {
+        method: 'DELETE'
+      })
+
+      if (!response.ok) {
+        throw new Error(`Не вдалося видалити пресет ID ${id}`)
+      }
+    }
+
+    setPresets(prev =>
+      prev.filter(preset => !selectedPresetIds.includes(preset.id))
+    )
+
+    setSelectedPresetIds([])
+    setImportMessage('Вибрані пресети успішно видалено')
+    setError('')
+  } catch (err) {
+    setError(err.message)
+  }
+}
+  function addPrompt() {
+    if (!customPrompt.trim()) return
+
+    setMyPrompts(previous => [
+      ...previous,
+      {
+        id: Date.now(),
+        text: customPrompt.trim(),
+      },
+    ])
+    setCustomPrompt('')
+  }
+
+  function parsePostLink(link) {
+    const match = link.trim().match(
+      /(?:https?:\/\/)?t\.me\/(?:s\/)?([^/?#]+)\/(\d+)/
+    )
+
+    if (!match) {
+      throw new Error('Встав правильне посилання на допис Telegram')
+    }
+
+    return {
+      channel: match[1],
+      postId: Number(match[2]),
+    }
+  }
+
+  async function loadComments(event) {
+    event.preventDefault()
+    setError('')
+    setComments([])
+
+    if (!accountId) {
+      setError('Спочатку вибери підключений акаунт')
+      return
+    }
+
+    setLoadingComments(true)
+
+    try {
+      const { channel, postId } = parsePostLink(postLink)
+
+      const response = await fetch(
+        `${API_URL}/api/accounts/${accountId}/comments`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            channel,
+            post_id: postId,
+          }),
+        }
+      )
+
+      const data = await response.json()
+
+      if (!response.ok) {
+        throw new Error(data.detail || 'Не вдалося отримати коментарі')
+      }
+
+      setComments(data.comments || [])
+    } catch (err) {
+      setError(err.message || 'Помилка завантаження')
+    } finally {
+      setLoadingComments(false)
+    }
+  }
+
+useEffect(() => {
+  async function loadCommentDrafts() {
+    try {
+      const response = await fetch(
+        `${API_URL}/api/comment-drafts`
+      )
+
+      if (!response.ok) {
+        throw new Error('Не вдалося завантажити чернетки')
+      }
+
+      const drafts = await response.json()
+
+      const restoredComments = {}
+
+      drafts.forEach(draft => {
+        const postKey = `${draft.channel}:${draft.post_id}`
+        restoredComments[postKey] = draft.text
+      })
+
+      setGeneratedComments(previous => ({
+        ...restoredComments,
+        ...previous
+      }))
+    } catch (error) {
+      console.error('Помилка завантаження чернеток:', error)
+    }
+  }
+
+  loadCommentDrafts()
+}, [])
+  async function loadMonitoredPosts() {
+    try {
+      const response = await fetch(`${API_URL}/api/monitor/posts`)
+
+      if (!response.ok) {
+        throw new Error('Не вдалося завантажити дописи')
+      }
+
+      const data = await response.json()
+      setMonitoredPosts(data)
+    } catch (err) {
+      console.error('Помилка завантаження дописів:', err)
+    }
+  }
+
+  async function checkMonitorStatus() {
+    try {
+      const response = await fetch(`${API_URL}/api/monitor/status`)
+
+      if (!response.ok) {
+        throw new Error('Не вдалося отримати статус моніторингу')
+      }
+
+      const data = await response.json()
+      setMonitorRunning(data.running)
+      if (data.comment_mode) {
+      setCommentMode(data.comment_mode)
+}
+    } catch (err) {
+      console.error('Помилка перевірки статусу:', err)
+      setMonitorRunning(false)
+    }
+  }
+
+  useEffect(() => {
+    function refresh() {
+      checkMonitorStatus()
+      loadMonitoredPosts()
+      loadDatabaseChannels(true)
+    }
+    refresh()
+    const interval = setInterval(refresh, 5000)
+    return () => clearInterval(interval)
+  }, [])
+
+  async function stopMonitoring() {
+    try {
+      const response = await fetch(`${API_URL}/api/monitor/stop`, {
+        method: 'POST'
+      })
+
+      const data = await response.json()
+
+      if (!response.ok) {
+        throw new Error(data.detail || 'Не вдалося зупинити моніторинг')
+      }
+
+      setError('')
+      setApplySuccessMessage(data.message)
+    } catch (err) {
+      setError(err.message)
+    }
+  }
+
+  async function startMonitoring() {
+      if (recruiterScenario === 'manual') {
+    window.alert(
+      'Зараз вибрано ручний режим. Для запуску моніторингу зміни сценарій роботи.'
+    )
+    return
+  }
+      if (!recruiterAccountId || !recruiterAccount) {
+              window.alert(
+                'Спочатку вибери підключений акаунт Recruiter / Monitor'
+              )
+              return
+            }
+    try {
+            const keywords = keywordsText
+        .split('\n')
+        .map(word => word.trim())
+        .filter(Boolean)
+
+      const settingsResponse = await fetch(`${API_URL}/api/monitor/settings`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json'
+        },
+        body: JSON.stringify({
+          comment_mode: commentMode,
+          keywords
+        })
+      })
+
+      if (!settingsResponse.ok) {
+        throw new Error('Не вдалося застосувати налаштування моніторингу')
+      }
+      const response = await fetch(`${API_URL}/api/monitor/start`, {
+        method: 'POST', headers: {
+            'Content-Type': 'application/json'
+          },
+          body: JSON.stringify({
+            account_id: Number(recruiterAccountId),
+            channel_ids: channelSource === 'manual'
+              ? databaseChannels
+                  .filter(channel =>
+                    validatedChannels.some(name =>
+                      name.replace(/^@/, '').toLowerCase() ===
+                      channel.username.toLowerCase()
+                    )
+                  )
+                  .map(channel => channel.id)
+              : channelSource === 'database' && selectedChannelId !== null
+                ? [selectedChannelId]
+                : []
+          }),
+      })
+
+      const data = await response.json()
+
+      if (!response.ok) {
+        throw new Error(data.detail || 'Не вдалося запустити моніторинг')
+      }
+
+      setError('')
+      setApplySuccessMessage(data.message)
+    } catch (err) {
+      setError(err.message)
+    }
+  }
+
+  async function saveMonitorSettings() {
+    try {
+      const keywords = keywordsText
+        .split('\n')
+        .map(word => word.trim())
+        .filter(Boolean)
+
+      const response = await fetch(`${API_URL}/api/monitor/settings`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json'
+        },
+        body: JSON.stringify({
+          comment_mode: commentMode,
+          keywords
+        })
+      })
+
+      if (!response.ok) {
+        throw new Error('Не вдалося зберегти налаштування моніторингу')
+      }
+
+      setApplySuccessMessage(
+        'Налаштування моніторингу успішно передано на сервер'
+      )
+    } catch (err) {
+      setError(err.message)
+    }
+  }
+
+  function createDraftRun() {
+    setError('')
+
+    if (selectedAccounts.length === 0) {
+      setError('Вибери хоча б один підключений акаунт')
+      return
+    }
+
+    if (channels.length === 0) {
+      setError('Додай хоча б один цільовий канал')
+      return
+    }
+
+    const run = {
+      id: Date.now(),
+      date: new Date().toLocaleString(),
+      accounts: selectedAccounts.length,
+      channels: channels.length,
+      status: 'Чернетка',
+      comments: maxComments,
+    }
+
+    setRuns(previous => [run, ...previous])
+  }
+
+  const keywords = keywordsText
+    .split('\n')
+    .map(word => word.trim().toLowerCase())
+    .filter(Boolean)
+
+  const filteredMonitoredPosts =
+    commentMode === 'keywords' && keywords.length > 0
+      ? monitoredPosts.filter(post =>
+          keywords.some(word =>
+            (post.text || '').toLowerCase().includes(word)
+          )
+        )
+      : monitoredPosts
+
+const commentLengthSelector = (
+  <div className="rounded-xl border border-white/10 bg-[#111827] p-4">
+    <p className="mb-3 text-sm font-medium text-white">
+      Довжина AI-коментаря
+    </p>
+
+    <div className="grid grid-cols-3 gap-2">
+      {[
+        ['short', 'Короткий'],
+        ['medium', 'Середній'],
+        ['long', 'Довгий']
+      ].map(([value, label]) => (
+        <button
+          key={value}
+          type="button"
+          onClick={() => setCommentLength(value)}
+          className={`rounded-lg px-3 py-2 text-sm transition ${
+            commentLength === value
+              ? 'bg-[#a3ff12] font-semibold text-black'
+              : 'border border-white/10 bg-white/5 text-gray-300 hover:bg-white/10'
+          }`}
+        >
+          {label}
+        </button>
+      ))}
+    </div>
+  </div>
+)
+
+
+
+async function generateAIComment(post) {
+    if (recruiterScenario !== 'ai_drafts') {
+    window.alert(
+      'Для генерації AI-чернеток вибери сценарій «Моніторинг + AI-чернетки відповідей».'
+    )
+    return
+  }
+  const postKey = `${post.channel}:${post.post_id}`
+
+  setGeneratingCommentId(postKey)
+
+  try {
+    const response = await fetch(
+      `${API_URL}/api/ai/generate-comment`,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json'
+        },
+        body: JSON.stringify({
+          post_text: post.text || '',
+          prompt_type: promptMode === 'custom' ? 'natural' : promptType,
+          language: languageMode === 'auto' ? 'auto' : manualLanguage,
+          custom_prompt: promptMode === 'ai' ? '' : customPrompt,
+          comment_length: commentLength
+        })
+      }
+    )
+
+    if (!response.ok) {
+      throw new Error('Не вдалося згенерувати коментар')
+    }
+
+    const data = await response.json()
+    const comment = String(data.comment || '').trim()
+
+    const shouldSkip =
+      /^(ПРОПУСТИТЬ|Допис пропущено)[.!]?\s*$/i.test(comment)
+
+if (!shouldSkip && comment) {
+  const saveResponse = await fetch(
+    `${API_URL}/api/comment-drafts`,
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify({
+        channel: post.channel,
+        post_id: post.post_id,
+        text: comment
+      })
+    }
+  )
+
+  if (!saveResponse.ok) {
+    throw new Error('Не вдалося зберегти чернетку')
+  }
+}
+
+setGeneratedComments(previous => ({
+  ...previous,
+  [postKey]: shouldSkip ? '' : comment
+}))
+
+  } catch (error) {
+    console.error('Gemini error:', error)
+    window.alert(error.message)
+  } finally {
+    setGeneratingCommentId(null)
+  }
+}
+
+
+  const inputClass =
+    'w-full rounded-xl border border-white/10 bg-[#090b0a] px-3.5 py-3 text-sm text-white outline-none focus:border-[#a3ff12]/50'
+  const selectClass =
+    'w-full rounded-xl border border-white/10 bg-[#090b0a] px-3.5 py-3 text-sm text-white outline-none focus:border-[#a3ff12]/50'
+  const buttonClass =
+    'rounded-xl border border-white/10 bg-white/[0.04] px-3.5 py-2.5 text-xs font-medium text-gray-300 transition hover:bg-white/[0.08]'
+  const greenButton =
+    'rounded-xl bg-[#a3ff12] px-4 py-3 text-xs font-bold text-black transition hover:bg-[#b5ff45] disabled:opacity-40'
+
+
+  return (
+    <div className="space-y-5 pb-10">
+      <div className="flex flex-wrap items-center justify-between gap-4">
+        <div className="flex items-center gap-3">
+          <div className="rounded-xl bg-[#a3ff12]/10 p-3 text-[#a3ff12]">
+            <MessageSquare size={22} />
+          </div>
+          <div>
+            <h2 className="text-xl font-bold text-white">Нейрокомментинг</h2>
+            <p className="mt-1 text-xs text-gray-500">
+              Налаштування моніторингу каналів та AI-чернеток коментарів
+            </p>
+          </div>
+        </div>
+        <span className="rounded-lg border border-[#a3ff12]/20 bg-[#a3ff12]/5 px-3 py-2 text-[10px] font-semibold text-[#a3ff12]">
+          MODULE
+        </span>
+      </div>
+      {applySuccessMessage && (
+        <div className="fixed inset-0 z-[10000] flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm">
+          <div className="w-full max-w-md rounded-2xl border border-white/10 bg-[#172033] p-6 text-center shadow-2xl">
+            <div className="mx-auto mb-4 flex h-12 w-12 items-center justify-center rounded-full bg-[#a3ff12]/10 text-2xl text-[#a3ff12]">
+              ✓
+            </div>
+
+            <h3 className="text-lg font-semibold text-white">
+              Готово!
+            </h3>
+
+            <p className="mt-2 text-sm text-gray-300">
+              {applySuccessMessage}
+            </p>
+
+            <button
+              onClick={() => setApplySuccessMessage('')}
+              className="mt-6 rounded-xl bg-[#a3ff12] px-8 py-2.5 text-sm font-semibold text-black hover:bg-[#b7ff45]"
+            >
+              ОК
+            </button>
+          </div>
+        </div>
+      )}
+      {importPreview && (
+        <div className="fixed inset-0 z-[9999] flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm">
+          <div className="w-full max-w-md rounded-2xl border border-white/10 bg-[#172033] p-5 shadow-2xl space-y-4">
+            <div className="flex items-center justify-between">
+              <h3 className="text-lg font-semibold text-white">
+                Import preview
+              </h3>
+
+              <button
+                onClick={() => setImportPreview(null)}
+                className="text-gray-400 hover:text-white text-xl"
+              >
+                ×
+              </button>
+            </div>
+
+            <div className="flex gap-3">
+              <div className="flex-1 rounded-xl bg-white/5 p-3">
+                <p className="text-xs text-gray-400">Буде імпортовано</p>
+                <p className="text-2xl font-semibold text-green-400">
+                  {importPreview.presets.length}
+                </p>
+              </div>
+
+              <div className="flex-1 rounded-xl bg-white/5 p-3">
+                <p className="text-xs text-gray-400">Буде пропущено</p>
+                <p className="text-2xl font-semibold text-yellow-400">
+                  {importPreview.skippedCount}
+                </p>
+              </div>
+            </div>
+
+            <div className="max-h-60 overflow-y-auto space-y-2">
+              {importPreview.presets.map((preset, index) => (
+                <div
+                  key={`${preset.name}-${index}`}
+                  className="rounded-lg border border-white/10 bg-white/5 px-3 py-2 text-sm text-white"
+                >
+                  {preset.name}
+                </div>
+              ))}
+
+              {importPreview.presets.length === 0 && (
+                <p className="py-4 text-center text-sm text-yellow-400">
+                  Немає нових пресетів для імпорту.
+                </p>
+              )}
+            </div>
+
+            <div className="flex gap-2">
+              <button
+                onClick={confirmImportPresets}
+                disabled={importPreview.presets.length === 0}
+                className="flex-1 rounded-xl bg-blue-600 px-4 py-3 text-sm font-medium text-white hover:bg-blue-500 disabled:opacity-40"
+              >
+                Confirm import
+              </button>
+
+              <button
+                onClick={() => setImportPreview(null)}
+                className="flex-1 rounded-xl border border-white/10 px-4 py-3 text-sm text-gray-300 hover:bg-white/5"
+              >
+                Cancel
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+      {error && (
+        <div className="rounded-xl border border-red-400/20 bg-red-400/5 p-3 text-xs text-red-300">
+          {error}
+          <button
+            onClick={() => setError('')}
+            className="ml-3 underline"
+          >
+            Закрити
+          </button>
+        </div>
+      )}
+      {importMessage && (
+      <div className="rounded-xl border border-green-400/20 bg-green-400/5 p-3 text-xs text-green-300">
+      {importMessage}
+      <button
+            onClick={() => setImportMessage('')}
+            className="ml-3 underline"
+          >
+            Закрити
+          </button>
+        </div>
+      )}
+
+      <div className="mb-6 rounded-2xl border border-white/10 bg-[#111827] p-5">
+        <h3 className="mb-2 text-lg font-semibold text-white">
+          Telegram Account Roles
+        </h3>
+
+        <p className="mb-4 text-sm text-gray-400">
+          Вибери акаунти для тестування та моніторингу.
+        </p>
+
+        <div
+          className={`mt-4 rounded-xl border p-3 text-sm ${
+            accountsReady
+              ? 'border-green-400/20 bg-green-400/10 text-green-300'
+              : 'border-yellow-400/20 bg-yellow-400/10 text-yellow-300'
+          }`}
+        >
+          {accountsReady
+            ? '✓ Обидва Telegram-акаунти підключені та вибрані'
+            : '⚠ Вибери два різні підключені Telegram-акаунти'}
+        </div>
+<div className="mb-5 rounded-xl border border-white/10 bg-[#0b1220] p-4">
+  <div className="mb-4 flex items-center justify-between">
+    <div>
+      <h4 className="font-semibold text-white">
+        Account Coordinator
+      </h4>
+      <p className="text-xs text-gray-400">
+        Координація груп, лімітів та підтвердження публікацій
+      </p>
+    </div>
+
+    <input
+      type="checkbox"
+      checked={coordinatorSettings.enabled}
+      onChange={event =>
+        setCoordinatorSettings(previous => ({
+          ...previous,
+          enabled: event.target.checked
+        }))
+      }
+      className="h-5 w-5 accent-lime-400"
+    />
+  </div>
+
+  <label className="mb-2 block text-sm text-gray-300">
+    Максимум публікацій на групу за добу
+  </label>
+
+  <input
+    type="number"
+    min="1"
+    max="2"
+    value={coordinatorSettings.maxPostsPerGroupPerDay}
+    onChange={event =>
+      setCoordinatorSettings(previous => ({
+        ...previous,
+        maxPostsPerGroupPerDay: Math.max(
+          1,
+          Math.min(2, Number(event.target.value) || 1)
+        )
+      }))
+    }
+    className="mb-4 w-full rounded-xl border border-white/10 bg-[#111827] p-3 text-white"
+  />
+
+  <label className="mb-3 flex items-center gap-3 text-sm text-gray-300">
+    <input
+      type="checkbox"
+      checked={coordinatorSettings.preventDuplicates}
+      onChange={event =>
+        setCoordinatorSettings(previous => ({
+          ...previous,
+          preventDuplicates: event.target.checked
+        }))
+      }
+      className="h-4 w-4 accent-lime-400"
+    />
+    Не допускати дублювання публікацій
+  </label>
+
+  <label className="flex items-center gap-3 text-sm text-gray-300">
+    <input
+      type="checkbox"
+      checked={coordinatorSettings.requireApproval}
+      onChange={event =>
+        setCoordinatorSettings(previous => ({
+          ...previous,
+          requireApproval: event.target.checked
+        }))
+      }
+      className="h-4 w-4 accent-lime-400"
+    />
+    Вимагати підтвердження перед публікацією
+  </label>
+  
+  
+<div className="mt-5 border-t border-white/10 pt-5">
+  <h4 className="mb-2 font-semibold text-white">
+    Telegram Groups
+  </h4>
+
+  <p className="mb-3 text-xs text-gray-400">
+    Додай групу для моніторингу та керування завданнями
+  </p>
+
+  <div className="flex flex-col gap-3 sm:flex-row">
+    <input
+      type="text"
+      value={newCoordinatorGroup}
+      onChange={event => setNewCoordinatorGroup(event.target.value)}
+      placeholder="@group або https://t.me/group"
+      className="min-w-0 flex-1 rounded-xl border border-white/10 bg-[#111827] p-3 text-white outline-none focus:border-[#a3ff12]"
+    />
+
+    <button
+      type="button"
+      onClick={addCoordinatorGroup}
+      disabled={addingCoordinatorGroup}
+      className="rounded-xl border border-[#a3ff12]/40 px-5 py-3 font-medium text-[#a3ff12] transition hover:bg-[#a3ff12]/10 disabled:opacity-50"
+    >
+      {addingCoordinatorGroup ? 'Adding...' : 'Add Group'}
+    </button>
+  </div>
+
+  <p className="mt-3 text-xs text-gray-400">
+    Груп у поточному списку: {coordinatorGroups.length}
+  </p>
+
+<div className="mt-4 flex items-center gap-3">
+  <button
+    type="button"
+    onClick={loadCoordinatorActivity}
+    className="rounded-xl border border-white/20 bg-white/10 px-4 py-2 text-sm text-white transition hover:bg-white/20"
+  >
+    Activity Log
+  </button>
+
+  <span className="text-xs text-gray-400">
+    Записів завантажено: {coordinatorActivity.length}
+  </span>
+</div>
+
+<div className="mt-4 space-y-2">
+  {coordinatorActivity.length === 0 ? (
+    <p className="text-sm text-gray-300">
+      Журнал дій поки порожній
+    </p>
+  ) : (
+    coordinatorActivity.map(activity => (
+      <div
+        key={activity.id}
+        className="rounded-xl border border-white/10 bg-white/5 p-3"
+      >
+        <div className="flex items-center justify-between gap-3">
+          <span className="text-sm font-medium text-white">
+            {activity.action_type}
+          </span>
+
+          <span className="text-xs text-gray-400">
+            {activity.status}
+          </span>
+        </div>
+
+        <p className="mt-2 text-xs text-gray-400">
+          Account: {activity.account_id ?? '—'}
+          {' | '}
+          Group: {activity.group_id ?? '—'}
+        </p>
+
+        <p className="mt-1 text-xs text-gray-500">
+          {new Date(activity.created_at).toLocaleString()}
+        </p>
+
+        {activity.details && (
+          <p className="mt-2 text-xs text-gray-300">
+            {activity.details}
+          </p>
+        )}
+      </div>
+    ))
+  )}
+</div>
+
+<div className="mt-4 max-h-64 space-y-2 overflow-y-auto">
+  {coordinatorGroups.length === 0 ? (
+    <p className="rounded-xl border border-white/10 p-4 text-center text-sm text-gray-400">
+      Telegram-групи ще не додані
+    </p>
+  ) : (
+    coordinatorGroups.map(group => (
+      <div
+        key={group.id}
+        className="flex items-center justify-between gap-3 rounded-xl border border-white/10 bg-[#111827] p-3"
+      >
+        <div className="min-w-0">
+          <p className="truncate text-sm font-medium text-white">
+            @{group.username}
+          </p>
+
+          <p className="mt-1 text-xs text-gray-400">
+            Account: {group.assigned_account_id ?? 'Не призначено'}
+          </p>
+
+<select
+  value={group.assigned_account_id ?? ''}
+  onChange={event =>
+    assignCoordinatorGroup(group.id, event.target.value)
+  }
+  className="mt-2 w-full rounded-lg border border-white/10 bg-[#111827] px-3 py-2 text-sm text-white"
+>
+  <option value="">Не призначено</option>
+
+  {connectedAccounts.map(account => (
+    <option key={account.id} value={account.id}>
+      {account.name || account.phone}
+    </option>
+  ))}
+</select>
+
+        </div>
+
+
+<button
+  type="button"
+  onClick={() =>
+    toggleCoordinatorGroup(group.id, !group.enabled)
+  }
+  className={`shrink-0 rounded-lg border px-3 py-2 text-xs font-medium transition ${
+    group.enabled
+      ? 'border-green-400/30 bg-green-400/10 text-green-400 hover:bg-green-400/20'
+      : 'border-gray-400/30 bg-gray-400/10 text-gray-400 hover:bg-gray-400/20'
+  }`}
+>
+  {group.enabled ? '● Active' : '○ Disabled'}
+</button>
+
+      </div>
+    ))
+  )}
+</div>
+
+</div>
+
+
+  <button
+  type="button"
+  onClick={saveCoordinatorSettings}
+  className="mt-5 w-full rounded-xl bg-[#a3ff12] px-4 py-3 font-semibold text-black transition hover:bg-[#baff40]"
+>
+  Save Coordinator Settings
+</button>
+</div>
+        <AccountRoleSelector />
+
+      <div className="mt-4">
+        <label className="mb-2 block text-sm text-white">
+          Account 2 — Сценарій роботи
+        </label>
+
+        <select
+          value={recruiterScenario}
+          onChange={event => setRecruiterScenario(event.target.value)}
+          className="w-full rounded-xl border border-white/10 bg-[#111827] p-3 text-white"
+        >
+          <option value="monitor">
+            Моніторинг Telegram-груп
+          </option>
+
+          <option value="ai_drafts">
+            Моніторинг + AI-чернетки відповідей
+          </option>
+
+          <option value="manual">
+            Ручний режим
+          </option>
+        </select>
+
+        <p className="mt-2 text-xs text-gray-400">
+          Обраний сценарій зберігається після оновлення сторінки.
+        </p>
+      </div>
+
+      </div>
+      <Section
+        title="Режим коментування"
+        description="Вибери принцип відбору дописів для аналізу"
+      >
+        <div className="grid gap-3 sm:grid-cols-3">
+          {[
+            ['random', 'Random', 'Випадковий відбір'],
+            ['keywords', 'By keywords', 'За ключовими словами'],
+            ['all', 'All posts', 'Усі відповідні дописи'],
+          ].map(([value, label, description]) => (
+            <button
+              key={value}
+              onClick={() => setCommentMode(value)}
+              className={`rounded-xl border p-4 text-left transition ${
+                commentMode === value
+                  ? 'border-[#a3ff12]/50 bg-[#a3ff12]/[0.06]'
+                  : 'border-white/[0.07] bg-white/[0.02]'
+              }`}
+            >
+              <span className="block text-sm font-semibold text-white">
+                {label}
+              </span>
+              <span className="mt-1 block text-[11px] text-gray-500">
+                {description}
+              </span>
+            </button>
+          ))}
+        </div>
+
+          {commentMode === 'keywords' && (
+            <Field label="Ключові слова">
+              <textarea
+                className={inputClass}
+                rows={3}
+                value={keywordsText}
+                onChange={event => setKeywordsText(event.target.value)}
+                placeholder="Введи ключові слова, кожне з нового рядка"
+              />
+            </Field>
+          )}
+
+        <Field label={`Ймовірність відбору: ${probability}%`}>
+          <input
+            type="range"
+            min="0"
+            max="100"
+            value={probability}
+            onChange={event => setProbability(Number(event.target.value))}
+            className="w-full accent-[#a3ff12]"
+          />
+          <div className="flex justify-between text-[10px] text-gray-600">
+            <span>0%</span>
+            <span>100%</span>
+          </div>
+        </Field>
+
+        <button
+          onClick={() => {
+            const name = window.prompt('Введи назву пресету')
+            if (name && name.trim()) {
+              savePreset(name, true)
+            }
+          }}
+          className={greenButton}
+        >
+          Зберегти пресет
+        </button>
+        
+        <button
+          type="button"
+          onClick={saveMonitorSettings}
+          className={greenButton}
+        >
+          Застосувати налаштування
+        </button>
+
+        <button
+          type="button"
+          onClick={startMonitoring}
+          className={greenButton}
+        >
+          Запустити моніторинг
+        </button>
+
+        <div className="mt-4 flex items-center gap-3 rounded-xl border border-white/10 bg-white/[0.03] p-4">
+          <span
+            className={`h-3 w-3 rounded-full ${
+              monitorRunning ? 'bg-green-400' : 'bg-gray-500'
+            }`}
+          />
+
+          <span className="text-sm font-medium text-white">
+            Статус моніторингу:
+          </span>
+
+          <span
+            className={`text-sm font-semibold ${
+              monitorRunning ? 'text-green-400' : 'text-gray-400'
+            }`}
+          >
+            {monitorRunning ? 'Працює' : 'Зупинено'}
+          </span>
+        </div>
+
+          <AIAnalysisPanel channels={databaseChannels} />
+
+          <details className="mt-6 rounded-2xl border border-white/10 bg-white/[0.03] p-5">
+            <summary className="cursor-pointer text-lg font-semibold text-white">
+              Знайдені дописи ({filteredMonitoredPosts.length})
+            </summary>
+
+          {filteredMonitoredPosts.length === 0 ? (
+            <p className="text-sm text-gray-400">
+              Поки що дописів немає
+            </p>
+          ) : (
+              <div className="max-h-[400px] overflow-y-auto space-y-3 pr-2">
+                {commentLengthSelector}
+              {filteredMonitoredPosts.map(post => (
+                <div
+                  key={post.id}
+                  className="rounded-xl border border-white/10 bg-[#151515] p-4"
+                >
+                  <div className="mb-3 flex items-center justify-between gap-3">
+                    <span className="text-sm font-medium text-[#a3ff12]">
+                      @{post.channel}
+                    </span>
+
+                    <a
+                      href={`https://t.me/${post.channel}/${post.post_id}`}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="text-xs text-gray-400 hover:text-white"
+                    >
+                      Відкрити в Telegram ↗
+                    </a>
+                  </div>
+
+                  <p className="whitespace-pre-wrap break-words text-sm leading-6 text-gray-200">
+                    {post.text}
+                  </p>
+                  <PostClassification result={post.classification} />
+
+                    <div className="mt-4 space-y-3">
+                      <button
+                        type="button"
+                        onClick={() => generateAIComment(post)}
+                        disabled={
+                          generatingCommentId === `${post.channel}:${post.post_id}` ||
+                          !post.text
+                        }
+                        className="rounded-xl bg-[#a3ff12] px-4 py-2 text-sm font-semibold text-black disabled:opacity-50"
+                      >
+                        {generatingCommentId === `${post.channel}:${post.post_id}`
+                          ? 'Gemini генерує...'
+                          : 'Generate AI Comment'}
+                      </button>
+
+                      {generatedComments[`${post.channel}:${post.post_id}`] === '' &&
+                        Object.prototype.hasOwnProperty.call(
+                          generatedComments,
+                          `${post.channel}:${post.post_id}`
+                        ) && (
+                          <div className="rounded-xl border border-yellow-400/20 bg-yellow-400/5 p-4 text-sm text-yellow-300">
+                            Допис пропущено — не відповідає тематиці рекрутингу
+                          </div>
+                        )}
+
+                      {generatedComments[`${post.channel}:${post.post_id}`] && (
+                        <div className="rounded-xl border border-[#a3ff12]/20 bg-[#a3ff12]/5 p-4">
+                          <p className="mb-2 text-xs text-[#a3ff12]">
+                            AI Generated Comment
+                          </p>
+
+                          <textarea
+                            value={
+                              generatedComments[`${post.channel}:${post.post_id}`]
+                            }
+                            onChange={event =>
+                              setGeneratedComments(previous => ({
+                                ...previous,
+                                [`${post.channel}:${post.post_id}`]: event.target.value
+                              }))
+                            }
+                            onBlur={async event => {
+                              const text = event.target.value
+
+                              try {
+                                const response = await fetch(
+                                  `${API_URL}/api/comment-drafts`,
+                                  {
+                                    method: 'POST',
+                                    headers: {
+                                      'Content-Type': 'application/json'
+                                    },
+                                    body: JSON.stringify({
+                                      channel: post.channel,
+                                      post_id: post.post_id,
+                                      text: text
+                                    })
+                                  }
+                                )
+
+                                if (!response.ok) {
+                                  throw new Error('Не вдалося зберегти зміни')
+                                }
+                              } catch (error) {
+                                window.alert(error.message)
+                              }
+                            }}
+                            rows={3}
+                            className="w-full resize-y rounded-lg border border-white/10 bg-[#111827] p-3 text-sm text-white outline-none"
+                          />
+                        </div>
+                      )}
+                    </div>
+
+                </div>
+                            ))}
+            </div>
+          )}
+        </details>
+
+        <button
+          type="button"
+          onClick={stopMonitoring}
+          className="rounded-xl border border-red-400/30 bg-red-400/10 px-4 py-3 text-xs font-bold text-red-400 transition hover:bg-red-400/20"
+        >
+          Зупинити моніторинг
+        </button>
+
+      </Section>
+
+      <Section
+        title="Режим роботи та ліміти"
+        description="Параметри обробки дописів"
+      >
+        <div className="grid gap-3 sm:grid-cols-2">
+          <button
+            onClick={() => setWorkMode('quantity')}
+            className={`rounded-xl border p-4 text-left ${
+              workMode === 'quantity'
+                ? 'border-[#a3ff12]/50 bg-[#a3ff12]/[0.06]'
+                : 'border-white/10'
+            }`}
+          >
+            <span className="text-sm font-semibold text-white">By quantity</span>
+            <span className="mt-1 block text-[11px] text-gray-500">
+              За кількістю дописів
+            </span>
+          </button>
+          <button
+            onClick={() => setWorkMode('time')}
+            className={`rounded-xl border p-4 text-left ${
+              workMode === 'time'
+                ? 'border-[#a3ff12]/50 bg-[#a3ff12]/[0.06]'
+                : 'border-white/10'
+            }`}
+          >
+            <span className="text-sm font-semibold text-white">By time</span>
+            <span className="mt-1 block text-[11px] text-gray-500">
+              За часовим проміжком
+            </span>
+          </button>
+        </div>
+
+        <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+          <Field label="Max comments">
+            <input
+              type="number"
+              min="1"
+              value={maxComments}
+              onChange={event => setMaxComments(Number(event.target.value))}
+              className={inputClass}
+            />
+          </Field>
+          <Field label="Max comments per account (0 = ∞)">
+            <input
+              type="number"
+              min="0"
+              value={maxPerAccount}
+              onChange={event => setMaxPerAccount(Number(event.target.value))}
+              className={inputClass}
+            />
+          </Field>
+          <Field label="Max comments in one channel (0 = ∞)">
+            <input
+              type="number"
+              min="0"
+              value={maxPerChannel}
+              onChange={event => setMaxPerChannel(Number(event.target.value))}
+              className={inputClass}
+            />
+          </Field>
+          <Field label="Min words in post">
+            <input
+              type="number"
+              min="0"
+              value={minWords}
+              onChange={event => setMinWords(Number(event.target.value))}
+              className={inputClass}
+            />
+          </Field>
+        </div>
+      </Section>
+
+      <Section title="Які дописи обробляти">
+        <div className="grid gap-3 sm:grid-cols-3">
+          {[
+            ['new', 'New posts'],
+            ['existing', 'Existing posts'],
+            ['both', 'Existing first, then new'],
+          ].map(([value, label]) => (
+            <button
+              key={value}
+              onClick={() => setPostMode(value)}
+              className={`rounded-xl border p-3 text-xs font-medium ${
+                postMode === value
+                  ? 'border-[#a3ff12]/50 bg-[#a3ff12]/[0.06] text-[#a3ff12]'
+                  : 'border-white/10 text-gray-400'
+              }`}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+      </Section>
+
+      <Section
+        title="Імпорт схеми"
+        description="Завантаження JSON-конфігурації з вибором доступних акаунтів"
+      >
+        <div className="flex flex-wrap items-center gap-3">
+          <label className={`${buttonClass} cursor-pointer`}>
+            <input
+              type="file"
+              accept=".json,application/json"
+              onChange={handleImport}
+              className="hidden"
+            />
+            <span className="flex items-center gap-2">
+              <Plus size={14} />
+              Upload JSON schema
+            </span>
+          </label>
+          {importMessage && (
+            <span className="text-xs text-gray-400">{importMessage}</span>
+          )}
+        </div>
+      </Section>
+
+      <Section
+        title="Цільові канали"
+        description="Канали, публічні дописи яких потрібно моніторити"
+        badge={`${channels.length} channels`}
+      >
+        <div className="flex flex-wrap gap-2">
+          <button
+            onClick={() => setChannelSource('manual')}
+            className={channelSource === 'manual' ? greenButton : buttonClass}
+          >
+            Manual input
+          </button>
+          <button
+            onClick={() => setChannelSource('subscriptions')}
+            className={
+              channelSource === 'subscriptions' ? greenButton : buttonClass
+            }
+          >
+            By account subscriptions
+          </button>
+          <button
+            
+            onClick={() => {
+              setChannelSource('database')
+              loadDatabaseChannels()
+            }}
+
+            className={
+              channelSource === 'database' ? greenButton : buttonClass
+            }
+          >
+            From database
+          </button>
+        </div>
+
+        {channelSource === 'database' && selectedChannelId !== null && (
+            <details className="mt-4 rounded-xl border border-white/10 bg-white/[0.03] p-4">
+            <summary className="cursor-pointer text-sm font-semibold text-white">
+              Дописи каналу ({channelPosts.length})
+            </summary>
+
+            {postsLoading ? (
+              <p className="text-sm text-gray-400">
+                Завантаження дописів...
+              </p>
+            ) : channelPosts.length === 0 ? (
+              <p className="text-sm text-gray-400">
+                Дописів не знайдено.
+              </p>
+            ) : (
+                <div className="mt-3 max-h-[400px] overflow-y-auto space-y-3 pr-2">
+                {channelPosts.map(post => (
+                  <div
+                    key={post.id}
+                    className="rounded-xl border border-white/10 bg-black/20 p-4"
+                  >
+                    <p className="whitespace-pre-wrap break-words text-sm text-white">
+                      {post.text}
+                    </p>
+
+                    <div className="mt-3 flex flex-wrap gap-4 text-xs text-gray-400">
+                      <span>
+                        {new Date(post.date).toLocaleString()}
+                      </span>
+                      <span>Перегляди: {post.views}</span>
+                      <span>Коментарі: {post.replies}</span>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </details>
+        )}
+
+        {channelSource === 'manual' ? (
+          <Field
+            label="@username або https://t.me/channel_name"
+            hint={`Кількість доданих каналів: ${channels.length}. Кожен канал — з нового рядка.`}
+          >
+            <textarea
+              rows={5}
+              value={channelsText}
+              onChange={event => setChannelsText(event.target.value)}
+              className={inputClass}
+              placeholder={'@channel_one\nhttps://t.me/channel_two'}
+            />
+              <button type="button"
+              onClick={validateChannels}
+              className={greenButton}
+              >
+              Перевірити канали
+            </button>
+
+            <button
+              type="button"
+              onClick={saveChannelsToDatabase}
+              disabled={channelsLoading}
+              className={greenButton}
+            >
+              {channelsLoading ? 'Збереження...' : 'Зберегти канали в базу'}
+            </button>
+
+            {channelValidation && (
+              <p className="mt-2 text-xs text-gray-400">
+                {channelValidation}
+              </p>
+            )}
+            {validatedChannels.length > 0 && (
+              <div className="mt-3 rounded-xl border border-white/10 bg-white/[0.03] p-3">
+                <p className="mb-2 text-xs font-semibold text-white">
+                  Перевірені канали:
+                </p>
+
+                {validatedChannels.map(channel => (
+                  <p key={channel} className="text-xs text-gray-400">
+                    {channel}
+                  </p>
+                ))}
+              </div>
+            )}
+          </Field>
+        ) : (
+          <div className="rounded-xl border border-white/[0.06] bg-white/[0.02] p-4 text-xs text-gray-400">
+            {channelSource === 'subscriptions'
+              ? 'Отримання підписок з Telegram-акаунтів потребує окремого підключення до Telegram API.'
+              
+            : channelsLoading
+              ? 'Завантаження каналів...'
+              : databaseChannels.length === 0
+                ? 'У базі даних поки немає каналів.'
+                : databaseChannels.map(channel => (
+                    <div
+                      key={channel.id}
+                      className="mb-2 rounded-lg border border-white/10 p-3 text-white"
+                    >
+
+                    <div className="flex items-center justify-between gap-3">
+                      <span>@{channel.username}</span>
+
+                      <button
+                        type="button"
+                        onClick={() => loadChannelPosts(channel)}
+                        disabled={postsLoading}
+                        className="rounded-lg border border-[#a3ff12]/30 px-3 py-1.5 text-xs text-[#a3ff12] hover:bg-[#a3ff12]/10 disabled:opacity-50"
+                      >
+                        {postsLoading && selectedChannelId === channel.id
+                          ? 'Завантаження...'
+                          : 'Переглянути дописи'}
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => deleteDatabaseChannel(channel)}
+                        className="rounded-lg border border-red-400/30 px-3 py-1.5 text-xs text-red-400 hover:bg-red-400/10"
+                      >
+                        Видалити
+                      </button>
+                    </div>
+
+                    </div>
+                  ))}
+
+          </div>
+        )}
+      </Section>
+
+      <Section
+        title="Налаштування повідомлень"
+        description="Формат та стиль AI-чернеток"
+      >
+        <div className="grid gap-3 sm:grid-cols-2">
+          <button
+            onClick={() => setPromptMode('ai')}
+            className={`rounded-xl border p-4 text-left ${
+              promptMode === 'ai'
+                ? 'border-[#a3ff12]/50 bg-[#a3ff12]/[0.06]'
+                : 'border-white/10'
+            }`}
+          >
+            <span className="text-sm font-semibold text-white">Use AI prompt</span>
+            <span className="mt-1 block text-[11px] text-gray-500">
+              Генерація чернеток за промптом
+            </span>
+          </button>
+          <button
+            onClick={() => setPromptMode('custom')}
+            className={`rounded-xl border p-4 text-left ${
+              promptMode === 'custom'
+                ? 'border-[#a3ff12]/50 bg-[#a3ff12]/[0.06]'
+                : 'border-white/10'
+            }`}
+          >
+            <span className="text-sm font-semibold text-white">My prompt</span>
+            <span className="mt-1 block text-[11px] text-gray-500">
+              Власний текст інструкції
+            </span>
+          </button>
+        </div>
+
+        {promptMode === 'ai' ? (
+          <Field label="System prompts">
+            <select
+              value={promptType}
+              onChange={event => setPromptType(event.target.value)}
+              className={selectClass}
+            >
+              {promptOptions.map(option => (
+                <option key={option.value} value={option.value}>
+                  {option.label}
+                </option>
+              ))}
+            </select>
+          </Field>
+        ) : (
+          <Field label="Custom prompt">
+            <textarea
+              rows={4}
+              value={customPrompt}
+              onChange={event => setCustomPrompt(event.target.value)}
+              className={inputClass}
+              placeholder="Опиши стиль та правила створення чернеток..."
+            />
+          </Field>
+        )}
+
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <span className="text-xs text-gray-400">
+            My prompts: {myPrompts.length}
+          </span>
+          <button onClick={addPrompt} className={buttonClass}>
+            <span className="flex items-center gap-2">
+              <Plus size={14} />
+              Save my prompt
+            </span>
+          </button>
+        </div>
+
+        {myPrompts.map(prompt => (
+          <div
+            key={prompt.id}
+            className="rounded-xl border border-white/[0.06] p-3 text-xs text-gray-300"
+          >
+            {prompt.text}
+            <button
+              onClick={() =>
+                setMyPrompts(previous =>
+                  previous.filter(item => item.id !== prompt.id)
+                )
+              }
+              className="ml-3 text-red-400"
+            >
+              Remove
+            </button>
+          </div>
+        ))}
+
+        <div className="grid gap-3 sm:grid-cols-2">
+          <Toggle
+            label="Comment with stickers"
+            checked={stickers}
+            onChange={setStickers}
+            description="Додатковий формат чернеток зі стікерами"
+          />
+          <Toggle
+            label="Image to comment"
+            checked={imageComment}
+            onChange={setImageComment}
+            description="Фото з текстовим підписом"
+          />
+          <Toggle
+            label="Write on behalf of channel"
+            checked={writeAsChannel}
+            onChange={setWriteAsChannel}
+          />
+          <Toggle
+            label="Comment deletion control"
+            checked={deleteControl}
+            onChange={setDeleteControl}
+          />
+        </div>
+      </Section>
+
+      <Section title="Мова та робочий час">
+        <div className="grid gap-4 sm:grid-cols-2">
+          <Field label="Language detection">
+            <select
+              value={languageMode}
+              onChange={event => setLanguageMode(event.target.value)}
+              className={selectClass}
+            >
+              <option value="auto">Auto</option>
+              <option value="manual">Manual</option>
+            </select>
+          </Field>
+
+          {languageMode === 'manual' && (
+            <Field label="Manual language">
+              <select
+                value={manualLanguage}
+                onChange={event => setManualLanguage(event.target.value)}
+                className={selectClass}
+              >
+                <option value="uk">Ukrainian</option>
+                <option value="ru">Russian</option>
+                <option value="en">English</option>
+                <option value="de">German</option>
+                <option value="pl">Polish</option>
+              </select>
+            </Field>
+          )}
+
+          <Field label="Working hours">
+            <select
+              value={workingHours}
+              onChange={event => setWorkingHours(event.target.value)}
+              className={selectClass}
+            >
+              <option value="always">Work always</option>
+              <option value="schedule">Scheduled hours</option>
+            </select>
+          </Field>
+        </div>
+
+        <Toggle
+          label="Auto-responder"
+          checked={autoResponder}
+          onChange={setAutoResponder}
+          description="Налаштування тексту автоматичної відповіді"
+        />
+
+        {autoResponder && (
+          <Field label="Auto-responder text">
+            <textarea
+              rows={3}
+              value={autoResponderText}
+              onChange={event => setAutoResponderText(event.target.value)}
+              className={inputClass}
+              placeholder="Текст відповіді..."
+            />
+          </Field>
+        )}
+
+        <Toggle
+          label="Neuro Dialogues"
+          checked={neuroDialogues}
+          onChange={setNeuroDialogues}
+          description="Окремий режим роботи з діалогами"
+        />
+      </Section>
+
+      <Section
+        title="Налаштування затримок"
+        description="Параметри інтервалів та обробки помилок API"
+      >
+        <div className="grid gap-4 sm:grid-cols-3">
+          <Field label="Min delay (sec)">
+            <input
+              type="number"
+              min="0"
+              value={minDelay}
+              onChange={event => setMinDelay(Number(event.target.value))}
+              className={inputClass}
+            />
+          </Field>
+          <Field label="Recommended delay (sec)">
+            <input
+              type="number"
+              min="0"
+              value={recommendedDelay}
+              onChange={event =>
+                setRecommendedDelay(Number(event.target.value))
+              }
+              className={inputClass}
+            />
+          </Field>
+          <Field label="Max delay (sec)">
+            <input
+              type="number"
+              min="0"
+              value={maxDelay}
+              onChange={event => setMaxDelay(Number(event.target.value))}
+              className={inputClass}
+            />
+          </Field>
+          <Field label="FloodWait delay (sec)">
+            <input
+              type="number"
+              min="0"
+              value={floodWait}
+              onChange={event => setFloodWait(Number(event.target.value))}
+              className={inputClass}
+            />
+          </Field>
+          <Field label="Errors before quarantine">
+            <input
+              type="number"
+              min="1"
+              value={floodCount}
+              onChange={event => setFloodCount(Number(event.target.value))}
+              className={inputClass}
+            />
+          </Field>
+        </div>
+
+        <div className="rounded-xl border border-yellow-400/20 bg-yellow-400/[0.04] p-3 text-xs text-yellow-200/80">
+          При отриманні FloodWait або інших обмежень Telegram операції мають
+          призупинятися. Обхід обмежень не виконується.
+        </div>
+
+        <Toggle
+          label="Special settings"
+          checked={specialSettings}
+          onChange={setSpecialSettings}
+          description="Додаткові параметри конфігурації"
+        />
+
+        {specialSettings && (
+          <div className="rounded-xl border border-white/[0.06] bg-white/[0.02] p-4 text-xs text-gray-400">
+            Додаткові параметри будуть підключені після реалізації серверної
+            логіки.
+          </div>
+        )}
+      </Section>
+
+      <Section title="Пресети налаштувань">
+        <div className="flex flex-wrap gap-3">
+          <input
+            value={presetName}
+            onChange={event => setPresetName(event.target.value)}
+            placeholder="Назва шаблону"
+            className={`${inputClass} flex-1`}
+          />
+          <div className="flex flex-wrap gap-2">
+            <button onClick={savePreset} className={greenButton}>
+              {editingPresetId !== null ? 'Update preset' : 'Save preset'}
+            </button>
+
+            <button
+              onClick={exportPresets}
+              className={buttonClass}
+            >
+              Export JSON
+            </button>
+            <button
+                onClick={exportSelectedPresets}
+                className={buttonClass}
+              >
+                Export selected
+            </button>
+            <button
+              onClick={toggleAllPresets}
+              className={buttonClass}
+              disabled={presets.length === 0}
+            >
+              {presets.length > 0 && selectedPresetIds.length === presets.length
+                ? 'Deselect all'
+                : 'Select all'}
+            </button>
+            <button
+              onClick={deleteSelectedPresets}
+              className="rounded-xl border border-red-400/20 px-3 py-2 text-xs text-red-400"
+              disabled={selectedPresetIds.length === 0}
+            >
+              Delete selected ({selectedPresetIds.length})
+            </button>
+            <label className={`${buttonClass} cursor-pointer`}>
+              Import JSON
+              <input
+                type="file"
+                accept=".json,application/json"
+                onChange={importPresets}
+                className="hidden"
+              />
+            </label>
+          </div>
+        </div>
+
+        <button
+          type="button"
+          onClick={() => setPresetListOpen(prev => !prev)}
+          className={buttonClass}
+        >
+          {presetListOpen ? 'Згорнути список пресетів' : 'Відкрити список пресетів'}
+        </button>
+
+        {presetListOpen && (presets.length === 0 ? (
+          <p className="text-xs text-gray-500">Збережених шаблонів поки немає</p>
+        ) : (
+          <div className="space-y-2">
+            <input
+              type="text"
+              value={presetSearch}
+              onChange={(e) => setPresetSearch(e.target.value)}
+              placeholder="Search presets..."
+              className="w-full rounded-xl border border-white/10 bg-white/5 px-3 py-2 text-sm text-white outline-none"
+            />
+            <select
+              value={presetSort}
+              onChange={(e) => setPresetSort(e.target.value)}
+              className="w-full rounded-xl border border-white/10 bg-[#1e293b] px-3 py-2 text-sm text-white outline-none"
+              style={{ colorScheme: 'dark' }}
+            >
+              <option value="newest" className="bg-slate-800 text-white">
+                Newest first
+              </option>
+              <option value="oldest" className="bg-slate-800 text-white">
+                Oldest first
+              </option>
+              <option value="name" className="bg-slate-800 text-white">
+                Name A–Z
+              </option>
+            </select>
+            {presets
+              .filter(preset =>
+                preset.name.toLowerCase().includes(presetSearch.trim().toLowerCase())
+              )
+              .sort((a, b) => {
+                if (presetSort === 'name') {
+                  return a.name.localeCompare(b.name)
+                }
+
+                if (presetSort === 'oldest') {
+                  return new Date(a.created_at) - new Date(b.created_at)
+                }
+
+                return new Date(b.created_at) - new Date(a.created_at)
+              })
+              .map(preset => (
+              <div
+                key={preset.id}
+                className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-white/[0.06] p-3"
+              >
+                <span className="text-xs font-medium text-white">
+                  {preset.name}
+                </span>
+                <div className="flex gap-2">
+                  <label className="flex items-center gap-2 text-xs text-gray-400">
+                    <input
+                      type="checkbox"
+                      checked={selectedPresetIds.includes(preset.id)}
+                      onChange={(e) => {
+                        setSelectedPresetIds(prev =>
+                          e.target.checked
+                            ? [...prev, preset.id]
+                            : prev.filter(id => id !== preset.id)
+                        )
+                      }}
+                    />
+                    Select
+                  </label>
+                  <button
+                    onClick={() => applyPreset(preset)}
+                    className={buttonClass}
+                  >
+                    Apply
+                  </button>
+
+                  <button
+                    onClick={() => editPreset(preset)}
+                    className={buttonClass}
+                  >
+                    Edit
+                  </button>
+                  <button
+                    onClick={() => duplicatePreset(preset)}
+                    className={buttonClass}
+                  >
+                    Duplicate
+                  </button>
+                  <button
+                    onClick={() => deletePreset(preset.id)}
+                    className="rounded-xl border border-red-400/20 px-3 py-2 text-xs text-red-400"
+                  >
+                    Delete
+                  </button>
+              </div>
+              </div>
+            ))}
+          </div>
+        ))}
+      </Section>
+
+      <Section
+        title="Попередній перегляд"
+        description="Параметри поточної конфігурації перед збереженням чернетки"
+      >
+        <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+          {[
+            ['Accounts', selectedAccounts.length],
+            ['Channels', channels.length],
+            ['Max comments', maxComments],
+            ['Probability', `${probability}%`],
+          ].map(([label, value]) => (
+            <div
+              key={label}
+              className="rounded-xl border border-white/[0.06] bg-white/[0.02] p-4"
+            >
+              <p className="text-[10px] text-gray-500">{label}</p>
+              <p className="mt-2 text-xl font-bold text-white">{value}</p>
+            </div>
+          ))}
+        </div>
+
+        <button onClick={createDraftRun} className={greenButton}>
+          <span className="flex items-center gap-2">
+            <Plus size={15} />
+            Create draft run
+          </span>
+        </button>
+        <p className="text-[11px] text-gray-600">
+          Створюється лише локальна чернетка конфігурації. Публікація коментарів
+          не запускається.
+        </p>
+      </Section>
+
+      <Section
+        title="Запуски"
+        description="Історія створених конфігурацій"
+        badge={`${runs.length} total`}
+      >
+        {runs.length === 0 ? (
+          <div className="py-6 text-center text-xs text-gray-500">
+            Запусків поки немає
+          </div>
+        ) : (
+          <div className="space-y-2">
+            {runs.map(run => (
+              <div
+                key={run.id}
+                className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-white/[0.06] p-4"
+              >
+                <div>
+                  <p className="text-xs font-semibold text-white">
+                    Configuration #{run.id}
+                  </p>
+                  <p className="mt-1 text-[10px] text-gray-500">{run.date}</p>
+                </div>
+                <div className="flex flex-wrap gap-3 text-[11px] text-gray-400">
+                  <span>Accounts: {run.accounts}</span>
+                  <span>Channels: {run.channels}</span>
+                  <span>Limit: {run.comments}</span>
+                  <span className="text-yellow-400">{run.status}</span>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+      </Section>
+
+      <Section
+        title="Доступні акаунти"
+        description="Підключені Telegram-акаунти"
+        badge={`${filteredAccounts.length} / ${connectedAccounts.length}`}
+      >
+        <div className="grid gap-3 sm:grid-cols-3">
+          <Field label="Search by ID, phone, username">
+            <input
+              value={searchAccount}
+              onChange={event => setSearchAccount(event.target.value)}
+              className={inputClass}
+              placeholder="Пошук..."
+            />
+          </Field>
+          <Field label="Country">
+            <select
+              value={countryFilter}
+              onChange={event => setCountryFilter(event.target.value)}
+              className={selectClass}
+            >
+              <option value="all">All countries</option>
+            </select>
+          </Field>
+          <Field label="Role">
+            <select
+              value={roleFilter}
+              onChange={event => setRoleFilter(event.target.value)}
+              className={selectClass}
+            >
+              <option value="all">All roles</option>
+            </select>
+          </Field>
+        </div>
+
+        <div className="flex flex-wrap gap-2">
+          <button onClick={selectAllAccounts} className={buttonClass}>
+            Add all
+          </button>
+          <button onClick={removeAllAccounts} className={buttonClass}>
+            Remove all
+          </button>
+        </div>
+
+        {filteredAccounts.length === 0 ? (
+          <div className="py-8 text-center text-xs text-gray-500">
+            Немає підключених акаунтів
+          </div>
+        ) : (
+          <div className="max-h-72 space-y-2 overflow-y-auto">
+            {filteredAccounts.map(account => (
+              <label
+                key={account.id}
+                className="flex cursor-pointer items-center gap-3 rounded-xl border border-white/[0.06] bg-white/[0.02] p-3"
+              >
+                <input
+                  type="checkbox"
+                  checked={selectedAccounts.includes(account.id)}
+                  onChange={() => toggleAccount(account.id)}
+                  className="h-4 w-4 accent-[#a3ff12]"
+                />
+                <div className="min-w-0 flex-1">
+                  <p className="truncate text-xs font-medium text-white">
+                    {account.name || 'Telegram account'}
+                  </p>
+                  <p className="mt-1 text-[10px] text-gray-500">
+                    ID: {account.id} · {account.phone}
+                  </p>
+                </div>
+                <span className="text-[10px] text-[#a3ff12]">Connected</span>
+              </label>
+            ))}
+          </div>
+        )}
+      </Section>
+
+      <Section
+        title="Вибрані акаунти"
+        description="Акаунти, включені до поточної конфігурації"
+        badge={`${selectedAccounts.length} selected`}
+      >
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <p className="text-xs text-gray-400">
+            Вибрано акаунтів: {selectedAccounts.length}
+          </p>
+          <button onClick={removeAllAccounts} className={buttonClass}>
+            Remove all
+          </button>
+        </div>
+
+        {selectedAccounts.length > 0 && (
+          <div className="flex flex-wrap gap-2">
+            {selectedAccounts.map(id => {
+              const account = accounts.find(item => item.id === id)
+              return (
+                <span
+                  key={id}
+                  className="rounded-lg bg-[#a3ff12]/10 px-3 py-2 text-[11px] text-[#a3ff12]"
+                >
+                  {account?.name || account?.phone || `Account ${id}`}
+                </span>
+              )
+            })}
+          </div>
+        )}
+      </Section>
+
+      <Section
+        title="Перевірка коментарів"
+        description="Завантаження коментарів до конкретного публічного допису"
+      >
+        <form onSubmit={loadComments} className="space-y-4">
+          <Field label="Telegram account">
+            <select
+              value={accountId}
+              onChange={event => setAccountId(event.target.value)}
+              className={selectClass}
+            >
+              <option value="">Select connected account</option>
+              {connectedAccounts.map(account => (
+                <option key={account.id} value={account.id}>
+                  {account.name} · {account.phone}
+                </option>
+              ))}
+            </select>
+          </Field>
+
+          <Field label="Telegram post link">
+            <input
+              value={postLink}
+              onChange={event => setPostLink(event.target.value)}
+              placeholder="https://t.me/channel_name/123"
+              className={inputClass}
+            />
+          </Field>
+
+          <button
+            type="submit"
+            disabled={loadingComments || !accountId || !postLink.trim()}
+            className={greenButton}
+          >
+            {loadingComments ? 'Завантаження...' : 'Завантажити коментарі'}
+          </button>
+        </form>
+
+        {comments.length > 0 && (
+          <div className="space-y-2">
+            <p className="text-xs text-gray-400">
+              Завантажено коментарів: {comments.length}
+            </p>
+            {comments.map(comment => (
+              <div
+                key={comment.id}
+                className="rounded-xl border border-white/[0.06] p-3"
+              >
+                <p className="text-[10px] text-gray-500">
+                  ID: {comment.id} ·{' '}
+                  {comment.date
+                    ? new Date(comment.date).toLocaleString()
+                    : ''}
+                </p>
+                <p className="mt-2 whitespace-pre-wrap text-xs text-gray-200">
+                  {comment.text || '[Повідомлення без тексту]'}
+                </p>
+              </div>
+            ))}
+          </div>
+        )}
+      </Section>
+
+      <Section
+        title="AI Account Protection"
+        description="Діагностика стану Telegram-акаунтів"
+        badge="NEW"
+      >
+        <div className="rounded-xl border border-white/[0.06] bg-white/[0.02] p-4">
+          <div className="flex items-center gap-3">
+            <ShieldCheck size={22} className="text-[#a3ff12]" />
+            <div>
+              <p className="text-sm font-semibold text-white">
+                Account health monitoring
+              </p>
+              <p className="mt-1 text-[11px] text-gray-500">
+                Контроль помилок авторизації, FloodWait та доступності акаунтів
+              </p>
+            </div>
+          </div>
+          <p className="mt-4 text-[11px] text-gray-500">
+            Діагностика буде підключена до реальних відповідей Telegram API.
+            Автоматичне обходження обмежень імітацією людської активності не
+            використовується.
+          </p>
+        </div>
+      </Section>
+    </div>
+  )
+}
+
+
+function Placeholder({ title }) {
+  return (
+    <div className="flex min-h-[380px] flex-col items-center justify-center rounded-2xl border border-white/[0.07] bg-[#111512] text-center">
+      <div className="rounded-2xl bg-[#a3ff12]/10 p-4 text-[#a3ff12]"><Settings size={25}/></div>
+      <h2 className="mt-5 text-xl font-semibold text-white">{title}</h2>
+      <p className="mt-2 max-w-sm text-sm text-gray-500">This module will be implemented in the next development stages.</p>
+    </div>
+  )
+}
+
+export default function App() {
+  const [active, setActive] = useState(() => {
+  return localStorage.getItem('gramgpt_active_page') || 'Dashboard'
+  })
+  useEffect(() => {
+  localStorage.setItem('gramgpt_active_page', active)
+  }, [active])
+  const [mobileOpen, setMobileOpen] = useState(false)
+  const [apiData, setApiData] = useState(null)
+  const [apiStatus, setApiStatus] = useState(false)
+  const [loading, setLoading] = useState(true)
+
+  useEffect(() => {
+    fetch(`${API_URL}/api/dashboard`)
+      .then(response => {
+        if (!response.ok) throw new Error('API unavailable')
+        return response.json()
+      })
+      .then(data => {
+        setApiData(data)
+        setApiStatus(true)
+      })
+      .catch(() => setApiStatus(false))
+      .finally(() => setLoading(false))
+  }, [])
+
+  return (
+    <div className="flex min-h-screen bg-[#090b0a] text-white">
+      <Sidebar
+        active={active}
+        setActive={setActive}
+        mobileOpen={mobileOpen}
+        setMobileOpen={setMobileOpen}
+      />
+
+      <div className="min-w-0 flex-1">
+        <header className="sticky top-0 z-30 flex h-[76px] items-center justify-between border-b border-white/[0.06] bg-[#090b0a]/90 px-5 backdrop-blur-xl lg:px-8">
+          <div className="flex items-center gap-3">
+            <button onClick={() => setMobileOpen(true)} className="text-gray-400 lg:hidden"><Menu size={21}/></button>
+            <div>
+              <div className="text-sm font-semibold text-white">{active}</div>
+              <div className="mt-1 text-[10px] text-gray-500">GramGPT / {active}</div>
+            </div>
+          </div>
+          <div className="flex items-center gap-3">
+            <div className={`hidden items-center gap-2 rounded-full border px-3 py-2 text-[10px] sm:flex ${
+              apiStatus ? 'border-[#a3ff12]/20 bg-[#a3ff12]/[0.05] text-[#a3ff12]' : 'border-red-400/20 bg-red-400/5 text-red-400'
+            }`}>
+              <span className={`h-1.5 w-1.5 rounded-full ${apiStatus ? 'bg-[#a3ff12]' : 'bg-red-400'}`}/>
+              {apiStatus ? 'API CONNECTED' : 'API DISCONNECTED'}
+            </div>
+            <button className="relative rounded-xl border border-white/[0.07] p-2.5 text-gray-400 hover:text-white">
+              <Bell size={17}/>
+            </button>
+            <div className="hidden h-8 w-8 items-center justify-center rounded-full bg-[#a3ff12]/15 text-xs font-bold text-[#a3ff12] sm:flex">G</div>
+          </div>
+        </header>
+
+        <main className="mx-auto max-w-[1600px] p-5 lg:p-8">
+          <div className="mb-7 flex flex-wrap items-end justify-between gap-4">
+            <div>
+              <div className="text-xs text-gray-500">Welcome to your workspace</div>
+              <h1 className="mt-2 text-2xl font-bold tracking-tight text-white lg:text-3xl">{active}</h1>
+              <p className="mt-2 text-xs text-gray-500">Manage your Telegram workspace from one place.</p>
+            </div>
+            <div className="flex items-center gap-2 rounded-xl border border-white/[0.07] bg-[#111512] px-3 py-2 text-[11px] text-gray-400">
+              <Activity size={14} className="text-[#a3ff12]"/>
+              {loading ? 'Connecting...' : apiStatus ? 'All systems operational' : 'API connection error'}
+            </div>
+          </div>
+
+          {active === 'Dashboard' ? (
+            <Dashboard apiData={apiData} apiStatus={apiStatus} setActive={setActive}/>
+          ) : active === 'Accounts' ? (
+            <AccountsPage/>
+          ) : active === 'Neuro Commenting' ? (
+            <NeuroCommentingPage/>
+          ) : (
+            <Placeholder title={active}/>
+          )}
+        </main>
+
+        <footer className="border-t border-white/[0.06] px-8 py-5 text-center text-[10px] text-gray-600">
+          GramGPT Personal Workspace · Local Development
+        </footer>
+      </div>
+    </div>
+  )
+}

@@ -1,0 +1,70 @@
+
+from pathlib import Path
+
+from sqlalchemy import event
+from sqlalchemy.ext.asyncio import create_async_engine, async_sessionmaker
+from sqlalchemy.orm import DeclarativeBase
+
+
+# Основна папка проєкту
+BASE_DIR = Path(__file__).resolve().parent.parent
+
+# Папка для бази даних
+DATA_DIR = BASE_DIR / "data"
+DATA_DIR.mkdir(exist_ok=True)
+
+# Файл бази даних
+DATABASE_URL = f"sqlite+aiosqlite:///{DATA_DIR / 'gramgpt.db'}"
+
+
+# Підключення до бази
+engine = create_async_engine(
+    DATABASE_URL,
+    echo=False
+)
+
+
+@event.listens_for(engine.sync_engine, "connect")
+def enable_foreign_keys(connection, _):
+    cursor = connection.cursor()
+    try:
+        cursor.execute("PRAGMA foreign_keys=ON")
+    finally:
+        cursor.close()
+
+# Фабрика сесій
+AsyncSessionLocal = async_sessionmaker(
+    bind=engine,
+    expire_on_commit=False
+)
+
+
+# Базовий клас моделей
+class Base(DeclarativeBase):
+    pass
+
+
+# Створення таблиць
+async def init_db():
+    async with engine.begin() as connection:
+        await connection.run_sync(Base.metadata.create_all)
+        for table in ("telegram_channels", "monitored_posts"):
+            columns = await connection.exec_driver_sql(f"PRAGMA table_info({table})")
+            if "telegram_chat_id" not in {row[1] for row in columns}:
+                await connection.exec_driver_sql(f"ALTER TABLE {table} ADD COLUMN telegram_chat_id INTEGER")
+        columns = await connection.exec_driver_sql("PRAGMA table_info(telegram_accounts)")
+        account_columns = {row[1] for row in columns}
+        if "role" not in account_columns:
+            await connection.exec_driver_sql(
+                "ALTER TABLE telegram_accounts ADD COLUMN role VARCHAR(10) "
+                "CHECK (role IN ('monitoring', 'recruiting'))"
+            )
+        if "enabled" not in account_columns:
+            await connection.exec_driver_sql(
+                "ALTER TABLE telegram_accounts ADD COLUMN enabled BOOLEAN NOT NULL DEFAULT 1"
+            )
+
+
+# Закриття підключення
+async def close_db():
+    await engine.dispose()

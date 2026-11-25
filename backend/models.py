@@ -1,0 +1,254 @@
+
+from datetime import datetime
+
+from sqlalchemy import Boolean, CheckConstraint, DateTime, Float, ForeignKey, Integer, JSON, String, UniqueConstraint, true
+from sqlalchemy.orm import Mapped, mapped_column
+
+from database import Base
+
+
+class MessageClassification(Base):
+    __tablename__ = "message_classifications"
+
+    chat_id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    message_id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    text_hash: Mapped[str] = mapped_column(String(64))
+    analyzed_at: Mapped[datetime] = mapped_column(DateTime)
+    is_job_seeker: Mapped[bool] = mapped_column(Boolean)
+    occupation: Mapped[str | None] = mapped_column(String)
+    country: Mapped[str | None] = mapped_column(String)
+    confidence: Mapped[float] = mapped_column(Float)
+    reason: Mapped[str] = mapped_column(String)
+
+
+class ClassificationJob(Base):
+    __tablename__ = "classification_jobs"
+    __table_args__ = (
+        UniqueConstraint("chat_id", "message_id", "text_hash"),
+        CheckConstraint("status IN ('pending', 'processing', 'completed', 'failed')"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    chat_id: Mapped[int] = mapped_column(Integer)
+    message_id: Mapped[int] = mapped_column(Integer)
+    text_hash: Mapped[str] = mapped_column(String(64))
+    post_text: Mapped[str] = mapped_column(String)
+    status: Mapped[str] = mapped_column(String(10), index=True)
+    attempts: Mapped[int] = mapped_column(Integer, default=0)
+    available_at: Mapped[float] = mapped_column(Float, default=0)
+    last_error: Mapped[str | None] = mapped_column(String)
+
+
+class ClassificationQueueSettings(Base):
+    __tablename__ = "classification_queue_settings"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    concurrency: Mapped[int] = mapped_column(Integer)
+    timeout: Mapped[float] = mapped_column(Float)
+    max_retries: Mapped[int] = mapped_column(Integer)
+
+
+class MonitorAISettings(Base):
+    __tablename__ = "monitor_ai_settings"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    enabled: Mapped[bool] = mapped_column(Boolean)
+    allowed_chat_ids: Mapped[list[int]] = mapped_column(JSON)
+
+
+class ClassificationJobError(Base):
+    __tablename__ = "classification_job_errors"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    job_id: Mapped[int] = mapped_column(Integer, index=True)
+    category: Mapped[str] = mapped_column(String)
+    status: Mapped[str] = mapped_column(String(10))
+    attempt: Mapped[int] = mapped_column(Integer)
+    occurred_at: Mapped[datetime] = mapped_column(DateTime)
+
+
+class TelegramAccount(Base):
+    __tablename__ = "telegram_accounts"
+    __table_args__ = (
+        CheckConstraint("role IN ('monitoring', 'recruiting')", name="ck_telegram_account_role"),
+    )
+
+    role: Mapped[str | None] = mapped_column(String(10))
+    enabled: Mapped[bool] = mapped_column(Boolean, server_default=true())
+
+    id: Mapped[int] = mapped_column(
+        Integer,
+        primary_key=True,
+        index=True
+    )
+
+    name: Mapped[str] = mapped_column(
+        String(100),
+        nullable=False
+    )
+
+    phone: Mapped[str] = mapped_column(
+        String(30),
+        unique=True,
+        nullable=False
+    )
+
+    status: Mapped[str] = mapped_column(
+        String(30),
+        default="not_connected"
+    )
+
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime,
+        default=datetime.utcnow
+    )
+
+class TelegramChat(Base):
+    __tablename__ = "telegram_chats"
+
+    telegram_chat_id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    title: Mapped[str] = mapped_column(String)
+    username: Mapped[str | None] = mapped_column(String)
+    chat_type: Mapped[str] = mapped_column(String)
+    observed_at: Mapped[datetime] = mapped_column(DateTime)
+
+
+class TelegramAccountChat(Base):
+    __tablename__ = "telegram_account_chats"
+
+    account_id: Mapped[int] = mapped_column(ForeignKey("telegram_accounts.id", ondelete="CASCADE"), primary_key=True)
+    telegram_chat_id: Mapped[int] = mapped_column(ForeignKey("telegram_chats.telegram_chat_id"), primary_key=True)
+    active: Mapped[bool] = mapped_column(Boolean)
+    rights: Mapped[dict[str, bool | None]] = mapped_column(JSON)
+    last_seen_at: Mapped[datetime] = mapped_column(DateTime)
+
+
+class TelegramChatSyncState(Base):
+    __tablename__ = "telegram_chat_sync_states"
+
+    account_id: Mapped[int] = mapped_column(ForeignKey("telegram_accounts.id", ondelete="CASCADE"), primary_key=True)
+    started_at: Mapped[datetime] = mapped_column(DateTime)
+    last_synced_at: Mapped[datetime] = mapped_column(DateTime)
+
+
+class NeuroPreset(Base):
+    __tablename__ = "neuro_presets"
+
+    id: Mapped[int] = mapped_column(
+        Integer,
+        primary_key=True,
+        index=True
+    )
+
+    name: Mapped[str] = mapped_column(
+        String(100),
+        nullable=False
+    )
+
+    settings: Mapped[dict] = mapped_column(
+        JSON,
+        nullable=False
+    )
+
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime,
+        default=datetime.utcnow
+    )
+
+    
+class TelegramChannel(Base):
+    __tablename__ = "telegram_channels"
+    telegram_chat_id: Mapped[int | None] = mapped_column(Integer)
+
+    id: Mapped[int] = mapped_column(
+        Integer,
+        primary_key=True,
+        index=True
+    )
+
+    username: Mapped[str] = mapped_column(
+        String(100),
+        unique=True,
+        nullable=False
+    )
+
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime,
+        default=datetime.utcnow
+    )
+
+class MonitoredPost(Base):
+    __tablename__ = "monitored_posts"
+    telegram_chat_id: Mapped[int | None] = mapped_column(Integer)
+
+    id: Mapped[int] = mapped_column(
+        Integer,
+        primary_key=True,
+        index=True
+    )
+
+    channel_id: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False
+    )
+
+    post_id: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False
+    )
+    text: Mapped[str] = mapped_column(String, nullable=False, default="")
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime,
+        default=datetime.utcnow
+    )
+
+    __table_args__ = (
+        UniqueConstraint(
+            "channel_id",
+            "post_id",
+            name="uq_monitored_channel_post"
+        ),
+    )
+class CommentDraft(Base):
+    __tablename__ = "comment_drafts"
+
+    id: Mapped[int] = mapped_column(
+        Integer,
+        primary_key=True,
+        index=True
+    )
+
+    channel_id: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False
+    )
+
+    post_id: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False
+    )
+
+    text: Mapped[str] = mapped_column(
+        String,
+        nullable=False,
+        default=""
+    )
+
+    status: Mapped[str] = mapped_column(
+        String(30),
+        default="draft",
+        nullable=False
+    )
+
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime,
+        default=datetime.utcnow
+    )
+
+    __table_args__ = (
+        UniqueConstraint(
+            "channel_id",
+            "post_id",
+            name="uq_comment_draft_channel_post"
+        ),
+    )

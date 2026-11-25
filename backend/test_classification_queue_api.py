@@ -1,0 +1,573 @@
+import asyncio
+import sqlite3
+import tempfile
+import threading
+import unittest
+from contextlib import asynccontextmanager, closing
+from datetime import datetime, timezone
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
+
+try:
+    from httpx2 import ASGITransport, AsyncClient
+except ImportError:
+    from httpx import ASGITransport, AsyncClient
+
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+from telethon.errors import FloodWaitError
+from telethon.tl.types import Channel, Chat, ChatAdminRights, ChatBannedRights, ChatPhotoEmpty, User
+
+with (
+    patch("dotenv.load_dotenv"),
+    patch("google.genai.Client"),
+    patch.dict("os.environ", {"TELEGRAM_API_ID": "1", "TELEGRAM_API_HASH": "test-only"}),
+    patch("sqlite3.connect"),
+):
+    import main
+
+from ai_service import GeminiError, JobRequestClassification
+from classification_queue import ClassificationQueue
+import database
+from database import Base
+from models import (
+    ClassificationJob,
+    ClassificationJobError,
+    MonitoredPost,
+    TelegramAccount,
+    TelegramChannel,
+    TelegramChat,
+)
+
+
+PREFIX = "/api/classification-queue"
+
+
+class ClassificationQueueAPITests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        directory = self.enterContext(tempfile.TemporaryDirectory())
+        self.db_path = Path(directory) / "api.db"
+        engine = create_async_engine(f"sqlite+aiosqlite:///{self.db_path.as_posix()}")
+        self.engine = engine
+        self.addAsyncCleanup(engine.dispose)
+        self.sessions = async_sessionmaker(engine, expire_on_commit=False)
+
+        async def init_db():
+            async with engine.begin() as db:
+                await db.run_sync(Base.metadata.create_all)
+
+        self.enterContext(patch.multiple(
+            main, init_db=init_db, close_db=engine.dispose,
+            AsyncSessionLocal=self.sessions, load_monitor_settings=lambda: None,
+            ClassificationQueue=self.make_queue,
+        ))
+        self.result = JobRequestClassification(
+            is_job_seeker=True, occupation=None, country=None,
+            confidence=0.9, reason="Synthetic job search",
+        )
+        self.classify = self.enterContext(
+            patch("classification_service.classify_job_request", return_value=self.result)
+        )
+
+    def make_queue(self, allowed_chat_ids, *, sessions):
+        self.assertEqual(allowed_chat_ids, ())
+        return ClassificationQueue((-100,), sessions=sessions, poll_interval=0.01, retry_delay=0)
+
+    @asynccontextmanager
+    async def backend(self):
+        async with main.app.router.lifespan_context(main.app):
+            async with AsyncClient(transport=ASGITransport(app=main.app), base_url="http://test") as client:
+                yield client, main.app.state.classification_queue.queue
+
+    async def request(self, client, method, route, **options):
+        response = await client.request(method, PREFIX + route, **options)
+        self.assertEqual(response.status_code, 200)
+        return response.json()
+
+    async def wait_for(self, client, route, field, value):
+        async with asyncio.timeout(5):
+            while (await self.request(client, "GET", route))[field] != value:
+                await asyncio.sleep(0.01)
+
+    async def test_routes_pause_resume_counts_and_redacted_errors(self):
+        async with self.backend() as (client, queue):
+            self.assertEqual(await self.request(client, "GET", "/counts"), {
+                "pending": 0, "processing": 0, "completed": 0, "failed": 0,
+            })
+            self.assertFalse((await self.request(client, "GET", "/status"))["running"])
+            job_id = await queue.enqueue(-100, 1, "private message fixture")
+            self.classify.side_effect = GeminiError("rate_limit", 429, "private upstream error")
+            self.assertTrue((await self.request(client, "POST", "/start"))["running"])
+            await self.wait_for(client, "/status", "paused", True)
+            stopped = await self.request(client, "POST", "/stop")
+            self.assertFalse(stopped["running"])
+            self.assertTrue(stopped["paused"])
+            self.assertEqual((await self.request(client, "GET", "/counts"))["pending"], 1)
+            async with self.sessions() as db:
+                db.add(ClassificationJobError(
+                    job_id=job_id, category="private category fixture", status="failed",
+                    attempt=2, occurred_at=datetime.now(timezone.utc).replace(tzinfo=None),
+                ))
+                await db.commit()
+            errors = await self.request(client, "GET", "/errors?limit=2")
+            self.assertEqual([error["category"] for error in errors], ["unknown", "rate_limit"])
+            self.assertEqual(set(errors[0]), {"category", "status", "attempt", "occurred_at"})
+            self.assertNotIn("private", str(errors))
+            self.assertEqual(len(await self.request(client, "GET", "/errors?limit=1")), 1)
+
+        async with self.backend() as (client, queue):
+            self.assertTrue((await self.request(client, "GET", "/status"))["paused"])
+            await self.request(client, "POST", "/start")
+            self.classify.side_effect = None
+            self.assertFalse((await self.request(client, "POST", "/resume"))["paused"])
+            await self.wait_for(client, "/counts", "completed", 1)
+
+    async def test_settings_apply_to_running_worker_and_survive_restart(self):
+        settings = {"concurrency": 3, "timeout": 1.25, "max_retries": 0}
+        async with self.backend() as (client, queue):
+            await self.request(client, "POST", "/start")
+            self.assertEqual(await self.request(client, "PUT", "/settings", json=settings), settings)
+            status = await self.request(client, "GET", "/status")
+            self.assertTrue(status["running"])
+            self.assertEqual(status["settings"], settings)
+            self.assertEqual((queue.concurrency, queue.max_attempts), (3, 1))
+            invalid = await client.put(PREFIX + "/settings", json=dict(settings, concurrency=0))
+            self.assertEqual(invalid.status_code, 422)
+            self.classify.side_effect = GeminiError("unavailable", 503, "test only")
+            await queue.enqueue(-100, 1, "synthetic job")
+            await self.wait_for(client, "/counts", "failed", 1)
+            self.classify.assert_called_once_with("synthetic job", timeout_ms=1250)
+
+        self.assertFalse(queue.running)
+        async with self.backend() as (client, queue):
+            status = await self.request(client, "GET", "/status")
+            self.assertEqual(status, {"running": False, "paused": False, "settings": settings})
+
+    async def test_shutdown_drains_active_job(self):
+        entered = threading.Event()
+        release = threading.Event()
+
+        def classify(*args, **kwargs):
+            entered.set()
+            release.wait(5)
+            return self.result
+
+        self.classify.side_effect = classify
+        async with self.backend() as (client, queue):
+            await queue.enqueue(-100, 1, "synthetic active job")
+            await self.request(client, "POST", "/start")
+            self.assertTrue(await asyncio.to_thread(entered.wait, 5))
+            await self.wait_for(client, "/counts", "processing", 1)
+            # Release the classifier only once the lifespan has entered stop().
+            stop = queue.stop
+
+            async def release_on_stop():
+                release.set()
+                await stop()
+
+            queue.stop = release_on_stop
+
+        self.assertFalse(queue.running)
+        async with self.backend() as (client, _):
+            self.assertEqual((await self.request(client, "GET", "/counts"))["completed"], 1)
+
+    async def prepare_monitor(self):
+        self.enterContext(patch("monitor_service.AsyncSessionLocal", self.sessions))
+        fetch = self.enterContext(patch("monitor_service.get_channel_posts", new_callable=AsyncMock))
+        async with self.sessions() as db:
+            db.add_all([
+                TelegramAccount(id=1, name="Synthetic", phone="000123", status="connected", role="monitoring"),
+                TelegramChannel(id=1, username="fixture"),
+            ])
+            await db.commit()
+        self.enterContext(patch.multiple(main.channel_monitor, account_id=1, channel_ids=[1]))
+        return fetch
+
+    async def test_monitor_opt_in_allowlist_edits_and_persistence(self):
+        settings = {"enabled": True, "allowed_chat_ids": [-100]}
+        async with self.backend() as (client, _):
+            fetch = await self.prepare_monitor()
+            self.assertEqual(await self.request(client, "GET", "/auto-analysis"), {
+                "enabled": False, "allowed_chat_ids": [],
+            })
+            fetch.return_value = [{"chat_id": -100, "id": 1, "text": "Seen before opt-in"}]
+            await main.channel_monitor.check_channels()
+            await self.request(client, "PUT", "/auto-analysis", json=settings)
+            fetch.return_value += [
+                {"chat_id": -100, "id": 2, "text": "First version"},
+                {"chat_id": -101, "id": 3, "text": "Disallowed source"},
+                {"id": 4, "text": "Missing source"},
+                {"chat_id": -100, "id": 5, "text": "  "},
+                {"chat_id": -100, "id": 6, "text": None},
+            ]
+            await main.channel_monitor.check_channels()
+            await main.channel_monitor.check_channels()
+            self.assertTrue(fetch.call_args.kwargs["include_chat_id"])
+            self.assertEqual((await self.request(client, "GET", "/counts"))["pending"], 1)
+            self.classify.assert_not_called()
+
+        async with self.backend() as (client, _):
+            self.assertEqual(await self.request(client, "GET", "/auto-analysis"), settings)
+            fetch.return_value = [{"chat_id": -100, "id": 2, "text": "Second version", "edit_date": "v2"}]
+            await main.channel_monitor.check_channels()
+            await main.channel_monitor.check_channels()
+            fetch.return_value[0].update(text="First version", edit_date="v3")
+            await main.channel_monitor.check_channels()
+            await self.request(client, "POST", "/start")
+            await self.wait_for(client, "/counts", "completed", 3)
+            self.assertEqual([call.args[0] for call in self.classify.call_args_list], [
+                "First version", "Second version", "First version",
+            ])
+            async with self.sessions() as db:
+                rows = (await db.execute(select(ClassificationJob.chat_id, ClassificationJob.message_id))).all()
+                self.assertEqual(rows, [(-100, 2)] * 3)
+                post = await db.scalar(select(MonitoredPost).where(MonitoredPost.post_id == 2))
+                self.assertEqual(post.text, "First version")
+            await self.request(client, "PUT", "/auto-analysis", json=dict(settings, enabled=False))
+            fetch.return_value.append({"chat_id": -100, "id": 7, "text": "New while disabled"})
+            await main.channel_monitor.check_channels()
+            self.assertEqual(await self.request(client, "GET", "/counts"), {
+                "pending": 0, "processing": 0, "completed": 3, "failed": 0,
+            })
+
+        async with self.backend() as (client, _):
+            self.assertFalse((await self.request(client, "GET", "/auto-analysis"))["enabled"])
+
+    async def test_monitor_scans_while_classifier_is_waiting_and_after_quota_pause(self):
+        entered = threading.Event()
+        release = threading.Event()
+
+        def quota_error(*args, **kwargs):
+            entered.set()
+            release.wait(5)
+            raise GeminiError("rate_limit", 429, "Synthetic error")
+
+        self.classify.side_effect = quota_error
+        async with self.backend() as (client, _):
+            fetch = await self.prepare_monitor()
+            await self.request(client, "PUT", "/auto-analysis", json={
+                "enabled": True, "allowed_chat_ids": [-100],
+            })
+            fetch.return_value = [{"chat_id": -100, "id": 1, "text": "Synthetic first"}]
+            await main.channel_monitor.check_channels()
+            await self.request(client, "POST", "/start")
+            try:
+                self.assertTrue(await asyncio.to_thread(entered.wait, 5))
+                fetch.return_value = [{"chat_id": -100, "id": 2, "text": "Synthetic second"}]
+                await asyncio.wait_for(main.channel_monitor.check_channels(), 1)
+                self.assertFalse(release.is_set())
+            finally:
+                release.set()
+            await self.wait_for(client, "/status", "paused", True)
+            fetch.return_value = [{"chat_id": -100, "id": 3, "text": "Synthetic third"}]
+            await asyncio.wait_for(main.channel_monitor.check_channels(), 1)
+            self.assertEqual((await self.request(client, "GET", "/counts"))["pending"], 3)
+            self.classify.side_effect = None
+            await self.request(client, "POST", "/resume")
+            await self.wait_for(client, "/counts", "completed", 3)
+
+    async def test_monitor_retries_failed_write_without_logging_payload(self):
+        async with self.backend() as (client, queue):
+            fetch = await self.prepare_monitor()
+            await self.request(client, "PUT", "/auto-analysis", json={
+                "enabled": True, "allowed_chat_ids": [-100],
+            })
+            fetch.return_value = [{"chat_id": -100, "id": 1, "text": "Private fixture"}]
+            with patch.object(queue, "enqueue", side_effect=ValueError("Private error")):
+                with self.assertLogs("monitor_service", level="WARNING") as logs:
+                    await main.channel_monitor.check_channels()
+            self.assertNotIn("Private", "\n".join(logs.output))
+            async with self.sessions() as db:
+                self.assertIsNone(await db.scalar(select(MonitoredPost)))
+            self.assertEqual((await self.request(client, "GET", "/counts"))["pending"], 0)
+            await main.channel_monitor.check_channels()
+            self.assertEqual((await self.request(client, "GET", "/counts"))["pending"], 1)
+
+    async def test_monitored_post_results_match_telegram_identity_and_current_text(self):
+        async with self.backend() as (client, queue):
+            fetch = await self.prepare_monitor()
+            fetch.return_value = [{"chat_id": -100, "id": 7, "text": "Synthetic text"}]
+            await main.channel_monitor.check_channels()
+            channels = await client.get("/api/channels")
+            self.assertEqual(channels.status_code, 200)
+            self.assertEqual((channels.json()[0]["id"], channels.json()[0]["telegram_chat_id"]), (1, -100))
+
+            async def classification():
+                response = await client.get("/api/monitor/posts")
+                self.assertEqual(response.status_code, 200)
+                return response.json()[0]["classification"]
+
+            await queue.enqueue(-100, 7, "Synthetic text")
+            await self.request(client, "POST", "/start")
+            await self.wait_for(client, "/counts", "completed", 1)
+            self.assertEqual(await classification(), self.result.model_dump())
+
+            fetch.return_value[0].update(text="Changed synthetic text")
+            await main.channel_monitor.check_channels()
+            self.assertIsNone(await classification())
+
+            fetch.return_value[0].update(text="Synthetic text", chat_id=-101)
+            await main.channel_monitor.check_channels()
+            self.assertIsNone(await classification())
+
+    async def test_account_roles_bulk_conflicts_and_persistence(self):
+        async with self.backend() as (client, _):
+            ids = []
+            for index in range(2):
+                response = await client.post("/api/accounts", json={
+                    "name": f"Synthetic {index}", "phone": f"00000{index}",
+                })
+                self.assertEqual(response.status_code, 200)
+                account = response.json()
+                self.assertIsNone(account["role"])
+                self.assertTrue(account["enabled"])
+                ids.append(account["id"])
+
+            route = "/api/accounts/roles"
+            first = f"/api/accounts/{ids[0]}"
+            bulk = {"account_ids": ids, "role": "monitoring", "expected_role": None}
+            response = await client.patch(route, json=bulk)
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual([account["role"] for account in response.json()], ["monitoring"] * 2)
+            for invalid_ids, status in (([ids[0], ids[0]], 422), ([ids[0], 999], 404)):
+                response = await client.patch(route, json={"account_ids": invalid_ids, "role": None})
+                self.assertEqual(response.status_code, status)
+                self.assertEqual((await client.get(first + "/role")).json()["role"], "monitoring")
+
+            responses = await asyncio.gather(*(
+                client.patch(first + "/role", json={"role": role, "expected_role": "monitoring"})
+                for role in ("recruiting", None)
+            ))
+            self.assertEqual(sorted(response.status_code for response in responses), [200, 409])
+            result = await client.patch(first + "/role", json={"role": "recruiting"})
+            self.assertEqual(result.json()["role"], "recruiting")
+            conflict = await client.patch(route, json=dict(bulk, role=None, expected_role="monitoring"))
+            self.assertEqual(conflict.status_code, 409)
+            self.assertEqual((await client.get(route)).json()[1]["role"], "monitoring")
+            removed = await client.patch(f"/api/accounts/{ids[1]}/role", json={"role": None})
+            self.assertIsNone(removed.json()["role"])
+            invalid_role = await client.patch(first + "/role", json={"role": "both"})
+            self.assertEqual(invalid_role.status_code, 422)
+            disabled = await client.patch(first + "/enabled", json={"enabled": False})
+            self.assertEqual(disabled.status_code, 200)
+
+        async with self.backend() as (client, _):
+            result = await client.get(first + "/role")
+            self.assertEqual(result.json(), {"id": ids[0], "role": "recruiting", "enabled": False})
+            enabled = await client.patch(first + "/enabled", json={"enabled": True})
+            self.assertEqual(enabled.json(), {"id": ids[0], "role": "recruiting", "enabled": True})
+
+    async def test_existing_workflows_respect_account_role_and_enabled(self):
+        directory = self.enterContext(tempfile.TemporaryDirectory())
+        path = Path(directory) / "coordinator.db"
+        self.enterContext(patch.object(main.account_coordinator, "db_path", path))
+        main.account_coordinator.init_db()
+        with closing(sqlite3.connect(path)) as db, db:
+            db.execute("INSERT INTO coordinator_groups(username, created_at) VALUES ('fixture', '2026-01-01')")
+        async with self.backend() as (client, _):
+            fetch = await self.prepare_monitor()
+            fetch.return_value = []
+            await main.channel_monitor.check_channels()
+            fetch.assert_awaited_once()
+            fetch.reset_mock()
+            group = "/api/coordinator/groups/1/assign"
+            assignment = {"account_id": 1}
+            self.assertEqual((await client.patch(group, json=assignment)).status_code, 409)
+            self.assertEqual((await client.patch("/api/accounts/1/role", json={"role": "recruiting"})).status_code, 200)
+            self.assertEqual((await client.patch(group, json=assignment)).status_code, 200)
+            start = await client.post("/api/monitor/start", json={"account_id": 1, "channel_ids": [1]})
+            self.assertEqual(start.status_code, 409)
+            await client.patch("/api/accounts/1/role", json={"role": "monitoring"})
+            await client.patch("/api/accounts/1/enabled", json={"enabled": False})
+            await main.channel_monitor.check_channels()
+            fetch.assert_not_awaited()
+            with patch.object(main, "send_login_code", new_callable=AsyncMock) as login:
+                self.assertEqual((await client.post("/api/accounts/1/connect")).status_code, 409)
+                login.assert_not_awaited()
+            with patch.object(main, "check_telegram_account", new_callable=AsyncMock) as check:
+                response = await client.post("/api/telegram/check-account", json={"phone": "+000-123"})
+                self.assertEqual(response.status_code, 409)
+                check.assert_not_awaited()
+            self.assertEqual((await client.patch(group, json={"account_id": None})).status_code, 200)
+
+    async def test_account_migration_preserves_legacy_rows(self):
+        async with self.engine.begin() as connection:
+            await connection.exec_driver_sql(
+                "CREATE TABLE telegram_accounts (id INTEGER PRIMARY KEY, name VARCHAR(100) NOT NULL, "
+                "phone VARCHAR(30) NOT NULL UNIQUE, status VARCHAR(30) NOT NULL, created_at DATETIME NOT NULL)"
+            )
+            await connection.exec_driver_sql(
+                "INSERT INTO telegram_accounts VALUES (7, 'Legacy fixture', '000007', 'connected', '2026-01-01')"
+            )
+        backup_path = self.db_path.with_name("before-migration.db")
+        with closing(sqlite3.connect(self.db_path)) as source, closing(sqlite3.connect(backup_path)) as backup:
+            source.backup(backup)
+            self.assertEqual(backup.execute("PRAGMA integrity_check").fetchone(), ("ok",))
+            self.assertEqual(backup.execute("SELECT name FROM telegram_accounts").fetchone(), ("Legacy fixture",))
+        with patch.object(database, "engine", self.engine), patch.object(main, "init_db", database.init_db):
+            for _ in range(2):
+                async with self.backend() as (client, _):
+                    response = await client.get("/api/accounts")
+                    self.assertEqual(response.status_code, 200)
+                    account = response.json()[0]
+                    self.assertEqual((account["id"], account["status"], account["role"], account["enabled"]),
+                                     (7, "connected", None, True))
+                    snapshot = await client.get("/api/accounts/7/chats")
+                    self.assertEqual(snapshot.status_code, 200)
+                    self.assertEqual(snapshot.json(), {"account_id": 7, "last_synced_at": None, "chats": []})
+
+    def dialog_client(self, entities, *, failure=None, authorized=True):
+        async def dialogs(**options):
+            self.assertTrue(options["ignore_migrated"])
+            for entity in entities:
+                yield SimpleNamespace(entity=entity)
+            if failure is not None:
+                raise failure
+
+        return SimpleNamespace(
+            connect=AsyncMock(), disconnect=AsyncMock(), is_user_authorized=AsyncMock(return_value=authorized),
+            iter_dialogs=dialogs,
+        )
+
+    def synthetic_channel(self, title="Synthetic channel", **options):
+        return Channel(id=42, title=title, photo=ChatPhotoEmpty(), date=None, broadcast=True, **options)
+
+    async def seed_chat_accounts(self):
+        async with self.sessions() as db:
+            db.add_all([
+                TelegramAccount(id=1, name="Monitor", phone="000001", status="connected", role="monitoring"),
+                TelegramAccount(id=2, name="Recruiter", phone="000002", status="connected", role="recruiting"),
+                TelegramAccount(id=3, name="Unassigned", phone="000003", status="connected"),
+                TelegramAccount(id=4, name="Disabled", phone="000004", status="connected", role="monitoring", enabled=False),
+                TelegramAccount(id=5, name="Disconnected", phone="000005", role="recruiting"),
+            ])
+            await db.commit()
+
+    async def test_chat_sync_deduplicates_and_refreshes_account_access(self):
+        async with self.backend() as (client, _):
+            await self.seed_chat_accounts()
+            first = "/api/accounts/1/chats"
+            second = "/api/accounts/2/chats"
+            self.assertIsNone((await client.get(first)).json()["last_synced_at"])
+            channel = self.synthetic_channel(username="initial")
+            group = Channel(
+                id=43, title="Restricted group", photo=ChatPhotoEmpty(), date=None, megagroup=True,
+                banned_rights=ChatBannedRights(until_date=None, send_plain=True),
+            )
+            private = User(id=42, first_name="Synthetic contact")
+            basic_group = Chat(id=42, title="Synthetic group", photo=ChatPhotoEmpty(),
+                               participants_count=2, date=None, version=1)
+            monitor = self.dialog_client([
+                channel, channel, group, private, basic_group,
+                self.synthetic_channel(left=True), User(id=2, is_self=True),
+            ])
+            recruiter = self.dialog_client([self.synthetic_channel(
+                "Renamed channel", username="renamed", admin_rights=ChatAdminRights(post_messages=True),
+            )])
+            refreshed = self.dialog_client([group])
+            with patch("telegram_service.TelegramClient", side_effect=[monitor, recruiter, refreshed]):
+                initial = await client.post(first + "/sync")
+                self.assertEqual(initial.status_code, 200)
+                by_type = {chat["chat_type"]: chat for chat in initial.json()["chats"]}
+                self.assertEqual(len(initial.json()["chats"]), 4)
+                self.assertFalse(by_type["channel"]["rights"]["can_post"])
+                self.assertFalse(by_type["supergroup"]["rights"]["can_send_text"])
+                self.assertEqual(by_type["channel"]["telegram_chat_id"], -1000000000042)
+                self.assertIsNone(by_type["private"]["rights"]["can_send_text"])
+                self.assertEqual(by_type["group"]["telegram_chat_id"], -42)
+
+                other = await client.post(second + "/sync")
+                self.assertEqual(other.status_code, 200)
+                self.assertTrue(other.json()["chats"][0]["rights"]["can_post"])
+                update = await client.post(first + "/sync")
+                self.assertEqual(update.status_code, 200)
+                self.assertGreater(update.json()["last_synced_at"], initial.json()["last_synced_at"])
+                inactive = next(chat for chat in update.json()["chats"] if chat["chat_type"] == "channel")
+                self.assertFalse(inactive["active"])
+                self.assertIsNone(inactive["rights"])
+                self.assertEqual(inactive["username"], "renamed")
+                self.assertTrue((await client.get(second)).json()["chats"][0]["active"])
+            for telegram in (monitor, recruiter, refreshed):
+                telegram.disconnect.assert_awaited_once()
+            async with self.sessions() as db:
+                self.assertEqual(len((await db.scalars(select(TelegramChat))).all()), 4)
+            self.assertEqual((await client.get("/api/channels")).json(), [])
+            self.assertEqual((await self.request(client, "GET", "/auto-analysis"))["allowed_chat_ids"], [])
+
+        async with self.backend() as (client, _):
+            self.assertEqual((await client.get(first)).json(), update.json())
+
+    async def test_chat_sync_rejects_ineligible_accounts_and_keeps_snapshot_on_failure(self):
+        async with self.backend() as (client, _):
+            await self.seed_chat_accounts()
+            with patch("telegram_service.TelegramClient") as factory:
+                for account_id, expected in ((3, 409), (4, 409), (5, 409), (6, 404)):
+                    response = await client.post(f"/api/accounts/{account_id}/chats/sync")
+                    self.assertEqual(response.status_code, expected)
+                factory.assert_not_called()
+            route = "/api/accounts/1/chats"
+            original = self.dialog_client([])
+            quota = self.dialog_client(
+                [self.synthetic_channel()], failure=FloodWaitError(request=None, capture=17),
+            )
+            broken = self.dialog_client([self.synthetic_channel()], failure=OSError("Private fixture"))
+            unauthorized = self.dialog_client([], authorized=False)
+            timed_out = self.dialog_client([], failure=TimeoutError("Private timeout"))
+            with patch("telegram_service.TelegramClient", side_effect=[original, quota, broken, unauthorized, timed_out]):
+                empty = await client.post(route + "/sync")
+                self.assertEqual(empty.status_code, 200)
+                self.assertEqual(empty.json()["chats"], [])
+                self.assertIsNotNone(empty.json()["last_synced_at"])
+                throttled = await client.post(route + "/sync")
+                self.assertEqual((throttled.status_code, throttled.headers["Retry-After"]), (429, "17"))
+                failed = await client.post(route + "/sync")
+                self.assertEqual(failed.status_code, 502)
+                self.assertNotIn("Private fixture", failed.text)
+                self.assertEqual((await client.post(route + "/sync")).status_code, 409)
+                timeout = await client.post(route + "/sync")
+                self.assertEqual(timeout.status_code, 504)
+                self.assertNotIn("Private timeout", timeout.text)
+            self.assertEqual((await client.get(route)).json(), empty.json())
+            for telegram in (original, quota, broken, unauthorized, timed_out):
+                telegram.disconnect.assert_awaited_once()
+
+    async def test_chat_sync_cannot_overwrite_newer_snapshot(self):
+        started = asyncio.Event()
+        release = asyncio.Event()
+        async with self.backend() as (client, _):
+            await self.seed_chat_accounts()
+            slow = self.dialog_client([self.synthetic_channel("Older title")])
+            fast = self.dialog_client([self.synthetic_channel("Newer title")])
+
+            async def hold():
+                started.set()
+                await release.wait()
+
+            slow.connect.side_effect = hold
+            route = "/api/accounts/1/chats/sync"
+            with patch("telegram_service.TelegramClient", side_effect=[slow, fast]):
+                older_request = asyncio.create_task(client.post(route))
+                try:
+                    await asyncio.wait_for(started.wait(), 5)
+                    self.assertEqual((await client.post(route)).status_code, 200)
+                finally:
+                    release.set()
+                self.assertEqual((await older_request).status_code, 409)
+            response = await client.get("/api/accounts/1/chats")
+            self.assertEqual(response.json()["chats"][0]["title"], "Newer title")
+
+            started.clear()
+            release.clear()
+            disabled_during_fetch = self.dialog_client([self.synthetic_channel("Discarded title")])
+            disabled_during_fetch.connect.side_effect = hold
+            with patch("telegram_service.TelegramClient", return_value=disabled_during_fetch):
+                pending = asyncio.create_task(client.post(route))
+                try:
+                    await asyncio.wait_for(started.wait(), 5)
+                    disabled = await client.patch("/api/accounts/1/enabled", json={"enabled": False})
+                    self.assertEqual(disabled.status_code, 200)
+                finally:
+                    release.set()
+                self.assertEqual((await pending).status_code, 409)
+            self.assertEqual((await client.get("/api/accounts/1/chats")).json(), response.json())

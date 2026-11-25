@@ -1,0 +1,1289 @@
+import asyncio
+import json
+from pathlib import Path
+from contextlib import asynccontextmanager, closing
+from datetime import datetime
+
+from fastapi import FastAPI, Depends, HTTPException
+from coordinator_service import account_coordinator
+from ai_service import (
+    GeminiError,
+    JobRequestClassification,
+    classify_job_request,
+    generate_comment,
+)
+from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel, Field, model_validator
+from sqlalchemy import and_, select, update
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from database import init_db, close_db, AsyncSessionLocal
+from classification_queue import ClassificationQueue
+from classification_queue_api import QueueControl, router as classification_queue_router
+from classification_service import classify_and_store, message_text_hash
+from chat_sync_service import AccountChatSnapshot, ChatSyncConflict, SYNC_ROLES, get_chat_snapshot, sync_account_chats
+from monitor_service import channel_monitor
+from models import TelegramAccount, NeuroPreset, TelegramChannel, MonitoredPost, CommentDraft, MessageClassification
+from schemas import (
+    AccountEnabledUpdate, AccountRoleState, AccountRoleUpdate,
+    BulkAccountRoleUpdate, TelegramAccountCreate,
+)
+from comment_service import get_post_comments
+
+
+from telegram_service import (
+    send_login_code,
+    complete_login,
+    complete_password_login,
+    get_channel_posts,
+    check_telegram_account,
+    DialogSyncError,
+    normalize_phone,
+)
+
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    await init_db()
+    control = QueueControl(ClassificationQueue(allowed_chat_ids=(), sessions=AsyncSessionLocal))
+    app.state.classification_queue = control
+    try:
+        load_monitor_settings()
+        await control.load()
+        channel_monitor.enqueue_classification = control.enqueue_monitored_post
+        yield
+    finally:
+        try:
+            await channel_monitor.stop()
+        finally:
+            channel_monitor.enqueue_classification = None
+            try:
+                async with control.lock:
+                    await control.queue.stop()
+            finally:
+                await close_db()
+
+
+app = FastAPI(
+    title="GramGPT API",
+    description="Personal Telegram Management Platform",
+    version="1.0.0",
+    lifespan=lifespan
+)
+app.include_router(classification_queue_router)
+
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["http://localhost:5173"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+class LoginCodeRequest(BaseModel):
+    code: str = Field(min_length=1, max_length=20)
+
+class CommentsRequest(BaseModel):
+    channel: str
+    post_id: int
+
+class LoginPasswordRequest(BaseModel):
+    password: str = Field(min_length=1, max_length=256)
+
+class NeuroPresetCreate(BaseModel):
+    name: str = Field(min_length=1, max_length=100)
+    settings: dict
+
+class NeuroPresetUpdate(BaseModel):
+    name: str = Field(min_length=1, max_length=100)
+    settings: dict
+
+async def get_db():
+    async with AsyncSessionLocal() as session:
+        yield session
+
+
+async def get_account(account_id: int, db: AsyncSession):
+    result = await db.execute(
+        select(TelegramAccount).where(TelegramAccount.id == account_id)
+    )
+    account = result.scalar_one_or_none()
+
+    if not account:
+        raise HTTPException(status_code=404, detail="Account not found")
+
+    return account
+
+
+def require_enabled_account(account: TelegramAccount) -> None:
+    if not account.enabled:
+        raise HTTPException(status_code=409, detail="Telegram account is disabled")
+
+
+@app.get("/")
+async def root():
+    return {
+        "app": "GramGPT",
+        "status": "online",
+        "message": "GramGPT API is running"
+    }
+
+
+@app.get("/api/health")
+async def health():
+    return {"status": "healthy"}
+
+
+@app.get("/api/dashboard")
+async def dashboard(db: AsyncSession = Depends(get_db)):
+    result = await db.execute(select(TelegramAccount))
+    accounts = result.scalars().all()
+
+    return {
+        "accounts": len(accounts),
+        "active_campaigns": 0,
+        "messages_sent": 0,
+        "leads": 0,
+        "server_status": "online",
+        "last_update": datetime.now().isoformat()
+    }
+
+
+@app.get("/api/accounts")
+async def get_accounts(db: AsyncSession = Depends(get_db)):
+    result = await db.execute(
+        select(TelegramAccount).order_by(TelegramAccount.id.desc())
+    )
+    accounts = result.scalars().all()
+
+    return [
+        {
+            "id": a.id,
+            "name": a.name,
+            "phone": a.phone,
+            "status": a.status,
+            "role": a.role,
+            "enabled": a.enabled,
+            "created_at": a.created_at.isoformat()
+        }
+        for a in accounts
+    ]
+
+
+@app.post("/api/accounts")
+async def create_account(
+    data: TelegramAccountCreate,
+    db: AsyncSession = Depends(get_db)
+):
+    result = await db.execute(
+        select(TelegramAccount).where(TelegramAccount.phone == data.phone)
+    )
+
+    if result.scalar_one_or_none():
+        raise HTTPException(
+            status_code=400,
+            detail="This phone number is already registered"
+        )
+
+    account = TelegramAccount(
+        name=data.name,
+        phone=data.phone,
+        status="not_connected"
+    )
+
+    db.add(account)
+    await db.commit()
+    await db.refresh(account)
+
+    return {
+        "id": account.id,
+        "name": account.name,
+        "phone": account.phone,
+        "status": account.status,
+        "role": account.role,
+        "enabled": account.enabled,
+        "created_at": account.created_at.isoformat()
+    }
+
+
+ACCOUNT_ROLE_FIELDS = (TelegramAccount.id, TelegramAccount.role, TelegramAccount.enabled)
+
+
+@app.get("/api/accounts/roles")
+async def get_account_roles(db: AsyncSession = Depends(get_db)) -> list[AccountRoleState]:
+    rows = await db.execute(select(*ACCOUNT_ROLE_FIELDS).order_by(TelegramAccount.id))
+    return [AccountRoleState.model_validate(row) for row in rows.mappings()]
+
+
+async def save_account_roles(
+    db: AsyncSession, account_ids: list[int], data: AccountRoleUpdate,
+) -> list[AccountRoleState]:
+    accounts = TelegramAccount.id.in_(account_ids)
+    statement = update(TelegramAccount).where(accounts)
+    if "expected_role" in data.model_fields_set:
+        statement = statement.where(TelegramAccount.role == data.expected_role)
+    rows = await db.execute(statement.values(role=data.role).returning(*ACCOUNT_ROLE_FIELDS))
+    updated = {row["id"]: AccountRoleState.model_validate(row) for row in rows.mappings()}
+    if len(updated) != len(account_ids):
+        existing = await db.scalars(select(TelegramAccount.id).where(accounts))
+        missing = sorted(set(account_ids) - set(existing))
+        await db.rollback()
+        if missing:
+            raise HTTPException(status_code=404, detail={"missing_account_ids": missing})
+        raise HTTPException(status_code=409, detail="Account role changed since it was read")
+    await db.commit()
+    return [updated[account_id] for account_id in account_ids]
+
+
+@app.patch("/api/accounts/roles")
+async def update_account_roles(
+    data: BulkAccountRoleUpdate, db: AsyncSession = Depends(get_db),
+) -> list[AccountRoleState]:
+    return await save_account_roles(db, data.account_ids, data)
+
+
+@app.get("/api/accounts/{account_id}/role")
+async def get_account_role(account_id: int, db: AsyncSession = Depends(get_db)) -> AccountRoleState:
+    account = await get_account(account_id, db)
+    return AccountRoleState(id=account.id, role=account.role, enabled=account.enabled)
+
+
+@app.patch("/api/accounts/{account_id}/role")
+async def update_account_role(
+    account_id: int, data: AccountRoleUpdate, db: AsyncSession = Depends(get_db),
+) -> AccountRoleState:
+    return (await save_account_roles(db, [account_id], data))[0]
+
+
+@app.patch("/api/accounts/{account_id}/enabled")
+async def update_account_enabled(
+    account_id: int, data: AccountEnabledUpdate, db: AsyncSession = Depends(get_db),
+) -> AccountRoleState:
+    rows = await db.execute(update(TelegramAccount).where(
+        TelegramAccount.id == account_id,
+    ).values(enabled=data.enabled).returning(*ACCOUNT_ROLE_FIELDS))
+    updated = rows.mappings().one_or_none()
+    if updated is None:
+        raise HTTPException(status_code=404, detail="Account not found")
+    await db.commit()
+    return AccountRoleState.model_validate(updated)
+
+
+@app.get("/api/accounts/{account_id}/chats")
+async def get_account_chats(account_id: int, db: AsyncSession = Depends(get_db)) -> AccountChatSnapshot:
+    await get_account(account_id, db)
+    return await get_chat_snapshot(db, account_id)
+
+
+@app.post("/api/accounts/{account_id}/chats/sync")
+async def sync_telegram_account_chats(account_id: int, db: AsyncSession = Depends(get_db)) -> AccountChatSnapshot:
+    account = await get_account(account_id, db)
+    require_enabled_account(account)
+    if account.status != "connected" or account.role not in SYNC_ROLES:
+        raise HTTPException(status_code=409, detail="A connected account with an assigned role is required")
+
+    try:
+        return await sync_account_chats(db, account)
+    except ChatSyncConflict:
+        await db.rollback()
+        raise HTTPException(status_code=409, detail="Account or chat snapshot changed during synchronization") from None
+    except DialogSyncError as error:
+        if error.category == "rate_limit":
+            raise HTTPException(
+                status_code=429, detail="Telegram rate limit",
+                headers={"Retry-After": str(error.retry_after)},
+            ) from None
+        if error.category == "unauthorized":
+            raise HTTPException(status_code=409, detail="Telegram session is not authorized") from None
+        if error.category == "timeout":
+            raise HTTPException(status_code=504, detail="Telegram synchronization timed out") from None
+        raise HTTPException(status_code=502, detail="Telegram synchronization failed") from None
+
+
+@app.delete("/api/accounts/{account_id}")
+async def delete_account(
+    account_id: int,
+    db: AsyncSession = Depends(get_db)
+):
+    account = await get_account(account_id, db)
+
+    await db.delete(account)
+    await db.commit()
+
+    return {"message": "Account deleted successfully"}
+
+
+
+@app.post("/api/accounts/{account_id}/connect")
+async def connect_telegram_account(
+    account_id: int,
+    db: AsyncSession = Depends(get_db)
+):
+    account = await get_account(account_id, db)
+    require_enabled_account(account)
+
+    try:
+        result = await send_login_code(account.phone)
+
+        if result["status"] == "already_authorized":
+            account.status = "connected"
+            await db.commit()
+
+        return result
+
+    except Exception as error:
+        raise HTTPException(status_code=400, detail=str(error))
+
+
+@app.post("/api/accounts/{account_id}/verify")
+async def verify_telegram_code(
+    account_id: int,
+    data: LoginCodeRequest,
+    db: AsyncSession = Depends(get_db)
+):
+    account = await get_account(account_id, db)
+    require_enabled_account(account)
+
+    try:
+        result = await complete_login(account.phone, data.code)
+
+        if result["status"] == "authorized":
+            account.status = "connected"
+            await db.commit()
+
+        return result
+
+    except Exception as error:
+        raise HTTPException(status_code=400, detail=str(error))
+
+
+@app.post("/api/accounts/{account_id}/password")
+async def verify_telegram_password(
+    account_id: int,
+    data: LoginPasswordRequest,
+    db: AsyncSession = Depends(get_db)
+):
+    account = await get_account(account_id, db)
+    require_enabled_account(account)
+
+    try:
+        result = await complete_password_login(
+            account.phone,
+            data.password
+        )
+
+        if result["status"] == "authorized":
+            account.status = "connected"
+            await db.commit()
+
+        return result
+
+    except Exception as error:
+        raise HTTPException(status_code=400, detail=str(error))
+
+@app.post("/api/accounts/{account_id}/comments")
+async def get_comments(
+    account_id: int,
+    request: CommentsRequest,
+    db: AsyncSession = Depends(get_db)
+):
+    account = await get_account(account_id, db)
+    require_enabled_account(account)
+
+    try:
+        comments = await get_post_comments(
+            phone=account.phone,
+            channel=request.channel,
+            post_id=request.post_id
+        )
+
+        return {
+            "status": "success",
+            "count": len(comments),
+            "comments": comments
+        }
+
+    except ValueError as error:
+        raise HTTPException(
+            status_code=400,
+            detail=str(error)
+        )
+
+@app.get("/api/neuro-presets")
+async def get_neuro_presets(
+    db: AsyncSession = Depends(get_db)
+):
+    result = await db.execute(
+        select(NeuroPreset).order_by(NeuroPreset.id.desc())
+    )
+
+    presets = result.scalars().all()
+
+    return [
+        {
+            "id": preset.id,
+            "name": preset.name,
+            "settings": preset.settings,
+            "created_at": preset.created_at.isoformat()
+        }
+        for preset in presets
+    ]
+
+
+@app.post("/api/neuro-presets")
+async def create_neuro_preset(
+    data: NeuroPresetCreate,
+    db: AsyncSession = Depends(get_db)
+):
+    preset = NeuroPreset(
+        name=data.name,
+        settings=data.settings
+    )
+
+    db.add(preset)
+    await db.commit()
+    await db.refresh(preset)
+
+    return {
+        "id": preset.id,
+        "name": preset.name,
+        "settings": preset.settings,
+        "created_at": preset.created_at.isoformat()
+    }
+
+@app.delete("/api/neuro-presets/{preset_id}")
+async def delete_neuro_preset(
+    preset_id: int,
+    db: AsyncSession = Depends(get_db)
+):
+    result = await db.execute(
+        select(NeuroPreset).where(NeuroPreset.id == preset_id)
+    )
+
+    preset = result.scalar_one_or_none()
+
+    if not preset:
+        raise HTTPException(
+            status_code=404,
+            detail="Preset not found"
+        )
+
+    await db.delete(preset)
+    await db.commit()
+
+    return {"message": "Preset deleted successfully"}
+
+
+@app.put("/api/neuro-presets/{preset_id}")
+async def update_neuro_preset(
+    preset_id: int,
+    data: NeuroPresetUpdate,
+    db: AsyncSession = Depends(get_db)
+):
+    result = await db.execute(
+        select(NeuroPreset).where(NeuroPreset.id == preset_id)
+    )
+
+    preset = result.scalar_one_or_none()
+
+    if not preset:
+        raise HTTPException(
+            status_code=404,
+            detail="Preset not found"
+        )
+
+    preset.name = data.name
+    preset.settings = data.settings
+
+    await db.commit()
+    await db.refresh(preset)
+
+    return {
+        "id": preset.id,
+        "name": preset.name,
+        "settings": preset.settings,
+        "created_at": preset.created_at.isoformat()
+    }
+
+    
+class TelegramChannelCreate(BaseModel):
+    username: str = Field(min_length=5, max_length=32)
+
+
+@app.get("/api/channels")
+async def get_channels(
+    db: AsyncSession = Depends(get_db)
+):
+    result = await db.execute(
+        select(TelegramChannel).order_by(TelegramChannel.id.desc())
+    )
+
+    channels = result.scalars().all()
+
+    return [
+        {
+            "id": channel.id,
+            "username": channel.username,
+            "telegram_chat_id": channel.telegram_chat_id,
+            "created_at": channel.created_at.isoformat()
+        }
+        for channel in channels
+    ]
+
+
+@app.post("/api/channels")
+async def create_channel(
+    data: TelegramChannelCreate,
+    db: AsyncSession = Depends(get_db)
+):
+    import re
+
+    username = data.username.strip().lstrip("@")
+
+    if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{4,31}", username):
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid Telegram channel username"
+        )
+
+    username = username.lower()
+
+    result = await db.execute(
+        select(TelegramChannel).where(
+            TelegramChannel.username == username
+        )
+    )
+
+    if result.scalar_one_or_none():
+        raise HTTPException(
+            status_code=400,
+            detail="Channel already exists"
+        )
+
+    channel = TelegramChannel(username=username)
+
+    db.add(channel)
+    await db.commit()
+    await db.refresh(channel)
+
+    return {
+        "id": channel.id,
+        "username": channel.username,
+        "created_at": channel.created_at.isoformat()
+    }
+
+@app.delete("/api/channels/{channel_id}")
+async def delete_channel(
+    channel_id: int,
+    db: AsyncSession = Depends(get_db)
+):
+    result = await db.execute(
+        select(TelegramChannel).where(
+            TelegramChannel.id == channel_id
+        )
+    )
+
+    channel = result.scalar_one_or_none()
+
+    if not channel:
+        raise HTTPException(
+            status_code=404,
+            detail="Channel not found"
+        )
+
+    await db.delete(channel)
+    await db.commit()
+
+    return {"message": "Channel deleted successfully"}
+
+
+
+@app.get("/api/channels/{channel_id}/posts")
+async def get_channel_posts_api(
+    channel_id: int,
+    account_id: int,
+    limit: int = 10,
+    db: AsyncSession = Depends(get_db)
+):
+    if not 1 <= limit <= 100:
+        raise HTTPException(
+            status_code=400,
+            detail="Limit must be between 1 and 100"
+        )
+
+    channel_result = await db.execute(
+        select(TelegramChannel).where(
+            TelegramChannel.id == channel_id
+        )
+    )
+
+    channel = channel_result.scalar_one_or_none()
+
+    if not channel:
+        raise HTTPException(
+            status_code=404,
+            detail="Channel not found"
+        )
+
+    account_result = await db.execute(
+        select(TelegramAccount).where(
+            TelegramAccount.id == account_id
+        )
+    )
+
+    account = account_result.scalar_one_or_none()
+
+    if not account or account.status != "connected":
+        raise HTTPException(
+            status_code=400,
+            detail="Telegram account is not connected"
+        )
+    require_enabled_account(account)
+
+    try:
+        posts = await get_channel_posts(
+            phone=account.phone,
+            channel=channel.username,
+            limit=limit
+        )
+
+        return {
+            "channel": channel.username,
+            "count": len(posts),
+            "posts": posts
+        }
+
+    except Exception as error:
+        raise HTTPException(
+            status_code=400,
+            detail=str(error)
+        )
+MONITOR_SETTINGS_FILE = Path(__file__).resolve().parent / "data" / "monitor_settings.json"
+
+def load_monitor_settings():
+    if not MONITOR_SETTINGS_FILE.exists():
+        return
+
+    try:
+        settings = json.loads(
+            MONITOR_SETTINGS_FILE.read_text(encoding="utf-8")
+        )
+
+        mode = settings.get("comment_mode")
+        if mode in ("random", "keywords", "all"):
+            channel_monitor.comment_mode = mode
+
+        keywords = settings.get("keywords")
+        if isinstance(keywords, list):
+            channel_monitor.keywords = keywords
+
+    except (OSError, ValueError, TypeError) as error:
+        print(f"Помилка завантаження налаштувань: {error}")
+class MonitorSettingsRequest(BaseModel):
+    comment_mode: str = "keywords"
+    keywords: list[str] = []
+
+
+@app.post("/api/monitor/settings")
+async def update_monitor_settings(data: MonitorSettingsRequest):
+    if data.comment_mode not in ["random", "keywords", "all"]:
+        raise HTTPException(
+            status_code=400,
+            detail="Невідомий режим коментування"
+        )
+
+    channel_monitor.comment_mode = data.comment_mode
+    channel_monitor.keywords = [
+        word.strip()
+        for word in data.keywords
+        if word.strip()
+    ]
+    MONITOR_SETTINGS_FILE.parent.mkdir(parents=True, exist_ok=True)
+
+    MONITOR_SETTINGS_FILE.write_text(
+        json.dumps({
+            "comment_mode": channel_monitor.comment_mode,
+            "keywords": channel_monitor.keywords
+        }, ensure_ascii=False, indent=2),
+        encoding="utf-8"
+    )
+    return {
+        "message": "Налаштування моніторингу збережено",
+        "comment_mode": channel_monitor.comment_mode,
+        "keywords": channel_monitor.keywords
+    }
+
+        
+class MonitorStartRequest(BaseModel):
+    account_id: int
+    channel_ids: list[int] = Field(default_factory=list)
+
+
+@app.post("/api/monitor/start")
+async def start_monitor(
+    data: MonitorStartRequest,
+    db: AsyncSession = Depends(get_db)
+):
+    account = await get_account(data.account_id, db)
+    require_enabled_account(account)
+    if account.role != "monitoring":
+        raise HTTPException(status_code=409, detail="Monitoring role is required")
+
+    if account.status != "connected":
+        raise HTTPException(
+            status_code=400,
+            detail="Вибраний Telegram-акаунт не підключений"
+        )
+
+    if channel_monitor.task and not channel_monitor.task.done():
+        raise HTTPException(
+            status_code=409,
+            detail="Спочатку зупини поточний моніторинг"
+        )
+
+    if not data.channel_ids:
+        raise HTTPException(
+            status_code=400,
+            detail="Вибери хоча б один канал для моніторингу"
+        )
+
+    channel_monitor.account_id = account.id
+    channel_monitor.channel_ids = data.channel_ids
+    started = channel_monitor.start()
+
+    return {
+        "running": True,
+        "message": (
+            "Моніторинг запущено"
+            if started
+            else "Моніторинг уже працює"
+        )
+    }
+
+
+@app.post("/api/monitor/stop")
+async def stop_monitor():
+    await channel_monitor.stop()
+
+    return {
+        "running": False,
+        "message": "Моніторинг зупинено"
+    }
+
+
+@app.get("/api/monitor/posts")
+async def get_monitored_posts(db: AsyncSession = Depends(get_db)):
+    result = await db.execute(
+        select(MonitoredPost, TelegramChannel.username, MessageClassification)
+        .join(
+            TelegramChannel,
+            MonitoredPost.channel_id == TelegramChannel.id
+        )
+        .outerjoin(MessageClassification, and_(
+            MessageClassification.chat_id == MonitoredPost.telegram_chat_id,
+            MessageClassification.message_id == MonitoredPost.post_id,
+        ))
+        .order_by(MonitoredPost.id.desc())
+        .limit(50)
+    )
+
+    return [
+        {
+            "id": post.id,
+            "channel": username,
+            "post_id": post.post_id,
+            "text": post.text,
+            "classification": JobRequestClassification.model_validate(classification, from_attributes=True)
+            if classification is not None and classification.text_hash == message_text_hash(post.text)
+            else None,
+        }
+        for post, username, classification in result.all()
+    ]
+
+@app.get("/api/monitor/status")
+async def monitor_status():
+    running = (
+        channel_monitor.task is not None
+        and not channel_monitor.task.done()
+    )
+
+    return {
+        "running": running,
+        "account_id": channel_monitor.account_id,
+        "channel_ids": channel_monitor.channel_ids,
+        "interval_seconds": channel_monitor.interval,
+        "last_error": channel_monitor.last_error,
+        "comment_mode": channel_monitor.comment_mode
+    }
+
+class CommentDraftRequest(BaseModel):
+    channel: str
+    post_id: int
+    text: str
+
+@app.post("/api/comment-drafts")
+async def save_comment_draft(
+    data: CommentDraftRequest,
+    db: AsyncSession = Depends(get_db)
+):
+    username = data.channel.strip().lstrip("@").lower()
+
+    result = await db.execute(
+        select(TelegramChannel).where(
+            TelegramChannel.username == username
+        )
+    )
+
+    channel = result.scalar_one_or_none()
+
+    if not channel:
+        raise HTTPException(
+            status_code=404,
+            detail="Канал не знайдено"
+        )
+
+    result = await db.execute(
+        select(CommentDraft).where(
+            CommentDraft.channel_id == channel.id,
+            CommentDraft.post_id == data.post_id
+        )
+    )
+
+    draft = result.scalar_one_or_none()
+
+    if draft:
+        if draft.status == "published":
+            raise HTTPException(
+                status_code=409,
+                detail="Опублікований коментар не можна редагувати"
+            )
+
+        if draft.text != data.text:
+            draft.text = data.text
+            draft.status = "draft"
+    else:
+        draft = CommentDraft(
+            channel_id=channel.id,
+            post_id=data.post_id,
+            text=data.text,
+            status="draft"
+        )
+        db.add(draft)
+
+    await db.commit()
+    await db.refresh(draft)
+
+    return {
+        "success": True,
+        "id": draft.id,
+        "channel": username,
+        "post_id": draft.post_id,
+        "text": draft.text,
+        "status": draft.status
+    }
+
+@app.get("/api/comment-drafts")
+async def get_comment_drafts(
+    db: AsyncSession = Depends(get_db)
+):
+    result = await db.execute(
+        select(CommentDraft, TelegramChannel.username)
+        .join(
+            TelegramChannel,
+            CommentDraft.channel_id == TelegramChannel.id
+        )
+        .order_by(CommentDraft.id.desc())
+    )
+
+    return [
+        {
+            "id": draft.id,
+            "channel": username,
+            "post_id": draft.post_id,
+            "text": draft.text,
+            "status": draft.status
+        }
+        for draft, username in result.all()
+    ]
+class CommentDraftStatusRequest(BaseModel):
+    status: str
+
+
+@app.patch("/api/comment-drafts/{draft_id}/status")
+async def update_comment_draft_status(
+    draft_id: int,
+    data: CommentDraftStatusRequest,
+    db: AsyncSession = Depends(get_db)
+):
+    if data.status not in ["draft", "approved", "rejected"]:
+        raise HTTPException(
+            status_code=400,
+            detail="Невідомий статус чернетки"
+        )
+
+    result = await db.execute(
+        select(CommentDraft).where(
+            CommentDraft.id == draft_id
+        )
+    )
+
+    draft = result.scalar_one_or_none()
+
+    if not draft:
+        raise HTTPException(
+            status_code=404,
+            detail="Чернетку не знайдено"
+        )
+
+    if draft.status == "published":
+        raise HTTPException(
+            status_code=409,
+            detail="Коментар уже опубліковано"
+        )
+
+    if data.status == "approved" and not draft.text.strip():
+        raise HTTPException(
+            status_code=400,
+            detail="Коментар не може бути порожнім"
+        )
+
+    draft.status = data.status
+
+    await db.commit()
+    await db.refresh(draft)
+
+    return {
+        "success": True,
+        "id": draft.id,
+        "status": draft.status
+    }
+class ClassifyJobRequest(BaseModel):
+    post_text: str
+    chat_id: int | None = Field(default=None, ge=-(2**63), le=2**63 - 1)
+    message_id: int | None = Field(default=None, gt=0, le=2**63 - 1)
+
+    @model_validator(mode="after")
+    def validate_message_identity(self):
+        if (self.chat_id is None) != (self.message_id is None):
+            raise ValueError("Вкажіть chat_id і message_id разом")
+        return self
+
+
+@app.post("/api/ai/classify-job-request", response_model=JobRequestClassification)
+async def classify_job_request_api(data: ClassifyJobRequest, db: AsyncSession = Depends(get_db)):
+    if not data.post_text.strip():
+        raise HTTPException(
+            status_code=400,
+            detail="Текст повідомлення не може бути порожнім",
+        )
+
+    try:
+        if data.chat_id is not None and data.message_id is not None:
+            return await classify_and_store(db, data.chat_id, data.message_id, data.post_text)
+        return await asyncio.to_thread(classify_job_request, data.post_text)
+    except GeminiError as error:
+        raise HTTPException(status_code=error.status_code, detail=str(error)) from None
+
+
+class GenerateCommentRequest(BaseModel):
+    post_text: str
+    prompt_type: str = "positive"
+    language: str = "auto"
+    custom_prompt: str = ""
+    comment_length: str = "short"
+
+
+
+@app.post("/api/ai/generate-comment")
+async def generate_ai_comment(data: GenerateCommentRequest):
+    if not data.post_text.strip():
+        raise HTTPException(
+            status_code=400,
+            detail="Текст допису не може бути порожнім"
+        )
+
+    try:
+        comment = await asyncio.to_thread(
+            generate_comment,
+            post_text=data.post_text,
+            prompt_type=data.prompt_type,
+            language=data.language,
+            custom_prompt=data.custom_prompt,
+            comment_length=data.comment_length
+        )
+
+        return {
+            "success": True,
+            "comment": comment
+        }
+
+    except GeminiError as error:
+        raise HTTPException(status_code=error.status_code, detail=str(error)) from None
+
+class TelegramAccountCheckRequest(BaseModel):
+    phone: str
+
+
+@app.post("/api/telegram/check-account")
+async def check_account_connection(data: TelegramAccountCheckRequest, db: AsyncSession = Depends(get_db)):
+    if not data.phone.strip():
+        raise HTTPException(
+            status_code=400,
+            detail="Номер телефону не вказано"
+        )
+
+    phone_number = normalize_phone(data.phone)
+    disabled_phones = await db.scalars(select(TelegramAccount.phone).where(TelegramAccount.enabled.is_(False)))
+    if any(normalize_phone(phone) == phone_number for phone in disabled_phones):
+        raise HTTPException(status_code=409, detail="Telegram account is disabled")
+
+    try:
+        result = await check_telegram_account(data.phone)
+        return result
+
+    except Exception as error:
+        print(f"Telegram account check error: {error}")
+        raise HTTPException(
+            status_code=503,
+            detail="Не вдалося перевірити Telegram-акаунт"
+        )
+class CoordinatorSettingsRequest(BaseModel):
+    enabled: bool = False
+    maxPostsPerGroupPerDay: int = Field(default=2, ge=1, le=2)
+    preventDuplicates: bool = True
+    requireApproval: bool = True
+
+
+@app.get("/api/coordinator/settings")
+async def get_coordinator_settings():
+    return account_coordinator.get_settings()
+
+
+@app.put("/api/coordinator/settings")
+async def update_coordinator_settings(
+    data: CoordinatorSettingsRequest
+):
+    return account_coordinator.update_settings(
+        data.model_dump()
+    )
+
+
+@app.get("/api/coordinator/status")
+async def get_coordinator_status():
+    return account_coordinator.get_status()
+
+
+
+@app.get("/api/coordinator/groups")
+async def get_coordinator_groups():
+    import sqlite3
+
+    with sqlite3.connect(account_coordinator.db_path) as conn:
+        conn.row_factory = sqlite3.Row
+
+        rows = conn.execute("""
+            SELECT
+                id,
+                username,
+                assigned_account_id,
+                enabled,
+                created_at
+            FROM coordinator_groups
+            ORDER BY id DESC
+        """).fetchall()
+
+    return [
+        {
+            **dict(row),
+            "enabled": bool(row["enabled"])
+        }
+        for row in rows
+    ]
+
+
+class CoordinatorGroupCreate(BaseModel):
+    username: str = Field(min_length=3, max_length=255)
+
+
+@app.post("/api/coordinator/groups")
+async def add_coordinator_group(data: CoordinatorGroupCreate):
+    import sqlite3
+    from datetime import datetime, timezone
+
+    username = data.username.strip()
+
+    username = username.replace("https://t.me/", "")
+    username = username.replace("http://t.me/", "")
+    username = username.replace("t.me/", "")
+    username = username.lstrip("@").strip("/")
+
+    if "/" in username or not username:
+        raise HTTPException(
+            status_code=400,
+            detail="Вкажи коректний username Telegram-групи"
+        )
+
+    try:
+        with sqlite3.connect(account_coordinator.db_path) as conn:
+            cursor = conn.execute(
+                """
+                INSERT INTO coordinator_groups
+                (username, assigned_account_id, enabled, created_at)
+                VALUES (?, NULL, 1, ?)
+                """,
+                (
+                    username,
+                    datetime.now(timezone.utc).isoformat()
+                )
+            )
+
+            group_id = cursor.lastrowid
+
+    except sqlite3.IntegrityError:
+        raise HTTPException(
+            status_code=409,
+            detail="Ця група вже додана"
+        )
+
+    account_coordinator.log_activity(
+        action_type="group_added",
+        status="success",
+        group_id=group_id,
+        details=f"Додано Telegram-групу @{username}"
+    )
+
+    return {
+        "id": group_id,
+        "username": username,
+        "assigned_account_id": None,
+        "enabled": True
+    }
+
+class CoordinatorGroupAssign(BaseModel):
+    account_id: int | None = None
+
+
+@app.patch("/api/coordinator/groups/{group_id}/assign")
+async def assign_coordinator_group(
+    group_id: int,
+    data: CoordinatorGroupAssign,
+    db: AsyncSession = Depends(get_db)
+):
+    import sqlite3
+
+    if data.account_id is not None:
+        account = await get_account(data.account_id, db)
+        require_enabled_account(account)
+        if account.role != "recruiting":
+            raise HTTPException(status_code=409, detail="Recruiting role is required")
+
+        if account.status != "connected":
+            raise HTTPException(
+                status_code=400,
+                detail="Telegram-акаунт не підключений"
+            )
+
+    with closing(sqlite3.connect(account_coordinator.db_path)) as conn, conn:
+        group = conn.execute(
+            "SELECT id FROM coordinator_groups WHERE id = ?",
+            (group_id,)
+        ).fetchone()
+
+        if not group:
+            raise HTTPException(
+                status_code=404,
+                detail="Telegram-групу не знайдено"
+            )
+
+        conn.execute(
+            """
+            UPDATE coordinator_groups
+            SET assigned_account_id = ?
+            WHERE id = ?
+            """,
+            (data.account_id, group_id)
+        )
+
+    return {
+        "id": group_id,
+        "assigned_account_id": data.account_id,
+        "message": "Призначення акаунта збережено"
+    }
+
+
+class CoordinatorGroupStatus(BaseModel):
+    enabled: bool
+
+
+@app.patch("/api/coordinator/groups/{group_id}/status")
+async def update_coordinator_group_status(
+    group_id: int,
+    data: CoordinatorGroupStatus
+):
+    import sqlite3
+
+    with sqlite3.connect(account_coordinator.db_path) as conn:
+        group = conn.execute(
+            "SELECT id FROM coordinator_groups WHERE id = ?",
+            (group_id,)
+        ).fetchone()
+
+        if not group:
+            raise HTTPException(
+                status_code=404,
+                detail="Telegram-групу не знайдено"
+            )
+
+        conn.execute(
+            """
+            UPDATE coordinator_groups
+            SET enabled = ?
+            WHERE id = ?
+            """,
+            (int(data.enabled), group_id)
+        )
+
+    return {
+        "id": group_id,
+        "enabled": data.enabled,
+        "message": "Статус групи оновлено"
+    }
+
+@app.get("/api/coordinator/groups/active")
+async def get_active_coordinator_groups():
+    return account_coordinator.get_active_groups()
+
+
+
+@app.get("/api/coordinator/activity")
+async def get_coordinator_activity(limit: int = 50):
+    import sqlite3
+
+    limit = max(1, min(limit, 200))
+
+    with sqlite3.connect(account_coordinator.db_path) as conn:
+        conn.row_factory = sqlite3.Row
+
+        rows = conn.execute(
+            """
+            SELECT
+                id,
+                account_id,
+                group_id,
+                action_type,
+                status,
+                created_at,
+                details
+            FROM coordinator_activity
+            ORDER BY id DESC
+            LIMIT ?
+            """,
+            (limit,)
+        ).fetchall()
+
+    return [dict(row) for row in rows]
+
+

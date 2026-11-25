@@ -1,0 +1,294 @@
+
+import asyncio
+from dataclasses import dataclass
+from pathlib import Path
+
+from telethon import TelegramClient
+from telethon.utils import get_display_name, get_peer_id
+from telethon.errors import FloodWaitError, SessionPasswordNeededError, UnauthorizedError
+from telethon.tl.types import Channel, Chat, User
+from telethon.tl.functions.messages import GetDiscussionMessageRequest
+
+from config import TELEGRAM_API_ID, TELEGRAM_API_HASH
+
+
+SESSIONS_DIR = Path(__file__).resolve().parent / "sessions"
+SESSIONS_DIR.mkdir(exist_ok=True)
+
+pending_clients = {}
+pending_code_hashes = {}
+
+
+def normalize_phone(phone: str) -> str:
+    return "".join(char for char in phone if char.isdigit())
+
+
+def get_session_path(phone: str):
+    return SESSIONS_DIR / normalize_phone(phone)
+
+
+@dataclass(frozen=True)
+class AccountDialog:
+    chat_id: int
+    title: str
+    username: str | None
+    chat_type: str
+    rights: dict[str, bool | None]
+
+
+class DialogSyncError(Exception):
+    def __init__(self, category: str, retry_after: int | None = None):
+        super().__init__(category)
+        self.category = category
+        self.retry_after = retry_after
+
+
+def account_dialog(entity) -> AccountDialog | None:
+    if isinstance(entity, User):
+        if entity.is_self or entity.deleted:
+            return None
+        title = get_display_name(entity) or entity.username or "Telegram user"
+        return AccountDialog(get_peer_id(entity), title, entity.username, "private", {
+            "can_read": True, "can_send_text": None, "can_post": None,
+            "is_admin": None, "is_creator": None,
+        })
+
+    if not isinstance(entity, (Chat, Channel)) or entity.left:
+        return None
+    if isinstance(entity, Chat) and (entity.deactivated or entity.migrated_to):
+        return None
+    if isinstance(entity, Channel) and entity.min:
+        return None
+
+    broadcast = isinstance(entity, Channel) and bool(entity.broadcast)
+    chat_type = "channel" if broadcast else "supergroup" if isinstance(entity, Channel) else "group"
+    administrator = entity.admin_rights
+    creator = bool(entity.creator)
+    bans = (getattr(entity, "banned_rights", None), entity.default_banned_rights)
+    can_read = not any(rights and rights.view_messages for rights in bans)
+    can_post = creator or bool(administrator and administrator.post_messages)
+    can_send_text = can_post if broadcast else (
+        creator or administrator is not None or
+        not any(rights and (rights.send_messages or rights.send_plain) for rights in bans)
+    )
+    return AccountDialog(get_peer_id(entity), entity.title, getattr(entity, "username", None), chat_type, {
+        "can_read": can_read,
+        "can_send_text": can_read and can_send_text,
+        "can_post": can_read and can_post if broadcast else None,
+        "is_admin": creator or administrator is not None,
+        "is_creator": creator,
+        "can_delete_messages": creator or bool(administrator and administrator.delete_messages),
+    })
+
+
+async def list_account_dialogs(phone: str) -> list[AccountDialog]:
+    dialogs = {}
+    try:
+        async with asyncio.timeout(60):
+            client = TelegramClient(
+                str(get_session_path(phone)), TELEGRAM_API_ID, TELEGRAM_API_HASH,
+                receive_updates=False, flood_sleep_threshold=0, request_retries=0,
+            )
+            try:
+                await client.connect()
+                if not await client.is_user_authorized():
+                    raise DialogSyncError("unauthorized")
+                async for dialog in client.iter_dialogs(ignore_migrated=True):
+                    chat = account_dialog(dialog.entity)
+                    if chat is not None:
+                        dialogs[chat.chat_id] = chat
+            finally:
+                await client.disconnect()
+    except DialogSyncError:
+        raise
+    except FloodWaitError as error:
+        raise DialogSyncError("rate_limit", max(1, error.seconds)) from None
+    except UnauthorizedError:
+        raise DialogSyncError("unauthorized") from None
+    except TimeoutError:
+        raise DialogSyncError("timeout") from None
+    except Exception:
+        raise DialogSyncError("unavailable") from None
+    return list(dialogs.values())
+
+
+async def send_login_code(phone: str):
+    client = TelegramClient(
+        str(get_session_path(phone)),
+        TELEGRAM_API_ID,
+        TELEGRAM_API_HASH
+    )
+
+    await client.connect()
+
+    try:
+        if await client.is_user_authorized():
+            await client.disconnect()
+            return {"status": "already_authorized"}
+
+        result = await client.send_code_request(phone)
+
+        pending_clients[phone] = client
+        pending_code_hashes[phone] = result.phone_code_hash
+
+        return {"status": "code_sent"}
+
+    except Exception:
+        await client.disconnect()
+        raise
+
+
+async def complete_login(phone: str, code: str):
+    client = pending_clients.get(phone)
+    code_hash = pending_code_hashes.get(phone)
+
+    if not client or not code_hash:
+        raise ValueError("Спочатку потрібно запросити код авторизації")
+
+    try:
+        await client.sign_in(
+            phone=phone,
+            code=code,
+            phone_code_hash=code_hash
+        )
+
+        return await finish_login(phone, client)
+
+    except SessionPasswordNeededError:
+        return {"status": "password_required"}
+
+
+async def complete_password_login(phone: str, password: str):
+    client = pending_clients.get(phone)
+
+    if not client:
+        raise ValueError("Спочатку потрібно запросити код авторизації")
+
+    await client.sign_in(password=password)
+
+    return await finish_login(phone, client)
+
+
+async def finish_login(phone: str, client: TelegramClient):
+    me = await client.get_me()
+
+    await client.disconnect()
+
+    pending_clients.pop(phone, None)
+    pending_code_hashes.pop(phone, None)
+
+    return {
+        "status": "authorized",
+        "telegram_id": me.id,
+        "username": me.username,
+        "first_name": me.first_name
+    }
+
+    
+async def get_channel_posts(phone: str, channel: str, limit: int = 10, *, include_chat_id: bool = False):
+    client = TelegramClient(
+        str(get_session_path(phone)),
+        TELEGRAM_API_ID,
+        TELEGRAM_API_HASH
+    )
+
+    await client.connect()
+
+    try:
+        if not await client.is_user_authorized():
+            raise ValueError("Telegram-акаунт не авторизований")
+
+        username = channel.strip().lstrip("@")
+        entity = await client.get_entity(username)
+        chat_id = get_peer_id(entity) if include_chat_id else None
+
+        posts = []
+
+        async for message in client.iter_messages(entity, limit=limit):
+            if not message.message:
+                continue
+
+            posts.append({
+                "id": message.id,
+                "text": message.message,
+                "date": message.date.isoformat(),
+                "views": message.views or 0,
+                "replies": (
+                    message.replies.replies
+                    if message.replies else 0
+                )
+            })
+            if include_chat_id:
+                posts[-1]["chat_id"] = chat_id
+                posts[-1]["edit_date"] = message.edit_date.isoformat() if message.edit_date else None
+
+        return posts
+
+    finally:
+        await client.disconnect()
+
+
+async def check_telegram_account(phone: str):
+    client = TelegramClient(
+        str(get_session_path(phone)),
+        TELEGRAM_API_ID,
+        TELEGRAM_API_HASH
+    )
+
+    await client.connect()
+
+    try:
+        if not await client.is_user_authorized():
+            return {
+                "connected": False,
+                "message": "Акаунт не авторизований"
+            }
+
+        me = await client.get_me()
+
+        return {
+            "connected": True,
+            "telegram_id": me.id,
+            "username": me.username,
+            "first_name": me.first_name
+        }
+
+    finally:
+        await client.disconnect()
+
+async def check_post_discussion(phone: str, channel: str, post_id: int):
+    client = TelegramClient(
+        str(get_session_path(phone)),
+        TELEGRAM_API_ID,
+        TELEGRAM_API_HASH
+    )
+
+    await client.connect()
+
+    try:
+        if not await client.is_user_authorized():
+            raise ValueError("Telegram-акаунт не авторизований")
+
+        username = channel.strip().lstrip("@")
+        entity = await client.get_entity(username)
+
+        result = await client(
+            GetDiscussionMessageRequest(
+                peer=entity,
+                msg_id=post_id
+            )
+        )
+
+        if not result.messages:
+            return {
+                "available": False,
+                "message": "Обговорення для допису не знайдено"
+            }
+
+        return {
+            "available": True,
+            "message": "Обговорення знайдено"
+        }
+
+    finally:
+        await client.disconnect()
