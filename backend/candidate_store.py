@@ -7,7 +7,7 @@ from sqlalchemy import delete, func, literal, select, update
 from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from models import Candidate, CandidateInquiry, CandidateInquiryReceipt, TelegramSourcePermission
+from models import Candidate, CandidateInquiry, CandidateInquiryAnalysis, CandidateInquiryReceipt, TelegramSourcePermission
 from vacancy_api import utc_now
 
 
@@ -81,6 +81,8 @@ async def purge_candidate_data(db: AsyncSession, user_ids) -> None:
         TelegramSourcePermission.operation == "candidate_inquiry",
         TelegramSourcePermission.telegram_chat_id.in_(user_ids),
     ).values(allowed=False))
+    inquiry_ids = select(CandidateInquiry.id).where(CandidateInquiry.telegram_user_id.in_(user_ids))
+    await db.execute(delete(CandidateInquiryAnalysis).where(CandidateInquiryAnalysis.inquiry_id.in_(inquiry_ids)))
     await db.execute(delete(CandidateInquiryReceipt).where(CandidateInquiryReceipt.telegram_user_id.in_(user_ids)))
     await db.execute(delete(CandidateInquiry).where(CandidateInquiry.telegram_user_id.in_(user_ids)))
     await db.execute(delete(Candidate).where(Candidate.telegram_user_id.in_(user_ids)))

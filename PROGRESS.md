@@ -1,6 +1,6 @@
 ﻿# Прогрес GramGPT
 
-Завершено 65 із 80 кроків (81,25%). Наступний крок — 66.
+Завершено 66 із 80 кроків (82,5%). Наступний крок — 67.
 
 | Крок | Статус | Файли та результат | Тести або проблеми |
 | --- | --- | --- | --- |
@@ -43,7 +43,8 @@
 | 63. Реєстрація вхідних звернень | completed | backend/models.py, backend/chat_sync_service.py, backend/telegram_service.py, backend/candidate_inquiries_api.py, backend/main.py, backend/test_classification_queue_api.py. Реєстрація підтвердженого прямого вхідного повідомлення з погодженого приватного чату. | 2 тести з підмінним Telegram пройшли. |
 | 64. База кандидатів | completed | backend/models.py, backend/candidate_store.py, backend/candidate_inquiries_api.py, backend/main.py, backend/test_classification_queue_api.py. Мінімальні картки, 90-денний строк, локальний доступ, очищення та видалення. | 3 тести міграції, конфіденційності й видалення пройшли. |
 | 65. Захист від дублікатів | completed | backend/models.py, backend/database.py, backend/candidate_store.py, backend/candidate_inquiries_api.py, backend/test_classification_queue_api.py. Одне звернення на автора, UTC-час і текст зі збереженням походження. | 3 тести дедуплікації, збереження й видалення пройшли. |
-| 66–80 | pending | Послідовність у PLAN.md. | — |
+| 66. AI-аналіз вхідних звернень | completed | backend/models.py, backend/candidate_store.py, backend/candidate_analysis_api.py, backend/candidate_matching.py, backend/main.py, backend/test_classification_queue_api.py. Окрема згода, приховування контактів і збереження наміру, професії, країни, релевантності й упевненості. | 3 тести аналізу, дедуплікації й видалення пройшли. |
+| 67–80 | pending | Послідовність у PLAN.md. | — |
 
 Координатор перевіряє дозволи каталогу під час розподілу завдань. Вхідні звернення реєструються вручну з підтвердженням згоди й перевіркою одного повідомлення.
 

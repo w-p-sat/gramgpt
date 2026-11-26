@@ -458,6 +458,19 @@ class CandidateInquiryReceipt(Base):
     inquiry_id: Mapped[int] = mapped_column(ForeignKey("candidate_inquiries.id", ondelete="CASCADE"), index=True)
 
 
+class CandidateInquiryAnalysis(Base):
+    __tablename__ = "candidate_inquiry_analyses"
+    __table_args__ = (CheckConstraint("confidence BETWEEN 0 AND 1"),)
+
+    inquiry_id: Mapped[int] = mapped_column(ForeignKey("candidate_inquiries.id", ondelete="CASCADE"), primary_key=True)
+    occupation: Mapped[str | None] = mapped_column(String)
+    country: Mapped[str | None] = mapped_column(String)
+    intends_employment: Mapped[bool] = mapped_column(Boolean)
+    relevant: Mapped[bool] = mapped_column(Boolean)
+    confidence: Mapped[float] = mapped_column(Float)
+    analyzed_at: Mapped[datetime] = mapped_column(DateTime)
+
+
 class CommentDraft(Base):
     __tablename__ = "comment_drafts"
 

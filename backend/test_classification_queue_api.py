@@ -36,6 +36,7 @@ from models import (
     AutomationControl,
     Candidate,
     CandidateInquiry,
+    CandidateInquiryAnalysis,
     CandidateInquiryReceipt,
     ClassificationJob,
     ClassificationJobError,
@@ -1287,6 +1288,53 @@ class ClassificationQueueAPITests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(candidates), 1)
             self.assertEqual(candidates[0]["inquiry_count"], 2)
             self.assertEqual(len((await client.get(route)).json()), 2)
+
+    async def test_inquiry_analysis_checks_ai_consent_redacts_contacts_and_persists_relevance(self):
+        now = datetime.now(timezone.utc).replace(tzinfo=None)
+        async with self.backend() as (client, _):
+            await self.seed_chat_accounts()
+            async with self.sessions() as db:
+                candidate = Candidate(telegram_user_id=77, status="new", created_at=now, expires_at=now + timedelta(days=30))
+                inquiry = CandidateInquiry(
+                    account_id=2, telegram_user_id=77, telegram_message_id=1,
+                    text="Шукаю роботу електрика у Польщі, +380 00 123 4567 x@example.test @fixture",
+                    received_at=now, consent_confirmed_at=now,
+                )
+                db.add_all([
+                    candidate, inquiry, TelegramChat(telegram_chat_id=77, title="Fixture", chat_type="private", observed_at=now),
+                    TelegramSourcePermission(telegram_chat_id=77, operation="candidate_inquiry", allowed=True),
+                ])
+                await db.commit()
+            vacancy = (await client.post("/api/vacancies", json={
+                "title": "Електрик промисловий", "country": "Польща", "description": "Fixture",
+                "source": "urn:test:analysis-match", "valid_until": "2099-01-01",
+            })).json()
+            self.assertEqual((await client.post(f"/api/vacancies/{vacancy['id']}/verify")).status_code, 200)
+            route = f"/api/candidate-inquiries/{inquiry.id}/analysis"
+            result = JobRequestClassification(is_job_seeker=True, occupation="Електрик", country="Польща",
+                                              confidence=0.91, reason="Synthetic private reason")
+            with patch("candidate_analysis_api.classify_job_request", return_value=result) as classify:
+                self.assertEqual((await client.post(route, json={})).status_code, 409)
+                self.assertEqual((await client.post(route, json={"consent_confirmed": True})).status_code, 409)
+                classify.assert_not_called()
+                permitted = await client.put("/api/chats/77/permissions/ai_analysis", json={"allowed": True})
+                self.assertEqual(permitted.status_code, 200)
+                response = await client.post(route, json={"consent_confirmed": True})
+                self.assertEqual(response.status_code, 200)
+                analysis = response.json()
+                self.assertEqual((analysis["intends_employment"], analysis["relevant"], analysis["confidence"]), (True, True, 0.91))
+                self.assertNotIn("Synthetic private reason", response.text)
+                submitted = classify.call_args.args[0]
+                self.assertNotIn("x@example.test", submitted)
+                self.assertNotIn("+380", submitted)
+                self.assertNotIn("@fixture", submitted)
+                self.assertEqual((await client.post(route, json={"consent_confirmed": True})).json(), analysis)
+                classify.assert_called_once()
+        async with self.backend() as (client, _):
+            self.assertEqual((await client.get(route)).json(), analysis)
+            self.assertEqual((await client.delete(f"/api/candidates/{candidate.id}")).status_code, 204)
+            async with self.sessions() as db:
+                self.assertIsNone(await db.get(CandidateInquiryAnalysis, inquiry.id))
 
     async def test_shutdown_drains_active_job(self):
         entered = threading.Event()
