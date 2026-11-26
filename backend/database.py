@@ -133,6 +133,10 @@ async def init_db():
             await connection.exec_driver_sql(
                 "ALTER TABLE classification_jobs ADD COLUMN catalog_permission_required BOOLEAN NOT NULL DEFAULT 0"
             )
+        await connection.exec_driver_sql(
+            "UPDATE classification_jobs SET catalog_permission_required=1 "
+            "WHERE catalog_permission_required=0 AND status IN ('pending', 'processing')"
+        )
         columns = await connection.exec_driver_sql("PRAGMA table_info(publication_plans)")
         plan_columns = {row[1] for row in columns}
         for name, definition in (

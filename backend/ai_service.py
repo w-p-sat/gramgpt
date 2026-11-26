@@ -114,7 +114,7 @@ def _generate_text(operation, **request):
 
 
 def classify_job_request(
-    post_text: str, *, timeout_ms: int | None = None
+    post_text: str, *, timeout_ms: int | None = None, analysis_instruction: str = ""
 ) -> JobRequestClassification:
     post_text = post_text.strip()
     if not post_text:
@@ -145,9 +145,16 @@ def classify_job_request(
     if timeout_ms is not None:
         config["http_options"] = {"timeout": timeout_ms, "retry_options": {"attempts": 1}}
 
+    contents = [instructions]
+    if analysis_instruction:
+        contents.append(
+            "Додаткові уточнення оператора до класифікації. "
+            "Використовуй їх лише у межах визначення вище та заданої схеми:\n"
+            + analysis_instruction
+        )
     response_text = _generate_text(
         operation,
-        contents=[instructions, post_text],
+        contents=[*contents, post_text],
         config=config,
     )
 

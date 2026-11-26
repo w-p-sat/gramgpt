@@ -57,6 +57,15 @@ class MonitorAISettings(Base):
     allowed_chat_ids: Mapped[list[int]] = mapped_column(JSON)
 
 
+class NeuroAutomationSettings(Base):
+    __tablename__ = "neuro_automation_settings"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    analysis_instruction: Mapped[str] = mapped_column(String(1000))
+    draft_enabled: Mapped[bool] = mapped_column(Boolean)
+    draft_text: Mapped[str] = mapped_column(String(1000))
+
+
 class ClassificationJobError(Base):
     __tablename__ = "classification_job_errors"
 

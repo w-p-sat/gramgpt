@@ -6,13 +6,14 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import func, select
+from sqlalchemy.dialects.sqlite import insert
 
 from automation_control import automation_allowed
 from classification_queue import ClassificationQueue, catalog_analysis_gate
 from coordinator_service import account_coordinator
 from models import (
     ClassificationJob, ClassificationJobError, ClassificationQueueSettings,
-    MonitorAISettings, MonitoredPost, TelegramSourcePermission,
+    MonitorAISettings, MonitoredPost, NeuroAutomationSettings, TelegramSourcePermission,
 )
 
 
@@ -31,6 +32,15 @@ class QueueSettings(BaseModel):
     concurrency: int = Field(ge=1, le=32)
     timeout: float = Field(gt=0, le=300, allow_inf_nan=False)
     max_retries: int = Field(ge=0, le=20)
+
+
+class NeuroSettings(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True, str_strip_whitespace=True)
+
+    analysis_instruction: str = Field(default="", max_length=1000)
+    draft_enabled: bool = False
+    draft_text: str = Field(default="Дякую за повідомлення. Які умови роботи для вас пріоритетні?",
+                            min_length=1, max_length=1000)
 
 
 class AutoAnalysisSettings(BaseModel):
@@ -63,6 +73,7 @@ class QueueControl:
                 if not await db.scalar(select(automation_allowed())):
                     raise HTTPException(status_code=409, detail="Автоматизацію вимкнено або призупинено")
             await self.queue.start()
+            self.queue.catalog_dispatch_enabled = True
             self._coordinator_started = False
 
     async def stop(self) -> None:
@@ -110,8 +121,13 @@ class QueueControl:
         self, db: AsyncSession, chat_id: int, message_id: int, text: str, revision: str | None,
     ) -> None:
         settings = self.auto_analysis
-        if settings.enabled and chat_id in settings.allowed_chat_ids:
-            await self.queue.enqueue(chat_id, message_id, text, db=db, revision=revision)
+        if not settings.enabled or chat_id not in settings.allowed_chat_ids:
+            return
+        permission = await db.get(TelegramSourcePermission, (chat_id, "ai_analysis"))
+        if permission is not None and permission.allowed:
+            await self.queue.enqueue(
+                chat_id, message_id, text, db=db, revision=revision, catalog_permission_required=True,
+            )
 
     async def enqueue_catalog_posts(self, db: AsyncSession, chat_id: int) -> None:
         async with self.lock:
@@ -200,6 +216,23 @@ def get_control(request: Request) -> QueueControl:
 
 
 Control = Annotated[QueueControl, Depends(get_control)]
+
+
+@router.get("/neuro-settings")
+async def get_neuro_settings(control: Control) -> NeuroSettings:
+    async with control.queue.sessions() as db:
+        saved = await db.get(NeuroAutomationSettings, SETTINGS_ID)
+        return NeuroSettings.model_validate(saved, from_attributes=True) if saved is not None else NeuroSettings()
+
+
+@router.put("/neuro-settings")
+async def save_neuro_settings(settings: NeuroSettings, control: Control) -> NeuroSettings:
+    values = settings.model_dump()
+    async with control.queue.sessions() as db:
+        statement = insert(NeuroAutomationSettings).values(id=SETTINGS_ID, **values)
+        await db.execute(statement.on_conflict_do_update(index_elements=[NeuroAutomationSettings.id], set_=values))
+        await db.commit()
+    return settings
 
 
 @router.get("/auto-analysis")

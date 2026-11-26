@@ -3,6 +3,7 @@ import { lazy, Suspense, useEffect, useRef, useState } from 'react'
 import { DraftPlanner, SourcePolicyEditor, VacancyCatalog, VacancyImport, vacancyFormInput } from './VacancyWorkflows'
 import CandidatesPage from './CandidatesPage'
 import AnalyticsPage from './AnalyticsPage'
+import NeuroControls from './NeuroControls'
 
 import {
   LayoutDashboard, Send, Users, Radio, Search,
@@ -468,13 +469,16 @@ function AccountChatsPanel({ account, onClose }) {
   )
 }
 
-function SourceImportPanel() {
+function SourceImportPanel({ chats }) {
   const [input, setInput] = useState('')
   const [references, setReferences] = useState(null)
   const [result, setResult] = useState(null)
   const [error, setError] = useState('')
   const [saving, setSaving] = useState(false)
   const route = `${API_URL}/api/chat-sources`
+  const synchronized = new Set((chats ?? []).flatMap(chat => [
+    String(chat.telegram_chat_id), chat.username?.toLowerCase(),
+  ]))
 
   useEffect(() => {
     const controller = new AbortController()
@@ -540,7 +544,9 @@ function SourceImportPanel() {
       </p>}
       {error && <p role="alert" className="text-sm text-red-300">{error}</p>}
       {references?.length > 0 && <ul className="flex flex-wrap gap-2 text-sm text-gray-300">
-        {references.map(reference => <li key={reference} className="rounded-lg bg-white/5 px-2 py-1">{reference}</li>)}
+        {references.map(reference => <li key={reference} className="rounded-lg bg-white/5 px-2 py-1">
+          {reference} · {synchronized.has(reference) ? 'Є в каталозі' : 'Очікує синхронізації акаунта'}
+        </li>)}
       </ul>}
     </Section>
   )
@@ -662,7 +668,7 @@ function ChatCatalogPage() {
         </div>
       )}
     </Section>
-    <SourceImportPanel />
+    <SourceImportPanel chats={chats} />
     </div>
   )
 }
@@ -1511,13 +1517,24 @@ function Toggle({ label, checked, onChange, description }) {
 
 async function queueRequest(route, options) {
   const response = await fetch(`${API_URL}/api/classification-queue/${route}`, options)
+  if (route === 'neuro-settings' && !options?.method && response.status === 404) return null
   if (!response.ok) throw new Error(`HTTP ${response.status}`)
   return response.json()
 }
 
-function AIAnalysisPanel({ channels }) {
+const aiQueueErrors = {
+  authorization: 'Помилка авторизації Gemini', empty_response: 'Порожня відповідь Gemini',
+  invalid_classification: 'Некоректний результат класифікації', invalid_json: 'Некоректний JSON',
+  rate_limit: 'Обмеження Gemini', request_failed: 'Запит Gemini завершився помилкою',
+  timeout: 'Вичерпано час очікування', unavailable: 'Gemini тимчасово недоступний',
+  unexpected_error: 'Неочікувана помилка AI',
+}
+
+function AIAnalysisPanel() {
   const [queue, setQueue] = useState(null)
   const [settings, setSettings] = useState(null)
+  const [neuroForm, setNeuroForm] = useState(null)
+  const [catalog, setCatalog] = useState(null)
   const [busy, setBusy] = useState(false)
   const [pollError, setPollError] = useState(false)
   const [actionError, setActionError] = useState(false)
@@ -1525,14 +1542,23 @@ function AIAnalysisPanel({ channels }) {
 
   useEffect(() => {
     const controller = new AbortController()
+    vacancyRequest('chats', { signal: controller.signal }).then(chats => {
+      if (!controller.signal.aborted) setCatalog(chats)
+    }).catch(() => { if (!controller.signal.aborted) setCatalog(false) })
+    return () => controller.abort()
+  }, [])
+
+  useEffect(() => {
+    const controller = new AbortController()
     async function poll() {
       const started = revision.current
       try {
-        const [status, counts, auto] = await Promise.all(
-          ['status', 'counts', 'auto-analysis'].map(route => queueRequest(route, { signal: controller.signal })),
+        const options = { signal: controller.signal }
+        const [status, counts, auto, errors, neuro] = await Promise.all(
+          ['status', 'counts', 'auto-analysis', 'errors', 'neuro-settings'].map(route => queueRequest(route, options)),
         )
         if (controller.signal.aborted || revision.current !== started) return
-        setQueue({ status, counts, auto })
+        setQueue({ status, counts, auto, errors, neuro })
         setPollError(false)
       } catch {
         if (!controller.signal.aborted && revision.current === started) setPollError(true)
@@ -1558,10 +1584,12 @@ function AIAnalysisPanel({ channels }) {
       })
       setQueue(current => {
         if (route === 'auto-analysis') return { ...current, auto: result }
+        if (route === 'neuro-settings') return { ...current, neuro: result }
         if (route === 'settings') return { ...current, status: { ...current.status, settings: result } }
         return { ...current, status: result }
       })
       if (route === 'settings') setSettings(null)
+      if (route === 'neuro-settings') setNeuroForm(null)
     } catch {
       setActionError(true)
     } finally {
@@ -1570,11 +1598,13 @@ function AIAnalysisPanel({ channels }) {
     }
   }
 
-  const { status, counts, auto } = queue ?? {}
+  const { status, counts, auto, errors, neuro } = queue ?? {}
+  const channels = (catalog || []).filter(chat => ['group', 'supergroup', 'channel'].includes(chat.chat_type))
   const selectedIds = auto?.allowed_chat_ids ?? []
   const missingIds = selectedIds.filter(id => !channels.some(channel => channel.telegram_chat_id === id))
   const disabled = busy || pollError || !queue
   const values = settings ?? status?.settings
+  const neuroValues = neuroForm ?? neuro
   const button = 'rounded-xl border border-white/15 px-3 py-2 text-sm text-white hover:bg-white/10 disabled:opacity-40'
 
   function selectSource(id, checked) {
@@ -1594,16 +1624,17 @@ function AIAnalysisPanel({ channels }) {
           onChange={enabled => change('auto-analysis', { ...auto, enabled })} />
         <fieldset className="space-y-2">
           <legend className="text-sm font-medium text-gray-300">Дозволені джерела</legend>
-          {channels.length === 0 && <p className="text-sm text-gray-400">У списку ще немає чатів.</p>}
+          {catalog === false && <p role="alert" className="text-sm text-red-300">Не вдалося завантажити каталог.</p>}
+          {catalog && channels.length === 0 && <p className="text-sm text-gray-400">У каталозі ще немає джерел.</p>}
           <div className="grid gap-2 sm:grid-cols-2">
             {channels.map(channel => (
-              <label key={channel.id} className="flex items-center gap-2 text-sm text-gray-300">
+              <label key={channel.telegram_chat_id} className="flex items-center gap-2 text-sm text-gray-300">
                 <input type="checkbox" className="accent-violet-500"
-                  disabled={!Number.isSafeInteger(channel.telegram_chat_id)}
+                  disabled={!channel.permissions.ai_analysis && !selectedIds.includes(channel.telegram_chat_id)}
                   checked={selectedIds.includes(channel.telegram_chat_id)}
                   onChange={event => selectSource(channel.telegram_chat_id, event.target.checked)} />
-                <span>@{channel.username}</span>
-                {channel.telegram_chat_id == null && <span className="text-xs text-gray-400">Chat ID ще не визначено</span>}
+                <span>{channel.title}</span>
+                {!channel.permissions.ai_analysis && <span className="text-xs text-gray-400">Дозвіл AI вимкнено в каталозі</span>}
               </label>
             ))}
             {missingIds.map(id => (
@@ -1652,6 +1683,36 @@ function AIAnalysisPanel({ channels }) {
           <button type="submit" className={button} disabled={disabled || !settings}>Зберегти налаштування AI</button>
         </form>
       )}
+      {neuroValues && <form className="space-y-3" onSubmit={event => {
+        event.preventDefault()
+        change('neuro-settings', neuroValues)
+      }}>
+        <fieldset disabled={disabled} className="space-y-3">
+          <label className="grid gap-1 text-sm">Уточнення промпта Gemini для нових класифікацій
+            <textarea className="rounded-xl border border-white/10 bg-black/20 p-2" maxLength={1000}
+              value={neuroValues.analysis_instruction} onChange={event =>
+                setNeuroForm({ ...neuroValues, analysis_instruction: event.target.value })} />
+          </label>
+          <Toggle label="Створювати локальні чернетки для дописів про пошук роботи" checked={neuroValues.draft_enabled}
+            onChange={draft_enabled => setNeuroForm({ ...neuroValues, draft_enabled })} />
+          <label className="grid gap-1 text-sm">Текст автоматичної чернетки
+            <textarea className="rounded-xl border border-white/10 bg-black/20 p-2" required maxLength={1000}
+              value={neuroValues.draft_text} onChange={event => setNeuroForm({ ...neuroValues, draft_text: event.target.value })} />
+          </label>
+          <button type="submit" className={button} disabled={!neuroForm}>Зберегти промпт і чернетки</button>
+        </fieldset>
+      </form>}
+      {queue && !neuro && <p role="status" className="text-sm text-gray-400">
+        Налаштування промпта й автоматичних чернеток з’являться після оновлення backend.
+      </p>}
+      <details>
+        <summary className="cursor-pointer text-sm">Журнал помилок AI</summary>
+        {errors?.length === 0 && <p className="text-sm text-gray-400">Помилок немає.</p>}
+        <ul className="space-y-1 text-sm">{errors?.map((error, index) => (
+          <li key={index}>{localDate(error.occurred_at)} · {aiQueueErrors[error.category] ?? 'Помилка AI'}
+            {' · '}спроба {error.attempt}</li>
+        ))}</ul>
+      </details>
       {pollError && <p role="status" className="text-sm text-red-300">Не вдалося оновити стан AI-черги.</p>}
       {actionError && <p role="alert" className="text-sm text-red-300">Не вдалося застосувати зміни до AI-черги.</p>}
     </Section>
@@ -1666,6 +1727,7 @@ function PostClassification({ result }) {
       <div><dt className="text-gray-400">Професія</dt><dd>{result.occupation ?? '—'}</dd></div>
       <div><dt className="text-gray-400">Країна</dt><dd>{result.country ?? '—'}</dd></div>
       <div><dt className="text-gray-400">Впевненість AI</dt><dd>{new Intl.NumberFormat('uk', { style: 'percent' }).format(result.confidence)}</dd></div>
+      <div className="col-span-full"><dt className="text-gray-400">Пояснення наміру</dt><dd>{result.reason}</dd></div>
     </dl>
   )
 }
@@ -1725,8 +1787,9 @@ function AccountRoleSelector({ connectedAccounts, publisherAccountId, setPublish
     </div>
   )
 }
-function NeuroCommentingPage() {
+function NeuroCommentingPage({ setActive }) {
   const [monitorRunning, setMonitorRunning] = useState(false)
+  const [monitorLastError, setMonitorLastError] = useState(null)
   const [monitoredPosts, setMonitoredPosts] = useState([])
   const [generatedComments, setGeneratedComments] = useState({})
   const [generatingCommentId, setGeneratingCommentId] = useState(null)
@@ -2869,6 +2932,7 @@ useEffect(() => {
 
       const data = await response.json()
       setMonitorRunning(data.running)
+      setMonitorLastError(data.last_error)
       if (data.comment_mode) {
       setCommentMode(data.comment_mode)
 }
@@ -3173,9 +3237,11 @@ setGeneratedComments(previous => ({
             </p>
           </div>
         </div>
-        <span className="rounded-lg border border-[#a3ff12]/20 bg-[#a3ff12]/5 px-3 py-2 text-[10px] font-semibold text-[#a3ff12]">
-          MODULE
-        </span>
+        <nav className="flex flex-wrap gap-3 text-sm text-[#a3ff12]">
+          {[['Accounts', 'Акаунти й ролі'], ['Channels & Chats', 'Каталог і дозволи'],
+            ['Task Manager', 'Розклади та зупинка'], ['Analytics', 'Статистика']].map(([page, label]) =>
+            <button key={page} type="button" onClick={() => setActive(page)}>{label}</button>)}
+        </nav>
       </div>
       {applySuccessMessage && (
         <div className="fixed inset-0 z-[10000] flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm">
@@ -3669,7 +3735,7 @@ setGeneratedComments(previous => ({
           />
 
           <span className="text-sm font-medium text-white">
-            Статус моніторингу:
+            Статус прямого циклу моніторингу:
           </span>
 
           <span
@@ -3680,8 +3746,11 @@ setGeneratedComments(previous => ({
             {monitorRunning ? 'Працює' : 'Зупинено'}
           </span>
         </div>
+        {monitorLastError && <p role="status" className="text-sm text-amber-300">
+          {coordinatorErrors[monitorLastError] ?? 'Помилка прямого циклу моніторингу'}
+        </p>}
 
-          <AIAnalysisPanel channels={databaseChannels} />
+          <AIAnalysisPanel />
 
           <details className="mt-6 rounded-2xl border border-white/10 bg-white/[0.03] p-5">
             <summary className="cursor-pointer text-lg font-semibold text-white">
@@ -3745,15 +3814,15 @@ setGeneratedComments(previous => ({
                           </div>
                         )}
 
-                      {generatedComments[`${post.channel}:${post.post_id}`] && (
+                      {(generatedComments[`${post.channel}:${post.post_id}`] ?? post.comment_draft?.text) && (
                         <div className="rounded-xl border border-[#a3ff12]/20 bg-[#a3ff12]/5 p-4">
                           <p className="mb-2 text-xs text-[#a3ff12]">
-                            AI Generated Comment
+                            Чернетка коментаря
                           </p>
 
                           <textarea
                             value={
-                              generatedComments[`${post.channel}:${post.post_id}`]
+                              generatedComments[`${post.channel}:${post.post_id}`] ?? post.comment_draft?.text
                             }
                             onChange={event =>
                               setGeneratedComments(previous => ({
@@ -4795,7 +4864,7 @@ const agendaDate = new Intl.DateTimeFormat('uk', { weekday: 'long', year: 'numer
 const agendaTime = new Intl.DateTimeFormat('uk', { hour: '2-digit', minute: '2-digit' })
 const calendarPageSize = 100
 
-function TaskCalendar({ schedules, accountNames, offset, loading, changeOffset }) {
+function TaskCalendar({ schedules, accountNames, offset, loading, changeOffset, onChangeEnabled }) {
   const days = new Map()
   const entries = schedules.map(schedule => ({ ...schedule, date: schedule.next_run_at ?? schedule.last_run_at }))
     .filter(schedule => schedule.date)
@@ -4822,6 +4891,10 @@ function TaskCalendar({ schedules, accountNames, offset, loading, changeOffset }
                 </span>
                 <span className={`col-start-2 sm:col-start-auto ${schedule.enabled ? 'text-[#a3ff12]' : 'text-gray-400'}`}>
                   {schedule.enabled ? 'Заплановано' : schedule.next_run_at ? 'Вимкнено' : 'Додано до черги'}
+                  {schedule.next_run_at && <button type="button" disabled={loading}
+                    className="ml-2 underline disabled:opacity-40" onClick={() => onChangeEnabled(schedule)}>
+                    {schedule.enabled ? 'Вимкнути' : 'Увімкнути'}
+                  </button>}
                 </span>
               </li>
             ))}
@@ -4846,6 +4919,7 @@ function CoordinatorPage() {
   const [busy, setBusy] = useState(false)
   const [loadError, setLoadError] = useState(false)
   const [commandError, setCommandError] = useState('')
+  const [configurationVersion, setConfigurationVersion] = useState(0)
   const route = `${API_URL}/api/coordinator`
 
   useEffect(() => {
@@ -4880,7 +4954,7 @@ function CoordinatorPage() {
       controller.abort()
       clearInterval(timer)
     }
-  }, [busy, route, scheduleOffset])
+  }, [busy, route, scheduleOffset, configurationVersion])
 
   async function command(operation, payload) {
     setBusy(true)
@@ -4895,6 +4969,20 @@ function CoordinatorPage() {
       const status = await response.json()
       const receivedAt = Date.now()
       setSnapshot(current => ({ ...current, status, receivedAt }))
+    } catch (error) {
+      setCommandError(error.message)
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function changeSchedule(schedule) {
+    setBusy(true)
+    setCommandError('')
+    try {
+      await vacancyRequest(`coordinator/schedules/${schedule.id}`, {
+        method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ enabled: !schedule.enabled }),
+      })
     } catch (error) {
       setCommandError(error.message)
     } finally {
@@ -4974,7 +5062,10 @@ function CoordinatorPage() {
         </div>}
       </Section>
       {snapshot && <TaskCalendar schedules={snapshot.schedules} accountNames={accountNames} offset={snapshot.scheduleOffset}
-        loading={snapshot.scheduleOffset !== scheduleOffset && !loadError} changeOffset={setScheduleOffset} />}
+        loading={busy || (snapshot.scheduleOffset !== scheduleOffset && !loadError)} changeOffset={setScheduleOffset}
+        onChangeEnabled={changeSchedule} />}
+      {snapshot && <NeuroControls Section={Section} accounts={snapshot.accounts} request={vacancyRequest}
+        onSave={() => setConfigurationVersion(current => current + 1)} />}
       <div className="grid gap-4 xl:grid-cols-2">
         <Section title="Акаунти">
           {snapshot?.accounts.length === 0 && <p className="text-sm text-gray-400">Акаунтів поки немає.</p>}
@@ -5324,7 +5415,7 @@ export default function App() {
           ) : active === 'Channels & Chats' ? (
             <ChatCatalogPage/>
           ) : active === 'Neuro Commenting' ? (
-            <NeuroCommentingPage/>
+            <NeuroCommentingPage setActive={setActive}/>
           ) : active === 'Task Manager' ? (
             <CoordinatorPage/>
           ) : active === 'Вакансії' ? (

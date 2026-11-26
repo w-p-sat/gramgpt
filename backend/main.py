@@ -34,7 +34,7 @@ from chat_sync_service import (
     get_chat_catalog, get_chat_snapshot, get_source_references, import_source_references,
     set_source_permission, sync_account_chats,
 )
-from monitor_service import channel_monitor
+from monitor_service import allowed_monitor_channels, channel_monitor
 from models import (
     CoordinatorControl, CoordinatorRoleWorkHours, CoordinatorSchedule, CoordinatorTask,
     TelegramAccount, TelegramAccountAvailability,
@@ -1048,8 +1048,11 @@ async def start_monitor(
     if not await db.scalar(select(automation_allowed())):
         raise HTTPException(status_code=409, detail="Автоматизацію вимкнено або призупинено")
 
+    allowed = await db.scalars(allowed_monitor_channels(account.id, data.channel_ids))
+    if set(allowed) != set(data.channel_ids):
+        raise HTTPException(status_code=409, detail="Потрібні доступ акаунта і дозвіл моніторингу для кожного джерела")
     channel_monitor.account_id = account.id
-    channel_monitor.channel_ids = data.channel_ids
+    channel_monitor.channel_ids = list(dict.fromkeys(data.channel_ids))
     started = await account_coordinator.start_background_worker("monitoring")
 
     return {
@@ -1075,7 +1078,7 @@ async def stop_monitor():
 @app.get("/api/monitor/posts")
 async def get_monitored_posts(db: AsyncSession = Depends(get_db)):
     result = await db.execute(
-        select(MonitoredPost, TelegramChannel.username, MessageClassification)
+        select(MonitoredPost, TelegramChannel.username, MessageClassification, CommentDraft)
         .join(
             TelegramChannel,
             MonitoredPost.channel_id == TelegramChannel.id
@@ -1083,6 +1086,9 @@ async def get_monitored_posts(db: AsyncSession = Depends(get_db)):
         .outerjoin(MessageClassification, and_(
             MessageClassification.chat_id == MonitoredPost.telegram_chat_id,
             MessageClassification.message_id == MonitoredPost.post_id,
+        ))
+        .outerjoin(CommentDraft, and_(
+            CommentDraft.channel_id == MonitoredPost.channel_id, CommentDraft.post_id == MonitoredPost.post_id,
         ))
         .order_by(MonitoredPost.id.desc())
         .limit(50)
@@ -1097,8 +1103,9 @@ async def get_monitored_posts(db: AsyncSession = Depends(get_db)):
             "classification": JobRequestClassification.model_validate(classification, from_attributes=True)
             if classification is not None and classification.text_hash == message_text_hash(post.text)
             else None,
+            "comment_draft": {"text": draft.text, "status": draft.status} if draft is not None else None,
         }
-        for post, username, classification in result.all()
+        for post, username, classification, draft in result.all()
     ]
 
 @app.get("/api/monitor/status")
@@ -1143,36 +1150,15 @@ async def save_comment_draft(
             detail="Канал не знайдено"
         )
 
-    result = await db.execute(
-        select(CommentDraft).where(
-            CommentDraft.channel_id == channel.id,
-            CommentDraft.post_id == data.post_id
-        )
-    )
-
-    draft = result.scalar_one_or_none()
-
-    if draft:
-        if draft.status == "published":
-            raise HTTPException(
-                status_code=409,
-                detail="Опублікований коментар не можна редагувати"
-            )
-
-        if draft.text != data.text:
-            draft.text = data.text
-            draft.status = "draft"
-    else:
-        draft = CommentDraft(
-            channel_id=channel.id,
-            post_id=data.post_id,
-            text=data.text,
-            status="draft"
-        )
-        db.add(draft)
-
+    statement = insert(CommentDraft).values(channel_id=channel.id, post_id=data.post_id, text=data.text, status="draft")
+    draft = await db.scalar(statement.on_conflict_do_update(
+        index_elements=[CommentDraft.channel_id, CommentDraft.post_id],
+        set_={"text": data.text, "status": case((CommentDraft.text != data.text, "draft"), else_=CommentDraft.status)},
+        where=CommentDraft.status != "published",
+    ).returning(CommentDraft))
+    if draft is None:
+        raise HTTPException(status_code=409, detail="Опублікований коментар не можна редагувати")
     await db.commit()
-    await db.refresh(draft)
 
     return {
         "success": True,

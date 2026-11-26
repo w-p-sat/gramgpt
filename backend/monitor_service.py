@@ -4,7 +4,7 @@ import logging
 from collections.abc import Awaitable, Callable
 from datetime import datetime, timedelta, timezone
 
-from sqlalchemy import func, or_, select, update
+from sqlalchemy import func, or_, select
 from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -12,15 +12,36 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from automation_control import automation_allowed
 from database import AsyncSessionLocal
 from models import (
-    CoordinatorTask, MonitoredPost, TelegramAccount, TelegramAccountAvailability, TelegramAccountChat,
+    CoordinatorRoleWorkHours, CoordinatorTask, MonitoredPost, TelegramAccount, TelegramAccountAvailability,
+    TelegramAccountChat, TelegramAccountWorkHours,
     TelegramChannel, TelegramChat, TelegramChatMonitorState, TelegramSourcePermission,
 )
-from telegram_service import get_channel_posts
+from telegram_service import DialogSyncError, get_channel_posts
 from post_filter import matches_keywords
+from work_hours import work_hours_allow
 
 
 logger = logging.getLogger(__name__)
 
+
+def allowed_monitor_channels(account_id: int, channel_ids: list[int]):
+    return (
+        select(TelegramChannel.id, TelegramChat.telegram_chat_id, TelegramAccount.phone)
+        .select_from(TelegramChannel)
+        .join(TelegramChat, TelegramChat.telegram_chat_id == TelegramChannel.telegram_chat_id)
+        .join(TelegramAccountChat, TelegramAccountChat.telegram_chat_id == TelegramChat.telegram_chat_id)
+        .join(TelegramAccount, TelegramAccount.id == TelegramAccountChat.account_id)
+        .join(TelegramSourcePermission, TelegramSourcePermission.telegram_chat_id == TelegramChat.telegram_chat_id)
+        .outerjoin(TelegramAccountAvailability)
+        .where(
+            TelegramChannel.id.in_(channel_ids), TelegramAccount.id == account_id, automation_allowed(),
+            TelegramAccount.status == "connected", TelegramAccount.enabled.is_(True), TelegramAccount.role == "monitoring",
+            or_(TelegramAccountAvailability.account_id.is_(None), TelegramAccountAvailability.state == "available"),
+            TelegramChat.chat_type.in_(("group", "supergroup", "channel")),
+            TelegramAccountChat.active.is_(True), TelegramAccountChat.rights["can_read"].as_boolean().is_(True),
+            TelegramSourcePermission.operation == "monitoring", TelegramSourcePermission.allowed.is_(True),
+        )
+    )
 
 
 class ChannelMonitor:
@@ -49,41 +70,29 @@ class ChannelMonitor:
                     "Не вибрано акаунт для моніторингу"
                 )
 
-            eligible_phone = select(TelegramAccount.phone).where(
-                TelegramAccount.id == self.account_id,
-                TelegramAccount.status == "connected",
-                automation_allowed(),
-                TelegramAccount.enabled.is_(True),
-                TelegramAccount.role == "monitoring",
-                ~select(TelegramAccountAvailability.account_id).where(
-                    TelegramAccountAvailability.account_id == TelegramAccount.id,
-                    TelegramAccountAvailability.state != "available",
-                ).exists(),
-            )
-            channels = (await db.execute(
-                select(TelegramChannel.id, TelegramChannel.username)
-                .where(TelegramChannel.id.in_(self.channel_ids))
-            )).all()
-            await db.rollback()
-
-            for channel_id, username in channels:
-                phone = await db.scalar(eligible_phone)
+            if not (await db.execute(allowed_monitor_channels(self.account_id, self.channel_ids))).first():
+                self.running = False
+                return
+            hours = await db.get(TelegramAccountWorkHours, self.account_id)
+            if hours is None:
+                hours = await db.get(CoordinatorRoleWorkHours, "monitoring")
+            if hours is not None and not work_hours_allow(hours.timezone, hours.windows, datetime.now(timezone.utc)):
+                return
+            for channel_id in self.channel_ids:
+                access = allowed_monitor_channels(self.account_id, [channel_id])
+                source = (await db.execute(access)).one_or_none()
                 await db.rollback()
-                if phone is None:
-                    self.running = False
-                    return
+                if source is None:
+                    continue
                 posts = await get_channel_posts(
-                    phone=phone, channel=username, limit=10, include_chat_id=True,
+                    phone=source.phone, channel=source.telegram_chat_id, limit=10, include_chat_id=True,
+                    expected_chat_id=source.telegram_chat_id,
                 )
-                chat_id = next((post["chat_id"] for post in posts if type(post.get("chat_id")) is int), None)
-                if chat_id is not None:
-                    await db.execute(update(TelegramChannel).where(
-                        TelegramChannel.id == channel_id,
-                        TelegramChannel.telegram_chat_id.is_distinct_from(chat_id),
-                    ).values(telegram_chat_id=chat_id))
-                    await db.commit()
+                if (await db.execute(access)).one_or_none() != source:
+                    continue
                 for post in posts:
-                    await self.save_post(db, channel_id, post)
+                    if post.get("chat_id") == source.telegram_chat_id:
+                        await self.save_post(db, channel_id, post)
 
     async def monitor_task(self, db: AsyncSession, task: CoordinatorTask) -> None:
         access = (
@@ -211,6 +220,11 @@ class ChannelMonitor:
                 self.last_error = None
             except asyncio.CancelledError:
                 raise
+            except DialogSyncError as error:
+                self.last_error = error.category
+                if error.category in ("rate_limit", "unauthorized"):
+                    self.running = False
+                logger.warning("Monitor scan failed")
             except Exception as error:
                 self.last_error = type(error).__name__
                 logger.warning("Monitor scan failed")

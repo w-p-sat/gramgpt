@@ -45,6 +45,7 @@ from models import (
     CandidateReplyDraft,
     ClassificationJob,
     ClassificationJobError,
+    CommentDraft,
     CoordinatorControl,
     CoordinatorDispatchLease,
     CoordinatorSchedule,
@@ -53,6 +54,7 @@ from models import (
     MonitoredPost,
     PublicationPlan,
     TelegramAccount,
+    TelegramAccountChat,
     TelegramAccountAvailability,
     TelegramChannel,
     TelegramChat,
@@ -1722,11 +1724,103 @@ class ClassificationQueueAPITests(unittest.IsolatedAsyncioTestCase):
         async with self.sessions() as db:
             db.add_all([
                 TelegramAccount(id=1, name="Synthetic", phone="000123", status="connected", role="monitoring"),
-                TelegramChannel(id=1, username="fixture"),
+                TelegramChannel(id=1, username="fixture", telegram_chat_id=-100),
+                TelegramChat(telegram_chat_id=-100, title="Fixture source", username="fixture", chat_type="supergroup",
+                             observed_at=datetime(2026, 1, 1)),
+                TelegramAccountChat(account_id=1, telegram_chat_id=-100, active=True,
+                                    rights={"can_read": True}, last_seen_at=datetime(2026, 1, 1)),
+                TelegramSourcePermission(telegram_chat_id=-100, operation="monitoring", allowed=True),
+                TelegramSourcePermission(telegram_chat_id=-100, operation="ai_analysis", allowed=True),
             ])
             await db.commit()
         self.enterContext(patch.multiple(main.channel_monitor, account_id=1, channel_ids=[1]))
         return fetch
+
+    async def test_neuro_prompt_and_local_draft_survive_restart_and_preserve_operator_edit(self):
+        settings = {"analysis_instruction": "Synthetic classification instruction", "draft_enabled": True,
+                    "draft_text": "Synthetic local reply"}
+        async with self.backend() as (client, _):
+            fetch = await self.prepare_monitor()
+            self.assertFalse((await self.request(client, "GET", "/neuro-settings"))["draft_enabled"])
+            await self.request(client, "PUT", "/neuro-settings", json=settings)
+            await self.request(client, "PUT", "/auto-analysis", json={"enabled": True, "allowed_chat_ids": [-100]})
+            fetch.return_value = [{"chat_id": -100, "id": 2, "text": "Synthetic job seeker"}]
+            await main.channel_monitor.check_channels()
+            await self.request(client, "POST", "/start")
+            await self.wait_for(client, "/counts", "completed", 1)
+            self.assertEqual(self.classify.call_args.kwargs["analysis_instruction"], settings["analysis_instruction"])
+            saved = (await client.get("/api/monitor/posts")).json()[0]
+            self.assertEqual(saved["comment_draft"], {"text": settings["draft_text"], "status": "draft"})
+            response = await client.post("/api/comment-drafts", json={
+                "channel": "fixture", "post_id": 2, "text": "Operator edit",
+            })
+            self.assertEqual(response.status_code, 200)
+        async with self.backend() as (client, _):
+            self.assertEqual(await self.request(client, "GET", "/neuro-settings"), settings)
+            self.assertFalse((await self.request(client, "GET", "/status"))["running"])
+            fetch.return_value = [{"chat_id": -100, "id": 2, "text": "Edited source message"}]
+            await main.channel_monitor.check_channels()
+            await self.request(client, "POST", "/start")
+            await self.wait_for(client, "/counts", "completed", 2)
+            async with self.sessions() as db:
+                drafts = (await db.scalars(select(CommentDraft))).all()
+                self.assertEqual([(draft.text, draft.status) for draft in drafts], [("Operator edit", "draft")])
+
+    async def test_legacy_monitor_checks_permissions_before_provider_and_ai_queue(self):
+        async with self.backend() as (client, _):
+            fetch = await self.prepare_monitor()
+            hours = "/api/coordinator/role-work-hours/monitoring"
+            self.assertEqual((await client.put(hours, json={"timezone": "UTC", "windows": []})).status_code, 200)
+            await main.channel_monitor.check_channels()
+            fetch.assert_not_awaited()
+            self.assertEqual((await client.delete(hours)).status_code, 204)
+            await self.request(client, "PUT", "/auto-analysis", json={"enabled": True, "allowed_chat_ids": [-100]})
+            for operation in ("ai_analysis", "monitoring"):
+                response = await client.put(f"/api/chats/-100/permissions/{operation}", json={"allowed": False})
+                self.assertEqual(response.status_code, 200)
+                if operation == "ai_analysis":
+                    fetch.return_value = [{"chat_id": -100, "id": 1, "text": "Synthetic message"}]
+                    await main.channel_monitor.check_channels()
+                    fetch.assert_awaited_once()
+                    self.assertEqual((await self.request(client, "GET", "/counts"))["pending"], 0)
+                else:
+                    fetch.reset_mock()
+                    start = await client.post("/api/monitor/start", json={"account_id": 1, "channel_ids": [1]})
+                    self.assertEqual(start.status_code, 409)
+                    await main.channel_monitor.check_channels()
+                    fetch.assert_not_awaited()
+
+    async def test_neuro_draft_rechecks_source_opt_in_after_classification(self):
+        entered = threading.Event()
+        release = threading.Event()
+
+        def classifier(*_args, **_kwargs):
+            entered.set()
+            if not release.wait(5):
+                raise AssertionError("Synthetic classifier was not released")
+            return self.result
+
+        self.classify.side_effect = classifier
+        async with self.backend() as (client, _):
+            fetch = await self.prepare_monitor()
+            await self.request(client, "PUT", "/neuro-settings", json={"draft_enabled": True})
+            await self.request(client, "PUT", "/auto-analysis", json={"enabled": True, "allowed_chat_ids": [-100]})
+            fetch.return_value = [{"chat_id": -100, "id": 3, "text": "Synthetic inquiry"}]
+            await main.channel_monitor.check_channels()
+            await self.request(client, "POST", "/start")
+            try:
+                self.assertTrue(await asyncio.to_thread(entered.wait, 5))
+                await self.request(client, "PUT", "/auto-analysis", json={"enabled": True, "allowed_chat_ids": []})
+            finally:
+                release.set()
+            async with asyncio.timeout(5):
+                while True:
+                    async with self.sessions() as db:
+                        state = await db.scalar(select(ClassificationJob.status))
+                        self.assertIsNone(await db.scalar(select(CommentDraft.id)))
+                    if state == "completed":
+                        break
+                    await asyncio.sleep(.01)
 
     async def test_monitor_opt_in_allowlist_edits_and_persistence(self):
         settings = {"enabled": True, "allowed_chat_ids": [-100]}

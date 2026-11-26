@@ -4,7 +4,7 @@ import time
 from collections.abc import Collection
 from datetime import datetime, timezone
 
-from sqlalchemy import and_, delete, func, or_, select, update
+from sqlalchemy import and_, delete, func, literal, or_, select, update
 from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm import aliased
@@ -14,7 +14,10 @@ from automation_control import automation_allowed
 from classification_service import classify_and_store, message_text_hash
 from database import AsyncSessionLocal
 from gemini_metrics import record_gemini_usage
-from models import ClassificationJob, ClassificationJobError, CoordinatorControl, MonitorAISettings, TelegramSourcePermission
+from models import (
+    ClassificationJob, ClassificationJobError, CommentDraft, CoordinatorControl, MonitorAISettings,
+    MonitoredPost, NeuroAutomationSettings, TelegramSourcePermission,
+)
 
 
 def catalog_analysis_gate(job):
@@ -277,9 +280,13 @@ class ClassificationQueue:
                     return
                 if job.attempts > 1:
                     record_gemini_usage(MODEL, retries=1)
-                await classify_and_store(
-                    db, job.chat_id, job.message_id, job.post_text, timeout=self.timeout,
+                controls = await db.get(NeuroAutomationSettings, 1)
+                instruction = controls.analysis_instruction if controls is not None else ""
+                classification = await classify_and_store(
+                    db, job.chat_id, job.message_id, job.post_text, timeout=self.timeout, analysis_instruction=instruction,
                 )
+                if job.catalog_permission_required and classification.is_job_seeker:
+                    await self._create_comment_draft(db, job)
         except GeminiError as error:
             if error.category == "rate_limit":
                 async with self._claim_lock:
@@ -289,6 +296,31 @@ class ClassificationQueue:
             await self._finish(job, error.category)
         else:
             await self._finish(job, None)
+
+    async def _create_comment_draft(self, db: AsyncSession, job: ClassificationJob) -> None:
+        allowed_ids = func.json_each(MonitorAISettings.allowed_chat_ids).table_valued("value")
+        opted_in = (
+            select(MonitorAISettings.id)
+            .join(allowed_ids, allowed_ids.c.value == job.chat_id)
+            .where(MonitorAISettings.id == 1, MonitorAISettings.enabled.is_(True))
+            .exists()
+        )
+        source = (
+            select(MonitoredPost.channel_id, MonitoredPost.post_id, NeuroAutomationSettings.draft_text, literal("draft"))
+            .select_from(MonitoredPost)
+            .join(NeuroAutomationSettings, NeuroAutomationSettings.id == 1)
+            .join(ClassificationJob, ClassificationJob.id == job.id)
+            .where(
+                MonitoredPost.telegram_chat_id == job.chat_id, MonitoredPost.post_id == job.message_id,
+                MonitoredPost.text == job.post_text, NeuroAutomationSettings.draft_enabled.is_(True),
+                catalog_analysis_gate(ClassificationJob), automation_allowed(), opted_in,
+            )
+            .order_by(MonitoredPost.id)
+            .limit(1)
+        )
+        statement = insert(CommentDraft).from_select(["channel_id", "post_id", "text", "status"], source)
+        await db.execute(statement.on_conflict_do_nothing(index_elements=[CommentDraft.channel_id, CommentDraft.post_id]))
+        await db.commit()
 
     async def _run(self) -> None:
         while not self._stopping.is_set():
