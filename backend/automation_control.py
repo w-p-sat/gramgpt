@@ -15,6 +15,12 @@ class AutomationState(BaseModel):
     emergency_stopped: bool = False
 
 
+def emergency_latched():
+    return select(AutomationControl.id).where(
+        AutomationControl.id == 1, AutomationControl.emergency_stopped.is_(True),
+    ).exists()
+
+
 def automation_allowed(*, allow_paused: bool = False):
     enabled = select(AutomationControl.id).where(
         AutomationControl.id == 1, AutomationControl.enabled.is_(True), AutomationControl.emergency_stopped.is_(False),

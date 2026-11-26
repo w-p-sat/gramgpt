@@ -230,8 +230,10 @@ class AccountCoordinator:
 
     async def claim_task(
         self, db: AsyncSession, task_types: tuple[TaskType, ...] | None = None, *, lease_owner: str | None = None,
+        settings: dict | None = None,
     ) -> CoordinatorTask | None:
-        settings = await asyncio.to_thread(self.get_settings)
+        if settings is None:
+            settings = await asyncio.to_thread(self.get_settings)
         instant = datetime.now(timezone.utc)
         now = instant.replace(tzinfo=None)
         working_accounts = await working_revisions(db, TelegramAccountWorkHours, instant)
@@ -501,6 +503,7 @@ class AccountCoordinator:
     async def _dispatch(self, sessions, handlers, stop, owner: str) -> None:
         active = set()
         loop = asyncio.get_running_loop()
+        scheduled_types = tuple(kind for kind in handlers if kind != "publication")
         heartbeat = loop.time()
         last_cleanup = heartbeat - 3600
         try:
@@ -524,13 +527,19 @@ class AccountCoordinator:
                             break
                         heartbeat = loop.time()
                     async with sessions() as db:
-                        await self.schedule_due_task(db, tuple(kind for kind in handlers if kind != "publication"), lease_owner=owner)
+                        settings = await asyncio.to_thread(self.get_settings)
+                        slots = max(0, settings["task_concurrency"] - len(active))
+                        for _ in range(slots):
+                            if stop.is_set() or not await self.schedule_due_task(
+                                db, scheduled_types, lease_owner=owner, settings=settings,
+                            ):
+                                break
                     if "publication" in handlers:
                         async with sessions() as db:
                             await self.schedule_due_publication(db, owner)
-                    while not stop.is_set() and len(active) < 8:
+                    while not stop.is_set() and len(active) < settings["task_concurrency"]:
                         async with sessions() as db:
-                            task = await self.claim_task(db, task_types=tuple(handlers), lease_owner=owner)
+                            task = await self.claim_task(db, task_types=tuple(handlers), lease_owner=owner, settings=settings)
                         if task is None:
                             break
                         active.add(asyncio.create_task(self._execute_task(sessions, handlers[task.task_type], task, owner)))
@@ -616,6 +625,7 @@ class AccountCoordinator:
 
     async def schedule_due_task(
         self, db: AsyncSession, task_types: tuple[TaskType, ...], *, lease_owner: str | None = None,
+        settings: dict | None = None,
     ) -> bool:
         now = datetime.now(timezone.utc).replace(tzinfo=None)
         schedule = CoordinatorSchedule
@@ -661,7 +671,8 @@ class AccountCoordinator:
             elapsed = (now - due.next_run_at).total_seconds()
             periods = 1 + int(elapsed // due.interval_seconds)
             next_run = due.next_run_at + timedelta(seconds=periods * due.interval_seconds)
-        settings = await asyncio.to_thread(self.get_settings)
+        if settings is None:
+            settings = await asyncio.to_thread(self.get_settings)
         reserved = await db.scalar(
             update(schedule).where(
                 schedule.id == due.id, schedule.next_run_at == due.next_run_at, *eligible,

@@ -139,4 +139,5 @@ async def purge_candidate_data(db: AsyncSession, user_ids) -> None:
 
 async def prune_expired_candidates(db: AsyncSession) -> None:
     expired = select(Candidate.telegram_user_id).where(Candidate.expires_at <= utc_now())
-    await purge_candidate_data(db, expired)
+    if await db.scalar(expired.limit(1)) is not None:
+        await purge_candidate_data(db, expired)

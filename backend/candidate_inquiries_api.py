@@ -10,6 +10,7 @@ from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 
+from automation_control import emergency_latched
 from candidate_analysis_api import CandidateAnalysisView
 from chat_sync_service import SourcePermissionUpdate, set_source_permission
 from candidate_matching import latest_candidate_analysis, matching_vacancies
@@ -180,6 +181,8 @@ def candidate_inquiries_router(get_db) -> APIRouter:
         if not data.consent_confirmed:
             raise HTTPException(status_code=409, detail="Підтвердьте добровільне звернення кандидата")
         await prune_expired_candidates(db)
+        if await db.scalar(select(emergency_latched())):
+            raise HTTPException(status_code=409, detail="Активна аварійна зупинка")
         access = inquiry_access(data.account_id, data.telegram_user_id)
         phone = await db.scalar(access)
         if phone is None:
@@ -195,12 +198,17 @@ def candidate_inquiries_router(get_db) -> APIRouter:
         except ValueError:
             raise HTTPException(status_code=409, detail="Потрібне пряме вхідне повідомлення кандидата") from None
         except DialogSyncError as error:
+            if error.category == "rate_limit":
+                raise HTTPException(
+                    status_code=429, detail="Обмеження Telegram",
+                    headers={"Retry-After": str(error.retry_after or 1)},
+                ) from None
             status = 409 if error.category == "unauthorized" else 503
             raise HTTPException(status_code=status, detail="Не вдалося підтвердити доступ до звернення") from None
         except Exception:
             raise HTTPException(status_code=503, detail="Не вдалося прочитати повідомлення") from None
         key = inquiry_key(data.telegram_user_id, message.received_at, message.text)
-        current_access = access.where(TelegramAccount.phone == phone).exists()
+        current_access = access.where(TelegramAccount.phone == phone, ~emergency_latched()).exists()
         statement = insert(CandidateInquiry).from_select(
             ["account_id", "telegram_user_id", "telegram_message_id", "inquiry_key", "text", "received_at", "consent_confirmed_at"],
             select(

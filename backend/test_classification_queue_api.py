@@ -60,7 +60,10 @@ from models import (
     TelegramSourcePermission,
     Vacancy,
 )
-from telegram_service import InboundInquiryMessage, PublicationNotSent, publish_recruiting_announcement
+from telegram_service import (
+    InboundInquiryMessage, PublicationNotSent, account_dialog, guarded_telegram_read,
+    publish_recruiting_announcement,
+)
 
 
 PREFIX = "/api/classification-queue"
@@ -1297,6 +1300,38 @@ class ClassificationQueueAPITests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(candidates[0]["inquiry_count"], 2)
             self.assertEqual(len((await client.get(route)).json()), 2)
 
+    async def test_emergency_stop_rejects_new_inquiries_and_discards_inflight_result(self):
+        route = "/api/candidate-inquiries"
+        reading = asyncio.Event()
+        release = asyncio.Event()
+
+        async def provider(_phone, _peer, _message_id):
+            reading.set()
+            await release.wait()
+            return InboundInquiryMessage("Synthetic voluntary inquiry", datetime(2026, 5, 1, 12))
+
+        async with self.backend() as (client, _):
+            await self.seed_chat_accounts()
+            user = User(id=77, first_name="Synthetic candidate")
+            with patch("telegram_service.TelegramClient", return_value=self.dialog_client([user])):
+                self.assertEqual((await client.post("/api/accounts/2/chats/sync")).status_code, 200)
+            allowed = await client.put("/api/candidate-inquiry-sources/77", json={"allowed": True})
+            self.assertEqual(allowed.status_code, 200)
+            body = {"account_id": 2, "telegram_user_id": 77, "telegram_message_id": 1, "consent_confirmed": True}
+            with patch("candidate_inquiries_api.read_inbound_inquiry", side_effect=provider) as telegram:
+                accepted = asyncio.create_task(client.post(route, json=body))
+                try:
+                    await asyncio.wait_for(reading.wait(), 5)
+                    stopped = await client.post("/api/coordinator/emergency-stop")
+                    self.assertTrue(stopped.json()["automation"]["emergency_stopped"])
+                    self.assertEqual((await client.post(route, json={**body, "telegram_message_id": 2})).status_code, 409)
+                finally:
+                    release.set()
+                    finished = await asyncio.wait_for(accepted, 5)
+                self.assertEqual(finished.status_code, 409)
+                telegram.assert_awaited_once()
+            self.assertEqual((await client.get(route)).json(), [])
+
     async def test_inquiry_analysis_checks_ai_consent_redacts_contacts_and_persists_relevance(self):
         now = datetime.now(timezone.utc).replace(tzinfo=None)
         async with self.backend() as (client, _):
@@ -2231,13 +2266,21 @@ class ClassificationQueueAPITests(unittest.IsolatedAsyncioTestCase):
             broken = self.dialog_client([self.synthetic_channel()], failure=OSError("Private fixture"))
             unauthorized = self.dialog_client([], authorized=False)
             timed_out = self.dialog_client([], failure=TimeoutError("Private timeout"))
-            with patch("telegram_service.TelegramClient", side_effect=[original, quota, broken, unauthorized, timed_out]):
+            with (
+                patch("telegram_service.TelegramClient", side_effect=[original, quota, broken, unauthorized, timed_out]) as factory,
+                patch("telegram_service.monotonic", return_value=100) as clock,
+            ):
                 empty = await client.post(route + "/sync")
                 self.assertEqual(empty.status_code, 200)
                 self.assertEqual(empty.json()["chats"], [])
                 self.assertIsNotNone(empty.json()["last_synced_at"])
                 throttled = await client.post(route + "/sync")
                 self.assertEqual((throttled.status_code, throttled.headers["Retry-After"]), (429, "17"))
+                clock.return_value = 108
+                blocked = await client.post(route + "/sync")
+                self.assertEqual((blocked.status_code, blocked.headers["Retry-After"]), (429, "9"))
+                self.assertEqual(factory.call_count, 2)
+                clock.return_value = 117
                 failed = await client.post(route + "/sync")
                 self.assertEqual(failed.status_code, 502)
                 self.assertNotIn("Private fixture", failed.text)
@@ -2254,16 +2297,22 @@ class ClassificationQueueAPITests(unittest.IsolatedAsyncioTestCase):
         release = asyncio.Event()
         async with self.backend() as (client, _):
             await self.seed_chat_accounts()
-            slow = self.dialog_client([self.synthetic_channel("Older title")])
-            fast = self.dialog_client([self.synthetic_channel("Newer title")])
-
             async def hold():
                 started.set()
                 await release.wait()
 
-            slow.connect.side_effect = hold
+            requests = 0
+
+            async def snapshots(_phone):
+                nonlocal requests
+                requests += 1
+                if requests == 1:
+                    await hold()
+                    return [account_dialog(self.synthetic_channel("Older title"))]
+                return [account_dialog(self.synthetic_channel("Newer title"))]
+
             route = "/api/accounts/1/chats/sync"
-            with patch("telegram_service.TelegramClient", side_effect=[slow, fast]):
+            with patch("chat_sync_service.list_account_dialogs", side_effect=snapshots):
                 older_request = asyncio.create_task(client.post(route))
                 try:
                     await asyncio.wait_for(started.wait(), 5)
@@ -2288,3 +2337,32 @@ class ClassificationQueueAPITests(unittest.IsolatedAsyncioTestCase):
                     release.set()
                 self.assertEqual((await pending).status_code, 409)
             self.assertEqual((await client.get("/api/accounts/1/chats")).json(), response.json())
+
+    async def test_telegram_read_gate_serializes_each_session_and_bounds_parallel_reads(self):
+        ready = asyncio.Event()
+        release = asyncio.Event()
+        in_use = set()
+        peak = 0
+
+        @guarded_telegram_read
+        async def read(phone):
+            nonlocal peak
+            key = phone.removeprefix("+")
+            self.assertNotIn(key, in_use)
+            in_use.add(key)
+            peak = max(peak, len(in_use))
+            if len(in_use) == 8:
+                ready.set()
+            try:
+                await release.wait()
+            finally:
+                in_use.remove(key)
+
+        pending = asyncio.gather(*(read(str(i)) for i in range(9)), read("+0"))
+        try:
+            await asyncio.wait_for(ready.wait(), timeout=3)
+            self.assertFalse(pending.done())
+        finally:
+            release.set()
+            await pending
+        self.assertEqual(peak, 8)

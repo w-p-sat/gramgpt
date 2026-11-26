@@ -8,7 +8,7 @@ from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from models import (
-    TelegramAccount, TelegramAccountChat, TelegramChat, TelegramChatSyncState,
+    TelegramAccount, TelegramAccountAvailability, TelegramAccountChat, TelegramChat, TelegramChatSyncState,
     TelegramSourcePermission, TelegramSourceReference,
 )
 from telegram_service import AccountDialog, list_account_dialogs
@@ -144,15 +144,17 @@ async def get_chat_catalog(db: AsyncSession) -> list[CatalogChat]:
 
     rows = await db.execute(
         select(
-            TelegramChat, TelegramAccount, TelegramAccountChat, TelegramChatSyncState.last_synced_at,
+            TelegramChat, TelegramAccount, TelegramAccountChat,
+            TelegramChatSyncState.last_synced_at, TelegramAccountAvailability.state,
         )
         .outerjoin(TelegramAccountChat, TelegramChat.telegram_chat_id == TelegramAccountChat.telegram_chat_id)
         .outerjoin(TelegramAccount, TelegramAccount.id == TelegramAccountChat.account_id)
         .outerjoin(TelegramChatSyncState, TelegramChatSyncState.account_id == TelegramAccount.id)
+        .outerjoin(TelegramAccountAvailability, TelegramAccountAvailability.account_id == TelegramAccount.id)
         .order_by(TelegramChat.title, TelegramChat.telegram_chat_id, TelegramAccount.name, TelegramAccount.id)
     )
     catalog: dict[int, CatalogChat] = {}
-    for chat, account, membership, last_synced_at in rows:
+    for chat, account, membership, last_synced_at, health in rows:
         entry = catalog.get(chat.telegram_chat_id)
         if entry is None:
             entry = catalog[chat.telegram_chat_id] = CatalogChat(
@@ -167,6 +169,7 @@ async def get_chat_catalog(db: AsyncSession) -> list[CatalogChat]:
                 enabled=account.enabled, role=account.role, status=account.status, rights=rights,
                 available=(
                     account.enabled and account.status == "connected" and account.role in SYNC_ROLES
+                    and health in (None, "available")
                     and rights is not None and rights.get("can_read") is True
                 ),
                 last_synced_at=last_synced_at.replace(tzinfo=timezone.utc) if last_synced_at else None,

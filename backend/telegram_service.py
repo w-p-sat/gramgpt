@@ -2,7 +2,11 @@
 import asyncio
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from functools import wraps
+from math import ceil
 from pathlib import Path
+from time import monotonic
+from weakref import WeakValueDictionary
 
 from telethon import TelegramClient
 from telethon.utils import get_display_name, get_peer_id
@@ -42,6 +46,45 @@ class DialogSyncError(Exception):
         super().__init__(category)
         self.category = category
         self.retry_after = retry_after
+
+
+class TelegramReadGate:
+    def __init__(self, loop):
+        self.loop = loop
+        self.capacity = asyncio.Semaphore(8)
+        self.sessions = WeakValueDictionary()
+        self.cooldowns: dict[str, float] = {}
+
+
+_read_gate: TelegramReadGate | None = None
+
+
+def guarded_telegram_read(operation):
+    @wraps(operation)
+    async def run(phone: str, *args, **kwargs):
+        global _read_gate
+        loop = asyncio.get_running_loop()
+        if _read_gate is None or _read_gate.loop is not loop:
+            _read_gate = TelegramReadGate(loop)
+        gate = _read_gate
+        key = normalize_phone(phone)
+        lock = gate.sessions.setdefault(key, asyncio.Lock())
+        async with lock, gate.capacity:
+            retry_after = ceil(gate.cooldowns.get(key, 0) - monotonic())
+            if retry_after > 0:
+                raise DialogSyncError("rate_limit", retry_after)
+            gate.cooldowns.pop(key, None)
+            try:
+                return await operation(phone, *args, **kwargs)
+            except (FloodWaitError, DialogSyncError) as error:
+                if isinstance(error, DialogSyncError) and error.category != "rate_limit":
+                    raise
+                delay = max(1, (error.retry_after if isinstance(error, DialogSyncError) else error.seconds) or 1)
+                now = monotonic()
+                gate.cooldowns = {account: until for account, until in gate.cooldowns.items() if until > now}
+                gate.cooldowns[key] = now + delay
+                raise DialogSyncError("rate_limit", delay) from None
+    return run
 
 
 class PublicationNotSent(ValueError):
@@ -92,6 +135,7 @@ def account_dialog(entity) -> AccountDialog | None:
     })
 
 
+@guarded_telegram_read
 async def list_account_dialogs(phone: str) -> list[AccountDialog]:
     dialogs = {}
     try:
@@ -196,6 +240,7 @@ async def finish_login(phone: str, client: TelegramClient):
     }
 
     
+@guarded_telegram_read
 async def get_channel_posts(
     phone: str, channel: str | int, limit: int = 10, *,
     include_chat_id: bool = False, expected_chat_id: int | None = None,
@@ -277,6 +322,7 @@ async def publish_recruiting_announcement(phone: str, chat_id: int, text: str, c
         await client.disconnect()
 
 
+@guarded_telegram_read
 async def read_inbound_inquiry(phone: str, telegram_user_id: int, message_id: int) -> InboundInquiryMessage:
     client = TelegramClient(
         str(get_session_path(phone)), TELEGRAM_API_ID, TELEGRAM_API_HASH,
