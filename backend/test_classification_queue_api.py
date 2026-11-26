@@ -339,6 +339,36 @@ class ClassificationQueueAPITests(unittest.IsolatedAsyncioTestCase):
                 self.assertGreater(pause.paused_until, datetime.now(timezone.utc).replace(tzinfo=None))
                 self.assertIsNone(await coordinator.claim_task(db))
 
+    async def test_coordinator_task_activity_retains_metadata_for_each_attempt(self):
+        coordinator = main.account_coordinator
+        route = "/api/coordinator/task-activity"
+        async with self.backend() as (client, _):
+            await self.seed_chat_accounts()
+            async with self.sessions() as db:
+                task = await coordinator.enqueue_task(db, "sync")
+                first = await coordinator.claim_task(db)
+                self.assertTrue(await coordinator.fail_task(db, task.id, attempt=first.attempts,
+                                                            error=TimeoutError("hidden synthetic text")))
+                await db.refresh(task)
+                task.available_at = task.created_at
+                await db.commit()
+                second = await coordinator.claim_task(db)
+                self.assertTrue(await coordinator.finish_task(db, task.id, attempt=second.attempts, success=True))
+                self.assertFalse(await coordinator.finish_task(db, task.id, attempt=second.attempts, success=True))
+
+        async with self.backend() as (client, _):
+            response = await client.get(route)
+            self.assertEqual(response.status_code, 200)
+            self.assertNotIn("hidden synthetic text", response.text)
+            entries = response.json()
+            self.assertEqual([(item["status"], item["error_category"]) for item in entries],
+                             [("completed", None), ("retry", "timeout")])
+            self.assertEqual([item["attempt"] for item in entries], [2, 1])
+            for item in entries:
+                self.assertEqual((item["task_id"], item["task_type"], item["account_id"]), (task.id, "sync", 1))
+                self.assertGreaterEqual(item["duration_ms"], 0)
+            self.assertEqual((await client.get(route, params={"limit": 1})).json(), entries[:1])
+
     async def test_coordinator_assigns_tasks_only_with_role_access_and_operation_permission(self):
         coordinator = main.account_coordinator
         chat_id = -1000000000042

@@ -5,8 +5,8 @@ from contextlib import asynccontextmanager, closing
 from datetime import datetime, timezone
 from typing import Annotated
 
-from fastapi import FastAPI, Depends, HTTPException
-from coordinator_service import BackgroundWorker, TaskType, account_coordinator
+from fastapi import FastAPI, Depends, HTTPException, Query
+from coordinator_service import BackgroundWorker, TaskActivityEntry, TaskType, account_coordinator
 from ai_service import (
     GeminiError,
     JobRequestClassification,
@@ -1184,6 +1184,13 @@ async def update_coordinator_settings(
 @app.get("/api/coordinator/status")
 async def get_coordinator_status():
     return account_coordinator.get_status()
+
+
+@app.get("/api/coordinator/task-activity")
+async def get_coordinator_task_activity(
+    limit: int = Query(default=50, ge=1, le=200), db: AsyncSession = Depends(get_db),
+) -> list[TaskActivityEntry]:
+    return await account_coordinator.task_activity(db, limit)
 
 
 

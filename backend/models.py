@@ -98,6 +98,19 @@ class CoordinatorControl(Base):
     paused_until: Mapped[datetime | None] = mapped_column(DateTime)
 
 
+class CoordinatorTaskActivity(Base):
+    __tablename__ = "coordinator_task_activity"
+
+    task_id: Mapped[int] = mapped_column(ForeignKey("coordinator_tasks.id", ondelete="CASCADE"), primary_key=True)
+    attempt: Mapped[int] = mapped_column(Integer, primary_key=True)
+    task_type: Mapped[str] = mapped_column(String(32))
+    account_id: Mapped[int | None] = mapped_column(Integer)
+    status: Mapped[str] = mapped_column(String(12))
+    error_category: Mapped[str | None] = mapped_column(String(24))
+    occurred_at: Mapped[datetime] = mapped_column(DateTime, index=True)
+    duration_ms: Mapped[int] = mapped_column(Integer)
+
+
 class TelegramAccount(Base):
     __tablename__ = "telegram_accounts"
     __table_args__ = (
