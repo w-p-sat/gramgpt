@@ -84,6 +84,11 @@ class CatalogAccount(BaseModel):
     account_id: int
     name: str
     active: bool
+    enabled: bool
+    role: str | None
+    status: str
+    rights: dict[str, bool | None] | None
+    available: bool
     last_synced_at: datetime | None
 
 
@@ -98,8 +103,7 @@ class CatalogChat(BaseModel):
 async def get_chat_catalog(db: AsyncSession) -> list[CatalogChat]:
     rows = await db.execute(
         select(
-            TelegramChat, TelegramAccount.id, TelegramAccount.name,
-            TelegramAccountChat.active, TelegramChatSyncState.last_synced_at,
+            TelegramChat, TelegramAccount, TelegramAccountChat, TelegramChatSyncState.last_synced_at,
         )
         .outerjoin(TelegramAccountChat, TelegramChat.telegram_chat_id == TelegramAccountChat.telegram_chat_id)
         .outerjoin(TelegramAccount, TelegramAccount.id == TelegramAccountChat.account_id)
@@ -107,16 +111,22 @@ async def get_chat_catalog(db: AsyncSession) -> list[CatalogChat]:
         .order_by(TelegramChat.title, TelegramChat.telegram_chat_id, TelegramAccount.name, TelegramAccount.id)
     )
     catalog: dict[int, CatalogChat] = {}
-    for chat, account_id, name, active, last_synced_at in rows:
+    for chat, account, membership, last_synced_at in rows:
         entry = catalog.get(chat.telegram_chat_id)
         if entry is None:
             entry = catalog[chat.telegram_chat_id] = CatalogChat(
                 telegram_chat_id=chat.telegram_chat_id, title=chat.title,
                 username=chat.username, chat_type=chat.chat_type,
             )
-        if account_id is not None:
+        if account is not None:
+            rights = membership.rights if membership.active else None
             entry.accounts.append(CatalogAccount(
-                account_id=account_id, name=name, active=active,
+                account_id=account.id, name=account.name, active=membership.active,
+                enabled=account.enabled, role=account.role, status=account.status, rights=rights,
+                available=(
+                    account.enabled and account.status == "connected" and account.role in SYNC_ROLES
+                    and rights is not None and rights.get("can_read") is True
+                ),
                 last_synced_at=last_synced_at.replace(tzinfo=timezone.utc) if last_synced_at else None,
             ))
     return list(catalog.values())

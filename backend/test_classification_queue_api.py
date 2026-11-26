@@ -499,10 +499,30 @@ class ClassificationQueueAPITests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(catalog), 4)
             channel_entry = next(chat for chat in catalog if chat["chat_type"] == "channel")
             self.assertEqual(channel_entry["title"], "Renamed channel")
-            self.assertEqual(channel_entry["accounts"], [
-                {"account_id": 1, "name": "Monitor", "active": False, "last_synced_at": update.json()["last_synced_at"]},
-                {"account_id": 2, "name": "Recruiter", "active": True, "last_synced_at": other.json()["last_synced_at"]},
-            ])
+            monitor_access, recruiter_access = channel_entry["accounts"]
+            self.assertEqual((monitor_access["account_id"], monitor_access["active"], monitor_access["rights"]),
+                             (1, False, None))
+            self.assertEqual(monitor_access["last_synced_at"], update.json()["last_synced_at"])
+            self.assertEqual((recruiter_access["account_id"], recruiter_access["role"], recruiter_access["available"]),
+                             (2, "recruiting", True))
+            self.assertEqual(recruiter_access["last_synced_at"], other.json()["last_synced_at"])
+            self.assertTrue(recruiter_access["rights"]["can_post"])
+
+            async def recruiter_matrix_entry():
+                entries = (await client.get("/api/chats")).json()
+                return next(chat for chat in entries if chat["chat_type"] == "channel")["accounts"][1]
+
+            self.assertEqual((await client.patch("/api/accounts/2/enabled", json={"enabled": False})).status_code, 200)
+            disabled = await recruiter_matrix_entry()
+            self.assertTrue(disabled["active"])
+            self.assertFalse(disabled["enabled"])
+            self.assertFalse(disabled["available"])
+            self.assertEqual((await client.patch("/api/accounts/2/enabled", json={"enabled": True})).status_code, 200)
+            role_route = "/api/accounts/2/role"
+            self.assertEqual((await client.patch(role_route, json={"role": None, "expected_role": "recruiting"})).status_code, 200)
+            self.assertFalse((await recruiter_matrix_entry())["available"])
+            self.assertEqual((await client.patch(role_route, json={"role": "recruiting", "expected_role": None})).status_code, 200)
+            self.assertEqual(await recruiter_matrix_entry(), recruiter_access)
             self.assertEqual((await client.get("/api/channels")).json(), [])
             self.assertEqual((await self.request(client, "GET", "/auto-analysis"))["allowed_chat_ids"], [])
 

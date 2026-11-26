@@ -307,6 +307,18 @@ const localDate = value => value ? new Intl.DateTimeFormat('uk', {
   dateStyle: 'short', timeStyle: 'short',
 }).format(new Date(value)) : '—'
 
+function ChatRights({ rights }) {
+  return rights && (
+    <dl className="mt-1 grid grid-cols-2 gap-x-3 text-xs">
+      {Object.entries(chatRightLabels).filter(([key]) => Object.hasOwn(rights, key)).map(([key, label]) => (
+        <div key={key} className="contents">
+          <dt>{label}</dt><dd>{rights[key] == null ? 'Невідомо' : rights[key] ? 'Так' : 'Ні'}</dd>
+        </div>
+      ))}
+    </dl>
+  )
+}
+
 function AccountChatsPanel({ account, onClose }) {
   const [snapshot, setSnapshot] = useState(null)
   const [syncing, setSyncing] = useState(false)
@@ -378,13 +390,7 @@ function AccountChatsPanel({ account, onClose }) {
             <div>
               <p className={chat.active ? 'text-green-300' : 'text-gray-400'}>{chat.active ? 'Доступний' : 'Доступ втрачено'}</p>
               <p className="text-xs text-gray-400">Востаннє доступний {localDate(chat.last_seen_at)}</p>
-              {chat.rights && <dl className="mt-1 grid grid-cols-2 gap-x-3 text-xs">
-                {Object.entries(chatRightLabels).filter(([key]) => Object.hasOwn(chat.rights, key)).map(([key, label]) => (
-                  <div key={key} className="contents">
-                    <dt>{label}</dt><dd>{chat.rights[key] == null ? 'Невідомо' : chat.rights[key] ? 'Так' : 'Ні'}</dd>
-                  </div>
-                ))}
-              </dl>}
+              <ChatRights rights={chat.rights} />
             </div>
           </li>
         ))}
@@ -502,7 +508,7 @@ function ChatCatalogPage() {
           <table className="w-full text-left text-sm text-gray-300">
             <thead className="border-b border-white/10 text-xs text-gray-400">
               <tr>
-                {['Чат', 'Тип джерела', 'Акаунт', 'Доступ', 'Остання синхронізація'].map(label => (
+                {['Чат', 'Тип джерела', 'Акаунт', 'Доступ', 'Права Telegram', 'Остання синхронізація'].map(label => (
                   <th key={label} scope="col" className="px-3 py-2">{label}</th>
                 ))}
               </tr>
@@ -517,14 +523,22 @@ function ChatCatalogPage() {
                     </span>
                   </th>
                   <td rowSpan={chat.accounts.length + 1} className="px-3 py-2 align-top">{chatTypeLabels[chat.chat_type] ?? chat.chat_type}</td>
-                  {chat.accounts.length === 0 && <td colSpan={3} className="px-3 py-2">Немає пов’язаних акаунтів</td>}
+                  {chat.accounts.length === 0 && <td colSpan={4} className="px-3 py-2">Немає пов’язаних акаунтів</td>}
                 </tr>
                 {chat.accounts.map(account => (
                   <tr key={account.account_id}>
-                    <td className="px-3 py-2">{account.name}</td>
-                    <td className={`px-3 py-2 ${account.active ? 'text-green-300' : 'text-gray-400'}`}>
-                      {account.active ? 'Доступний' : 'Доступ втрачено'}
+                    <td className="px-3 py-2">
+                      {account.name}
+                      <span className="block text-xs text-gray-400">
+                        {accountRoleOptions.find(([role]) => role === (account.role ?? 'none'))?.[1]}
+                        {account.enabled ? '' : ' · Вимкнено'}
+                        {account.status === 'connected' ? '' : ' · Не підключено'}
+                      </span>
                     </td>
+                    <td className={`px-3 py-2 ${account.available ? 'text-green-300' : 'text-gray-400'}`}>
+                      {account.available ? 'Доступний' : account.active ? 'Недоступний для акаунта' : 'Доступ втрачено'}
+                    </td>
+                    <td className="px-3 py-2">{account.rights ? <ChatRights rights={account.rights} /> : '—'}</td>
                     <td className="px-3 py-2">{localDate(account.last_synced_at)}</td>
                   </tr>
                 ))}
