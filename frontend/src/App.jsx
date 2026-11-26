@@ -29,6 +29,7 @@ const navigation = [
     { name: 'Neuro Commenting', icon: MessageSquare },
     { name: 'Parser', icon: Search },
     { name: 'Campaigns', icon: Send },
+    { name: 'Вакансії', icon: Target },
   ]},
   { title: 'TOOLS', items: [
     { name: 'AI Assistant', icon: Bot },
@@ -5016,6 +5017,140 @@ function CoordinatorPage() {
   )
 }
 
+async function vacancyRequest(path, options) {
+  const response = await fetch(`${API_URL}/api/${path}`, options)
+  const data = await response.json()
+  if (!response.ok) throw new Error(typeof data.detail === 'string' ? data.detail : 'Перевірте заповнені поля.')
+  return data
+}
+
+const templateFields = ['title', 'country', 'city', 'salary', 'terms', 'description', 'source', 'valid_until']
+const vacancyFormInput = 'rounded-lg border border-white/10 bg-[#090b0a] px-3 py-2 text-sm text-white'
+
+function TemplateEditor() {
+  const [templates, setTemplates] = useState([])
+  const [vacancies, setVacancies] = useState([])
+  const [form, setForm] = useState({ id: null, name: '', body: '' })
+  const [vacancyId, setVacancyId] = useState('')
+  const [preview, setPreview] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+
+  useEffect(() => {
+    const controller = new AbortController()
+    Promise.all([
+      vacancyRequest('publication-templates', { signal: controller.signal }),
+      vacancyRequest('vacancies?limit=200', { signal: controller.signal }),
+    ]).then(([saved, catalog]) => {
+      if (!controller.signal.aborted) {
+        setTemplates(saved)
+        setVacancies(catalog)
+      }
+    }).catch(() => {
+      if (!controller.signal.aborted) setError('Не вдалося завантажити шаблони.')
+    })
+    return () => controller.abort()
+  }, [])
+
+  function selectTemplate(id) {
+    const selected = templates.find(item => String(item.id) === id)
+    setForm(selected ?? { id: null, name: '', body: '' })
+    setPreview('')
+    setError('')
+  }
+
+  async function save(event) {
+    event.preventDefault()
+    setBusy(true)
+    setError('')
+    try {
+      const saved = await vacancyRequest(form.id ? `publication-templates/${form.id}` : 'publication-templates', {
+        method: form.id ? 'PUT' : 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name: form.name, body: form.body }),
+      })
+      setTemplates(current => [...current.filter(item => item.id !== saved.id), saved].sort((a, b) => a.name.localeCompare(b.name, 'uk')))
+      setForm(saved)
+      setPreview('')
+    } catch (error) {
+      setError(error.message)
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function showPreview() {
+    setBusy(true)
+    setError('')
+    setPreview('')
+    try {
+      const rendered = await vacancyRequest(`publication-templates/${form.id}/preview`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ vacancy_id: Number(vacancyId) }),
+      })
+      setPreview(rendered.text)
+    } catch (error) {
+      setError(error.message)
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const stored = templates.find(item => item.id === form.id)
+  const current = stored?.name === form.name && stored?.body === form.body
+  return (
+    <Section title="Шаблони публікацій">
+      <label className="grid max-w-sm gap-1 text-sm text-gray-300">
+        Шаблон
+        <select className={vacancyFormInput} value={form.id ?? ''} disabled={busy} onChange={event => selectTemplate(event.target.value)}>
+          <option value="">Новий шаблон</option>
+          {templates.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}
+        </select>
+      </label>
+      <form className="grid gap-3 text-sm text-gray-300" onSubmit={save}>
+        <label className="grid max-w-sm gap-1">
+          Назва шаблону
+          <input required maxLength={120} className={vacancyFormInput} value={form.name} disabled={busy}
+            onChange={event => setForm({ ...form, name: event.target.value })} />
+        </label>
+        <label className="grid gap-1">
+          Текст шаблону
+          <textarea required maxLength={6000} rows={5} className={vacancyFormInput} value={form.body} disabled={busy}
+            onChange={event => {
+              setForm({ ...form, body: event.target.value })
+              setPreview('')
+            }} />
+        </label>
+        <p className="break-words text-xs text-gray-400">Поля вакансії {templateFields.map(field => `{${field}}`).join(', ')}</p>
+        <button type="submit" disabled={busy || current}
+          className="w-fit rounded-lg bg-[#a3ff12] px-3 py-2 font-semibold text-black disabled:opacity-40">
+          Зберегти шаблон
+        </button>
+      </form>
+      {form.id && <div className="flex flex-wrap items-end gap-3 text-sm text-gray-300">
+        <label className="grid gap-1">
+          Вакансія для перегляду
+          <select className={vacancyFormInput} value={vacancyId} disabled={busy} onChange={event => {
+            setVacancyId(event.target.value)
+            setPreview('')
+          }}>
+            <option value="">Виберіть вакансію</option>
+            {vacancies.map(item => <option key={item.id} value={item.id}>{item.title}</option>)}
+          </select>
+        </label>
+        <button type="button" disabled={busy || !vacancyId || !current} onClick={showPreview}
+          className="rounded-lg border border-white/10 px-3 py-2 disabled:opacity-40">Переглянути</button>
+      </div>}
+      {preview && <pre className="whitespace-pre-wrap rounded-lg bg-black/20 p-3 text-sm">{preview}</pre>}
+      {error && <p role="alert" className="text-sm text-red-300">{error}</p>}
+    </Section>
+  )
+}
+
+function VacancyAdminPage() {
+  return <TemplateEditor />
+}
+
 function Placeholder({ title }) {
   return (
     <div className="flex min-h-[380px] flex-col items-center justify-center rounded-2xl border border-white/[0.07] bg-[#111512] text-center">
@@ -5107,6 +5242,8 @@ export default function App() {
             <NeuroCommentingPage/>
           ) : active === 'Task Manager' ? (
             <CoordinatorPage/>
+          ) : active === 'Вакансії' ? (
+            <VacancyAdminPage/>
           ) : (
             <Placeholder title={active}/>
           )}

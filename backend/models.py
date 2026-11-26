@@ -362,6 +362,16 @@ class Vacancy(Base):
     updated_at: Mapped[datetime] = mapped_column(DateTime)
 
 
+class PublicationTemplate(Base):
+    __tablename__ = "publication_templates"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    name: Mapped[str] = mapped_column(String(120))
+    name_key: Mapped[str] = mapped_column(String(120), unique=True)
+    body: Mapped[str] = mapped_column(String(6000))
+    updated_at: Mapped[datetime] = mapped_column(DateTime)
+
+
 class CommentDraft(Base):
     __tablename__ = "comment_drafts"
 

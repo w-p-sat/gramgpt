@@ -942,6 +942,29 @@ class ClassificationQueueAPITests(unittest.IsolatedAsyncioTestCase):
         async with self.backend() as (client, _):
             self.assertEqual(len((await client.get(route)).json()), 3)
 
+    async def test_publication_templates_store_edit_and_preview_vacancy_fields(self):
+        route = "/api/publication-templates"
+        async with self.backend() as (client, _):
+            for body in ("{missing}", "{title!r}", "{title:>10}", "{title"):
+                rejected = await client.post(route, json={"name": "Invalid template", "body": body})
+                self.assertEqual(rejected.status_code, 422)
+            vacancy = (await client.post("/api/vacancies", json={
+                "title": "Монтажник", "country": "Польща", "description": "Умови {приклад}",
+                "source": "urn:test:template",
+            })).json()
+            created = await client.post(route, json={"name": "Короткий", "body": "{title} · {country}\n{description}"})
+            self.assertEqual(created.status_code, 201)
+            template = created.json()
+            entry = f"{route}/{template['id']}"
+            payload = {"vacancy_id": vacancy["id"]}
+            rendered = (await client.post(entry + "/preview", json=payload)).json()
+            self.assertEqual(rendered, {"text": "Монтажник · Польща\nУмови {приклад}"})
+            changed = (await client.put(entry, json={"name": "Розширений", "body": "{title}\nЗарплата {salary}"})).json()
+            self.assertEqual(changed["id"], template["id"])
+            self.assertEqual((await client.post(entry + "/preview", json=payload)).status_code, 409)
+        async with self.backend() as (client, _):
+            self.assertEqual((await client.get(route)).json(), [changed])
+
     async def test_shutdown_drains_active_job(self):
         entered = threading.Event()
         release = threading.Event()
