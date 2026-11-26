@@ -911,6 +911,37 @@ class ClassificationQueueAPITests(unittest.IsolatedAsyncioTestCase):
         async with self.backend() as (client, _):
             self.assertEqual((await client.get(vacancy)).json(), archived)
 
+    async def test_vacancy_bulk_import_reports_invalid_rows_and_does_not_overwrite_duplicates(self):
+        route = "/api/vacancies"
+        fixture = {
+            "title": "Монтажник", "country": "Польща", "city": "Краків",
+            "description": "Синтетичний опис", "source": "urn:test:import-1", "valid_until": "2099-01-01",
+        }
+        async with self.backend() as (client, _):
+            created = (await client.post(route, json=fixture)).json()
+            verified = (await client.post(f"{route}/{created['id']}/verify")).json()
+            second = {**fixture, "source": "urn:test:import-2"}
+            imported = await client.post(route + "/import", json={"rows": [
+                {**fixture, "title": " монтажник ", "salary": "changed"},
+                second, {**second, "country": " ПОЛЬЩА "},
+                {**second, "title": ""}, {"source": "urn:test:invalid-row"}, "bad row",
+            ]})
+            self.assertEqual(imported.status_code, 200)
+            self.assertEqual(imported.json(), {"added": 1, "duplicates": 2, "invalid_rows": [
+                {"row": 4, "fields": ["title"]},
+                {"row": 5, "fields": ["country", "description", "title"]},
+                {"row": 6, "fields": ["record"]},
+            ]})
+            self.assertEqual((await client.get(f"{route}/{created['id']}")).json(), verified)
+            third = {**fixture, "source": "urn:test:import-3"}
+            concurrent = await asyncio.gather(*(
+                client.post(route + "/import", json={"rows": [third]}) for _ in range(3)
+            ))
+            self.assertEqual(sum(response.json()["added"] for response in concurrent), 1)
+            self.assertEqual(sum(response.json()["duplicates"] for response in concurrent), 2)
+        async with self.backend() as (client, _):
+            self.assertEqual(len((await client.get(route)).json()), 3)
+
     async def test_shutdown_drains_active_job(self):
         entered = threading.Event()
         release = threading.Event()

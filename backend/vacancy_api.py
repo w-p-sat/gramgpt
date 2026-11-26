@@ -5,7 +5,7 @@ from hashlib import sha256
 from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query
-from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, field_validator
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, ValidationError, field_validator
 from sqlalchemy import select, update
 from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.exc import IntegrityError
@@ -57,6 +57,21 @@ class VacancyView(VacancyInput):
 
 class VacancyVerification(BaseModel):
     expected_updated_at: AwareDatetime | None = None
+
+
+class VacancyImportRequest(BaseModel):
+    rows: list[object] = Field(min_length=1, max_length=500)
+
+
+class VacancyImportIssue(BaseModel):
+    row: int
+    fields: list[str]
+
+
+class VacancyImportResult(BaseModel):
+    added: int
+    duplicates: int
+    invalid_rows: list[VacancyImportIssue]
 
 
 def utc_now() -> datetime:
@@ -116,6 +131,34 @@ def vacancy_router(get_db) -> APIRouter:
     @router.get("/{vacancy_id}")
     async def get_vacancy(vacancy_id: int, db: DB) -> VacancyView:
         return VacancyView.from_record(await require_vacancy(db, vacancy_id))
+
+    @router.post("/import")
+    async def import_vacancies(data: VacancyImportRequest, db: DB) -> VacancyImportResult:
+        valid = {}
+        issues = []
+        now = utc_now()
+        for number, row in enumerate(data.rows, start=1):
+            try:
+                vacancy = VacancyInput.model_validate(row)
+            except ValidationError as error:
+                fields = sorted({
+                    ".".join(map(str, issue["loc"])) or "record"
+                    for issue in error.errors(include_url=False, include_context=False, include_input=False)
+                })
+                issues.append(VacancyImportIssue(row=number, fields=fields))
+                continue
+            fields = vacancy_fields(vacancy)
+            valid.setdefault(fields["fingerprint"], {**fields, "status": "draft", "created_at": now, "updated_at": now})
+
+        added = 0
+        if valid:
+            statement = insert(Vacancy).values(list(valid.values()))
+            inserted = await db.scalars(statement.on_conflict_do_nothing(
+                index_elements=[Vacancy.fingerprint],
+            ).returning(Vacancy.id))
+            added = len(inserted.all())
+            await db.commit()
+        return VacancyImportResult(added=added, duplicates=len(data.rows) - len(issues) - added, invalid_rows=issues)
 
     @router.put("/{vacancy_id}")
     async def update_vacancy(vacancy_id: int, data: VacancyInput, db: DB) -> VacancyView:
