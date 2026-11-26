@@ -1558,6 +1558,40 @@ class ClassificationQueueAPITests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(by_id[2]["availability"], "unknown")
             self.assertEqual(by_id[2]["duration_ms"], 0)
 
+    async def test_source_analytics_counts_allowed_posts_relevance_and_private_inbound_evidence(self):
+        now = datetime.now(timezone.utc).replace(tzinfo=None)
+        async with self.backend() as (client, _):
+            await self.seed_chat_accounts()
+            async with self.sessions() as db:
+                db.add_all([
+                    TelegramChat(telegram_chat_id=chat_id, title=f"Fixture {chat_id}", chat_type=kind, observed_at=now)
+                    for chat_id, kind in ((-10042, "channel"), (-10043, "group"), (77, "private"), (78, "private"))
+                ])
+                db.add(TelegramSourcePermission(telegram_chat_id=-10042, operation="monitoring", allowed=True))
+                db.add_all([
+                    MonitoredPost(channel_id=index, post_id=9, text="Fixture", telegram_chat_id=chat_id)
+                    for index, chat_id in enumerate((-10042, -10042, -10043), start=1)
+                ])
+                db.add(Candidate(telegram_user_id=77, status="new", created_at=now, expires_at=now + timedelta(days=10)))
+                inquiry = CandidateInquiry(account_id=2, telegram_user_id=77, telegram_message_id=1, text="Fixture",
+                                            received_at=now, consent_confirmed_at=now)
+                db.add(inquiry)
+                db.add(CoordinatorTask(id=4, task_type="monitoring", status="failed", priority=0,
+                                       chat_id=-10042, account_id=1, created_at=now))
+                await db.flush()
+                db.add(CandidateInquiryAnalysis(inquiry_id=inquiry.id, intends_employment=True,
+                                                 relevant=True, confidence=0.8, analyzed_at=now))
+                db.add(CoordinatorTaskActivity(task_id=4, attempt=1, task_type="monitoring", account_id=1,
+                                               status="failed", error_category="timeout", occurred_at=now, duration_ms=500))
+                await db.commit()
+            response = await client.get("/api/analytics/sources")
+            self.assertEqual(response.status_code, 200)
+            rows = {item["chat_id"]: item for item in response.json()}
+            self.assertNotIn(78, rows)
+            self.assertEqual((rows[-10042]["allowed_messages"], rows[-10042]["errors"]), (1, 1))
+            self.assertEqual(rows[-10043]["allowed_messages"], 0)
+            self.assertEqual((rows[77]["voluntary_responses"], rows[77]["relevant_inquiries"]), (1, 1))
+
     async def test_shutdown_drains_active_job(self):
         entered = threading.Event()
         release = threading.Event()

@@ -6,8 +6,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from coordinator_service import account_coordinator
 from models import (
-    Candidate, CandidateInquiry, CoordinatorTask, CoordinatorTaskActivity,
-    PublicationPlan, TelegramAccount, TelegramAccountAvailability,
+    Candidate, CandidateInquiry, CandidateInquiryAnalysis, CoordinatorTask, CoordinatorTaskActivity, MonitoredPost,
+    PublicationPlan, TelegramAccount, TelegramAccountAvailability, TelegramChat, TelegramSourcePermission,
 )
 from work_hours import local_day_bounds
 
@@ -99,3 +99,42 @@ async def account_metrics(db: AsyncSession) -> list[dict]:
         }
         for row in rows
     ]
+
+
+async def source_metrics(db: AsyncSession) -> list[dict]:
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
+    messages = (
+        select(MonitoredPost.telegram_chat_id.label("chat_id"), func.count(MonitoredPost.post_id.distinct()).label("messages"))
+        .join(TelegramSourcePermission, TelegramSourcePermission.telegram_chat_id == MonitoredPost.telegram_chat_id)
+        .where(TelegramSourcePermission.operation == "monitoring", TelegramSourcePermission.allowed.is_(True))
+        .group_by(MonitoredPost.telegram_chat_id).subquery()
+    )
+    inquiries = (
+        select(
+            CandidateInquiry.telegram_user_id.label("chat_id"), func.count(CandidateInquiry.id).label("responses"),
+            func.sum(case((CandidateInquiryAnalysis.relevant.is_(True), 1), else_=0)).label("relevant"),
+        )
+        .join(Candidate, Candidate.telegram_user_id == CandidateInquiry.telegram_user_id)
+        .outerjoin(CandidateInquiryAnalysis)
+        .where(Candidate.expires_at > now)
+        .group_by(CandidateInquiry.telegram_user_id).subquery()
+    )
+    errors = (
+        select(CoordinatorTask.chat_id, func.count(CoordinatorTaskActivity.error_category).label("errors"))
+        .join(CoordinatorTaskActivity, CoordinatorTaskActivity.task_id == CoordinatorTask.id)
+        .where(CoordinatorTask.chat_id.is_not(None))
+        .group_by(CoordinatorTask.chat_id).subquery()
+    )
+    rows = await db.execute(
+        select(TelegramChat, messages.c.messages, inquiries.c.responses, inquiries.c.relevant, errors.c.errors)
+        .outerjoin(messages, messages.c.chat_id == TelegramChat.telegram_chat_id)
+        .outerjoin(inquiries, inquiries.c.chat_id == TelegramChat.telegram_chat_id)
+        .outerjoin(errors, errors.c.chat_id == TelegramChat.telegram_chat_id)
+        .where(or_(TelegramChat.chat_type != "private", inquiries.c.responses.is_not(None)))
+        .order_by(TelegramChat.title, TelegramChat.telegram_chat_id)
+    )
+    return [{
+        "chat_id": chat.telegram_chat_id, "title": chat.title, "chat_type": chat.chat_type,
+        "allowed_messages": total or 0, "voluntary_responses": responses or 0,
+        "relevant_inquiries": relevant or 0, "errors": failed or 0,
+    } for chat, total, responses, relevant, failed in rows]

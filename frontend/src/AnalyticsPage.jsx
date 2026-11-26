@@ -23,17 +23,24 @@ const accountColumns = [
   ['completed', 'Завершено'], ['errors', 'Помилки'], ['duration', 'Тривалість, с'],
   ['pending', 'У черзі'], ['running', 'У роботі'],
 ]
+const sourceColumns = [
+  ['title', 'Джерело'], ['type', 'Тип'], ['allowed_messages', 'Дозволені повідомлення'],
+  ['voluntary_responses', 'Добровільні відгуки'], ['relevant_inquiries', 'Релевантні звернення'], ['errors', 'Помилки'],
+]
 
-export default function AnalyticsPage({ Section, request, formatDate, availabilityLabels }) {
+export default function AnalyticsPage({ Section, request, formatDate, availabilityLabels, chatTypeLabels }) {
   const [accounts, setAccounts] = useState(null)
+  const [sources, setSources] = useState(null)
   const [revision, setRevision] = useState(0)
   const [error, setError] = useState(false)
 
   useEffect(() => {
     const controller = new AbortController()
-    request('analytics/accounts', { signal: controller.signal }).then(data => {
+    Promise.all(['analytics/accounts', 'analytics/sources'].map(path => request(path, { signal: controller.signal })))
+      .then(([accountRows, sourceRows]) => {
       if (!controller.signal.aborted) {
-        setAccounts(data)
+        setAccounts(accountRows)
+        setSources(sourceRows)
         setError(false)
       }
     }).catch(() => {
@@ -52,6 +59,11 @@ export default function AnalyticsPage({ Section, request, formatDate, availabili
           ...row, id: row.account_id, state: row.enabled ? availabilityLabels[row.availability] : 'Вимкнено',
           checked: formatDate(row.last_success_at), duration: durationFormat.format(row.duration_ms / 1000),
         }))
+      } />}
+    </Section>
+    <Section title="Статистика джерел">
+      {sources && <MetricTable columns={sourceColumns} empty="Даних за джерелами поки немає." rows={
+        sources.map(row => ({ ...row, id: row.chat_id, type: chatTypeLabels[row.chat_type] ?? row.chat_type }))
       } />}
     </Section>
   </div>

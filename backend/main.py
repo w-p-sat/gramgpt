@@ -56,10 +56,10 @@ from publication_sources_api import publication_sources_router
 from publication_plans_api import publication_plans_router
 from publication_service import run_publication_task
 from candidate_inquiries_api import candidate_inquiries_router
-from candidate_store import initialize_candidates
+from candidate_store import initialize_candidates, local_candidate_access
 from candidate_analysis_api import candidate_analysis_router
 from candidate_replies_api import candidate_replies_router
-from analytics_stats import account_metrics, dashboard_metrics
+from analytics_stats import account_metrics, dashboard_metrics, source_metrics
 
 
 from telegram_service import (
@@ -242,6 +242,11 @@ async def dashboard(
 @app.get("/api/analytics/accounts")
 async def get_account_metrics(db: AsyncSession = Depends(get_db)):
     return await account_metrics(db)
+
+
+@app.get("/api/analytics/sources", dependencies=[Depends(local_candidate_access)])
+async def get_source_metrics(db: AsyncSession = Depends(get_db)):
+    return await source_metrics(db)
 
 
 @app.get("/api/accounts")
