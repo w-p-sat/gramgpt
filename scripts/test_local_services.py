@@ -1,0 +1,75 @@
+import socket
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+
+from local_services import HOST, check_ports, healthy, request_stop, supervise
+
+
+FAKE_SERVICE = """
+import sys
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+
+class Handler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(b'{"status":"healthy"}')
+
+port, marker = int(sys.argv[1]), Path(sys.argv[2])
+with HTTPServer(("127.0.0.1", port), Handler) as service:
+    service.timeout = 0.1
+    while not marker.exists():
+        service.handle_request()
+Path(f"closed-{port}").write_text("ok")
+"""
+
+
+class LocalServiceTests(unittest.TestCase):
+    def test_detects_occupied_port(self):
+        with socket.socket() as held:
+            held.bind((HOST, 0))
+            held.listen()
+            with self.assertRaisesRegex(RuntimeError, str(held.getsockname()[1])):
+                check_ports([held.getsockname()[1]])
+
+    def test_ready_stop_and_restart_both_children(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            fixture = root / "fixture.py"
+            fixture.write_text(FAKE_SERVICE)
+            runtime = root / "runtime"
+            with socket.socket() as first, socket.socket() as second:
+                first.bind((HOST, 0))
+                second.bind((HOST, 0))
+                current = {first.getsockname()[1]: "/api/health", second.getsockname()[1]: "/"}
+            calls = [([sys.executable, str(fixture), str(port)], root) for port in current]
+            failures = []
+
+            def run():
+                try:
+                    supervise(runtime, calls, current, startup_timeout=6, shutdown_timeout=4)
+                except Exception as exc:
+                    failures.append(exc)
+
+            for _ in range(2):
+                thread = threading.Thread(target=run)
+                thread.start()
+                try:
+                    deadline = time.monotonic() + 6
+                    while not all(healthy(port, path) for port, path in current.items()):
+                        self.assertLess(time.monotonic(), deadline, failures)
+                        time.sleep(0.1)
+                finally:
+                    request_stop(runtime, timeout=6)
+                    thread.join(timeout=6)
+                self.assertFalse(thread.is_alive())
+                self.assertEqual(failures, [])
+                for port in current:
+                    acknowledgement = root / f"closed-{port}"
+                    self.assertTrue(acknowledgement.exists())
+                    acknowledgement.unlink()
