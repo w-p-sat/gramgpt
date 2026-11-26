@@ -1,4 +1,5 @@
 from datetime import datetime, timedelta
+from hashlib import sha256
 from ipaddress import ip_address
 
 from fastapi import HTTPException, Request, Response
@@ -6,11 +7,30 @@ from sqlalchemy import delete, func, literal, select, update
 from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from models import Candidate, CandidateInquiry, TelegramSourcePermission
+from models import Candidate, CandidateInquiry, CandidateInquiryReceipt, TelegramSourcePermission
 from vacancy_api import utc_now
 
 
 CANDIDATE_RETENTION_DAYS = 90
+
+
+def inquiry_key(user_id: int, received_at: datetime, text: str) -> str:
+    return sha256(f"{user_id}:{received_at.isoformat(timespec='microseconds')}:{text.strip()}".encode()).hexdigest()
+
+
+def inquiry_by_receipt(account_id: int, user_id: int, message_id: int):
+    return select(CandidateInquiry).join(CandidateInquiryReceipt).where(
+        CandidateInquiryReceipt.account_id == account_id,
+        CandidateInquiryReceipt.telegram_user_id == user_id,
+        CandidateInquiryReceipt.telegram_message_id == message_id,
+    )
+
+
+async def record_inquiry_receipt(db: AsyncSession, account_id: int, user_id: int, message_id: int, inquiry_id: int) -> None:
+    statement = insert(CandidateInquiryReceipt).values(
+        account_id=account_id, telegram_user_id=user_id, telegram_message_id=message_id, inquiry_id=inquiry_id,
+    )
+    await db.execute(statement.on_conflict_do_nothing())
 
 
 async def local_candidate_access(request: Request, response: Response) -> None:
@@ -42,6 +62,18 @@ async def initialize_candidates(db: AsyncSession) -> None:
     )
     await db.execute(statement.on_conflict_do_nothing(index_elements=[Candidate.telegram_user_id]))
     await prune_expired_candidates(db)
+    old_rows = await db.scalars(select(CandidateInquiry).where(CandidateInquiry.inquiry_key.is_(None)).order_by(CandidateInquiry.id))
+    for row in old_rows:
+        key = inquiry_key(row.telegram_user_id, row.received_at, row.text)
+        canonical = await db.scalar(select(CandidateInquiry.id).where(CandidateInquiry.inquiry_key == key))
+        if canonical is None:
+            row.inquiry_key = key
+            canonical = row.id
+        if row.account_id is not None:
+            await record_inquiry_receipt(db, row.account_id, row.telegram_user_id, row.telegram_message_id, canonical)
+        if row.id != canonical:
+            await db.delete(row)
+    await db.commit()
 
 
 async def purge_candidate_data(db: AsyncSession, user_ids) -> None:
@@ -49,6 +81,7 @@ async def purge_candidate_data(db: AsyncSession, user_ids) -> None:
         TelegramSourcePermission.operation == "candidate_inquiry",
         TelegramSourcePermission.telegram_chat_id.in_(user_ids),
     ).values(allowed=False))
+    await db.execute(delete(CandidateInquiryReceipt).where(CandidateInquiryReceipt.telegram_user_id.in_(user_ids)))
     await db.execute(delete(CandidateInquiry).where(CandidateInquiry.telegram_user_id.in_(user_ids)))
     await db.execute(delete(Candidate).where(Candidate.telegram_user_id.in_(user_ids)))
     await db.commit()

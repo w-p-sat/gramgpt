@@ -115,6 +115,12 @@ async def init_db():
         ):
             if name not in plan_columns:
                 await connection.exec_driver_sql(f"ALTER TABLE publication_plans ADD COLUMN {name} {definition}")
+        columns = await connection.exec_driver_sql("PRAGMA table_info(candidate_inquiries)")
+        if "inquiry_key" not in {row[1] for row in columns}:
+            await connection.exec_driver_sql("ALTER TABLE candidate_inquiries ADD COLUMN inquiry_key VARCHAR(64)")
+        await connection.exec_driver_sql(
+            "CREATE UNIQUE INDEX IF NOT EXISTS ix_candidate_inquiries_key ON candidate_inquiries (inquiry_key)"
+        )
 
 
 # Закриття підключення

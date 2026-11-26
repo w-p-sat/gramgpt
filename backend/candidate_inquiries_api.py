@@ -9,7 +9,10 @@ from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from chat_sync_service import SourcePermissionUpdate, set_source_permission
-from candidate_store import local_candidate_access, prune_expired_candidates, purge_candidate_data, register_candidate
+from candidate_store import (
+    inquiry_by_receipt, inquiry_key, local_candidate_access, prune_expired_candidates,
+    purge_candidate_data, record_inquiry_receipt, register_candidate,
+)
 from models import (
     Candidate, CandidateInquiry, TelegramAccount, TelegramAccountAvailability, TelegramAccountChat,
     TelegramChat, TelegramSourcePermission,
@@ -124,11 +127,8 @@ def candidate_inquiries_router(get_db) -> APIRouter:
         phone = await db.scalar(access)
         if phone is None:
             raise HTTPException(status_code=409, detail="Потрібні дозвіл джерела та доступ активного рекрутингового акаунта")
-        identity = (
-            CandidateInquiry.account_id == data.account_id, CandidateInquiry.telegram_user_id == data.telegram_user_id,
-            CandidateInquiry.telegram_message_id == data.telegram_message_id,
-        )
-        existing = await db.scalar(select(CandidateInquiry).where(*identity))
+        receipt = inquiry_by_receipt(data.account_id, data.telegram_user_id, data.telegram_message_id)
+        existing = await db.scalar(receipt)
         if existing is not None:
             return InquiryView.from_record(existing)
         await db.rollback()
@@ -142,19 +142,24 @@ def candidate_inquiries_router(get_db) -> APIRouter:
             raise HTTPException(status_code=status, detail="Не вдалося підтвердити доступ до звернення") from None
         except Exception:
             raise HTTPException(status_code=503, detail="Не вдалося прочитати повідомлення") from None
+        key = inquiry_key(data.telegram_user_id, message.received_at, message.text)
+        current_access = access.where(TelegramAccount.phone == phone).exists()
         statement = insert(CandidateInquiry).from_select(
-            ["account_id", "telegram_user_id", "telegram_message_id", "text", "received_at", "consent_confirmed_at"],
+            ["account_id", "telegram_user_id", "telegram_message_id", "inquiry_key", "text", "received_at", "consent_confirmed_at"],
             select(
                 literal(data.account_id), literal(data.telegram_user_id), literal(data.telegram_message_id),
-                literal(message.text), literal(message.received_at), literal(utc_now()),
-            ).where(access.where(TelegramAccount.phone == phone).exists()),
+                literal(key), literal(message.text), literal(message.received_at), literal(utc_now()),
+            ).where(current_access),
         )
         row = await db.scalar(statement.on_conflict_do_nothing().returning(CandidateInquiry))
         if row is None:
-            row = await db.scalar(select(CandidateInquiry).where(*identity))
+            row = await db.scalar(receipt.where(current_access))
+        if row is None:
+            row = await db.scalar(select(CandidateInquiry).where(CandidateInquiry.inquiry_key == key, current_access))
         if row is None:
             raise HTTPException(status_code=409, detail="Доступ до звернення змінився")
         await register_candidate(db, row.telegram_user_id, row.consent_confirmed_at)
+        await record_inquiry_receipt(db, data.account_id, data.telegram_user_id, data.telegram_message_id, row.id)
         await db.commit()
         return InquiryView.from_record(row)
 

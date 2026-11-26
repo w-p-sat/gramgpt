@@ -36,6 +36,7 @@ from models import (
     AutomationControl,
     Candidate,
     CandidateInquiry,
+    CandidateInquiryReceipt,
     ClassificationJob,
     ClassificationJobError,
     CoordinatorControl,
@@ -50,7 +51,7 @@ from models import (
     TelegramChatMonitorState,
     TelegramSourcePermission,
 )
-from telegram_service import PublicationNotSent, publish_recruiting_announcement
+from telegram_service import InboundInquiryMessage, PublicationNotSent, publish_recruiting_announcement
 
 
 PREFIX = "/api/classification-queue"
@@ -1252,6 +1253,40 @@ class ClassificationQueueAPITests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((await client.get("/api/candidate-inquiries")).json(), [])
             async with self.sessions() as db:
                 self.assertFalse((await db.get(TelegramSourcePermission, (78, "candidate_inquiry"))).allowed)
+
+    async def test_candidate_inquiries_deduplicate_across_accounts_and_keep_distinct_messages(self):
+        route = "/api/candidate-inquiries"
+        received = datetime(2026, 5, 1, 12)
+        user = User(id=77, first_name="Synthetic candidate")
+        async with self.backend() as (client, _):
+            await self.seed_chat_accounts()
+            self.assertEqual((await client.patch("/api/accounts/1/role", json={
+                "role": "recruiting", "expected_role": "monitoring",
+            })).status_code, 200)
+            with patch("telegram_service.TelegramClient", side_effect=[self.dialog_client([user]), self.dialog_client([user])]):
+                for account_id in (1, 2):
+                    self.assertEqual((await client.post(f"/api/accounts/{account_id}/chats/sync")).status_code, 200)
+            self.assertEqual((await client.put("/api/candidate-inquiry-sources/77", json={"allowed": True})).status_code, 200)
+            first = {"account_id": 1, "telegram_message_id": 8, "telegram_user_id": 77, "consent_confirmed": True}
+            second = {**first, "account_id": 2, "telegram_message_id": 36}
+            sample = InboundInquiryMessage("Synthetic repeated inquiry", received)
+            with patch("candidate_inquiries_api.read_inbound_inquiry", return_value=sample) as reader:
+                left, right = await asyncio.gather(client.post(route, json=first), client.post(route, json=second))
+                self.assertEqual((left.status_code, right.status_code), (201, 201))
+                self.assertEqual(left.json()["id"], right.json()["id"])
+                self.assertEqual((await client.post(route, json=second)).json()["id"], left.json()["id"])
+                self.assertEqual(reader.await_count, 2)
+                reader.return_value = InboundInquiryMessage(sample.text, received + timedelta(minutes=1))
+                later = await client.post(route, json={**second, "telegram_message_id": 37})
+                self.assertNotEqual(later.json()["id"], left.json()["id"])
+            async with self.sessions() as db:
+                receipts = (await db.scalars(select(CandidateInquiryReceipt))).all()
+                self.assertEqual(len(receipts), 3)
+        async with self.backend() as (client, _):
+            candidates = (await client.get("/api/candidates")).json()
+            self.assertEqual(len(candidates), 1)
+            self.assertEqual(candidates[0]["inquiry_count"], 2)
+            self.assertEqual(len((await client.get(route)).json()), 2)
 
     async def test_shutdown_drains_active_job(self):
         entered = threading.Event()

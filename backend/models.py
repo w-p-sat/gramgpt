@@ -434,15 +434,28 @@ class Candidate(Base):
 
 class CandidateInquiry(Base):
     __tablename__ = "candidate_inquiries"
-    __table_args__ = (UniqueConstraint("account_id", "telegram_user_id", "telegram_message_id"),)
+    __table_args__ = (
+        UniqueConstraint("account_id", "telegram_user_id", "telegram_message_id"),
+        Index("ix_candidate_inquiries_key", "inquiry_key", unique=True),
+    )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     account_id: Mapped[int | None] = mapped_column(ForeignKey("telegram_accounts.id", ondelete="SET NULL"))
     telegram_user_id: Mapped[int] = mapped_column(Integer, index=True)
     telegram_message_id: Mapped[int] = mapped_column(Integer)
+    inquiry_key: Mapped[str | None] = mapped_column(String(64))
     text: Mapped[str] = mapped_column(String(4000))
     received_at: Mapped[datetime] = mapped_column(DateTime)
     consent_confirmed_at: Mapped[datetime] = mapped_column(DateTime)
+
+
+class CandidateInquiryReceipt(Base):
+    __tablename__ = "candidate_inquiry_receipts"
+
+    account_id: Mapped[int] = mapped_column(ForeignKey("telegram_accounts.id", ondelete="CASCADE"), primary_key=True)
+    telegram_user_id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    telegram_message_id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    inquiry_id: Mapped[int] = mapped_column(ForeignKey("candidate_inquiries.id", ondelete="CASCADE"), index=True)
 
 
 class CommentDraft(Base):

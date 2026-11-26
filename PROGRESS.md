@@ -1,6 +1,6 @@
 ﻿# Прогрес GramGPT
 
-Завершено 64 із 80 кроків (80%). Наступний крок — 65.
+Завершено 65 із 80 кроків (81,25%). Наступний крок — 66.
 
 | Крок | Статус | Файли та результат | Тести або проблеми |
 | --- | --- | --- | --- |
@@ -42,7 +42,8 @@
 | 62. Інтерфейс вакансій | completed | frontend/src/App.jsx, frontend/src/VacancyWorkflows.jsx. Каталог, імпорт, шаблони, джерела, чернетки, календар та історія. | 4 інтеграційні тести, збірка, lint і наскрізний браузерний тест пройшли. |
 | 63. Реєстрація вхідних звернень | completed | backend/models.py, backend/chat_sync_service.py, backend/telegram_service.py, backend/candidate_inquiries_api.py, backend/main.py, backend/test_classification_queue_api.py. Реєстрація підтвердженого прямого вхідного повідомлення з погодженого приватного чату. | 2 тести з підмінним Telegram пройшли. |
 | 64. База кандидатів | completed | backend/models.py, backend/candidate_store.py, backend/candidate_inquiries_api.py, backend/main.py, backend/test_classification_queue_api.py. Мінімальні картки, 90-денний строк, локальний доступ, очищення та видалення. | 3 тести міграції, конфіденційності й видалення пройшли. |
-| 65–80 | pending | Послідовність у PLAN.md. | — |
+| 65. Захист від дублікатів | completed | backend/models.py, backend/database.py, backend/candidate_store.py, backend/candidate_inquiries_api.py, backend/test_classification_queue_api.py. Одне звернення на автора, UTC-час і текст зі збереженням походження. | 3 тести дедуплікації, збереження й видалення пройшли. |
+| 66–80 | pending | Послідовність у PLAN.md. | — |
 
 Координатор перевіряє дозволи каталогу під час розподілу завдань. Вхідні звернення реєструються вручну з підтвердженням згоди й перевіркою одного повідомлення.
 
