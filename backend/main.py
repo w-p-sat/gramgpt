@@ -53,6 +53,7 @@ from publication_templates_api import publication_templates_router
 from publication_drafts_api import publication_drafts_router
 from publication_sources_api import publication_sources_router
 from publication_plans_api import publication_plans_router
+from publication_service import run_publication_task
 
 
 from telegram_service import (
@@ -95,7 +96,10 @@ async def lifespan(app: FastAPI):
 
     async def start_dispatch_worker():
         started = await account_coordinator.start_dispatch(
-            AsyncSessionLocal, {"sync": synchronize_task, "monitoring": monitor_source_task, "ai_analysis": analyze_source_task},
+            AsyncSessionLocal, {
+                "sync": synchronize_task, "monitoring": monitor_source_task,
+                "ai_analysis": analyze_source_task, "publication": run_publication_task,
+            },
         )
         try:
             await control.enable_coordinator_analysis()

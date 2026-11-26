@@ -43,6 +43,10 @@ class DialogSyncError(Exception):
         self.retry_after = retry_after
 
 
+class PublicationNotSent(ValueError):
+    pass
+
+
 def account_dialog(entity) -> AccountDialog | None:
     if isinstance(entity, User):
         if entity.is_self or entity.deleted:
@@ -236,6 +240,32 @@ async def get_channel_posts(
 
         return posts
 
+    finally:
+        await client.disconnect()
+
+
+async def publish_recruiting_announcement(phone: str, chat_id: int, text: str, can_send) -> int:
+    client = TelegramClient(
+        str(get_session_path(phone)), TELEGRAM_API_ID, TELEGRAM_API_HASH,
+        receive_updates=False, flood_sleep_threshold=0, request_retries=0,
+    )
+    try:
+        await client.connect()
+        if not await client.is_user_authorized():
+            raise PublicationNotSent("Recruiting account authorization is missing")
+        entity = await client.get_entity(chat_id)
+        dialog = account_dialog(entity)
+        if dialog is None or dialog.chat_id != chat_id:
+            raise PublicationNotSent("Publication source is unavailable")
+        permission = "can_post" if dialog.chat_type == "channel" else "can_send_text"
+        if dialog.chat_type not in ("channel", "group", "supergroup") or dialog.rights.get(permission) is not True:
+            raise PublicationNotSent("Publication rights are unavailable")
+        if not await can_send():
+            raise PublicationNotSent("Publication approval was withdrawn")
+        message = await client.send_message(entity, text, parse_mode=None, link_preview=False)
+        if type(message.id) is not int or message.id <= 0:
+            raise RuntimeError("Publication outcome is unavailable")
+        return message.id
     finally:
         await client.disconnect()
 

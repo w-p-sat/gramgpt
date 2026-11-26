@@ -37,6 +37,8 @@ class PublicationPlanView(BaseModel):
     scheduled_at: datetime
     status: PlanStatus
     dry_run: bool
+    account_id: int | None
+    telegram_message_id: int | None
     finished_at: datetime | None
 
     @classmethod
@@ -44,7 +46,7 @@ class PublicationPlanView(BaseModel):
         return cls(
             id=row.id, draft_id=row.draft_id, vacancy_id=row.vacancy_id, vacancy_title=vacancy_title,
             chat_id=row.chat_id, source_title=source_title, scheduled_at=row.scheduled_at.replace(tzinfo=timezone.utc),
-            status=row.status, dry_run=row.dry_run,
+            status=row.status, dry_run=row.dry_run, account_id=row.account_id, telegram_message_id=row.telegram_message_id,
             finished_at=row.finished_at.replace(tzinfo=timezone.utc) if row.finished_at else None,
         )
 

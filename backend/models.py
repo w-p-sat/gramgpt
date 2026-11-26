@@ -83,6 +83,7 @@ class CoordinatorTask(Base):
     chat_id: Mapped[int | None] = mapped_column(ForeignKey("telegram_chats.telegram_chat_id", ondelete="SET NULL"))
     account_id: Mapped[int | None] = mapped_column(ForeignKey("telegram_accounts.id", ondelete="SET NULL"))
     schedule_id: Mapped[int | None] = mapped_column(ForeignKey("coordinator_schedules.id", ondelete="SET NULL"))
+    publication_id: Mapped[int | None] = mapped_column(ForeignKey("publication_plans.id"))
     targeted: Mapped[bool] = mapped_column(Boolean, server_default="0")
     dedupe_key: Mapped[str | None] = mapped_column(String(128))
     attempts: Mapped[int] = mapped_column(Integer, server_default="0")
@@ -415,6 +416,9 @@ class PublicationPlan(Base):
     reviewed_at: Mapped[datetime] = mapped_column(DateTime)
     status: Mapped[str] = mapped_column(String(14))
     dry_run: Mapped[bool] = mapped_column(Boolean, server_default="1")
+    account_id: Mapped[int | None] = mapped_column(ForeignKey("telegram_accounts.id", ondelete="SET NULL"))
+    started_at: Mapped[datetime | None] = mapped_column(DateTime)
+    telegram_message_id: Mapped[int | None] = mapped_column(Integer)
     finished_at: Mapped[datetime | None] = mapped_column(DateTime)
 
 

@@ -1,6 +1,6 @@
 ﻿# Прогрес GramGPT
 
-Завершено 60 із 80 кроків (75%). Наступний крок — 61.
+Завершено 61 із 80 кроків (76,25%). Наступний крок — 62.
 
 | Крок | Статус | Файли та результат | Тести або проблеми |
 | --- | --- | --- | --- |
@@ -38,7 +38,8 @@
 | 58. AI-генерація оголошень | completed | backend/ai_service.py, backend/models.py, backend/publication_drafts_api.py, backend/main.py, backend/test_classification_queue_api.py. Gemini визначає структуру, текст складається з перевірених полів і прив’язується до редакції вакансії. | 3 тести структури, застарілих даних і шаблонів пройшли. |
 | 59. Дозволені джерела публікацій | completed | backend/chat_sync_service.py, backend/models.py, backend/publication_sources_api.py, backend/work_hours.py, backend/main.py, backend/test_classification_queue_api.py. Правила, часовий пояс, добовий ліміт і явний дозвіл на публікацію. | 2 тести обмежень джерела та незалежних дозволів пройшли. |
 | 60. Планування публікацій | completed | backend/models.py, backend/publication_plans_api.py, backend/main.py, backend/test_classification_queue_api.py, frontend/src/App.jsx. Календар, скасування, перевірка актуальності й атомарне резервування ліміту. | 2 тести API, збірка, lint і браузерний тест пройшли. |
-| 61–80 | pending | Послідовність у PLAN.md. | — |
+| 61. Обробник публікацій | completed | backend/models.py, backend/database.py, backend/publication_rules.py, backend/publication_service.py, backend/publication_plans_api.py, backend/coordinator_service.py, backend/telegram_service.py, backend/main.py, backend/test_classification_queue_api.py. Обробник із симуляцією за замовчуванням і повторною перевіркою перед відправленням. | Пройшли тести підмінного Telegram, невизначеного результату, відкликання дозволу, відновлення та міграції. |
+| 62–80 | pending | Послідовність у PLAN.md. | — |
 
 Координатор перевіряє дозволи каталогу під час розподілу завдань. Поточний монітор та AI-черга використовують власні списки джерел. Розподіл вхідних звернень очікує на модель добровільних звернень із кроку 63.
 

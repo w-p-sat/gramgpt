@@ -21,10 +21,11 @@ from telethon.errors import FloodWaitError, UnauthorizedError
 from automation_control import automation_allowed
 from models import (
     CoordinatorControl, CoordinatorDispatchLease, CoordinatorRoleWorkHours,
-    CoordinatorSchedule, CoordinatorTask, CoordinatorTaskActivity,
+    CoordinatorSchedule, CoordinatorTask, CoordinatorTaskActivity, PublicationPlan,
     TelegramAccount, TelegramAccountAvailability, TelegramAccountWorkHours,
     TelegramAccountChat, TelegramChat, TelegramSourcePermission,
 )
+from publication_rules import current_publication
 from telegram_service import DialogSyncError
 from work_hours import working_revisions
 
@@ -200,7 +201,7 @@ class AccountCoordinator:
 
     async def _insert_task(
         self, db, task_type, priority, *, chat_id, dedupe_key, settings,
-        schedule_id=None, target_account_id=None,
+        schedule_id=None, target_account_id=None, publication_id=None,
     ) -> CoordinatorTask:
         if priority is None:
             priority = settings["task_priorities"][task_type]
@@ -208,11 +209,12 @@ class AccountCoordinator:
             CoordinatorTask.status.in_(("pending", "running")),
         ).scalar_subquery()
         statement = insert(CoordinatorTask).from_select(
-            ["task_type", "priority", "status", "chat_id", "created_at", "dedupe_key", "schedule_id", "account_id", "targeted"],
+            ["task_type", "priority", "status", "chat_id", "created_at", "dedupe_key", "schedule_id", "account_id", "targeted", "publication_id"],
             select(
                 literal(task_type), literal(priority), literal("pending"), literal(chat_id),
                 literal(datetime.now(timezone.utc).replace(tzinfo=None)), literal(dedupe_key),
                 literal(schedule_id), literal(target_account_id), literal(target_account_id is not None),
+                literal(publication_id),
             ).where(active_count < settings["task_queue_limit"]),
         )
         task = await db.scalar(statement.on_conflict_do_nothing(
@@ -317,8 +319,8 @@ class AccountCoordinator:
             CoordinatorSchedule.id == CoordinatorTask.schedule_id,
             or_(CoordinatorSchedule.enabled.is_(True), CoordinatorSchedule.interval_seconds.is_(None)),
         ).exists()
-        monitor_running = select(busy_task.id).where(
-            busy_task.task_type == "monitoring", busy_task.status == "running",
+        exclusive_source_busy = select(busy_task.id).where(
+            busy_task.task_type == CoordinatorTask.task_type, busy_task.status == "running",
             busy_task.chat_id == CoordinatorTask.chat_id,
         ).correlate(CoordinatorTask).exists()
         next_task = (
@@ -328,7 +330,7 @@ class AccountCoordinator:
                 or_(CoordinatorTask.available_at.is_(None), CoordinatorTask.available_at <= now),
                 automation_allowed(),
                 or_(and_(CoordinatorTask.schedule_id.is_(None), CoordinatorTask.targeted.is_(False)), active_schedule),
-                or_(CoordinatorTask.task_type != "monitoring", ~monitor_running),
+                or_(CoordinatorTask.task_type.not_in(("monitoring", "publication")), ~exclusive_source_busy),
                 running_count < settings["task_concurrency"],
                 candidate_account.is_not(None),
             )
@@ -338,7 +340,13 @@ class AccountCoordinator:
         if lease_owner is not None:
             next_task = next_task.where(select(CoordinatorDispatchLease.id).where(
                 CoordinatorDispatchLease.id == 1, CoordinatorDispatchLease.owner == lease_owner,
-            ).exists())
+            ).exists(), or_(
+                CoordinatorTask.task_type != "publication",
+                select(PublicationPlan.id).where(
+                    PublicationPlan.id == CoordinatorTask.publication_id, PublicationPlan.status == "planned",
+                    current_publication(now),
+                ).exists(),
+            ))
         next_task = (
             next_task.order_by(CoordinatorTask.priority.desc(), CoordinatorTask.id)
             .limit(1).cte("next_task").prefix_with("MATERIALIZED", dialect="sqlite")
@@ -382,6 +390,7 @@ class AccountCoordinator:
         category, retry_after = classify_task_error(error)
         settings = await asyncio.to_thread(self.get_settings)
         retry = category in ("timeout", "unavailable", "rate_limit") and attempt <= settings["task_max_retries"]
+        can_retry = and_(literal(retry), CoordinatorTask.task_type.in_(RESTARTABLE_TASK_TYPES))
         now = datetime.now(timezone.utc).replace(tzinfo=None)
         delay = retry_after if retry_after is not None else min(60, 2 ** min(attempt, 6))
         available_at = now + timedelta(seconds=delay)
@@ -392,8 +401,8 @@ class AccountCoordinator:
                 CoordinatorTask.attempts == attempt,
             )
             .values(
-                status="pending" if retry else "failed", last_error=category,
-                available_at=available_at if retry else None, finished_at=None if retry else now,
+                status=case((can_retry, "pending"), else_="failed"), last_error=category,
+                available_at=case((can_retry, available_at)), finished_at=case((~can_retry, now)),
             )
             .returning(CoordinatorTask)
         )
@@ -469,6 +478,13 @@ class AccountCoordinator:
             task.finished_at = None if retry else now
             task.available_at = now if retry else None
             self._record_task_activity(db, task, now)
+            if task.publication_id is not None:
+                await db.execute(update(PublicationPlan).where(
+                    PublicationPlan.id == task.publication_id, PublicationPlan.status.in_(("planned", "processing")),
+                ).values(
+                    status=case((PublicationPlan.status == "processing", "review"), else_="failed"),
+                    finished_at=now,
+                ))
         await db.commit()
 
     async def stop_dispatch(self) -> None:
@@ -501,7 +517,10 @@ class AccountCoordinator:
                             break
                         heartbeat = loop.time()
                     async with sessions() as db:
-                        await self.schedule_due_task(db, tuple(handlers), lease_owner=owner)
+                        await self.schedule_due_task(db, tuple(kind for kind in handlers if kind != "publication"), lease_owner=owner)
+                    if "publication" in handlers:
+                        async with sessions() as db:
+                            await self.schedule_due_publication(db, owner)
                     while not stop.is_set() and len(active) < 8:
                         async with sessions() as db:
                             task = await self.claim_task(db, task_types=tuple(handlers), lease_owner=owner)
@@ -657,6 +676,41 @@ class AccountCoordinator:
             return False
         await db.commit()
         return True
+
+    async def schedule_due_publication(self, db: AsyncSession, owner: str) -> None:
+        now = datetime.now(timezone.utc).replace(tzinfo=None)
+        assignment_enabled = (
+            automation_allowed(),
+            select(CoordinatorDispatchLease.id).where(
+                CoordinatorDispatchLease.id == 1, CoordinatorDispatchLease.owner == owner,
+            ).exists(),
+        )
+        await db.execute(update(PublicationPlan).where(
+            PublicationPlan.status == "planned", PublicationPlan.scheduled_at <= now,
+            ~current_publication(now), *assignment_enabled,
+        ).values(status="failed", finished_at=now))
+        matching_plan = select(PublicationPlan.id).where(
+            PublicationPlan.id == CoordinatorTask.publication_id, PublicationPlan.status == "planned",
+        ).exists()
+        await db.execute(update(CoordinatorTask).where(
+            CoordinatorTask.status == "pending", CoordinatorTask.publication_id.is_not(None),
+            ~matching_plan, *assignment_enabled,
+        ).values(status="failed", last_error="publication_invalid", finished_at=now))
+        existing_task = select(CoordinatorTask.id).where(CoordinatorTask.publication_id == PublicationPlan.id).exists()
+        due = (await db.execute(select(PublicationPlan.id, PublicationPlan.chat_id).where(
+            PublicationPlan.status == "planned", PublicationPlan.scheduled_at <= now,
+            current_publication(now), ~existing_task, *assignment_enabled,
+        ).order_by(PublicationPlan.scheduled_at, PublicationPlan.id).limit(1))).one_or_none()
+        if due is not None:
+            settings = await asyncio.to_thread(self.get_settings)
+            try:
+                await self._insert_task(
+                    db, "publication", None, chat_id=due.chat_id, publication_id=due.id,
+                    dedupe_key=f"publication:{due.id}", settings=settings,
+                )
+            except CoordinatorQueueFull:
+                pass
+        await db.commit()
 
     def init_db(self):
         with closing(sqlite3.connect(self.db_path)) as conn, conn:

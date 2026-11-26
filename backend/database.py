@@ -82,6 +82,7 @@ async def init_db():
             ("available_at", "DATETIME"),
             ("last_error", "VARCHAR(24)"),
             ("schedule_id", "INTEGER REFERENCES coordinator_schedules(id) ON DELETE SET NULL"),
+            ("publication_id", "INTEGER REFERENCES publication_plans(id)"),
             ("targeted", "BOOLEAN NOT NULL DEFAULT 0"),
         ):
             if name not in task_columns:
@@ -105,6 +106,15 @@ async def init_db():
             await connection.exec_driver_sql(
                 "ALTER TABLE classification_jobs ADD COLUMN catalog_permission_required BOOLEAN NOT NULL DEFAULT 0"
             )
+        columns = await connection.exec_driver_sql("PRAGMA table_info(publication_plans)")
+        plan_columns = {row[1] for row in columns}
+        for name, definition in (
+            ("account_id", "INTEGER REFERENCES telegram_accounts(id) ON DELETE SET NULL"),
+            ("started_at", "DATETIME"),
+            ("telegram_message_id", "INTEGER"),
+        ):
+            if name not in plan_columns:
+                await connection.exec_driver_sql(f"ALTER TABLE publication_plans ADD COLUMN {name} {definition}")
 
 
 # Закриття підключення

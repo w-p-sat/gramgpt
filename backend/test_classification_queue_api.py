@@ -41,11 +41,13 @@ from models import (
     CoordinatorSchedule,
     CoordinatorTask,
     MonitoredPost,
+    PublicationPlan,
     TelegramAccount,
     TelegramChannel,
     TelegramChat,
     TelegramChatMonitorState,
 )
+from telegram_service import PublicationNotSent, publish_recruiting_announcement
 
 
 PREFIX = "/api/classification-queue"
@@ -1098,6 +1100,78 @@ class ClassificationQueueAPITests(unittest.IsolatedAsyncioTestCase):
 
         async with self.backend() as (client, _):
             self.assertEqual((await client.get(route)).json(), [cancelled])
+
+    async def test_publication_dispatch_simulates_by_default_and_uses_only_approved_recruiting_account(self):
+        route = "/api/publication-plans"
+        base = "/api/coordinator"
+        chat_id = -1000000000042
+        channel = self.synthetic_channel(admin_rights=ChatAdminRights(post_messages=True))
+        async with self.backend() as (client, _):
+            await self.seed_chat_accounts()
+            with patch("telegram_service.TelegramClient", return_value=self.dialog_client([channel])):
+                self.assertEqual((await client.post("/api/accounts/2/chats/sync")).status_code, 200)
+            policy_url = f"/api/publication-sources/{chat_id}"
+            policy = (await client.put(policy_url, json={
+                "rules": "Synthetic source rules", "timezone": "Europe/Kyiv", "max_posts_per_day": 2, "enabled": True,
+            })).json()
+            template = (await client.post("/api/publication-templates", json={"name": "Fixture", "body": "{title}"})).json()
+            plans = []
+            for index, mode in enumerate(({}, {"dry_run": False}, {"dry_run": False}), start=1):
+                vacancy = (await client.post("/api/vacancies", json={
+                    "title": f"Fixture {index}", "country": "Poland", "description": "Fixture",
+                    "source": f"urn:test:dispatch-publication-{index}", "valid_until": "2099-12-31",
+                })).json()
+                self.assertEqual((await client.post(f"/api/vacancies/{vacancy['id']}/verify")).status_code, 200)
+                draft = (await client.post("/api/publication-drafts", json={
+                    "vacancy_id": vacancy["id"], "template_id": template["id"],
+                })).json()
+                planned = await client.post(route, json={
+                    "draft_id": draft["id"], "chat_id": chat_id, "rules_reviewed_at": policy["updated_at"],
+                    "scheduled_at": f"2099-01-{1 if index < 3 else 2:02d}T{8 + index:02d}:00:00Z", **mode,
+                })
+                self.assertEqual(planned.status_code, 201)
+                plans.append(planned.json())
+            async with self.sessions() as db:
+                for index, plan in enumerate(plans, start=1):
+                    record = await db.get(PublicationPlan, plan["id"])
+                    record.scheduled_at = datetime(2000, 1, index)
+                await db.commit()
+
+            sender = self.dialog_client([])
+            sender.get_entity = AsyncMock(return_value=channel)
+            sender.send_message = AsyncMock(side_effect=[SimpleNamespace(id=55), TimeoutError("synthetic ambiguous result")])
+            with patch("telegram_service.TelegramClient", return_value=sender) as factory:
+                self.assertTrue((await client.post(base + "/start")).json()["running"])
+                async with asyncio.timeout(12):
+                    while True:
+                        stats = (await client.get(base + "/stats")).json()
+                        if stats["completed"] + stats["failed"] == 3:
+                            break
+                        await asyncio.sleep(0.08)
+                self.assertFalse((await client.post(base + "/stop")).json()["running"])
+                self.assertEqual(factory.call_count, 2)
+                self.assertTrue(all(Path(call.args[0]).name == "000002" for call in factory.call_args_list))
+                self.assertEqual([call.args[1] for call in sender.send_message.await_args_list], ["Fixture 2", "Fixture 3"])
+                self.assertTrue(all(call.kwargs == {"parse_mode": None, "link_preview": False}
+                                    for call in sender.send_message.await_args_list))
+                self.assertEqual((stats["completed"], stats["failed"], stats["pending"]), (2, 1, 0))
+            viewed = (await client.get(route)).json()
+            self.assertEqual([(item["status"], item["account_id"], item["telegram_message_id"]) for item in viewed], [
+                ("simulated", 2, None), ("published", 2, 55), ("review", 2, None),
+            ])
+
+    async def test_publication_sender_rechecks_consent_before_dispatching(self):
+        channel = self.synthetic_channel(admin_rights=ChatAdminRights(post_messages=True))
+        sender = self.dialog_client([])
+        sender.get_entity = AsyncMock(return_value=channel)
+        sender.send_message = AsyncMock()
+        revoked = AsyncMock(return_value=False)
+        with patch("telegram_service.TelegramClient", return_value=sender):
+            with self.assertRaises(PublicationNotSent):
+                await publish_recruiting_announcement("000002", -1000000000042, "Synthetic message", revoked)
+        revoked.assert_awaited_once()
+        sender.send_message.assert_not_awaited()
+        sender.disconnect.assert_awaited_once()
 
     async def test_shutdown_drains_active_job(self):
         entered = threading.Event()
