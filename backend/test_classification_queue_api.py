@@ -144,6 +144,26 @@ class ClassificationQueueAPITests(unittest.IsolatedAsyncioTestCase):
             status = await self.request(client, "GET", "/status")
             self.assertEqual(status, {"running": False, "paused": False, "settings": settings})
 
+    async def test_coordinator_manages_registered_workers_without_autostart(self):
+        coordinator = main.account_coordinator
+        async with self.backend() as (client, queue):
+            self.assertFalse(queue.running)
+            self.assertFalse(main.channel_monitor.running)
+            with self.assertRaises(KeyError):
+                await coordinator.start_background_worker("unknown")
+            with patch.object(coordinator, "start_background_worker",
+                              wraps=coordinator.start_background_worker) as start:
+                state = await self.request(client, "POST", "/start")
+                self.assertTrue(state["running"])
+                start.assert_awaited_once_with("classification")
+            with patch.object(coordinator, "stop_background_worker",
+                              wraps=coordinator.stop_background_worker) as stop:
+                state = await self.request(client, "POST", "/stop")
+                self.assertFalse(state["running"])
+                stop.assert_awaited_once_with("classification")
+        with self.assertRaises(KeyError):
+            await coordinator.start_background_worker("classification")
+
     async def test_shutdown_drains_active_job(self):
         entered = threading.Event()
         release = threading.Event()

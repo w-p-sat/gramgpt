@@ -5,7 +5,7 @@ from contextlib import asynccontextmanager, closing
 from datetime import datetime, timezone
 
 from fastapi import FastAPI, Depends, HTTPException
-from coordinator_service import account_coordinator
+from coordinator_service import BackgroundWorker, account_coordinator
 from ai_service import (
     GeminiError,
     JobRequestClassification,
@@ -58,21 +58,25 @@ async def lifespan(app: FastAPI):
     await init_db()
     control = QueueControl(ClassificationQueue(allowed_chat_ids=(), sessions=AsyncSessionLocal))
     app.state.classification_queue = control
+
+    async def start_monitor_worker():
+        return channel_monitor.start()
+
+    async def stop_monitor_worker():
+        await channel_monitor.stop()
+
     try:
         load_monitor_settings()
         await control.load()
         channel_monitor.enqueue_classification = control.enqueue_monitored_post
-        yield
+        async with account_coordinator.manage_background_workers(
+            monitoring=BackgroundWorker(start_monitor_worker, stop_monitor_worker),
+            classification=BackgroundWorker(control.start, control.stop),
+        ):
+            yield
     finally:
-        try:
-            await channel_monitor.stop()
-        finally:
-            channel_monitor.enqueue_classification = None
-            try:
-                async with control.lock:
-                    await control.queue.stop()
-            finally:
-                await close_db()
+        channel_monitor.enqueue_classification = None
+        await close_db()
 
 
 app = FastAPI(
@@ -248,7 +252,7 @@ async def check_account_availability(account_id: int, db: AsyncSession = Depends
     if record is None:
         raise HTTPException(status_code=409, detail="Account changed during availability check")
     if record.state != "available" and channel_monitor.account_id == account_id:
-        await channel_monitor.stop()
+        await account_coordinator.stop_background_worker("monitoring")
     return account_availability(record)
 
 
@@ -856,7 +860,7 @@ async def start_monitor(
 
     channel_monitor.account_id = account.id
     channel_monitor.channel_ids = data.channel_ids
-    started = channel_monitor.start()
+    started = await account_coordinator.start_background_worker("monitoring")
 
     return {
         "running": True,
@@ -870,7 +874,7 @@ async def start_monitor(
 
 @app.post("/api/monitor/stop")
 async def stop_monitor():
-    await channel_monitor.stop()
+    await account_coordinator.stop_background_worker("monitoring")
 
     return {
         "running": False,

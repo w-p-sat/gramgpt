@@ -1,9 +1,19 @@
 
+import asyncio
 import json
 import sqlite3
-from contextlib import closing
+from collections.abc import Awaitable, Callable
+from contextlib import asynccontextmanager, closing
+from dataclasses import dataclass, field
 from pathlib import Path
 from datetime import datetime, timezone
+
+
+@dataclass
+class BackgroundWorker:
+    start: Callable[[], Awaitable[object]]
+    stop: Callable[[], Awaitable[None]]
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
 
 class AccountCoordinator:
@@ -17,9 +27,40 @@ class AccountCoordinator:
             "preventDuplicates": True,
             "requireApproval": True
         }
+        self._workers: dict[str, BackgroundWorker] = {}
 
         self.init_db()
         self.init_activity_log()
+
+    @asynccontextmanager
+    async def manage_background_workers(self, **workers: BackgroundWorker):
+        if self._workers:
+            raise RuntimeError("Coordinator background workers are already registered")
+        self._workers = workers
+        try:
+            yield
+        finally:
+            failures = []
+            try:
+                for name in workers:
+                    try:
+                        await self.stop_background_worker(name)
+                    except Exception as error:
+                        failures.append(error)
+            finally:
+                self._workers = {}
+            if failures:
+                raise ExceptionGroup("Coordinator background shutdown failed", failures)
+
+    async def start_background_worker(self, name: str) -> object:
+        worker = self._workers[name]
+        async with worker.lock:
+            return await worker.start()
+
+    async def stop_background_worker(self, name: str) -> None:
+        worker = self._workers[name]
+        async with worker.lock:
+            await worker.stop()
 
     def init_db(self):
         with closing(sqlite3.connect(self.db_path)) as conn, conn:
@@ -172,6 +213,7 @@ class AccountCoordinator:
             "groups_assigned": 0,
             "pending_approvals": 0,
             "last_activity": None,
+            "background_workers": list(self._workers),
             "checked_at": datetime.now(timezone.utc).isoformat()
         }
 

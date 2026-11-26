@@ -8,6 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import func, select
 
 from classification_queue import ClassificationQueue
+from coordinator_service import account_coordinator
 from models import ClassificationJob, ClassificationJobError, ClassificationQueueSettings, MonitorAISettings
 
 
@@ -49,6 +50,14 @@ class QueueControl:
         self.queue = queue
         self.lock = asyncio.Lock()
         self.auto_analysis = AutoAnalysisSettings()
+
+    async def start(self) -> None:
+        async with self.lock:
+            await self.queue.start()
+
+    async def stop(self) -> None:
+        async with self.lock:
+            await self.queue.stop()
 
     async def load(self) -> None:
         async with self.queue.sessions() as db:
@@ -139,16 +148,14 @@ async def update_auto_analysis(settings: AutoAnalysisSettings, control: Control)
 
 @router.post("/start")
 async def start_queue(control: Control):
-    async with control.lock:
-        await control.queue.start()
-        return control.status()
+    await account_coordinator.start_background_worker("classification")
+    return control.status()
 
 
 @router.post("/stop")
 async def stop_queue(control: Control):
-    async with control.lock:
-        await control.queue.stop()
-        return control.status()
+    await account_coordinator.stop_background_worker("classification")
+    return control.status()
 
 
 @router.post("/resume")
