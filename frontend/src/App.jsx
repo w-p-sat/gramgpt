@@ -2,6 +2,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { DraftPlanner, SourcePolicyEditor, VacancyCatalog, VacancyImport, vacancyFormInput } from './VacancyWorkflows'
 import CandidatesPage from './CandidatesPage'
+import AnalyticsPage from './AnalyticsPage'
 
 import {
   LayoutDashboard, Send, Users, Radio, Search,
@@ -5343,6 +5344,8 @@ export default function App() {
             <VacancyAdminPage/>
           ) : active === 'Кандидати' ? (
             <CandidatesPage Section={Section} request={vacancyRequest} formatDate={localDate}/>
+          ) : active === 'Analytics' ? (
+            <AnalyticsPage Section={Section} request={vacancyRequest} formatDate={localDate} availabilityLabels={availabilityLabels}/>
           ) : (
             <Placeholder title={active}/>
           )}

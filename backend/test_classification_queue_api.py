@@ -1535,6 +1535,29 @@ class ClassificationQueueAPITests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(stats["recent_activity"][0]["task_type"], "monitoring")
             self.assertEqual((await client.get("/api/dashboard", params={"timezone": "Invalid/Zone"})).status_code, 422)
 
+    async def test_account_analytics_reports_actual_tasks_errors_duration_and_availability(self):
+        now = datetime.now(timezone.utc).replace(tzinfo=None)
+        async with self.backend() as (client, _):
+            await self.seed_chat_accounts()
+            async with self.sessions() as db:
+                db.add(TelegramAccountAvailability(account_id=1, state="available", checked_at=now, last_success_at=now))
+                for task_id, status in ((1, "completed"), (2, "running"), (3, "pending")):
+                    db.add(CoordinatorTask(id=task_id, task_type="sync", status=status, priority=0, account_id=1, created_at=now))
+                for attempt, error, millis in ((1, "timeout", 1000), (2, "interrupted", 9000), (3, None, 500)):
+                    db.add(CoordinatorTaskActivity(task_id=1, attempt=attempt, task_type="sync", account_id=1,
+                                                  status="retry" if error else "completed", error_category=error,
+                                                  occurred_at=now, duration_ms=millis))
+                await db.commit()
+            response = await client.get("/api/analytics/accounts")
+            self.assertEqual(response.status_code, 200)
+            by_id = {row["account_id"]: row for row in response.json()}
+            row = by_id[1]
+            self.assertEqual((row["completed"], row["running"], row["pending"], row["errors"], row["duration_ms"]),
+                             (1, 1, 1, 2, 1500))
+            self.assertEqual(row["availability"], "available")
+            self.assertEqual(by_id[2]["availability"], "unknown")
+            self.assertEqual(by_id[2]["duration_ms"], 0)
+
     async def test_shutdown_drains_active_job(self):
         entered = threading.Event()
         release = threading.Event()

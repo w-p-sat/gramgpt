@@ -59,7 +59,7 @@ from candidate_inquiries_api import candidate_inquiries_router
 from candidate_store import initialize_candidates
 from candidate_analysis_api import candidate_analysis_router
 from candidate_replies_api import candidate_replies_router
-from analytics_stats import dashboard_metrics
+from analytics_stats import account_metrics, dashboard_metrics
 
 
 from telegram_service import (
@@ -237,6 +237,11 @@ async def dashboard(
     except (ZoneInfoNotFoundError, ValueError):
         raise HTTPException(status_code=422, detail="Невідомий часовий пояс") from None
     return await dashboard_metrics(db, zone)
+
+
+@app.get("/api/analytics/accounts")
+async def get_account_metrics(db: AsyncSession = Depends(get_db)):
+    return await account_metrics(db)
 
 
 @app.get("/api/accounts")

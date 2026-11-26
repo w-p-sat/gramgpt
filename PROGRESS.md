@@ -1,6 +1,6 @@
 ﻿# Прогрес GramGPT
 
-Завершено 71 із 80 кроків (88,75%). Наступний крок — 72.
+Завершено 72 із 80 кроків (90%). Наступний крок — 73.
 
 | Крок | Статус | Файли та результат | Тести або проблеми |
 | --- | --- | --- | --- |
@@ -49,7 +49,8 @@
 | 69. Обробка діалогів | completed | backend/models.py, backend/candidate_store.py, backend/candidate_inquiries_api.py, backend/candidate_analysis_api.py, backend/candidate_replies_api.py, backend/test_classification_queue_api.py. Стани, передача людині, відмова й видалення. | 3 тести, включно із симуляцією діалогу, пройшли. |
 | 70. CRM кандидатів | completed | backend/candidate_inquiries_api.py, backend/candidate_store.py, backend/test_classification_queue_api.py, frontend/src/CandidatesPage.jsx, frontend/src/App.jsx. Фільтри, статуси, історія, відповідності та вибірковий експорт. | 3 тести API, збірка, lint і браузерний тест пройшли. |
 | 71. Загальна статистика | completed | backend/analytics_stats.py, backend/main.py, backend/work_hours.py, backend/publication_plans_api.py, backend/test_classification_queue_api.py, frontend/src/App.jsx. Dashboard бере лічильники, графік і останні події з SQLite. | 2 тести API, збірка, lint і браузерна перевірка пройшли. |
-| 72–80 | pending | Послідовність у PLAN.md. | — |
+| 72. Статистика акаунтів | completed | backend/analytics_stats.py, backend/main.py, backend/test_classification_queue_api.py, frontend/src/AnalyticsPage.jsx, frontend/src/App.jsx. Доступність, завдання, помилки й виміряна тривалість. | 2 тести API, збірка, lint і браузерний тест пройшли. |
+| 73–80 | pending | Послідовність у PLAN.md. | — |
 
 Координатор перевіряє дозволи каталогу під час розподілу завдань. Вхідні звернення реєструються вручну з підтвердженням згоди й перевіркою одного повідомлення.
 
