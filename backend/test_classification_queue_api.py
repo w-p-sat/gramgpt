@@ -51,6 +51,7 @@ from models import (
     TelegramChat,
     TelegramChatMonitorState,
     TelegramSourcePermission,
+    Vacancy,
 )
 from telegram_service import InboundInquiryMessage, PublicationNotSent, publish_recruiting_announcement
 
@@ -1335,6 +1336,43 @@ class ClassificationQueueAPITests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((await client.delete(f"/api/candidates/{candidate.id}")).status_code, 204)
             async with self.sessions() as db:
                 self.assertIsNone(await db.get(CandidateInquiryAnalysis, inquiry.id))
+
+    async def test_candidate_matches_live_verified_vacancies_only(self):
+        now = datetime.now(timezone.utc).replace(tzinfo=None)
+        async with self.backend() as (client, _):
+            await self.seed_chat_accounts()
+            async with self.sessions() as db:
+                candidate = Candidate(telegram_user_id=77, status="new", created_at=now, expires_at=now + timedelta(days=30))
+                inquiry = CandidateInquiry(account_id=2, telegram_user_id=77, telegram_message_id=1, text="Fixture",
+                                           received_at=now, consent_confirmed_at=now)
+                db.add_all([candidate, inquiry])
+                await db.flush()
+                db.add(CandidateInquiryAnalysis(inquiry_id=inquiry.id, occupation="електрик", country="ПОЛЬЩА",
+                                               intends_employment=True, relevant=False, confidence=0.8, analyzed_at=now))
+                await db.commit()
+            fixture = {"title": "Електрик промисловий", "country": "Польща", "description": "Fixture",
+                       "source": "urn:test:match", "valid_until": "2099-01-01"}
+            cases = [
+                {}, {"source": "urn:test:expired"}, {"source": "urn:test:draft"},
+                {"source": "urn:test:other-country", "country": "Німеччина"},
+                {"source": "urn:test:other-job", "title": "Кухар"},
+            ]
+            records = []
+            for index, overrides in enumerate(cases):
+                vacancy = (await client.post("/api/vacancies", json={**fixture, **overrides})).json()
+                records.append(vacancy)
+                if index != 2:
+                    self.assertEqual((await client.post(f"/api/vacancies/{vacancy['id']}/verify")).status_code, 200)
+            async with self.sessions() as db:
+                expired = await db.get(Vacancy, records[1]["id"])
+                expired.valid_until = datetime(2000, 1, 1).date()
+                await db.commit()
+            route = f"/api/candidates/{candidate.id}/matches"
+            result = (await client.get(route)).json()
+            self.assertEqual(result["inquiry_id"], inquiry.id)
+            self.assertEqual([item["id"] for item in result["vacancies"]], [records[0]["id"]])
+            await client.post(f"/api/vacancies/{records[0]['id']}/archive")
+            self.assertEqual((await client.get(route)).json()["vacancies"], [])
 
     async def test_shutdown_drains_active_job(self):
         entered = threading.Event()

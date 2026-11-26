@@ -4,13 +4,21 @@ import unicodedata
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from models import Vacancy
+from models import CandidateInquiry, CandidateInquiryAnalysis, Vacancy
 from vacancy_api import utc_now
 
 
 def words(value: str) -> tuple[str, ...]:
     normalized = unicodedata.normalize("NFKC", value).casefold()
     return tuple(re.findall(r"[^\W_]+", normalized))
+
+
+async def latest_candidate_analysis(db: AsyncSession, user_id: int) -> CandidateInquiryAnalysis | None:
+    return await db.scalar(
+        select(CandidateInquiryAnalysis).join(CandidateInquiry)
+        .where(CandidateInquiry.telegram_user_id == user_id)
+        .order_by(CandidateInquiry.received_at.desc(), CandidateInquiry.id.desc()).limit(1)
+    )
 
 
 async def matching_vacancies(db: AsyncSession, occupation: str | None, country: str | None, limit: int) -> list[Vacancy]:

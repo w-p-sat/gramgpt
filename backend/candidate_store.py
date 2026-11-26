@@ -43,6 +43,13 @@ async def local_candidate_access(request: Request, response: Response) -> None:
     response.headers["Cache-Control"] = "no-store"
 
 
+async def require_candidate(db: AsyncSession, candidate_id: int) -> Candidate:
+    row = await db.get(Candidate, candidate_id) if 0 < candidate_id < 2**63 else None
+    if row is None or row.expires_at <= utc_now():
+        raise HTTPException(status_code=404, detail="Кандидата не знайдено")
+    return row
+
+
 async def register_candidate(db: AsyncSession, user_id: int, confirmed_at: datetime) -> None:
     statement = insert(Candidate).values(
         telegram_user_id=user_id, status="new", created_at=confirmed_at,

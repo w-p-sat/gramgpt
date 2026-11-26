@@ -9,16 +9,17 @@ from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from chat_sync_service import SourcePermissionUpdate, set_source_permission
+from candidate_matching import latest_candidate_analysis, matching_vacancies
 from candidate_store import (
     inquiry_by_receipt, inquiry_key, local_candidate_access, prune_expired_candidates,
-    purge_candidate_data, record_inquiry_receipt, register_candidate,
+    purge_candidate_data, record_inquiry_receipt, register_candidate, require_candidate,
 )
 from models import (
     Candidate, CandidateInquiry, TelegramAccount, TelegramAccountAvailability, TelegramAccountChat,
     TelegramChat, TelegramSourcePermission,
 )
 from telegram_service import DialogSyncError, read_inbound_inquiry
-from vacancy_api import utc_now
+from vacancy_api import VacancyView, utc_now
 
 
 class InquiryInput(BaseModel):
@@ -64,6 +65,13 @@ class CandidateView(BaseModel):
             id=row.id, status=row.status, inquiry_count=count,
             created_at=row.created_at.replace(tzinfo=timezone.utc), expires_at=row.expires_at.replace(tzinfo=timezone.utc),
         )
+
+
+class CandidateMatches(BaseModel):
+    inquiry_id: int | None = None
+    occupation: str | None = None
+    country: str | None = None
+    vacancies: list[VacancyView] = Field(default_factory=list)
 
 
 def inquiry_access(account_id: int, user_id: int):
@@ -178,10 +186,27 @@ def candidate_inquiries_router(get_db) -> APIRouter:
 
     @router.delete("/candidates/{candidate_id}", status_code=204)
     async def delete_candidate(candidate_id: int, db: DB) -> Response:
-        row = await db.get(Candidate, candidate_id) if 0 < candidate_id < 2**63 else None
-        if row is None:
-            raise HTTPException(status_code=404, detail="Кандидата не знайдено")
+        await prune_expired_candidates(db)
+        row = await require_candidate(db, candidate_id)
         await purge_candidate_data(db, [row.telegram_user_id])
         return Response(status_code=204, headers={"Cache-Control": "no-store"})
+
+    @router.get("/candidates/{candidate_id}/matches")
+    async def get_candidate_matches(
+        candidate_id: int, db: DB, limit: int = Query(default=20, ge=1, le=100),
+    ) -> CandidateMatches:
+        await prune_expired_candidates(db)
+        candidate = await require_candidate(db, candidate_id)
+        analysis = await latest_candidate_analysis(db, candidate.telegram_user_id)
+        if analysis is None or candidate.status in ("opted_out", "closed"):
+            return CandidateMatches()
+        matched = (
+            await matching_vacancies(db, analysis.occupation, analysis.country, limit)
+            if analysis.intends_employment else []
+        )
+        return CandidateMatches(
+            inquiry_id=analysis.inquiry_id, occupation=analysis.occupation, country=analysis.country,
+            vacancies=[VacancyView.from_record(vacancy) for vacancy in matched],
+        )
 
     return router
