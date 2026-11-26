@@ -21,6 +21,9 @@ from models import (
 
 
 TaskType = Literal["monitoring", "inbound", "sync", "publication", "ai_analysis"]
+DEFAULT_TASK_PRIORITIES = {
+    "monitoring": 0, "inbound": 0, "sync": 0, "publication": 0, "ai_analysis": 0,
+}
 
 
 @dataclass
@@ -77,11 +80,14 @@ class AccountCoordinator:
             await worker.stop()
 
     async def enqueue_task(
-        self, db: AsyncSession, task_type: TaskType, priority: int = 0, *,
+        self, db: AsyncSession, task_type: TaskType, priority: int | None = None, *,
         chat_id: int | None = None, dedupe_key: str | None = None,
     ) -> CoordinatorTask:
         if dedupe_key is not None and not 1 <= len(dedupe_key) <= 128:
             raise ValueError("Invalid coordinator task deduplication key")
+        if priority is None:
+            settings = await asyncio.to_thread(self.get_settings)
+            priority = settings["task_priorities"][task_type]
         statement = insert(CoordinatorTask).values(
             task_type=task_type, priority=priority, status="pending", chat_id=chat_id,
             created_at=datetime.now(timezone.utc).replace(tzinfo=None), dedupe_key=dedupe_key,
@@ -210,7 +216,7 @@ class AccountCoordinator:
 
 
     def init_activity_log(self):
-        with sqlite3.connect(self.db_path) as conn:
+        with closing(sqlite3.connect(self.db_path)) as conn, conn:
             conn.execute("""
                 CREATE TABLE IF NOT EXISTS coordinator_activity (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -224,27 +230,26 @@ class AccountCoordinator:
             """)
 
 
-    def get_settings(self):
-        with sqlite3.connect(self.db_path) as conn:
-            row = conn.execute(
-                "SELECT settings FROM coordinator_settings WHERE id = 1"
-            ).fetchone()
-
-        if row:
-            return {
-                **self.default_settings,
-                **json.loads(row[0])
-            }
-
-        return self.default_settings.copy()
-
-    def update_settings(self, new_settings):
-        settings = {
-            **self.get_settings(),
-            **new_settings
+    def _load_settings(self, conn):
+        row = conn.execute("SELECT settings FROM coordinator_settings WHERE id = 1").fetchone()
+        saved = json.loads(row[0]) if row else {}
+        return {
+            **self.default_settings, **saved,
+            "task_priorities": {**DEFAULT_TASK_PRIORITIES, **saved.get("task_priorities", {})},
         }
 
-        with sqlite3.connect(self.db_path) as conn:
+    def get_settings(self):
+        with closing(sqlite3.connect(self.db_path)) as conn:
+            return self._load_settings(conn)
+
+    def update_settings(self, new_settings):
+        with closing(sqlite3.connect(self.db_path)) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            current = self._load_settings(conn)
+            settings = {
+                **current, **new_settings,
+                "task_priorities": {**current["task_priorities"], **new_settings.get("task_priorities", {})},
+            }
             conn.execute("""
                 INSERT INTO coordinator_settings (id, settings)
                 VALUES (1, ?)

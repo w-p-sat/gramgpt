@@ -3,9 +3,10 @@ import json
 from pathlib import Path
 from contextlib import asynccontextmanager, closing
 from datetime import datetime, timezone
+from typing import Annotated
 
 from fastapi import FastAPI, Depends, HTTPException
-from coordinator_service import BackgroundWorker, account_coordinator
+from coordinator_service import BackgroundWorker, TaskType, account_coordinator
 from ai_service import (
     GeminiError,
     JobRequestClassification,
@@ -1162,20 +1163,19 @@ class CoordinatorSettingsRequest(BaseModel):
     maxPostsPerGroupPerDay: int = Field(default=2, ge=1, le=2)
     preventDuplicates: bool = True
     requireApproval: bool = True
+    task_priorities: dict[TaskType, Annotated[int, Field(ge=-100, le=100, strict=True)]] = Field(default_factory=dict)
 
 
 @app.get("/api/coordinator/settings")
 async def get_coordinator_settings():
-    return account_coordinator.get_settings()
+    return await asyncio.to_thread(account_coordinator.get_settings)
 
 
 @app.put("/api/coordinator/settings")
 async def update_coordinator_settings(
     data: CoordinatorSettingsRequest
 ):
-    return account_coordinator.update_settings(
-        data.model_dump()
-    )
+    return await asyncio.to_thread(account_coordinator.update_settings, data.model_dump(exclude_unset=True))
 
 
 @app.get("/api/coordinator/status")

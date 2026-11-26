@@ -48,6 +48,10 @@ PREFIX = "/api/classification-queue"
 class ClassificationQueueAPITests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         directory = self.enterContext(tempfile.TemporaryDirectory())
+        coordinator = main.account_coordinator
+        self.enterContext(patch.object(coordinator, "db_path", Path(directory) / "coordinator.db"))
+        coordinator.init_db()
+        coordinator.init_activity_log()
         self.db_path = Path(directory) / "api.db"
         engine = create_async_engine(f"sqlite+aiosqlite:///{self.db_path.as_posix()}")
         self.engine = engine
@@ -222,6 +226,31 @@ class ClassificationQueueAPITests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(await enqueue(), first)
             async with self.sessions() as db:
                 self.assertIsNone(await coordinator.claim_task(db))
+
+    async def test_coordinator_task_priorities_merge_and_apply_to_new_tasks(self):
+        coordinator = main.account_coordinator
+        route = "/api/coordinator/settings"
+        async with self.backend() as (client, _):
+            async with self.sessions() as db:
+                before = await coordinator.enqueue_task(db, "sync")
+            updated = await asyncio.gather(
+                client.put(route, json={"task_priorities": {"inbound": 20, "publication": -10}}),
+                client.put(route, json={"task_priorities": {"sync": 10, "monitoring": 5}}),
+            )
+            self.assertTrue(all(response.status_code == 200 for response in updated))
+            self.assertEqual((await client.put(route, json={"requireApproval": True})).status_code, 200)
+            invalid = await client.put(route, json={"task_priorities": {"sync": "100"}})
+            self.assertEqual(invalid.status_code, 422)
+
+        async with self.backend() as (client, _):
+            settings = (await client.get(route)).json()
+            self.assertEqual(settings["task_priorities"], {
+                "inbound": 20, "publication": -10, "sync": 10, "monitoring": 5, "ai_analysis": 0,
+            })
+            self.assertFalse(settings["enabled"])
+            async with self.sessions() as db:
+                after = await coordinator.enqueue_task(db, "sync")
+                self.assertEqual((before.priority, after.priority), (0, 10))
 
     async def test_coordinator_assigns_tasks_only_with_role_access_and_operation_permission(self):
         coordinator = main.account_coordinator
