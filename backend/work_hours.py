@@ -13,6 +13,14 @@ from models import CoordinatorRoleWorkHours, TelegramAccountWorkHours
 LOCAL_TIME = r"^(?:[01][0-9]|2[0-3]):[0-5][0-9]$"
 
 
+def validate_timezone_name(key: str) -> str:
+    try:
+        ZoneInfo(key)
+    except (ZoneInfoNotFoundError, ValueError):
+        raise ValueError("Unknown IANA timezone") from None
+    return key
+
+
 class WorkWindow(BaseModel):
     weekday: int = Field(ge=0, le=6, strict=True)
     start: str = Field(pattern=LOCAL_TIME)
@@ -32,11 +40,7 @@ class WorkHours(BaseModel):
     @field_validator("timezone")
     @classmethod
     def validate_timezone(cls, key: str) -> str:
-        try:
-            ZoneInfo(key)
-        except (ZoneInfoNotFoundError, ValueError):
-            raise ValueError("Unknown IANA timezone") from None
-        return key
+        return validate_timezone_name(key)
 
 
 def work_hours_allow(zone: str, windows: list[dict], instant: datetime) -> bool:

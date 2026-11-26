@@ -237,6 +237,19 @@ class TelegramSourcePermission(Base):
     allowed: Mapped[bool] = mapped_column(Boolean)
 
 
+class RecruitingSourcePolicy(Base):
+    __tablename__ = "recruiting_source_policies"
+    __table_args__ = (CheckConstraint("max_posts_per_day BETWEEN 1 AND 2"),)
+
+    telegram_chat_id: Mapped[int] = mapped_column(
+        ForeignKey("telegram_chats.telegram_chat_id", ondelete="CASCADE"), primary_key=True,
+    )
+    rules: Mapped[str] = mapped_column(String(4000))
+    timezone: Mapped[str] = mapped_column(String(64))
+    max_posts_per_day: Mapped[int] = mapped_column(Integer)
+    updated_at: Mapped[datetime] = mapped_column(DateTime)
+
+
 class TelegramChatMonitorState(Base):
     __tablename__ = "telegram_chat_monitor_state"
 

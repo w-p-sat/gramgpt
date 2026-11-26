@@ -37,6 +37,12 @@ async def set_source_permission(
     chat = await db.get(TelegramChat, chat_id)
     if chat is None:
         return False
+    await write_source_permission(db, chat_id, operation, allowed)
+    await db.commit()
+    return True
+
+
+async def write_source_permission(db: AsyncSession, chat_id: int, operation: SourceOperation, allowed: bool) -> None:
     statement = insert(TelegramSourcePermission).values(
         telegram_chat_id=chat_id, operation=operation, allowed=allowed,
     )
@@ -44,8 +50,6 @@ async def set_source_permission(
         index_elements=[TelegramSourcePermission.telegram_chat_id, TelegramSourcePermission.operation],
         set_={"allowed": statement.excluded.allowed},
     ))
-    await db.commit()
-    return True
 
 
 class SourceImportRequest(BaseModel):

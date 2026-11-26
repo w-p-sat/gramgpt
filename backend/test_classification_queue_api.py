@@ -1022,6 +1022,34 @@ class ClassificationQueueAPITests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual((await drafting).status_code, 409)
             self.assertEqual((await client.get("/api/publication-drafts")).json(), [])
 
+    async def test_recruiting_source_policy_pairs_explicit_permission_rules_and_limits(self):
+        route = "/api/publication-sources"
+        chat_id = -1000000000042
+        policy = {"rules": "Синтетичні правила джерела", "timezone": "Europe/Kyiv", "max_posts_per_day": 1}
+        async with self.backend() as (client, _):
+            await self.seed_chat_accounts()
+            telegram = self.dialog_client([self.synthetic_channel(), User(id=77, first_name="Fixture")])
+            with patch("telegram_service.TelegramClient", return_value=telegram):
+                self.assertEqual((await client.post("/api/accounts/1/chats/sync")).status_code, 200)
+            self.assertEqual((await client.get(route)).json(), [])
+            self.assertEqual((await client.put(route + "/77", json={**policy, "enabled": True})).status_code, 404)
+            endpoint = f"{route}/{chat_id}"
+            self.assertEqual((await client.put(endpoint, json={**policy, "max_posts_per_day": 3})).status_code, 422)
+            self.assertEqual((await client.put(endpoint, json={**policy, "timezone": "Invalid/Zone"})).status_code, 422)
+            saved = (await client.put(endpoint, json=policy)).json()
+            self.assertFalse(saved["enabled"])
+            approved = (await client.put(endpoint, json={**policy, "enabled": True})).json()
+            self.assertTrue(approved["enabled"])
+            self.assertEqual(approved["updated_at"], saved["updated_at"])
+            catalog = (await client.get("/api/chats")).json()
+            permission = next(chat["permissions"] for chat in catalog if chat["telegram_chat_id"] == chat_id)
+            self.assertEqual(permission, {"monitoring": False, "ai_analysis": False, "recruiting_publication": True})
+        async with self.backend() as (client, _):
+            self.assertEqual((await client.get(route)).json(), [approved])
+            revoked = await client.put(f"/api/chats/{chat_id}/permissions/recruiting_publication", json={"allowed": False})
+            self.assertEqual(revoked.status_code, 200)
+            self.assertEqual((await client.get(route)).json(), [{**approved, "enabled": False}])
+
     async def test_shutdown_drains_active_job(self):
         entered = threading.Event()
         release = threading.Event()
