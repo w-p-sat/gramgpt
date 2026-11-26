@@ -7,7 +7,7 @@ from typing import Annotated
 
 from fastapi import FastAPI, Depends, HTTPException, Query, Request, Response
 from coordinator_service import (
-    BackgroundWorker, CoordinatorScheduleEntry, CoordinatorScheduleRequest, CoordinatorScheduleToggle,
+    BackgroundWorker, CoordinatorAlreadyRunning, CoordinatorScheduleEntry, CoordinatorScheduleRequest, CoordinatorScheduleToggle,
     CoordinatorTaskEntry, TaskActivityEntry, TaskStatus, TaskType, account_coordinator,
 )
 from ai_service import (
@@ -88,10 +88,16 @@ async def lifespan(app: FastAPI):
         await sync_account_chats(db, account)
 
     async def start_dispatch_worker():
-        await control.enable_coordinator_analysis()
-        return await account_coordinator.start_dispatch(
+        started = await account_coordinator.start_dispatch(
             AsyncSessionLocal, {"sync": synchronize_task, "monitoring": monitor_source_task, "ai_analysis": analyze_source_task},
         )
+        try:
+            await control.enable_coordinator_analysis()
+        except Exception:
+            if started:
+                await account_coordinator.stop_dispatch()
+            raise
+        return started
 
     async def monitor_source_task(db: AsyncSession, task: CoordinatorTask):
         await channel_monitor.monitor_task(db, task)
@@ -1325,7 +1331,10 @@ async def get_coordinator_status(db: AsyncSession = Depends(get_db)):
 
 @app.post("/api/coordinator/start")
 async def start_coordinator(db: AsyncSession = Depends(get_db)):
-    await account_coordinator.start_background_worker("coordinator")
+    try:
+        await account_coordinator.start_background_worker("coordinator")
+    except CoordinatorAlreadyRunning:
+        raise HTTPException(status_code=409, detail="Координатор уже працює в іншому процесі") from None
     return await get_coordinator_status(db)
 
 

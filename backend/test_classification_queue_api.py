@@ -36,6 +36,7 @@ from models import (
     ClassificationJob,
     ClassificationJobError,
     CoordinatorControl,
+    CoordinatorDispatchLease,
     CoordinatorSchedule,
     CoordinatorTask,
     MonitoredPost,
@@ -738,6 +739,50 @@ class ClassificationQueueAPITests(unittest.IsolatedAsyncioTestCase):
             async with self.sessions() as db:
                 job = await db.get(ClassificationJob, job_id)
                 self.assertEqual((job.status, job.attempts), ("pending", 0))
+
+    async def test_coordinator_recovers_interrupted_read_tasks_without_repeating_publications(self):
+        coordinator = main.account_coordinator
+        base = "/api/coordinator"
+        async with self.backend() as (client, _):
+            await self.seed_chat_accounts()
+            prior = self.dialog_client([self.synthetic_channel()])
+            with patch("telegram_service.TelegramClient", return_value=prior):
+                self.assertEqual((await client.post("/api/accounts/1/chats/sync")).status_code, 200)
+            now = datetime.now(timezone.utc).replace(tzinfo=None)
+            async with self.sessions() as db:
+                sync = CoordinatorTask(task_type="sync", status="running", priority=5, account_id=1,
+                                       attempts=1, created_at=now, started_at=now)
+                publication = CoordinatorTask(task_type="publication", status="running", priority=0, account_id=2,
+                                              attempts=1, created_at=now, started_at=now)
+                db.add_all([sync, publication, CoordinatorDispatchLease(id=1, owner="other-process", heartbeat_at=now)])
+                await db.commit()
+            with patch("telegram_service.TelegramClient") as factory:
+                denied = await client.post(base + "/start")
+                self.assertEqual(denied.status_code, 409)
+                factory.assert_not_called()
+
+        async with self.backend() as (client, _):
+            async with self.sessions() as db:
+                lease = await db.get(CoordinatorDispatchLease, 1)
+                lease.heartbeat_at = datetime(2000, 1, 1)
+                await db.commit()
+            refreshed = self.dialog_client([self.synthetic_channel()])
+            with patch("telegram_service.TelegramClient", return_value=refreshed) as factory:
+                self.assertTrue((await client.post(base + "/start")).json()["running"])
+                async with asyncio.timeout(10):
+                    while (await client.get(base + "/stats")).json()["completed"] != 1:
+                        await asyncio.sleep(0.04)
+                self.assertFalse((await client.post(base + "/stop")).json()["running"])
+                factory.assert_called_once()
+            activity = (await client.get(base + "/task-activity")).json()
+            self.assertCountEqual([(entry["task_id"], entry["status"], entry["error_category"]) for entry in activity], [
+                (sync.id, "retry", "interrupted"), (sync.id, "completed", None),
+                (publication.id, "failed", "interrupted"),
+            ])
+            async with self.sessions() as db:
+                self.assertIsNone(await db.get(CoordinatorDispatchLease, 1))
+                self.assertEqual((await db.get(CoordinatorTask, sync.id)).attempts, 2)
+                self.assertEqual(len((await db.scalars(select(TelegramChat))).all()), 1)
 
     async def test_shutdown_drains_active_job(self):
         entered = threading.Event()

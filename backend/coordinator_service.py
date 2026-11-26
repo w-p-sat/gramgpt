@@ -9,6 +9,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from datetime import datetime, timedelta, timezone
 from typing import Literal
+from uuid import uuid4
 
 from sqlalchemy import and_, case, delete, func, literal, or_, select, update
 from sqlalchemy.dialects.sqlite import insert
@@ -18,7 +19,8 @@ from pydantic import AwareDatetime, BaseModel, Field, StrictBool
 from telethon.errors import FloodWaitError, UnauthorizedError
 
 from models import (
-    CoordinatorControl, CoordinatorRoleWorkHours, CoordinatorSchedule, CoordinatorTask, CoordinatorTaskActivity,
+    CoordinatorControl, CoordinatorDispatchLease, CoordinatorRoleWorkHours,
+    CoordinatorSchedule, CoordinatorTask, CoordinatorTaskActivity,
     TelegramAccount, TelegramAccountAvailability, TelegramAccountWorkHours,
     TelegramAccountChat, TelegramChat, TelegramSourcePermission,
 )
@@ -33,9 +35,16 @@ logger = logging.getLogger(__name__)
 DEFAULT_TASK_PRIORITIES = {
     "monitoring": 0, "inbound": 0, "sync": 0, "publication": 0, "ai_analysis": 0,
 }
+RESTARTABLE_TASK_TYPES = frozenset(("sync", "monitoring", "ai_analysis"))
+DISPATCH_HEARTBEAT_SECONDS = 5
+DISPATCH_LEASE_SECONDS = 120
 
 
 class CoordinatorQueueFull(Exception):
+    pass
+
+
+class CoordinatorAlreadyRunning(Exception):
     pass
 
 
@@ -216,7 +225,9 @@ class AccountCoordinator:
             raise CoordinatorQueueFull
         return task
 
-    async def claim_task(self, db: AsyncSession, task_types: tuple[TaskType, ...] | None = None) -> CoordinatorTask | None:
+    async def claim_task(
+        self, db: AsyncSession, task_types: tuple[TaskType, ...] | None = None, *, lease_owner: str | None = None,
+    ) -> CoordinatorTask | None:
         settings = await asyncio.to_thread(self.get_settings)
         instant = datetime.now(timezone.utc)
         now = instant.replace(tzinfo=None)
@@ -323,6 +334,10 @@ class AccountCoordinator:
         )
         if task_types is not None:
             next_task = next_task.where(CoordinatorTask.task_type.in_(task_types))
+        if lease_owner is not None:
+            next_task = next_task.where(select(CoordinatorDispatchLease.id).where(
+                CoordinatorDispatchLease.id == 1, CoordinatorDispatchLease.owner == lease_owner,
+            ).exists())
         next_task = (
             next_task.order_by(CoordinatorTask.priority.desc(), CoordinatorTask.id)
             .limit(1).cte("next_task").prefix_with("MATERIALIZED", dialect="sqlite")
@@ -425,10 +440,35 @@ class AccountCoordinator:
     async def start_dispatch(self, sessions: async_sessionmaker, handlers: dict[TaskType, TaskHandler]) -> bool:
         if self.dispatch_running:
             return False
+        owner = uuid4().hex
+        async with sessions() as db:
+            await self._acquire_dispatch(db, owner)
         stop = asyncio.Event()
         self._dispatch_stop = stop
-        self._dispatch_task = asyncio.create_task(self._dispatch(sessions, handlers, stop))
+        self._dispatch_task = asyncio.create_task(self._dispatch(sessions, handlers, stop, owner))
         return True
+
+    async def _acquire_dispatch(self, db: AsyncSession, owner: str) -> None:
+        settings = await asyncio.to_thread(self.get_settings)
+        now = datetime.now(timezone.utc).replace(tzinfo=None)
+        statement = insert(CoordinatorDispatchLease).values(id=1, owner=owner, heartbeat_at=now)
+        acquired = await db.scalar(statement.on_conflict_do_update(
+            index_elements=[CoordinatorDispatchLease.id],
+            set_={"owner": owner, "heartbeat_at": now},
+            where=CoordinatorDispatchLease.heartbeat_at <= now - timedelta(seconds=DISPATCH_LEASE_SECONDS),
+        ).returning(CoordinatorDispatchLease.id))
+        if acquired is None:
+            await db.rollback()
+            raise CoordinatorAlreadyRunning
+        interrupted = await db.scalars(select(CoordinatorTask).where(CoordinatorTask.status == "running"))
+        for task in interrupted:
+            retry = task.task_type in RESTARTABLE_TASK_TYPES and task.attempts <= settings["task_max_retries"]
+            task.status = "pending" if retry else "failed"
+            task.last_error = "interrupted"
+            task.finished_at = None if retry else now
+            task.available_at = now if retry else None
+            self._record_task_activity(db, task, now)
+        await db.commit()
 
     async def stop_dispatch(self) -> None:
         if self._dispatch_task is None:
@@ -441,19 +481,32 @@ class AccountCoordinator:
                 self._dispatch_task = None
                 self._dispatch_stop = None
 
-    async def _dispatch(self, sessions, handlers, stop) -> None:
+    async def _dispatch(self, sessions, handlers, stop, owner: str) -> None:
         active = set()
+        loop = asyncio.get_running_loop()
+        heartbeat = loop.time()
         try:
             while not stop.is_set():
                 try:
+                    if loop.time() - heartbeat >= DISPATCH_HEARTBEAT_SECONDS:
+                        async with sessions() as db:
+                            lease = await db.scalar(update(CoordinatorDispatchLease).where(
+                                CoordinatorDispatchLease.id == 1, CoordinatorDispatchLease.owner == owner,
+                            ).values(
+                                heartbeat_at=datetime.now(timezone.utc).replace(tzinfo=None),
+                            ).returning(CoordinatorDispatchLease.id))
+                            await db.commit()
+                        if lease is None:
+                            break
+                        heartbeat = loop.time()
                     async with sessions() as db:
-                        await self.schedule_due_task(db, tuple(handlers))
+                        await self.schedule_due_task(db, tuple(handlers), lease_owner=owner)
                     while not stop.is_set() and len(active) < 8:
                         async with sessions() as db:
-                            task = await self.claim_task(db, task_types=tuple(handlers))
+                            task = await self.claim_task(db, task_types=tuple(handlers), lease_owner=owner)
                         if task is None:
                             break
-                        active.add(asyncio.create_task(self._execute_task(sessions, handlers[task.task_type], task)))
+                        active.add(asyncio.create_task(self._execute_task(sessions, handlers[task.task_type], task, owner)))
                 except Exception:
                     logger.warning("Coordinator could not claim a task")
 
@@ -467,14 +520,23 @@ class AccountCoordinator:
                         pass
         finally:
             await self._collect_tasks(active)
+            async with sessions() as db:
+                await db.execute(delete(CoordinatorDispatchLease).where(
+                    CoordinatorDispatchLease.id == 1, CoordinatorDispatchLease.owner == owner,
+                ))
+                await db.commit()
 
     async def _collect_tasks(self, tasks) -> None:
         outcomes = await asyncio.gather(*tasks, return_exceptions=True)
         if any(isinstance(outcome, Exception) for outcome in outcomes):
             logger.warning("Coordinator could not persist a task outcome")
 
-    async def _execute_task(self, sessions, handler, task: CoordinatorTask) -> None:
+    async def _execute_task(self, sessions, handler, task: CoordinatorTask, owner: str) -> None:
         async with sessions() as db:
+            if not await db.scalar(select(CoordinatorDispatchLease.id).where(
+                CoordinatorDispatchLease.id == 1, CoordinatorDispatchLease.owner == owner,
+            )):
+                return
             try:
                 async with asyncio.timeout(65):
                     await handler(db, task)
@@ -518,7 +580,9 @@ class AccountCoordinator:
             for row in rows
         ]
 
-    async def schedule_due_task(self, db: AsyncSession, task_types: tuple[TaskType, ...]) -> bool:
+    async def schedule_due_task(
+        self, db: AsyncSession, task_types: tuple[TaskType, ...], *, lease_owner: str | None = None,
+    ) -> bool:
         now = datetime.now(timezone.utc).replace(tzinfo=None)
         schedule = CoordinatorSchedule
         operation = case(
@@ -545,6 +609,10 @@ class AccountCoordinator:
             or_(schedule.account_id.is_(None), target_available),
             ~outstanding_task,
         )
+        if lease_owner is not None:
+            eligible += (select(CoordinatorDispatchLease.id).where(
+                CoordinatorDispatchLease.id == 1, CoordinatorDispatchLease.owner == lease_owner,
+            ).exists(),)
         due = (await db.execute(
             select(schedule.id, schedule.task_type, schedule.chat_id, schedule.next_run_at,
                    schedule.interval_seconds, schedule.account_id)

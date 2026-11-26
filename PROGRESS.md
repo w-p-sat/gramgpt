@@ -1,6 +1,6 @@
 ﻿# Прогрес GramGPT
 
-Завершено 51 із 80 кроків (63,75%). Наступний крок — 52.
+Завершено 52 із 80 кроків (65%). Наступний крок — 53.
 
 | Крок | Статус | Файли та результат | Тести або проблеми |
 | --- | --- | --- | --- |
@@ -29,7 +29,8 @@
 | 49. Автоматична синхронізація | completed | backend/database.py, backend/models.py, backend/coordinator_service.py, backend/main.py, backend/test_classification_queue_api.py, frontend/src/App.jsx. Інтервал і перемикач синхронізації для конкретного акаунта. | 4 тести backend, міграція, збірка, lint і браузерний тест пройшли. |
 | 50. Багатоакаунтний моніторинг | completed | backend/models.py, backend/coordinator_service.py, backend/monitor_service.py, backend/telegram_service.py, backend/main.py, backend/test_classification_queue_api.py. Координатор читає погоджені чати через акаунти з доступом. | 4 тести багатьох акаунтів, дедуплікації, повтору запису та ідентичності джерела пройшли. |
 | 51. Автоматичний AI-аналіз | completed | backend/models.py, backend/database.py, backend/classification_queue.py, backend/classification_queue_api.py, backend/main.py, backend/test_classification_queue_api.py. Погоджені пости передаються до наявної черги з повторною перевіркою дозволів. | 10 тестів черги, дозволів, кешу, моніторингу та міграції пройшли. |
-| 52–80 | pending | Послідовність у PLAN.md. | — |
+| 52. Відновлення після переривання | completed | backend/models.py, backend/coordinator_service.py, backend/main.py, backend/test_classification_queue_api.py. Диспетчер має персистентне блокування власника й відновлює безпечні завдання. | 3 тести переривання, захисту від повторного запуску й сумісності пройшли. |
+| 53–80 | pending | Послідовність у PLAN.md. | — |
 
 Координатор перевіряє дозволи каталогу під час розподілу завдань. Поточний монітор та AI-черга використовують власні списки джерел. Розподіл вхідних звернень очікує на модель добровільних звернень із кроку 63.
 

@@ -101,6 +101,14 @@ class CoordinatorControl(Base):
     paused_until: Mapped[datetime | None] = mapped_column(DateTime)
 
 
+class CoordinatorDispatchLease(Base):
+    __tablename__ = "coordinator_dispatch_lease"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    owner: Mapped[str] = mapped_column(String(32))
+    heartbeat_at: Mapped[datetime] = mapped_column(DateTime)
+
+
 class CoordinatorTaskActivity(Base):
     __tablename__ = "coordinator_task_activity"
 
