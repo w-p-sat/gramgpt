@@ -9,6 +9,7 @@ from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from automation_control import automation_allowed
 from database import AsyncSessionLocal
 from models import (
     CoordinatorTask, MonitoredPost, TelegramAccount, TelegramAccountAvailability, TelegramAccountChat,
@@ -51,6 +52,7 @@ class ChannelMonitor:
             eligible_phone = select(TelegramAccount.phone).where(
                 TelegramAccount.id == self.account_id,
                 TelegramAccount.status == "connected",
+                automation_allowed(),
                 TelegramAccount.enabled.is_(True),
                 TelegramAccount.role == "monitoring",
                 ~select(TelegramAccountAvailability.account_id).where(

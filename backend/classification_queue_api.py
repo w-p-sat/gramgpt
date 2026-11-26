@@ -2,15 +2,16 @@ import asyncio
 from datetime import timezone
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, Query, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import func, select
 
+from automation_control import automation_allowed
 from classification_queue import ClassificationQueue, catalog_analysis_gate
 from coordinator_service import account_coordinator
 from models import (
-    ClassificationJob, ClassificationJobError, ClassificationQueueSettings, CoordinatorControl,
+    ClassificationJob, ClassificationJobError, ClassificationQueueSettings,
     MonitorAISettings, MonitoredPost, TelegramSourcePermission,
 )
 
@@ -51,12 +52,16 @@ class AutoAnalysisSettings(BaseModel):
 class QueueControl:
     def __init__(self, queue: ClassificationQueue):
         self.queue = queue
+        self.queue.automation_gate_required = True
         self.lock = asyncio.Lock()
         self.auto_analysis = AutoAnalysisSettings()
         self._coordinator_started = False
 
     async def start(self) -> None:
         async with self.lock:
+            async with self.queue.sessions() as db:
+                if not await db.scalar(select(automation_allowed())):
+                    raise HTTPException(status_code=409, detail="Автоматизацію вимкнено або призупинено")
             await self.queue.start()
             self._coordinator_started = False
 
@@ -83,6 +88,7 @@ class QueueControl:
                     ClassificationJob.chat_id.in_(self.auto_analysis.allowed_chat_ids),
                     ClassificationJob.status.in_(("pending", "processing")),
                     catalog_analysis_gate(ClassificationJob),
+                    automation_allowed(),
                 ).limit(1))
             if pending is not None:
                 await self.queue.start(catalog_only=True)
@@ -112,7 +118,7 @@ class QueueControl:
             settings = self.auto_analysis
             if not self.queue.catalog_dispatch_enabled or not settings.enabled or chat_id not in settings.allowed_chat_ids:
                 return
-            if await db.get(CoordinatorControl, 1) is not None:
+            if not await db.scalar(select(automation_allowed())):
                 return
             permission = await db.get(TelegramSourcePermission, (chat_id, "ai_analysis"))
             if permission is None or not permission.allowed:

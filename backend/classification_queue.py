@@ -10,6 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm import aliased
 
 from ai_service import GeminiError
+from automation_control import automation_allowed
 from classification_service import classify_and_store, message_text_hash
 from database import AsyncSessionLocal
 from models import ClassificationJob, ClassificationJobError, CoordinatorControl, MonitorAISettings, TelegramSourcePermission
@@ -63,6 +64,7 @@ class ClassificationQueue:
         self._paused = False
         self._catalog_only = False
         self.catalog_dispatch_enabled = False
+        self.automation_gate_required = False
 
     @property
     def paused(self) -> bool:
@@ -202,6 +204,8 @@ class ClassificationQueue:
                 next_id = next_id.where(ClassificationJob.catalog_permission_required.is_(True))
             if not self.catalog_dispatch_enabled:
                 next_id = next_id.where(ClassificationJob.catalog_permission_required.is_(False))
+            if self.automation_gate_required:
+                next_id = next_id.where(automation_allowed())
             next_id = next_id.order_by(ClassificationJob.id).limit(1).scalar_subquery()
             async with self.sessions() as db:
                 result = await db.execute(
@@ -250,12 +254,16 @@ class ClassificationQueue:
     async def _process(self, job: ClassificationJob) -> None:
         try:
             async with self.sessions() as db:
-                if job.catalog_permission_required and (
-                    not self.catalog_dispatch_enabled or job.chat_id not in self.allowed_chat_ids or not await db.scalar(
-                        select(ClassificationJob.id).where(
-                            ClassificationJob.id == job.id, catalog_analysis_gate(ClassificationJob),
-                        )
-                    )
+                gate = select(ClassificationJob.id).where(ClassificationJob.id == job.id)
+                if job.catalog_permission_required:
+                    gate = gate.where(catalog_analysis_gate(ClassificationJob))
+                if self.automation_gate_required:
+                    gate = gate.where(automation_allowed())
+                dispatch_blocked = job.catalog_permission_required and (
+                    not self.catalog_dispatch_enabled or job.chat_id not in self.allowed_chat_ids
+                )
+                if dispatch_blocked or (
+                    (job.catalog_permission_required or self.automation_gate_required) and not await db.scalar(gate)
                 ):
                     await db.execute(update(ClassificationJob).where(ClassificationJob.id == job.id).values(
                         status="pending", attempts=func.max(ClassificationJob.attempts - 1, 0),

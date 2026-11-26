@@ -6,6 +6,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Annotated
 
 from fastapi import FastAPI, Depends, HTTPException, Query, Request, Response
+from automation_control import AutomationSwitch, automation_allowed, emergency_stop, get_automation, reset_emergency, set_automation
 from coordinator_service import (
     BackgroundWorker, CoordinatorAlreadyRunning, CoordinatorScheduleEntry, CoordinatorScheduleRequest, CoordinatorScheduleToggle,
     CoordinatorTaskEntry, TaskActivityEntry, TaskStatus, TaskType, account_coordinator,
@@ -973,6 +974,9 @@ async def start_monitor(
             detail="Вибери хоча б один канал для моніторингу"
         )
 
+    if not await db.scalar(select(automation_allowed())):
+        raise HTTPException(status_code=409, detail="Автоматизацію вимкнено або призупинено")
+
     channel_monitor.account_id = account.id
     channel_monitor.channel_ids = data.channel_ids
     started = await account_coordinator.start_background_worker("monitoring")
@@ -1284,8 +1288,9 @@ class CoordinatorSettingsRequest(BaseModel):
 
 
 @app.get("/api/coordinator/settings")
-async def get_coordinator_settings():
-    return await asyncio.to_thread(account_coordinator.get_settings)
+async def get_coordinator_settings(db: AsyncSession = Depends(get_db)):
+    settings = await asyncio.to_thread(account_coordinator.get_settings)
+    return {**settings, "enabled": (await get_automation(db)).enabled}
 
 
 @app.get("/api/coordinator/role-work-hours/{role}")
@@ -1309,18 +1314,25 @@ async def clear_role_work_hours(role: AccountRole, db: AsyncSession = Depends(ge
 
 @app.put("/api/coordinator/settings")
 async def update_coordinator_settings(
-    data: CoordinatorSettingsRequest
+    data: CoordinatorSettingsRequest, db: AsyncSession = Depends(get_db),
 ):
-    return await asyncio.to_thread(account_coordinator.update_settings, data.model_dump(exclude_unset=True))
+    settings = data.model_dump(exclude_unset=True)
+    if "enabled" in settings:
+        await change_automation(db, settings.pop("enabled"))
+    saved = await asyncio.to_thread(account_coordinator.update_settings, settings)
+    return {**saved, "enabled": (await get_automation(db)).enabled}
 
 
 @app.get("/api/coordinator/status")
 async def get_coordinator_status(db: AsyncSession = Depends(get_db)):
     status = await asyncio.to_thread(account_coordinator.get_status)
+    automation = await get_automation(db)
     pause = await db.get(CoordinatorControl, 1)
     until = pause.paused_until if pause is not None else None
     return {
         **status,
+        "enabled": automation.enabled,
+        "automation": automation,
         "running": account_coordinator.dispatch_running,
         "paused": pause is not None,
         "pause_reason": pause.pause_reason if pause is not None else None,
@@ -1331,6 +1343,8 @@ async def get_coordinator_status(db: AsyncSession = Depends(get_db)):
 
 @app.post("/api/coordinator/start")
 async def start_coordinator(db: AsyncSession = Depends(get_db)):
+    if not await db.scalar(select(automation_allowed(allow_paused=True))):
+        raise HTTPException(status_code=409, detail="Автоматизацію вимкнено")
     try:
         await account_coordinator.start_background_worker("coordinator")
     except CoordinatorAlreadyRunning:
@@ -1347,7 +1361,43 @@ async def stop_coordinator(db: AsyncSession = Depends(get_db)):
 @app.post("/api/coordinator/pause")
 async def pause_coordinator(request: Request, db: AsyncSession = Depends(get_db)):
     await account_coordinator.pause_dispatch(db)
-    await request.app.state.classification_queue.stop_for_coordinator()
+    await asyncio.gather(
+        account_coordinator.stop_background_worker("monitoring"),
+        account_coordinator.stop_background_worker("classification"),
+    )
+    request.app.state.classification_queue.queue.catalog_dispatch_enabled = False
+    return await get_coordinator_status(db)
+
+
+async def stop_automation_workers() -> None:
+    await asyncio.gather(*(
+        account_coordinator.stop_background_worker(name) for name in ("coordinator", "monitoring", "classification")
+    ))
+
+
+async def change_automation(db: AsyncSession, enabled: bool) -> None:
+    if not await set_automation(db, enabled):
+        raise HTTPException(status_code=409, detail="Спочатку скиньте аварійну зупинку")
+    if not enabled:
+        await stop_automation_workers()
+
+
+@app.put("/api/coordinator/automation")
+async def update_automation(data: AutomationSwitch, db: AsyncSession = Depends(get_db)):
+    await change_automation(db, data.enabled)
+    return await get_coordinator_status(db)
+
+
+@app.post("/api/coordinator/emergency-stop")
+async def emergency_stop_automation(db: AsyncSession = Depends(get_db)):
+    await emergency_stop(db)
+    await stop_automation_workers()
+    return await get_coordinator_status(db)
+
+
+@app.post("/api/coordinator/reset-emergency")
+async def reset_emergency_automation(db: AsyncSession = Depends(get_db)):
+    await reset_emergency(db)
     return await get_coordinator_status(db)
 
 

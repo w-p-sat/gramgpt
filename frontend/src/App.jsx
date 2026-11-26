@@ -4897,11 +4897,14 @@ function CoordinatorPage() {
     }
   }, [busy, route, scheduleOffset])
 
-  async function command(operation) {
+  async function command(operation, payload) {
     setBusy(true)
     setCommandError('')
     try {
-      const response = await fetch(`${route}/${operation}`, { method: 'POST' })
+      const options = payload ? {
+        method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload),
+      } : { method: 'POST' }
+      const response = await fetch(`${route}/${operation}`, options)
       if (response.status === 409 && operation === 'resume') throw new Error('Ще триває обмеження Telegram.')
       if (!response.ok) throw new Error('Не вдалося виконати команду.')
       const status = await response.json()
@@ -4915,6 +4918,7 @@ function CoordinatorPage() {
   }
 
   const status = snapshot?.status
+  const automation = status?.automation
   const cooldown = status?.paused_until && Date.parse(status.paused_until) > snapshot.receivedAt
   const errors = snapshot?.activity.filter(item => item.error_category)
   const accountNames = new Map(snapshot?.accounts.map(account => [account.id, account.name]))
@@ -4923,14 +4927,32 @@ function CoordinatorPage() {
   return (
     <div className="space-y-4">
       <Section title="Координатор завдань">
+        {automation && <div className="flex flex-wrap items-center gap-3 border-b border-white/10 pb-3">
+          <label className="flex items-center gap-2 text-sm text-gray-300">
+            <input type="checkbox" role="switch" checked={automation.enabled} disabled={busy || automation.emergency_stopped}
+              className="accent-[#a3ff12]" onChange={event => command('automation', { enabled: event.target.checked })} />
+            Загальна автоматизація
+          </label>
+          {automation.emergency_stopped ? (
+            <button type="button" disabled={busy} className={buttonClass} onClick={() => command('reset-emergency')}>
+              Скинути аварійну зупинку
+            </button>
+          ) : (
+            <button type="button" disabled={busy} onClick={() => command('emergency-stop')}
+              className="rounded-xl border border-red-400/30 bg-red-400/10 px-3 py-2 text-sm text-red-200 disabled:opacity-40">
+              Аварійна зупинка
+            </button>
+          )}
+        </div>}
         <div className="flex flex-wrap items-center gap-2">
           <span role="status" className="mr-2 text-sm text-gray-300">
-            {status ? status.paused ? 'На паузі' : status.running ? 'Працює' : 'Зупинено' : 'Завантаження…'}
+            {automation?.emergency_stopped ? 'Аварійно зупинено' :
+              status ? status.paused ? 'На паузі' : status.running ? 'Працює' : 'Зупинено' : 'Завантаження…'}
           </span>
-          <button type="button" className={buttonClass} disabled={busy || !status || status.running} onClick={() => command('start')}>Запустити</button>
+          <button type="button" className={buttonClass} disabled={busy || !automation?.enabled || status.running} onClick={() => command('start')}>Запустити</button>
           <button type="button" className={buttonClass} disabled={busy || !status?.running} onClick={() => command('stop')}>Зупинити</button>
-          <button type="button" className={buttonClass} disabled={busy || !status || status.paused} onClick={() => command('pause')}>Пауза</button>
-          <button type="button" className={buttonClass} disabled={busy || !status?.paused || cooldown} onClick={() => command('resume')}>Відновити</button>
+          <button type="button" className={buttonClass} disabled={busy || !automation?.enabled || status.paused} onClick={() => command('pause')}>Пауза</button>
+          <button type="button" className={buttonClass} disabled={busy || !automation?.enabled || !status.paused || cooldown} onClick={() => command('resume')}>Відновити</button>
         </div>
         {status?.pause_reason === 'rate_limit' && <p className="text-sm text-amber-300">
           Обмеження Telegram до {localDate(status.paused_until)}

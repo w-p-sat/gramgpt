@@ -33,6 +33,7 @@ import database
 from coordinator_service import CoordinatorQueueFull
 from database import Base
 from models import (
+    AutomationControl,
     ClassificationJob,
     ClassificationJobError,
     CoordinatorControl,
@@ -85,8 +86,13 @@ class ClassificationQueueAPITests(unittest.IsolatedAsyncioTestCase):
         return ClassificationQueue((-100,), sessions=sessions, poll_interval=0.01, retry_delay=0)
 
     @asynccontextmanager
-    async def backend(self):
+    async def backend(self, *, automation_on=True):
         async with main.app.router.lifespan_context(main.app):
+            if automation_on:
+                async with self.sessions() as db:
+                    if await db.get(AutomationControl, 1) is None:
+                        db.add(AutomationControl(id=1, enabled=True))
+                        await db.commit()
             async with AsyncClient(transport=ASGITransport(app=main.app), base_url="http://test") as client:
                 yield client, main.app.state.classification_queue.queue
 
@@ -235,7 +241,7 @@ class ClassificationQueueAPITests(unittest.IsolatedAsyncioTestCase):
     async def test_coordinator_task_priorities_merge_and_apply_to_new_tasks(self):
         coordinator = main.account_coordinator
         route = "/api/coordinator/settings"
-        async with self.backend() as (client, _):
+        async with self.backend(automation_on=False) as (client, _):
             async with self.sessions() as db:
                 before = await coordinator.enqueue_task(db, "sync")
             updated = await asyncio.gather(
@@ -247,7 +253,7 @@ class ClassificationQueueAPITests(unittest.IsolatedAsyncioTestCase):
             invalid = await client.put(route, json={"task_priorities": {"sync": "100"}})
             self.assertEqual(invalid.status_code, 422)
 
-        async with self.backend() as (client, _):
+        async with self.backend(automation_on=False) as (client, _):
             settings = (await client.get(route)).json()
             self.assertEqual(settings["task_priorities"], {
                 "inbound": 20, "publication": -10, "sync": 10, "monitoring": 5, "ai_analysis": 0,
@@ -783,6 +789,43 @@ class ClassificationQueueAPITests(unittest.IsolatedAsyncioTestCase):
                 self.assertIsNone(await db.get(CoordinatorDispatchLease, 1))
                 self.assertEqual((await db.get(CoordinatorTask, sync.id)).attempts, 2)
                 self.assertEqual(len((await db.scalars(select(TelegramChat))).all()), 1)
+
+    async def test_emergency_stop_blocks_automatic_workers_and_stays_latched_after_restart(self):
+        base = "/api/coordinator"
+        coordinator = main.account_coordinator
+        async with self.backend(automation_on=False) as (client, queue):
+            await self.seed_chat_accounts()
+            state = (await client.get(base + "/status")).json()
+            self.assertEqual(state["automation"], {"enabled": False, "emergency_stopped": False})
+            self.assertEqual((await client.post(base + "/start")).status_code, 409)
+            self.assertEqual((await client.post(PREFIX + "/start")).status_code, 409)
+            self.assertEqual((await client.put(base + "/automation", json={"enabled": True})).status_code, 200)
+            self.assertTrue((await client.post(base + "/start")).json()["running"])
+            self.assertTrue((await self.request(client, "POST", "/start"))["running"])
+            paused = (await client.post(base + "/pause")).json()
+            self.assertTrue(paused["paused"])
+            self.assertFalse(queue.running)
+            self.assertEqual((await client.post("/api/monitor/start", json={"account_id": 1, "channel_ids": [1]})).status_code, 409)
+
+            with patch("telegram_service.TelegramClient") as telegram:
+                async with self.sessions() as db:
+                    await coordinator.enqueue_task(db, "sync")
+                latched = (await client.post(base + "/emergency-stop")).json()
+                self.assertEqual(latched["automation"], {"enabled": False, "emergency_stopped": True})
+                self.assertFalse(latched["running"])
+                self.assertFalse(queue.running)
+                self.assertEqual((await client.post(base + "/resume")).status_code, 200)
+                self.assertEqual((await client.post(base + "/start")).status_code, 409)
+                async with self.sessions() as db:
+                    self.assertIsNone(await coordinator.claim_task(db))
+                telegram.assert_not_called()
+
+        async with self.backend(automation_on=False) as (client, _):
+            self.assertEqual((await client.put(base + "/automation", json={"enabled": True})).status_code, 409)
+            self.assertEqual((await client.put(base + "/settings", json={"enabled": True})).status_code, 409)
+            cleared = (await client.post(base + "/reset-emergency")).json()
+            self.assertEqual(cleared["automation"], {"enabled": False, "emergency_stopped": False})
+            self.assertEqual((await client.post(base + "/start")).status_code, 409)
 
     async def test_shutdown_drains_active_job(self):
         entered = threading.Event()

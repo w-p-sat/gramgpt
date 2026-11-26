@@ -109,6 +109,14 @@ class CoordinatorDispatchLease(Base):
     heartbeat_at: Mapped[datetime] = mapped_column(DateTime)
 
 
+class AutomationControl(Base):
+    __tablename__ = "automation_control"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    enabled: Mapped[bool] = mapped_column(Boolean, server_default="0")
+    emergency_stopped: Mapped[bool] = mapped_column(Boolean, server_default="0")
+
+
 class CoordinatorTaskActivity(Base):
     __tablename__ = "coordinator_task_activity"
 

@@ -18,6 +18,7 @@ from sqlalchemy.orm import aliased
 from pydantic import AwareDatetime, BaseModel, Field, StrictBool
 from telethon.errors import FloodWaitError, UnauthorizedError
 
+from automation_control import automation_allowed
 from models import (
     CoordinatorControl, CoordinatorDispatchLease, CoordinatorRoleWorkHours,
     CoordinatorSchedule, CoordinatorTask, CoordinatorTaskActivity,
@@ -325,7 +326,7 @@ class AccountCoordinator:
             .where(
                 CoordinatorTask.status == "pending",
                 or_(CoordinatorTask.available_at.is_(None), CoordinatorTask.available_at <= now),
-                ~select(CoordinatorControl.id).where(CoordinatorControl.id == 1).exists(),
+                automation_allowed(),
                 or_(and_(CoordinatorTask.schedule_id.is_(None), CoordinatorTask.targeted.is_(False)), active_schedule),
                 or_(CoordinatorTask.task_type != "monitoring", ~monitor_running),
                 running_count < settings["task_concurrency"],
@@ -537,6 +538,13 @@ class AccountCoordinator:
                 CoordinatorDispatchLease.id == 1, CoordinatorDispatchLease.owner == owner,
             )):
                 return
+            if not await db.scalar(select(automation_allowed())):
+                await db.execute(update(CoordinatorTask).where(
+                    CoordinatorTask.id == task.id, CoordinatorTask.status == "running",
+                    CoordinatorTask.attempts == task.attempts,
+                ).values(status="pending", started_at=None, attempts=task.attempts - 1))
+                await db.commit()
+                return
             try:
                 async with asyncio.timeout(65):
                     await handler(db, task)
@@ -604,7 +612,7 @@ class AccountCoordinator:
             schedule.enabled.is_(True),
             schedule.task_type.in_(task_types),
             schedule.next_run_at <= now,
-            ~select(CoordinatorControl.id).where(CoordinatorControl.id == 1).exists(),
+            automation_allowed(),
             or_(schedule.task_type == "sync", source_allowed),
             or_(schedule.account_id.is_(None), target_available),
             ~outstanding_task,

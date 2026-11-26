@@ -1,6 +1,6 @@
 ﻿# Прогрес GramGPT
 
-Завершено 52 із 80 кроків (65%). Наступний крок — 53.
+Завершено 53 із 80 кроків (66,25%). Наступний крок — 54.
 
 | Крок | Статус | Файли та результат | Тести або проблеми |
 | --- | --- | --- | --- |
@@ -30,7 +30,8 @@
 | 50. Багатоакаунтний моніторинг | completed | backend/models.py, backend/coordinator_service.py, backend/monitor_service.py, backend/telegram_service.py, backend/main.py, backend/test_classification_queue_api.py. Координатор читає погоджені чати через акаунти з доступом. | 4 тести багатьох акаунтів, дедуплікації, повтору запису та ідентичності джерела пройшли. |
 | 51. Автоматичний AI-аналіз | completed | backend/models.py, backend/database.py, backend/classification_queue.py, backend/classification_queue_api.py, backend/main.py, backend/test_classification_queue_api.py. Погоджені пости передаються до наявної черги з повторною перевіркою дозволів. | 10 тестів черги, дозволів, кешу, моніторингу та міграції пройшли. |
 | 52. Відновлення після переривання | completed | backend/models.py, backend/coordinator_service.py, backend/main.py, backend/test_classification_queue_api.py. Диспетчер має персистентне блокування власника й відновлює безпечні завдання. | 3 тести переривання, захисту від повторного запуску й сумісності пройшли. |
-| 53–80 | pending | Послідовність у PLAN.md. | — |
+| 53. Глобальне управління автоматизацією | completed | backend/automation_control.py, backend/models.py, backend/coordinator_service.py, backend/main.py, backend/monitor_service.py, backend/classification_queue.py, backend/classification_queue_api.py, backend/test_classification_queue_api.py, frontend/src/App.jsx. Загальний перемикач, пауза й аварійне блокування. | 4 тести API, збірка, lint і браузерна перевірка пройшли. |
+| 54–80 | pending | Послідовність у PLAN.md. | — |
 
 Координатор перевіряє дозволи каталогу під час розподілу завдань. Поточний монітор та AI-черга використовують власні списки джерел. Розподіл вхідних звернень очікує на модель добровільних звернень із кроку 63.
 
