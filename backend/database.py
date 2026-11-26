@@ -77,6 +77,13 @@ async def init_db():
             )
         if "dedupe_key" not in task_columns:
             await connection.exec_driver_sql("ALTER TABLE coordinator_tasks ADD COLUMN dedupe_key VARCHAR(128)")
+        for name, definition in (
+            ("attempts", "INTEGER NOT NULL DEFAULT 0"),
+            ("available_at", "DATETIME"),
+            ("last_error", "VARCHAR(24)"),
+        ):
+            if name not in task_columns:
+                await connection.exec_driver_sql(f"ALTER TABLE coordinator_tasks ADD COLUMN {name} {definition}")
         await connection.exec_driver_sql(
             "CREATE UNIQUE INDEX IF NOT EXISTS ix_coordinator_tasks_dedup "
             "ON coordinator_tasks (task_type, dedupe_key)"

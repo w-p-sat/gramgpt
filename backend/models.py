@@ -82,9 +82,20 @@ class CoordinatorTask(Base):
     chat_id: Mapped[int | None] = mapped_column(ForeignKey("telegram_chats.telegram_chat_id", ondelete="SET NULL"))
     account_id: Mapped[int | None] = mapped_column(ForeignKey("telegram_accounts.id", ondelete="SET NULL"))
     dedupe_key: Mapped[str | None] = mapped_column(String(128))
+    attempts: Mapped[int] = mapped_column(Integer, server_default="0")
+    available_at: Mapped[datetime | None] = mapped_column(DateTime)
+    last_error: Mapped[str | None] = mapped_column(String(24))
     created_at: Mapped[datetime] = mapped_column(DateTime)
     started_at: Mapped[datetime | None] = mapped_column(DateTime)
     finished_at: Mapped[datetime | None] = mapped_column(DateTime)
+
+
+class CoordinatorControl(Base):
+    __tablename__ = "coordinator_control"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    pause_reason: Mapped[str] = mapped_column(String(24))
+    paused_until: Mapped[datetime | None] = mapped_column(DateTime)
 
 
 class TelegramAccount(Base):

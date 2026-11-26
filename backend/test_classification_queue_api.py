@@ -35,6 +35,7 @@ from database import Base
 from models import (
     ClassificationJob,
     ClassificationJobError,
+    CoordinatorControl,
     CoordinatorTask,
     MonitoredPost,
     TelegramAccount,
@@ -179,7 +180,7 @@ class ClassificationQueueAPITests(unittest.IsolatedAsyncioTestCase):
                 high = await coordinator.enqueue_task(db, "sync", priority=10)
                 tied = await coordinator.enqueue_task(db, "sync", priority=10)
                 self.assertIsNone(high.started_at)
-                self.assertFalse(await coordinator.finish_task(db, high.id, success=True))
+                self.assertFalse(await coordinator.finish_task(db, high.id, attempt=0, success=True))
                 first = await coordinator.claim_task(db)
                 self.assertEqual(first.id, high.id)
                 self.assertGreaterEqual(first.started_at, first.created_at)
@@ -193,11 +194,11 @@ class ClassificationQueueAPITests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(first.account_id, 1)
             self.assertCountEqual(results, [(tied.id, 2), None, None])
             async with self.sessions() as db:
-                self.assertTrue(await coordinator.finish_task(db, first.id, success=True))
-                self.assertFalse(await coordinator.finish_task(db, first.id, success=False))
+                self.assertTrue(await coordinator.finish_task(db, first.id, attempt=first.attempts, success=True))
+                self.assertFalse(await coordinator.finish_task(db, first.id, attempt=first.attempts, success=False))
                 released = await coordinator.claim_task(db)
                 self.assertEqual((released.id, released.account_id), (low.id, 1))
-                self.assertTrue(await coordinator.finish_task(db, low.id, success=False))
+                self.assertTrue(await coordinator.finish_task(db, low.id, attempt=released.attempts, success=False))
 
         async with self.backend():
             async with self.sessions() as db:
@@ -223,7 +224,7 @@ class ClassificationQueueAPITests(unittest.IsolatedAsyncioTestCase):
             async with self.sessions() as db:
                 claimed = await coordinator.claim_task(db)
                 self.assertEqual(claimed.id, first)
-                self.assertTrue(await coordinator.finish_task(db, first, success=True))
+                self.assertTrue(await coordinator.finish_task(db, first, attempt=claimed.attempts, success=True))
             self.assertEqual(await enqueue(), first)
             async with self.sessions() as db:
                 self.assertIsNone(await coordinator.claim_task(db))
@@ -284,9 +285,59 @@ class ClassificationQueueAPITests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(running), 1)
             self.assertIsNone(await enqueue("overflow"))
             async with self.sessions() as db:
-                self.assertTrue(await coordinator.finish_task(db, running[0], success=True))
+                self.assertTrue(await coordinator.finish_task(db, running[0], attempt=1, success=True))
             self.assertIsNotNone(await enqueue("after-completion"))
             self.assertIsNotNone(await claim())
+
+    async def test_coordinator_retries_temporary_failures_on_same_account_with_attempt_guards(self):
+        coordinator = main.account_coordinator
+        async with self.backend() as (client, _):
+            await self.seed_chat_accounts()
+            self.assertEqual((await client.put("/api/coordinator/settings", json={"task_max_retries": 1})).status_code, 200)
+            async with self.sessions() as db:
+                task = await coordinator.enqueue_task(db, "sync")
+                claimed = await coordinator.claim_task(db)
+                self.assertEqual((claimed.account_id, claimed.attempts), (1, 1))
+                self.assertTrue(await coordinator.fail_task(db, task.id, attempt=1, error=TimeoutError("synthetic secret")))
+                self.assertIsNone(await coordinator.claim_task(db))
+                await db.refresh(task)
+                self.assertEqual((task.status, task.last_error), ("pending", "timeout"))
+                self.assertGreater(task.available_at, task.started_at)
+                task.available_at = task.created_at
+                await db.commit()
+
+            self.assertEqual((await client.patch("/api/accounts/1/enabled", json={"enabled": False})).status_code, 200)
+            async with self.sessions() as db:
+                self.assertIsNone(await coordinator.claim_task(db))
+            self.assertEqual((await client.patch("/api/accounts/1/enabled", json={"enabled": True})).status_code, 200)
+            async with self.sessions() as db:
+                retried = await coordinator.claim_task(db)
+                self.assertEqual((retried.id, retried.account_id, retried.attempts), (task.id, 1, 2))
+                self.assertFalse(await coordinator.finish_task(db, task.id, attempt=1, success=True))
+                self.assertTrue(await coordinator.fail_task(db, task.id, attempt=2, error=TimeoutError()))
+                self.assertIsNone(await coordinator.claim_task(db))
+                await db.refresh(retried)
+                self.assertEqual((retried.status, retried.last_error), ("failed", "timeout"))
+
+    async def test_coordinator_stops_claiming_after_telegram_rate_limit_and_restart(self):
+        coordinator = main.account_coordinator
+        async with self.backend():
+            await self.seed_chat_accounts()
+            async with self.sessions() as db:
+                task = await coordinator.enqueue_task(db, "sync", priority=10)
+                await coordinator.enqueue_task(db, "sync")
+                claimed = await coordinator.claim_task(db)
+                self.assertEqual(claimed.id, task.id)
+                error = FloodWaitError(request=None, capture=90)
+                self.assertTrue(await coordinator.fail_task(db, task.id, attempt=claimed.attempts, error=error))
+                self.assertIsNone(await coordinator.claim_task(db))
+
+        async with self.backend():
+            async with self.sessions() as db:
+                pause = await db.get(CoordinatorControl, 1)
+                self.assertEqual(pause.pause_reason, "rate_limit")
+                self.assertGreater(pause.paused_until, datetime.now(timezone.utc).replace(tzinfo=None))
+                self.assertIsNone(await coordinator.claim_task(db))
 
     async def test_coordinator_assigns_tasks_only_with_role_access_and_operation_permission(self):
         coordinator = main.account_coordinator

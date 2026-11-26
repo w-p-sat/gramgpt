@@ -6,18 +6,20 @@ from collections.abc import Awaitable, Callable
 from contextlib import asynccontextmanager, closing
 from dataclasses import dataclass, field
 from pathlib import Path
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Literal
 
 from sqlalchemy import and_, func, literal, or_, select, update
 from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
+from telethon.errors import FloodWaitError, UnauthorizedError
 
 from models import (
-    CoordinatorTask, TelegramAccount, TelegramAccountAvailability,
+    CoordinatorControl, CoordinatorTask, TelegramAccount, TelegramAccountAvailability,
     TelegramAccountChat, TelegramChat, TelegramSourcePermission,
 )
+from telegram_service import DialogSyncError
 
 
 TaskType = Literal["monitoring", "inbound", "sync", "publication", "ai_analysis"]
@@ -28,6 +30,23 @@ DEFAULT_TASK_PRIORITIES = {
 
 class CoordinatorQueueFull(Exception):
     pass
+
+
+def classify_task_error(error: Exception) -> tuple[str, int | None]:
+    if isinstance(error, FloodWaitError):
+        return "rate_limit", max(1, error.seconds)
+    if isinstance(error, DialogSyncError):
+        if error.category == "rate_limit":
+            return "rate_limit", max(1, error.retry_after or 1)
+        if error.category in ("unauthorized", "timeout", "unavailable"):
+            return error.category, None
+    if isinstance(error, UnauthorizedError):
+        return "unauthorized", None
+    if isinstance(error, TimeoutError):
+        return "timeout", None
+    if isinstance(error, OSError):
+        return "unavailable", None
+    return "permanent", None
 
 
 @dataclass
@@ -49,6 +68,7 @@ class AccountCoordinator:
             "requireApproval": True,
             "task_concurrency": 2,
             "task_queue_limit": 100,
+            "task_max_retries": 2,
         }
         self._workers: dict[str, BackgroundWorker] = {}
 
@@ -118,6 +138,7 @@ class AccountCoordinator:
 
     async def claim_task(self, db: AsyncSession) -> CoordinatorTask | None:
         settings = await asyncio.to_thread(self.get_settings)
+        now = datetime.now(timezone.utc).replace(tzinfo=None)
         rights = TelegramAccountChat.rights
         source_access = (
             select(TelegramAccountChat.account_id)
@@ -166,6 +187,7 @@ class AccountCoordinator:
                 TelegramAccount.enabled.is_(True),
                 TelegramAccount.status == "connected",
                 ~active_task,
+                or_(CoordinatorTask.attempts == 0, CoordinatorTask.account_id == TelegramAccount.id),
                 or_(TelegramAccountAvailability.account_id.is_(None), TelegramAccountAvailability.state == "available"),
                 or_(
                     and_(CoordinatorTask.task_type == "sync", TelegramAccount.role.in_(("monitoring", "recruiting"))),
@@ -184,6 +206,8 @@ class AccountCoordinator:
             select(CoordinatorTask.id, candidate_account.label("account_id"))
             .where(
                 CoordinatorTask.status == "pending",
+                or_(CoordinatorTask.available_at.is_(None), CoordinatorTask.available_at <= now),
+                ~select(CoordinatorControl.id).where(CoordinatorControl.id == 1).exists(),
                 running_count < settings["task_concurrency"],
                 candidate_account.is_not(None),
             )
@@ -196,7 +220,7 @@ class AccountCoordinator:
             update(CoordinatorTask)
             .where(CoordinatorTask.id == select(next_task.c.id).scalar_subquery(), CoordinatorTask.status == "pending")
             .values(
-                status="running", started_at=datetime.now(timezone.utc).replace(tzinfo=None),
+                status="running", started_at=now, attempts=CoordinatorTask.attempts + 1,
                 account_id=select(next_task.c.account_id).scalar_subquery(),
             )
             .returning(CoordinatorTask)
@@ -204,18 +228,56 @@ class AccountCoordinator:
         await db.commit()
         return task
 
-    async def finish_task(self, db: AsyncSession, task_id: int, *, success: bool) -> bool:
+    async def finish_task(
+        self, db: AsyncSession, task_id: int, *, attempt: int, success: bool,
+    ) -> bool:
+        if not success:
+            return await self.fail_task(db, task_id, attempt=attempt, error=ValueError())
         task = await db.scalar(
             update(CoordinatorTask)
-            .where(CoordinatorTask.id == task_id, CoordinatorTask.status == "running")
+            .where(
+                CoordinatorTask.id == task_id, CoordinatorTask.status == "running",
+                CoordinatorTask.attempts == attempt,
+            )
             .values(
-                status="completed" if success else "failed",
+                status="completed", last_error=None,
                 finished_at=datetime.now(timezone.utc).replace(tzinfo=None),
             )
             .returning(CoordinatorTask.id)
         )
         await db.commit()
         return task is not None
+
+    async def fail_task(self, db: AsyncSession, task_id: int, *, attempt: int, error: Exception) -> bool:
+        category, retry_after = classify_task_error(error)
+        settings = await asyncio.to_thread(self.get_settings)
+        retry = category in ("timeout", "unavailable", "rate_limit") and attempt <= settings["task_max_retries"]
+        now = datetime.now(timezone.utc).replace(tzinfo=None)
+        delay = retry_after if retry_after is not None else min(60, 2 ** min(attempt, 6))
+        available_at = now + timedelta(seconds=delay)
+        failed = await db.scalar(
+            update(CoordinatorTask)
+            .where(
+                CoordinatorTask.id == task_id, CoordinatorTask.status == "running",
+                CoordinatorTask.attempts == attempt,
+            )
+            .values(
+                status="pending" if retry else "failed", last_error=category,
+                available_at=available_at if retry else None, finished_at=None if retry else now,
+            )
+            .returning(CoordinatorTask.id)
+        )
+        if failed is not None and category == "rate_limit":
+            pause = insert(CoordinatorControl).values(id=1, pause_reason=category, paused_until=available_at)
+            await db.execute(pause.on_conflict_do_update(
+                index_elements=[CoordinatorControl.id],
+                set_={
+                    "pause_reason": category,
+                    "paused_until": func.max(func.coalesce(CoordinatorControl.paused_until, now), pause.excluded.paused_until),
+                },
+            ))
+        await db.commit()
+        return failed is not None
 
     def init_db(self):
         with closing(sqlite3.connect(self.db_path)) as conn, conn:
