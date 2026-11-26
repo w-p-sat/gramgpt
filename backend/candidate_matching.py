@@ -13,6 +13,12 @@ def words(value: str) -> tuple[str, ...]:
     return tuple(re.findall(r"[^\W_]+", normalized))
 
 
+def preference_match(vacancy: Vacancy, occupation: str | None, country: str | None) -> bool:
+    job_words, country_words = set(words(occupation or "")), words(country or "")
+    return bool(job_words and country_words and words(vacancy.country) == country_words
+                and job_words.issubset(words(vacancy.title)))
+
+
 async def latest_candidate_analysis(db: AsyncSession, user_id: int) -> CandidateInquiryAnalysis | None:
     return await db.scalar(
         select(CandidateInquiryAnalysis).join(CandidateInquiry)
@@ -24,10 +30,6 @@ async def latest_candidate_analysis(db: AsyncSession, user_id: int) -> Candidate
 async def matching_vacancies(db: AsyncSession, occupation: str | None, country: str | None, limit: int) -> list[Vacancy]:
     if not occupation or not country:
         return []
-    job_words = set(words(occupation))
-    country_words = words(country)
-    if not job_words or not country_words:
-        return []
     rows = await db.stream_scalars(
         select(Vacancy).where(
             Vacancy.status == "verified", Vacancy.verified_at.is_not(None), Vacancy.valid_until >= utc_now().date(),
@@ -36,7 +38,7 @@ async def matching_vacancies(db: AsyncSession, occupation: str | None, country: 
     matches = []
     try:
         async for vacancy in rows:
-            if words(vacancy.country) == country_words and job_words.issubset(words(vacancy.title)):
+            if preference_match(vacancy, occupation, country):
                 matches.append(vacancy)
                 if len(matches) == limit:
                     break

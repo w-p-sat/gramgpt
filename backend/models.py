@@ -471,6 +471,19 @@ class CandidateInquiryAnalysis(Base):
     analyzed_at: Mapped[datetime] = mapped_column(DateTime)
 
 
+class CandidateReplyDraft(Base):
+    __tablename__ = "candidate_reply_drafts"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    candidate_id: Mapped[int] = mapped_column(ForeignKey("candidates.id", ondelete="CASCADE"), index=True)
+    inquiry_id: Mapped[int] = mapped_column(ForeignKey("candidate_inquiries.id", ondelete="CASCADE"))
+    vacancy_id: Mapped[int | None] = mapped_column(ForeignKey("vacancies.id"))
+    vacancy_updated_at: Mapped[datetime | None] = mapped_column(DateTime)
+    kind: Mapped[str] = mapped_column(String(20))
+    text: Mapped[str] = mapped_column(String)
+    created_at: Mapped[datetime] = mapped_column(DateTime)
+
+
 class CommentDraft(Base):
     __tablename__ = "comment_drafts"
 

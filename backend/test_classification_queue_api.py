@@ -1374,6 +1374,49 @@ class ClassificationQueueAPITests(unittest.IsolatedAsyncioTestCase):
             await client.post(f"/api/vacancies/{records[0]['id']}/archive")
             self.assertEqual((await client.get(route)).json()["vacancies"], [])
 
+    async def test_candidate_reply_drafts_use_verified_facts_and_never_dispatch(self):
+        now = datetime.now(timezone.utc).replace(tzinfo=None)
+        async with self.backend() as (client, _):
+            await self.seed_chat_accounts()
+            async with self.sessions() as db:
+                candidate = Candidate(telegram_user_id=77, status="new", created_at=now, expires_at=now + timedelta(days=10))
+                inquiry = CandidateInquiry(account_id=2, telegram_user_id=77, telegram_message_id=1, text="Fixture",
+                                           received_at=now, consent_confirmed_at=now)
+                db.add_all([
+                    candidate, inquiry, TelegramChat(telegram_chat_id=77, title="Fixture", chat_type="private", observed_at=now),
+                    TelegramSourcePermission(telegram_chat_id=77, operation="candidate_inquiry", allowed=True),
+                ])
+                await db.commit()
+            route = f"/api/candidates/{candidate.id}/reply-drafts"
+            entry = {"inquiry_id": inquiry.id}
+            with patch("telegram_service.TelegramClient") as telegram:
+                clarification = (await client.post(route, json=entry)).json()
+                self.assertEqual(clarification["kind"], "clarification")
+                async with self.sessions() as db:
+                    db.add(CandidateInquiryAnalysis(inquiry_id=inquiry.id, occupation="Електрик", country="Польща",
+                                                   intends_employment=True, relevant=True, confidence=0.9, analyzed_at=now))
+                    await db.commit()
+                vacancy = (await client.post("/api/vacancies", json={
+                    "title": "Електрик", "country": "Польща", "description": "Перевірений факт",
+                    "source": "urn:test:reply", "valid_until": "2099-01-01",
+                })).json()
+                selection = {**entry, "vacancy_id": vacancy["id"]}
+                self.assertEqual((await client.post(route, json=selection)).status_code, 409)
+                vacancy_url = f"/api/vacancies/{vacancy['id']}"
+                self.assertEqual((await client.post(vacancy_url + "/verify")).status_code, 200)
+                saved = await client.post(route, json=selection)
+                self.assertEqual(saved.status_code, 201)
+                draft = saved.json()
+                self.assertIn("рекрутинговий сервіс GramGPT", draft["text"])
+                self.assertIn("Перевірений факт", draft["text"])
+                self.assertNotIn("Зарплата", draft["text"])
+                self.assertEqual((await client.post(route, json=entry)).status_code, 409)
+                self.assertEqual((await client.post(vacancy_url + "/archive")).status_code, 200)
+                self.assertFalse((await client.get(route)).json()[0]["current"])
+                no_match = (await client.post(route, json=entry)).json()
+                self.assertEqual(no_match["kind"], "no_match")
+                telegram.assert_not_called()
+
     async def test_shutdown_drains_active_job(self):
         entered = threading.Event()
         release = threading.Event()
