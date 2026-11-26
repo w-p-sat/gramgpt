@@ -68,6 +68,21 @@ class ClassificationJobError(Base):
     occurred_at: Mapped[datetime] = mapped_column(DateTime)
 
 
+class GeminiUsageDaily(Base):
+    __tablename__ = "gemini_usage_daily"
+
+    day: Mapped[date] = mapped_column(Date, primary_key=True)
+    model: Mapped[str] = mapped_column(String(80), primary_key=True)
+    requests: Mapped[int] = mapped_column(Integer)
+    cache_hits: Mapped[int] = mapped_column(Integer)
+    errors: Mapped[int] = mapped_column(Integer)
+    retries: Mapped[int] = mapped_column(Integer)
+    metered_requests: Mapped[int] = mapped_column(Integer)
+    input_tokens: Mapped[int] = mapped_column(Integer)
+    cached_input_tokens: Mapped[int] = mapped_column(Integer)
+    output_tokens: Mapped[int] = mapped_column(Integer)
+
+
 class CoordinatorTask(Base):
     __tablename__ = "coordinator_tasks"
     __table_args__ = (

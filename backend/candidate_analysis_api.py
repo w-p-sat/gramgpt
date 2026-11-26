@@ -9,9 +9,10 @@ from sqlalchemy import literal, select
 from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from ai_service import GeminiError, classify_job_request
+from ai_service import MODEL, GeminiError, classify_job_request
 from candidate_matching import matching_vacancies
 from candidate_store import ACTIVE_DIALOG_STATES, local_candidate_access, prune_expired_candidates
+from gemini_metrics import record_gemini_usage
 from models import Candidate, CandidateInquiry, CandidateInquiryAnalysis, TelegramSourcePermission
 from vacancy_api import utc_now
 
@@ -89,6 +90,7 @@ def candidate_analysis_router(get_db) -> APIRouter:
                 raise HTTPException(status_code=409, detail="Звернення недоступне або немає дозволу на AI-аналіз")
             saved = await db.get(CandidateInquiryAnalysis, inquiry_id)
             if saved is not None:
+                record_gemini_usage(MODEL, cache_hits=1)
                 return CandidateAnalysisView.from_record(saved)
             text = inquiry.text
             for pattern in CONTACT_PATTERNS:

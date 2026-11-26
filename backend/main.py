@@ -60,6 +60,7 @@ from candidate_store import initialize_candidates, local_candidate_access
 from candidate_analysis_api import candidate_analysis_router
 from candidate_replies_api import candidate_replies_router
 from analytics_stats import account_metrics, dashboard_metrics, source_metrics
+from gemini_metrics import GeminiUsageTracker, gemini_usage_metrics, set_gemini_usage_tracker
 
 
 from telegram_service import (
@@ -81,6 +82,9 @@ async def lifespan(app: FastAPI):
         await initialize_candidates(db)
     control = QueueControl(ClassificationQueue(allowed_chat_ids=(), sessions=AsyncSessionLocal))
     app.state.classification_queue = control
+    usage = GeminiUsageTracker(AsyncSessionLocal)
+    app.state.gemini_usage = usage
+    set_gemini_usage_tracker(usage)
 
     async def start_monitor_worker():
         return channel_monitor.start()
@@ -143,7 +147,11 @@ async def lifespan(app: FastAPI):
             yield
     finally:
         channel_monitor.enqueue_classification = None
-        await close_db()
+        set_gemini_usage_tracker(None)
+        try:
+            await usage.close()
+        finally:
+            await close_db()
 
 
 app = FastAPI(
@@ -247,6 +255,12 @@ async def get_account_metrics(db: AsyncSession = Depends(get_db)):
 @app.get("/api/analytics/sources", dependencies=[Depends(local_candidate_access)])
 async def get_source_metrics(db: AsyncSession = Depends(get_db)):
     return await source_metrics(db)
+
+
+@app.get("/api/analytics/gemini")
+async def get_gemini_metrics(request: Request, db: AsyncSession = Depends(get_db)):
+    await request.app.state.gemini_usage.flush()
+    return await gemini_usage_metrics(db)
 
 
 @app.get("/api/accounts")

@@ -7,6 +7,7 @@ from dotenv import load_dotenv
 from google import genai
 from google.genai.errors import APIError
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from gemini_metrics import record_gemini_usage, record_response_tokens
 
 try:
     from httpx2 import RequestError, TimeoutException
@@ -48,6 +49,7 @@ class GeminiError(RuntimeError):
 
 
 def _gemini_error(operation, category, status_code, message, upstream_status=None, *, error=None):
+    record_gemini_usage(MODEL, errors=1)
     # Never log SDK exception text, response bodies, request data, or URLs.
     logger.warning(
         "Gemini operation=%s category=%s upstream_status=%s exception_class=%s",
@@ -71,8 +73,11 @@ def _is_api_key_error(error: APIError) -> bool:
 
 
 def _generate_text(operation, **request):
+    record_gemini_usage(MODEL, requests=1)
     try:
-        response_text = client.models.generate_content(model=MODEL, **request).text
+        response = client.models.generate_content(model=MODEL, **request)
+        record_response_tokens(MODEL, response)
+        response_text = response.text
     except APIError as error:
         status = error.code if type(error.code) is int else None
         if status == 429:

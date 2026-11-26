@@ -5,7 +5,8 @@ from hashlib import sha256
 from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from ai_service import GeminiError, JobRequestClassification, classify_job_request
+from ai_service import MODEL, GeminiError, JobRequestClassification, classify_job_request
+from gemini_metrics import record_gemini_usage
 from models import MessageClassification
 
 
@@ -48,6 +49,7 @@ async def classify_and_store(
     async with lock:
         saved = await db.get(MessageClassification, identity, populate_existing=True)
         if saved is not None and saved.text_hash == text_hash:
+            record_gemini_usage(MODEL, cache_hits=1)
             return JobRequestClassification.model_validate(saved, from_attributes=True)
 
         # Release the read transaction before waiting for Gemini.

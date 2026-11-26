@@ -9,10 +9,11 @@ from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm import aliased
 
-from ai_service import GeminiError
+from ai_service import MODEL, GeminiError
 from automation_control import automation_allowed
 from classification_service import classify_and_store, message_text_hash
 from database import AsyncSessionLocal
+from gemini_metrics import record_gemini_usage
 from models import ClassificationJob, ClassificationJobError, CoordinatorControl, MonitorAISettings, TelegramSourcePermission
 
 
@@ -270,6 +271,8 @@ class ClassificationQueue:
                     ))
                     await db.commit()
                     return
+                if job.attempts > 1:
+                    record_gemini_usage(MODEL, retries=1)
                 await classify_and_store(
                     db, job.chat_id, job.message_id, job.post_text, timeout=self.timeout,
                 )

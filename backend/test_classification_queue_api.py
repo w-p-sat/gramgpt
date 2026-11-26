@@ -28,9 +28,12 @@ with (
     import main
 
 from ai_service import GeminiError, JobRequestClassification
+import ai_service
 from classification_queue import ClassificationQueue
 import database
 from coordinator_service import CoordinatorQueueFull
+from classification_service import classify_and_store
+from gemini_metrics import record_gemini_usage
 from database import Base
 from models import (
     AutomationControl,
@@ -1591,6 +1594,31 @@ class ClassificationQueueAPITests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((rows[-10042]["allowed_messages"], rows[-10042]["errors"]), (1, 1))
             self.assertEqual(rows[-10043]["allowed_messages"], 0)
             self.assertEqual((rows[77]["voluntary_responses"], rows[77]["relevant_inquiries"]), (1, 1))
+
+    async def test_gemini_analytics_meters_provider_usage_cache_errors_and_estimates(self):
+        tokens = SimpleNamespace(prompt_token_count=1000, cached_content_token_count=200,
+                                 candidates_token_count=100, thoughts_token_count=50)
+        async with self.backend() as (client, _):
+            with patch.object(ai_service.client.models, "generate_content", side_effect=[
+                SimpleNamespace(text="Synthetic draft", usage_metadata=tokens), TimeoutError("synthetic timeout"),
+            ]):
+                self.assertEqual(await asyncio.to_thread(ai_service.generate_comment, "Synthetic input"), "Synthetic draft")
+                with self.assertRaises(GeminiError):
+                    await asyncio.to_thread(ai_service.generate_comment, "Synthetic input")
+            async with self.sessions() as db:
+                await classify_and_store(db, -100, 1, "Synthetic cache fixture")
+                await classify_and_store(db, -100, 1, "Synthetic cache fixture")
+            record_gemini_usage(ai_service.MODEL, retries=1)
+            response = await client.get("/api/analytics/gemini")
+            self.assertEqual(response.status_code, 200)
+            saved, = response.json()
+            self.assertEqual((saved["requests"], saved["cache_hits"], saved["errors"], saved["retries"], saved["metered_requests"]),
+                             (2, 1, 1, 1, 1))
+            self.assertEqual((saved["input_tokens"], saved["cached_input_tokens"], saved["output_tokens"]), (800, 200, 150))
+            self.assertAlmostEqual(saved["estimated_standard_usd"], 0.000621)
+            self.assertIn("gemini-3.5-flash-lite", saved["pricing_source"])
+        async with self.backend() as (client, _):
+            self.assertEqual((await client.get("/api/analytics/gemini")).json(), [saved])
 
     async def test_shutdown_drains_active_job(self):
         entered = threading.Event()
