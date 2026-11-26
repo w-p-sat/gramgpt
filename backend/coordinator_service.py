@@ -9,10 +9,13 @@ from pathlib import Path
 from datetime import datetime, timezone
 from typing import Literal
 
-from sqlalchemy import select, update
+from sqlalchemy import and_, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from models import CoordinatorTask
+from models import (
+    CoordinatorTask, TelegramAccount, TelegramAccountAvailability,
+    TelegramAccountChat, TelegramChat, TelegramSourcePermission,
+)
 
 
 TaskType = Literal["monitoring", "inbound", "sync", "publication", "ai_analysis"]
@@ -71,9 +74,11 @@ class AccountCoordinator:
         async with worker.lock:
             await worker.stop()
 
-    async def enqueue_task(self, db: AsyncSession, task_type: TaskType, priority: int = 0) -> CoordinatorTask:
+    async def enqueue_task(
+        self, db: AsyncSession, task_type: TaskType, priority: int = 0, *, chat_id: int | None = None,
+    ) -> CoordinatorTask:
         task = CoordinatorTask(
-            task_type=task_type, priority=priority, status="pending",
+            task_type=task_type, priority=priority, status="pending", chat_id=chat_id,
             created_at=datetime.now(timezone.utc).replace(tzinfo=None),
         )
         db.add(task)
@@ -81,17 +86,72 @@ class AccountCoordinator:
         return task
 
     async def claim_task(self, db: AsyncSession) -> CoordinatorTask | None:
-        next_task = (
-            select(CoordinatorTask.id)
-            .where(CoordinatorTask.status == "pending")
-            .order_by(CoordinatorTask.priority.desc(), CoordinatorTask.id)
+        rights = TelegramAccountChat.rights
+        source_access = (
+            select(TelegramAccountChat.account_id)
+            .join(TelegramChat, TelegramChat.telegram_chat_id == TelegramAccountChat.telegram_chat_id)
+            .join(TelegramSourcePermission, TelegramSourcePermission.telegram_chat_id == TelegramChat.telegram_chat_id)
+            .where(
+                TelegramAccountChat.telegram_chat_id == CoordinatorTask.chat_id,
+                TelegramAccountChat.account_id == TelegramAccount.id,
+                TelegramAccountChat.active.is_(True),
+                rights["can_read"].as_boolean().is_(True),
+                TelegramSourcePermission.allowed.is_(True),
+                or_(
+                    and_(
+                        CoordinatorTask.task_type.in_(("monitoring", "ai_analysis")),
+                        TelegramSourcePermission.operation == CoordinatorTask.task_type,
+                        TelegramAccount.role == "monitoring",
+                    ),
+                    and_(
+                        CoordinatorTask.task_type == "publication",
+                        TelegramSourcePermission.operation == "recruiting_publication",
+                        TelegramAccount.role == "recruiting",
+                        or_(
+                            and_(TelegramChat.chat_type == "channel", rights["can_post"].as_boolean().is_(True)),
+                            and_(
+                                TelegramChat.chat_type.in_(("group", "supergroup")),
+                                rights["can_send_text"].as_boolean().is_(True),
+                            ),
+                        ),
+                    ),
+                ),
+            )
+            .correlate(CoordinatorTask, TelegramAccount)
+            .exists()
+        )
+        candidate_account = (
+            select(TelegramAccount.id)
+            .outerjoin(TelegramAccountAvailability)
+            .where(
+                TelegramAccount.enabled.is_(True),
+                TelegramAccount.status == "connected",
+                or_(TelegramAccountAvailability.account_id.is_(None), TelegramAccountAvailability.state == "available"),
+                or_(
+                    and_(CoordinatorTask.task_type == "sync", TelegramAccount.role.in_(("monitoring", "recruiting"))),
+                    source_access,
+                ),
+            )
+            .correlate(CoordinatorTask)
+            .order_by(TelegramAccount.id)
             .limit(1)
             .scalar_subquery()
         )
+        next_task = (
+            select(CoordinatorTask.id, candidate_account.label("account_id"))
+            .where(CoordinatorTask.status == "pending", candidate_account.is_not(None))
+            .order_by(CoordinatorTask.priority.desc(), CoordinatorTask.id)
+            .limit(1)
+            .cte("next_task")
+            .prefix_with("MATERIALIZED", dialect="sqlite")
+        )
         task = await db.scalar(
             update(CoordinatorTask)
-            .where(CoordinatorTask.id == next_task, CoordinatorTask.status == "pending")
-            .values(status="running", started_at=datetime.now(timezone.utc).replace(tzinfo=None))
+            .where(CoordinatorTask.id == select(next_task.c.id).scalar_subquery(), CoordinatorTask.status == "pending")
+            .values(
+                status="running", started_at=datetime.now(timezone.utc).replace(tzinfo=None),
+                account_id=select(next_task.c.account_id).scalar_subquery(),
+            )
             .returning(CoordinatorTask)
         )
         await db.commit()

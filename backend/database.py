@@ -63,6 +63,18 @@ async def init_db():
             await connection.exec_driver_sql(
                 "ALTER TABLE telegram_accounts ADD COLUMN enabled BOOLEAN NOT NULL DEFAULT 1"
             )
+        columns = await connection.exec_driver_sql("PRAGMA table_info(coordinator_tasks)")
+        task_columns = {row[1] for row in columns}
+        if "chat_id" not in task_columns:
+            await connection.exec_driver_sql(
+                "ALTER TABLE coordinator_tasks ADD COLUMN chat_id INTEGER "
+                "REFERENCES telegram_chats(telegram_chat_id) ON DELETE SET NULL"
+            )
+        if "account_id" not in task_columns:
+            await connection.exec_driver_sql(
+                "ALTER TABLE coordinator_tasks ADD COLUMN account_id INTEGER "
+                "REFERENCES telegram_accounts(id) ON DELETE SET NULL"
+            )
 
 
 # Закриття підключення

@@ -78,6 +78,8 @@ class CoordinatorTask(Base):
     task_type: Mapped[str] = mapped_column(String(32))
     status: Mapped[str] = mapped_column(String(12))
     priority: Mapped[int] = mapped_column(Integer)
+    chat_id: Mapped[int | None] = mapped_column(ForeignKey("telegram_chats.telegram_chat_id", ondelete="SET NULL"))
+    account_id: Mapped[int | None] = mapped_column(ForeignKey("telegram_accounts.id", ondelete="SET NULL"))
     created_at: Mapped[datetime] = mapped_column(DateTime)
     started_at: Mapped[datetime | None] = mapped_column(DateTime)
     finished_at: Mapped[datetime | None] = mapped_column(DateTime)

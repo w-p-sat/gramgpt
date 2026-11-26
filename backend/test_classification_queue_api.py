@@ -168,10 +168,11 @@ class ClassificationQueueAPITests(unittest.IsolatedAsyncioTestCase):
     async def test_coordinator_queue_claims_each_task_once_and_preserves_history(self):
         coordinator = main.account_coordinator
         async with self.backend():
+            await self.seed_chat_accounts()
             async with self.sessions() as db:
-                low = await coordinator.enqueue_task(db, "monitoring", priority=1)
+                low = await coordinator.enqueue_task(db, "sync", priority=1)
                 high = await coordinator.enqueue_task(db, "sync", priority=10)
-                tied = await coordinator.enqueue_task(db, "inbound", priority=10)
+                tied = await coordinator.enqueue_task(db, "sync", priority=10)
                 self.assertIsNone(high.started_at)
                 self.assertFalse(await coordinator.finish_task(db, high.id, success=True))
                 first = await coordinator.claim_task(db)
@@ -198,6 +199,38 @@ class ClassificationQueueAPITests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual((completed.task_type, completed.status), ("sync", "completed"))
                 self.assertEqual(failed.status, "failed")
                 self.assertGreaterEqual(completed.finished_at, completed.started_at)
+
+    async def test_coordinator_assigns_tasks_only_with_role_access_and_operation_permission(self):
+        coordinator = main.account_coordinator
+        chat_id = -1000000000042
+        async with self.backend() as (client, _):
+            await self.seed_chat_accounts()
+            monitor = self.dialog_client([self.synthetic_channel()])
+            recruiter = self.dialog_client([self.synthetic_channel(admin_rights=ChatAdminRights(post_messages=True))])
+            with patch("telegram_service.TelegramClient", side_effect=[monitor, recruiter]):
+                for account_id in (1, 2):
+                    response = await client.post(f"/api/accounts/{account_id}/chats/sync")
+                    self.assertEqual(response.status_code, 200)
+            async with self.sessions() as db:
+                publication = await coordinator.enqueue_task(db, "publication", chat_id=chat_id, priority=8)
+                monitor_task = await coordinator.enqueue_task(db, "monitoring", chat_id=chat_id, priority=7)
+                self.assertIsNone(await coordinator.claim_task(db))
+
+            prefix = f"/api/chats/{chat_id}/permissions"
+            self.assertEqual((await client.put(prefix + "/monitoring", json={"allowed": True})).status_code, 200)
+            async with self.sessions() as db:
+                picked = await coordinator.claim_task(db)
+                self.assertEqual((picked.id, picked.account_id), (monitor_task.id, 1))
+                self.assertIsNone(await coordinator.claim_task(db))
+
+            self.assertEqual((await client.put(prefix + "/recruiting_publication", json={"allowed": True})).status_code, 200)
+            self.assertEqual((await client.patch("/api/accounts/2/enabled", json={"enabled": False})).status_code, 200)
+            async with self.sessions() as db:
+                self.assertIsNone(await coordinator.claim_task(db))
+            self.assertEqual((await client.patch("/api/accounts/2/enabled", json={"enabled": True})).status_code, 200)
+            async with self.sessions() as db:
+                picked = await coordinator.claim_task(db)
+                self.assertEqual((picked.id, picked.account_id), (publication.id, 2))
 
     async def test_shutdown_drains_active_job(self):
         entered = threading.Event()
@@ -455,6 +488,13 @@ class ClassificationQueueAPITests(unittest.IsolatedAsyncioTestCase):
             await connection.exec_driver_sql(
                 "INSERT INTO telegram_accounts VALUES (7, 'Legacy fixture', '000007', 'connected', '2026-01-01')"
             )
+            await connection.exec_driver_sql(
+                "CREATE TABLE coordinator_tasks (id INTEGER PRIMARY KEY, task_type TEXT, status TEXT, "
+                "priority INTEGER, created_at DATETIME, started_at DATETIME, finished_at DATETIME)"
+            )
+            await connection.exec_driver_sql(
+                "INSERT INTO coordinator_tasks VALUES (9, 'sync', 'pending', 3, '2026-01-01', NULL, NULL)"
+            )
         backup_path = self.db_path.with_name("before-migration.db")
         with closing(sqlite3.connect(self.db_path)) as source, closing(sqlite3.connect(backup_path)) as backup:
             source.backup(backup)
@@ -471,6 +511,10 @@ class ClassificationQueueAPITests(unittest.IsolatedAsyncioTestCase):
                     snapshot = await client.get("/api/accounts/7/chats")
                     self.assertEqual(snapshot.status_code, 200)
                     self.assertEqual(snapshot.json(), {"account_id": 7, "last_synced_at": None, "chats": []})
+                    async with self.sessions() as db:
+                        task = await db.get(CoordinatorTask, 9)
+                        self.assertEqual((task.status, task.priority, task.chat_id, task.account_id),
+                                         ("pending", 3, None, None))
 
     def dialog_client(self, entities, *, failure=None, authorized=True):
         async def dialogs(**options):
