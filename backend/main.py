@@ -1164,6 +1164,8 @@ class CoordinatorSettingsRequest(BaseModel):
     preventDuplicates: bool = True
     requireApproval: bool = True
     task_priorities: dict[TaskType, Annotated[int, Field(ge=-100, le=100, strict=True)]] = Field(default_factory=dict)
+    task_concurrency: int = Field(default=2, ge=1, le=8, strict=True)
+    task_queue_limit: int = Field(default=100, ge=1, le=1000, strict=True)
 
 
 @app.get("/api/coordinator/settings")

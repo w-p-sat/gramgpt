@@ -30,6 +30,7 @@ with (
 from ai_service import GeminiError, JobRequestClassification
 from classification_queue import ClassificationQueue
 import database
+from coordinator_service import CoordinatorQueueFull
 from database import Base
 from models import (
     ClassificationJob,
@@ -251,6 +252,41 @@ class ClassificationQueueAPITests(unittest.IsolatedAsyncioTestCase):
             async with self.sessions() as db:
                 after = await coordinator.enqueue_task(db, "sync")
                 self.assertEqual((before.priority, after.priority), (0, 10))
+
+    async def test_coordinator_bounds_queue_and_running_tasks_under_contention(self):
+        coordinator = main.account_coordinator
+        async with self.backend() as (client, _):
+            await self.seed_chat_accounts()
+            response = await client.put("/api/coordinator/settings", json={"task_queue_limit": 2, "task_concurrency": 1})
+            self.assertEqual(response.status_code, 200)
+
+            async def enqueue(key):
+                async with self.sessions() as db:
+                    try:
+                        return (await coordinator.enqueue_task(db, "sync", dedupe_key=key)).id
+                    except CoordinatorQueueFull:
+                        return None
+
+            keys = [f"synthetic-{i}" for i in range(5)]
+            results = await asyncio.gather(*(enqueue(key) for key in keys))
+            accepted = [(key, task_id) for key, task_id in zip(keys, results) if task_id is not None]
+            self.assertEqual(len(accepted), 2)
+            accepted_key, accepted_id = accepted[0]
+            self.assertEqual(await enqueue(accepted_key), accepted_id)
+
+            async def claim():
+                async with self.sessions() as db:
+                    task = await coordinator.claim_task(db)
+                    return task.id if task else None
+
+            claims = await asyncio.gather(claim(), claim(), claim())
+            running = [task_id for task_id in claims if task_id is not None]
+            self.assertEqual(len(running), 1)
+            self.assertIsNone(await enqueue("overflow"))
+            async with self.sessions() as db:
+                self.assertTrue(await coordinator.finish_task(db, running[0], success=True))
+            self.assertIsNotNone(await enqueue("after-completion"))
+            self.assertIsNotNone(await claim())
 
     async def test_coordinator_assigns_tasks_only_with_role_access_and_operation_permission(self):
         coordinator = main.account_coordinator

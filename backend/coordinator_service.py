@@ -9,7 +9,7 @@ from pathlib import Path
 from datetime import datetime, timezone
 from typing import Literal
 
-from sqlalchemy import and_, or_, select, update
+from sqlalchemy import and_, func, literal, or_, select, update
 from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
@@ -24,6 +24,10 @@ TaskType = Literal["monitoring", "inbound", "sync", "publication", "ai_analysis"
 DEFAULT_TASK_PRIORITIES = {
     "monitoring": 0, "inbound": 0, "sync": 0, "publication": 0, "ai_analysis": 0,
 }
+
+
+class CoordinatorQueueFull(Exception):
+    pass
 
 
 @dataclass
@@ -42,7 +46,9 @@ class AccountCoordinator:
             "enabled": False,
             "maxPostsPerGroupPerDay": 2,
             "preventDuplicates": True,
-            "requireApproval": True
+            "requireApproval": True,
+            "task_concurrency": 2,
+            "task_queue_limit": 100,
         }
         self._workers: dict[str, BackgroundWorker] = {}
 
@@ -85,24 +91,33 @@ class AccountCoordinator:
     ) -> CoordinatorTask:
         if dedupe_key is not None and not 1 <= len(dedupe_key) <= 128:
             raise ValueError("Invalid coordinator task deduplication key")
+        settings = await asyncio.to_thread(self.get_settings)
         if priority is None:
-            settings = await asyncio.to_thread(self.get_settings)
             priority = settings["task_priorities"][task_type]
-        statement = insert(CoordinatorTask).values(
-            task_type=task_type, priority=priority, status="pending", chat_id=chat_id,
-            created_at=datetime.now(timezone.utc).replace(tzinfo=None), dedupe_key=dedupe_key,
+        active_count = select(func.count()).select_from(CoordinatorTask).where(
+            CoordinatorTask.status.in_(("pending", "running")),
+        ).scalar_subquery()
+        statement = insert(CoordinatorTask).from_select(
+            ["task_type", "priority", "status", "chat_id", "created_at", "dedupe_key"],
+            select(
+                literal(task_type), literal(priority), literal("pending"), literal(chat_id),
+                literal(datetime.now(timezone.utc).replace(tzinfo=None)), literal(dedupe_key),
+            ).where(active_count < settings["task_queue_limit"]),
         )
         task = await db.scalar(statement.on_conflict_do_nothing(
             index_elements=[CoordinatorTask.task_type, CoordinatorTask.dedupe_key],
         ).returning(CoordinatorTask))
-        if task is None:
-            task = (await db.scalars(select(CoordinatorTask).where(
+        if task is None and dedupe_key is not None:
+            task = await db.scalar(select(CoordinatorTask).where(
                 CoordinatorTask.task_type == task_type, CoordinatorTask.dedupe_key == dedupe_key,
-            ))).one()
+            ))
         await db.commit()
+        if task is None:
+            raise CoordinatorQueueFull
         return task
 
     async def claim_task(self, db: AsyncSession) -> CoordinatorTask | None:
+        settings = await asyncio.to_thread(self.get_settings)
         rights = TelegramAccountChat.rights
         source_access = (
             select(TelegramAccountChat.account_id)
@@ -162,9 +177,16 @@ class AccountCoordinator:
             .limit(1)
             .scalar_subquery()
         )
+        running_count = select(func.count()).select_from(CoordinatorTask).where(
+            CoordinatorTask.status == "running",
+        ).correlate(None).scalar_subquery()
         next_task = (
             select(CoordinatorTask.id, candidate_account.label("account_id"))
-            .where(CoordinatorTask.status == "pending", candidate_account.is_not(None))
+            .where(
+                CoordinatorTask.status == "pending",
+                running_count < settings["task_concurrency"],
+                candidate_account.is_not(None),
+            )
             .order_by(CoordinatorTask.priority.desc(), CoordinatorTask.id)
             .limit(1)
             .cte("next_task")
