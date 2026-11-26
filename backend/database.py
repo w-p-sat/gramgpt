@@ -81,12 +81,24 @@ async def init_db():
             ("attempts", "INTEGER NOT NULL DEFAULT 0"),
             ("available_at", "DATETIME"),
             ("last_error", "VARCHAR(24)"),
+            ("schedule_id", "INTEGER REFERENCES coordinator_schedules(id) ON DELETE SET NULL"),
+            ("targeted", "BOOLEAN NOT NULL DEFAULT 0"),
         ):
             if name not in task_columns:
                 await connection.exec_driver_sql(f"ALTER TABLE coordinator_tasks ADD COLUMN {name} {definition}")
         await connection.exec_driver_sql(
             "CREATE UNIQUE INDEX IF NOT EXISTS ix_coordinator_tasks_dedup "
             "ON coordinator_tasks (task_type, dedupe_key)"
+        )
+        columns = await connection.exec_driver_sql("PRAGMA table_info(coordinator_schedules)")
+        if "account_id" not in {row[1] for row in columns}:
+            await connection.exec_driver_sql(
+                "ALTER TABLE coordinator_schedules ADD COLUMN account_id INTEGER "
+                "REFERENCES telegram_accounts(id) ON DELETE CASCADE"
+            )
+        await connection.exec_driver_sql(
+            "CREATE UNIQUE INDEX IF NOT EXISTS ix_coordinator_schedules_account_type "
+            "ON coordinator_schedules (task_type, account_id)"
         )
 
 

@@ -1,6 +1,6 @@
 ﻿# Прогрес GramGPT
 
-Завершено 48 із 80 кроків (60%). Наступний крок — 49.
+Завершено 49 із 80 кроків (61,25%). Наступний крок — 50.
 
 | Крок | Статус | Файли та результат | Тести або проблеми |
 | --- | --- | --- | --- |
@@ -26,7 +26,8 @@
 | 46. Індивідуальні графіки акаунтів | completed | backend/models.py, backend/work_hours.py, backend/requirements-scheduling.txt, backend/coordinator_service.py, backend/main.py, backend/test_classification_queue_api.py. Робочі інтервали акаунта в IANA-поясі застосовуються при розподілі. | 3 тести графіків, диспетчера й відновлення розкладу пройшли. |
 | 47. Групові графіки | completed | backend/models.py, backend/work_hours.py, backend/coordinator_service.py, backend/main.py, backend/test_classification_queue_api.py. Графіки ролей моніторингу й рекрутингу з індивідуальним перевизначенням. | 3 тести успадкування, індивідуального графіка та правил розподілу пройшли. |
 | 48. Календар завдань | completed | frontend/src/App.jsx. Розклад у Task Manager згруповано за локальними днями, він показує час, тип, групу та стан. | Збірка, lint і браузерний тест пройшли. |
-| 49–80 | pending | Послідовність у PLAN.md. | — |
+| 49. Автоматична синхронізація | completed | backend/database.py, backend/models.py, backend/coordinator_service.py, backend/main.py, backend/test_classification_queue_api.py, frontend/src/App.jsx. Інтервал і перемикач синхронізації для конкретного акаунта. | 4 тести backend, міграція, збірка, lint і браузерний тест пройшли. |
+| 50–80 | pending | Послідовність у PLAN.md. | — |
 
 Координатор перевіряє дозволи каталогу під час розподілу завдань. Поточний монітор та AI-черга використовують власні списки джерел. Розподіл вхідних звернень очікує на модель добровільних звернень із кроку 63.
 

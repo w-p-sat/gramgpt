@@ -36,6 +36,7 @@ from models import (
     ClassificationJob,
     ClassificationJobError,
     CoordinatorControl,
+    CoordinatorSchedule,
     CoordinatorTask,
     MonitoredPost,
     TelegramAccount,
@@ -586,6 +587,43 @@ class ClassificationQueueAPITests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(await claim_and_finish(), 2)
                 self.assertEqual((await client.delete(group)).status_code, 204)
                 self.assertEqual(await claim_and_finish(), 1)
+
+    async def test_account_sync_schedule_targets_one_account_and_respects_disable(self):
+        route = "/api/accounts/2/sync-schedule"
+        coordinator = main.account_coordinator
+        async with self.backend() as (client, _):
+            await self.seed_chat_accounts()
+            self.assertIsNone((await client.get(route)).json())
+            response = await client.put(route, json={"interval_minutes": 15})
+            self.assertEqual(response.status_code, 200)
+            created = response.json()
+            self.assertEqual((created["account_id"], created["interval_seconds"], created["enabled"]), (2, 900, False))
+            rejected = await client.put("/api/accounts/3/sync-schedule", json={"interval_minutes": 15, "enabled": True})
+            self.assertEqual(rejected.status_code, 409)
+
+        async with self.backend() as (client, _):
+            self.assertEqual((await client.get(route)).json(), created)
+
+            async def make_due():
+                async with self.sessions() as db:
+                    schedule = await db.get(CoordinatorSchedule, created["id"])
+                    schedule.next_run_at = datetime(2000, 1, 1)
+                    await db.commit()
+                    return await coordinator.schedule_due_task(db, ("sync",))
+
+            self.assertFalse(await make_due())
+            self.assertTrue((await client.put(route, json={"interval_minutes": 15, "enabled": True})).json()["enabled"])
+            self.assertTrue(await make_due())
+            self.assertFalse(await make_due())
+            self.assertFalse((await client.put(route, json={"interval_minutes": 15, "enabled": False})).json()["enabled"])
+            async with self.sessions() as db:
+                self.assertIsNone(await coordinator.claim_task(db))
+            self.assertTrue((await client.put(route, json={"interval_minutes": 30, "enabled": True})).json()["enabled"])
+            async with self.sessions() as db:
+                assigned = await coordinator.claim_task(db)
+                self.assertEqual((assigned.account_id, assigned.schedule_id, assigned.targeted), (2, created["id"], True))
+            saved = (await client.get(route)).json()
+            self.assertEqual((saved["id"], saved["interval_seconds"]), (created["id"], 1800))
 
     async def test_shutdown_drains_active_job(self):
         entered = threading.Event()

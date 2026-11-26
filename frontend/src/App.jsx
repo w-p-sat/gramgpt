@@ -326,6 +326,86 @@ function ChatRights({ rights }) {
   )
 }
 
+function AccountSyncSchedule({ accountId, canSync }) {
+  const [form, setForm] = useState(null)
+  const [nextRun, setNextRun] = useState(null)
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+  const [saved, setSaved] = useState(false)
+  const route = `${API_URL}/api/accounts/${accountId}/sync-schedule`
+
+  useEffect(() => {
+    const controller = new AbortController()
+    async function load() {
+      try {
+        const response = await fetch(route, { signal: controller.signal })
+        if (!response.ok) throw new Error()
+        const schedule = await response.json()
+        if (controller.signal.aborted) return
+        setForm({ enabled: schedule?.enabled ?? false, interval: schedule ? schedule.interval_seconds / 60 : 60 })
+        setNextRun(schedule?.next_run_at ?? null)
+      } catch {
+        if (!controller.signal.aborted) setError('Не вдалося завантажити розклад.')
+      }
+    }
+    load()
+    return () => controller.abort()
+  }, [route])
+
+  async function save(event) {
+    event.preventDefault()
+    setBusy(true)
+    setError('')
+    setSaved(false)
+    try {
+      const response = await fetch(route, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ enabled: form.enabled, interval_minutes: Number(form.interval) }),
+      })
+      if (!response.ok) throw new Error()
+      const schedule = await response.json()
+      setNextRun(schedule.next_run_at)
+      setSaved(true)
+    } catch {
+      setError('Не вдалося зберегти розклад.')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <div className="space-y-2 border-t border-white/10 pt-4">
+      <h3 className="text-sm font-medium text-white">Планова синхронізація</h3>
+      {form && <form onSubmit={save} className="flex flex-wrap items-end gap-3 text-sm text-gray-300">
+        <label className="flex items-center gap-2 py-2">
+          <input type="checkbox" checked={form.enabled} disabled={busy || (!canSync && !form.enabled)}
+            onChange={event => {
+              setForm({ ...form, enabled: event.target.checked })
+              setSaved(false)
+            }} className="accent-[#a3ff12]" />
+          Увімкнути розклад
+        </label>
+        <label className="grid gap-1">
+          Інтервал у хвилинах
+          <input type="number" min="1" max="10080" step="1" required value={form.interval} disabled={busy}
+            onChange={event => {
+              setForm({ ...form, interval: event.target.value })
+              setSaved(false)
+            }} className="w-40 rounded-lg border border-white/10 bg-black/20 px-3 py-2 text-white" />
+        </label>
+        <button type="submit" disabled={busy || (form.enabled && !canSync)}
+          className="rounded-lg bg-[#a3ff12] px-3 py-2 font-semibold text-black disabled:opacity-40">
+          Зберегти розклад
+        </button>
+      </form>}
+      {form?.enabled && nextRun && <p className="text-xs text-gray-400">Наступний запуск {localDate(nextRun)}</p>}
+      {saved && <p role="status" className="text-sm text-gray-300">Розклад збережено.</p>}
+      {error && <p role="alert" className="text-sm text-red-300">{error}</p>}
+    </div>
+  )
+}
+
 function AccountChatsPanel({ account, onClose }) {
   const [snapshot, setSnapshot] = useState(null)
   const [syncing, setSyncing] = useState(false)
@@ -402,6 +482,7 @@ function AccountChatsPanel({ account, onClose }) {
           </li>
         ))}
       </ul>
+      <AccountSyncSchedule accountId={account.id} canSync={canSync} />
     </Section>
   )
 }
@@ -4729,7 +4810,7 @@ const agendaDate = new Intl.DateTimeFormat('uk', { weekday: 'long', year: 'numer
 const agendaTime = new Intl.DateTimeFormat('uk', { hour: '2-digit', minute: '2-digit' })
 const calendarPageSize = 100
 
-function TaskCalendar({ schedules, offset, loading, changeOffset }) {
+function TaskCalendar({ schedules, accountNames, offset, loading, changeOffset }) {
   const days = new Map()
   const entries = schedules.map(schedule => ({ ...schedule, date: schedule.next_run_at ?? schedule.last_run_at }))
     .filter(schedule => schedule.date)
@@ -4751,7 +4832,9 @@ function TaskCalendar({ schedules, offset, loading, changeOffset }) {
               <li key={schedule.id} className="grid grid-cols-[auto_1fr] gap-x-4 gap-y-1 py-3 text-sm sm:grid-cols-[5rem_1fr_1fr_10rem]">
                 <time className="font-mono text-gray-300" dateTime={schedule.date}>{agendaTime.format(new Date(schedule.date))}</time>
                 <span>{coordinatorTaskTypes[schedule.task_type]}</span>
-                <span className="col-start-2 text-gray-400 sm:col-start-auto">{scheduleGroups[schedule.task_type] ?? '—'}</span>
+                <span className="col-start-2 text-gray-400 sm:col-start-auto">
+                  {accountNames.get(schedule.account_id) ?? scheduleGroups[schedule.task_type] ?? '—'}
+                </span>
                 <span className={`col-start-2 sm:col-start-auto ${schedule.enabled ? 'text-[#a3ff12]' : 'text-gray-400'}`}>
                   {schedule.enabled ? 'Заплановано' : schedule.next_run_at ? 'Вимкнено' : 'Додано до черги'}
                 </span>
@@ -4883,7 +4966,7 @@ function CoordinatorPage() {
           </table>
         </div>}
       </Section>
-      {snapshot && <TaskCalendar schedules={snapshot.schedules} offset={snapshot.scheduleOffset}
+      {snapshot && <TaskCalendar schedules={snapshot.schedules} accountNames={accountNames} offset={snapshot.scheduleOffset}
         loading={snapshot.scheduleOffset !== scheduleOffset && !loadError} changeOffset={setScheduleOffset} />}
       <div className="grid gap-4 xl:grid-cols-2">
         <Section title="Акаунти">

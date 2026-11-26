@@ -81,6 +81,8 @@ class CoordinatorTask(Base):
     priority: Mapped[int] = mapped_column(Integer)
     chat_id: Mapped[int | None] = mapped_column(ForeignKey("telegram_chats.telegram_chat_id", ondelete="SET NULL"))
     account_id: Mapped[int | None] = mapped_column(ForeignKey("telegram_accounts.id", ondelete="SET NULL"))
+    schedule_id: Mapped[int | None] = mapped_column(ForeignKey("coordinator_schedules.id", ondelete="SET NULL"))
+    targeted: Mapped[bool] = mapped_column(Boolean, server_default="0")
     dedupe_key: Mapped[str | None] = mapped_column(String(128))
     attempts: Mapped[int] = mapped_column(Integer, server_default="0")
     available_at: Mapped[datetime | None] = mapped_column(DateTime)
@@ -113,11 +115,15 @@ class CoordinatorTaskActivity(Base):
 
 class CoordinatorSchedule(Base):
     __tablename__ = "coordinator_schedules"
-    __table_args__ = {"sqlite_autoincrement": True}
+    __table_args__ = (
+        Index("ix_coordinator_schedules_account_type", "task_type", "account_id", unique=True),
+        {"sqlite_autoincrement": True},
+    )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     task_type: Mapped[str] = mapped_column(String(32))
     chat_id: Mapped[int | None] = mapped_column(ForeignKey("telegram_chats.telegram_chat_id", ondelete="SET NULL"))
+    account_id: Mapped[int | None] = mapped_column(ForeignKey("telegram_accounts.id", ondelete="CASCADE"))
     enabled: Mapped[bool] = mapped_column(Boolean, server_default="0")
     interval_seconds: Mapped[int | None] = mapped_column(Integer)
     next_run_at: Mapped[datetime | None] = mapped_column(DateTime, index=True)

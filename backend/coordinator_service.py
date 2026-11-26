@@ -80,6 +80,7 @@ class CoordinatorScheduleEntry(BaseModel):
     id: int
     task_type: TaskType
     chat_id: int | None
+    account_id: int | None
     enabled: bool
     interval_seconds: int | None
     next_run_at: datetime | None
@@ -88,7 +89,7 @@ class CoordinatorScheduleEntry(BaseModel):
     @classmethod
     def from_record(cls, row: CoordinatorSchedule) -> "CoordinatorScheduleEntry":
         return cls(
-            id=row.id, task_type=row.task_type, chat_id=row.chat_id, enabled=row.enabled,
+            id=row.id, task_type=row.task_type, chat_id=row.chat_id, account_id=row.account_id, enabled=row.enabled,
             interval_seconds=row.interval_seconds,
             next_run_at=row.next_run_at.replace(tzinfo=timezone.utc) if row.next_run_at else None,
             last_run_at=row.last_run_at.replace(tzinfo=timezone.utc) if row.last_run_at else None,
@@ -187,17 +188,21 @@ class AccountCoordinator:
         await db.commit()
         return task
 
-    async def _insert_task(self, db, task_type, priority, *, chat_id, dedupe_key, settings) -> CoordinatorTask:
+    async def _insert_task(
+        self, db, task_type, priority, *, chat_id, dedupe_key, settings,
+        schedule_id=None, target_account_id=None,
+    ) -> CoordinatorTask:
         if priority is None:
             priority = settings["task_priorities"][task_type]
         active_count = select(func.count()).select_from(CoordinatorTask).where(
             CoordinatorTask.status.in_(("pending", "running")),
         ).scalar_subquery()
         statement = insert(CoordinatorTask).from_select(
-            ["task_type", "priority", "status", "chat_id", "created_at", "dedupe_key"],
+            ["task_type", "priority", "status", "chat_id", "created_at", "dedupe_key", "schedule_id", "account_id", "targeted"],
             select(
                 literal(task_type), literal(priority), literal("pending"), literal(chat_id),
                 literal(datetime.now(timezone.utc).replace(tzinfo=None)), literal(dedupe_key),
+                literal(schedule_id), literal(target_account_id), literal(target_account_id is not None),
             ).where(active_count < settings["task_queue_limit"]),
         )
         task = await db.scalar(statement.on_conflict_do_nothing(
@@ -267,7 +272,10 @@ class AccountCoordinator:
                 TelegramAccount.enabled.is_(True),
                 TelegramAccount.status == "connected",
                 ~active_task,
-                or_(CoordinatorTask.attempts == 0, CoordinatorTask.account_id == TelegramAccount.id),
+                or_(
+                    and_(CoordinatorTask.attempts == 0, CoordinatorTask.targeted.is_(False)),
+                    CoordinatorTask.account_id == TelegramAccount.id,
+                ),
                 or_(TelegramAccountAvailability.account_id.is_(None), TelegramAccountAvailability.state == "available"),
                 or_(
                     TelegramAccountWorkHours.revision.in_(working_accounts),
@@ -292,12 +300,17 @@ class AccountCoordinator:
         running_count = select(func.count()).select_from(CoordinatorTask).where(
             CoordinatorTask.status == "running",
         ).correlate(None).scalar_subquery()
+        active_schedule = select(CoordinatorSchedule.id).where(
+            CoordinatorSchedule.id == CoordinatorTask.schedule_id,
+            or_(CoordinatorSchedule.enabled.is_(True), CoordinatorSchedule.interval_seconds.is_(None)),
+        ).exists()
         next_task = (
             select(CoordinatorTask.id, candidate_account.label("account_id"))
             .where(
                 CoordinatorTask.status == "pending",
                 or_(CoordinatorTask.available_at.is_(None), CoordinatorTask.available_at <= now),
                 ~select(CoordinatorControl.id).where(CoordinatorControl.id == 1).exists(),
+                or_(and_(CoordinatorTask.schedule_id.is_(None), CoordinatorTask.targeted.is_(False)), active_schedule),
                 running_count < settings["task_concurrency"],
                 candidate_account.is_not(None),
             )
@@ -510,15 +523,25 @@ class AccountCoordinator:
             TelegramSourcePermission.operation == operation,
             TelegramSourcePermission.allowed.is_(True),
         ).exists()
+        target_available = select(TelegramAccount.id).where(
+            TelegramAccount.id == schedule.account_id, TelegramAccount.enabled.is_(True),
+            TelegramAccount.status == "connected", TelegramAccount.role.in_(("monitoring", "recruiting")),
+        ).exists()
+        outstanding_task = select(CoordinatorTask.id).where(
+            CoordinatorTask.schedule_id == schedule.id, CoordinatorTask.status.in_(("pending", "running")),
+        ).exists()
         eligible = (
             schedule.enabled.is_(True),
             schedule.task_type.in_(task_types),
             schedule.next_run_at <= now,
             ~select(CoordinatorControl.id).where(CoordinatorControl.id == 1).exists(),
             or_(schedule.task_type == "sync", source_allowed),
+            or_(schedule.account_id.is_(None), target_available),
+            ~outstanding_task,
         )
         due = (await db.execute(
-            select(schedule.id, schedule.task_type, schedule.chat_id, schedule.next_run_at, schedule.interval_seconds)
+            select(schedule.id, schedule.task_type, schedule.chat_id, schedule.next_run_at,
+                   schedule.interval_seconds, schedule.account_id)
             .where(*eligible).order_by(schedule.next_run_at, schedule.id).limit(1)
         )).one_or_none()
         await db.rollback()
@@ -545,6 +568,7 @@ class AccountCoordinator:
             await self._insert_task(
                 db, due.task_type, None, chat_id=due.chat_id,
                 dedupe_key=f"schedule:{due.id}:{due.next_run_at.isoformat()}", settings=settings,
+                schedule_id=due.id, target_account_id=due.account_id,
             )
         except CoordinatorQueueFull:
             await db.rollback()

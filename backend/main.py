@@ -2,7 +2,7 @@ import asyncio
 import json
 from pathlib import Path
 from contextlib import asynccontextmanager, closing
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Annotated
 
 from fastapi import FastAPI, Depends, HTTPException, Query, Response
@@ -17,8 +17,8 @@ from ai_service import (
     generate_comment,
 )
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel, Field, model_validator
-from sqlalchemy import String, and_, cast, delete, func, literal, select, update
+from pydantic import BaseModel, Field, StrictBool, model_validator
+from sqlalchemy import String, and_, case, cast, delete, func, literal, select, update
 from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -81,6 +81,10 @@ async def lifespan(app: FastAPI):
             or account.role not in SYNC_ROLES or (availability is not None and availability.state != "available")
         ):
             raise ValueError("Account is unavailable")
+        if task.schedule_id is not None:
+            schedule = await db.get(CoordinatorSchedule, task.schedule_id)
+            if schedule is None or (schedule.interval_seconds is not None and not schedule.enabled):
+                raise ValueError("Synchronization schedule is disabled")
         await sync_account_chats(db, account)
 
     async def start_dispatch_worker():
@@ -412,6 +416,50 @@ async def read_account_work_hours(account_id: int, db: AsyncSession = Depends(ge
     await get_account(account_id, db)
     hours = await db.get(TelegramAccountWorkHours, account_id)
     return WorkHours.model_validate(hours, from_attributes=True) if hours is not None else None
+
+
+class AccountSyncScheduleRequest(BaseModel):
+    enabled: StrictBool = False
+    interval_minutes: int = Field(ge=1, le=10080, strict=True)
+
+
+@app.get("/api/accounts/{account_id}/sync-schedule")
+async def read_account_sync_schedule(
+    account_id: int, db: AsyncSession = Depends(get_db),
+) -> CoordinatorScheduleEntry | None:
+    await get_account(account_id, db)
+    schedule = await db.scalar(select(CoordinatorSchedule).where(
+        CoordinatorSchedule.account_id == account_id, CoordinatorSchedule.task_type == "sync",
+    ))
+    return CoordinatorScheduleEntry.from_record(schedule) if schedule is not None else None
+
+
+@app.put("/api/accounts/{account_id}/sync-schedule")
+async def save_account_sync_schedule(
+    account_id: int, data: AccountSyncScheduleRequest, db: AsyncSession = Depends(get_db),
+) -> CoordinatorScheduleEntry:
+    account = await get_account(account_id, db)
+    if data.enabled and (not account.enabled or account.status != "connected" or account.role not in SYNC_ROLES):
+        raise HTTPException(status_code=409, detail="Для синхронізації потрібен підключений активний акаунт із роллю")
+    interval = data.interval_minutes * 60
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
+    statement = insert(CoordinatorSchedule).values(
+        task_type="sync", account_id=account_id, enabled=data.enabled, interval_seconds=interval,
+        next_run_at=now + timedelta(seconds=interval),
+    )
+    schedule = await db.scalar(statement.on_conflict_do_update(
+        index_elements=[CoordinatorSchedule.task_type, CoordinatorSchedule.account_id],
+        set_={
+            "enabled": statement.excluded.enabled,
+            "interval_seconds": statement.excluded.interval_seconds,
+            "next_run_at": case(
+                (CoordinatorSchedule.interval_seconds == interval, CoordinatorSchedule.next_run_at),
+                else_=statement.excluded.next_run_at,
+            ),
+        },
+    ).returning(CoordinatorSchedule))
+    await db.commit()
+    return CoordinatorScheduleEntry.from_record(schedule)
 
 
 @app.put("/api/accounts/{account_id}/work-hours")
@@ -1384,7 +1432,6 @@ class CoordinatorGroupCreate(BaseModel):
 @app.post("/api/coordinator/groups")
 async def add_coordinator_group(data: CoordinatorGroupCreate):
     import sqlite3
-    from datetime import datetime, timezone
 
     username = data.username.strip()
 
