@@ -169,6 +169,15 @@ class TelegramAccountAvailability(Base):
     last_success_at: Mapped[datetime | None] = mapped_column(DateTime)
 
 
+class TelegramAccountWorkHours(Base):
+    __tablename__ = "telegram_account_work_hours"
+
+    account_id: Mapped[int] = mapped_column(ForeignKey("telegram_accounts.id", ondelete="CASCADE"), primary_key=True)
+    timezone: Mapped[str] = mapped_column(String(64))
+    windows: Mapped[list[dict]] = mapped_column(JSON)
+    revision: Mapped[str] = mapped_column(String(32))
+
+
 class TelegramChat(Base):
     __tablename__ = "telegram_chats"
 

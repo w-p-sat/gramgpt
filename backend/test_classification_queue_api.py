@@ -518,6 +518,44 @@ class ClassificationQueueAPITests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(schedule["enabled"])
             self.assertGreater(schedule["next_run_at"], schedule["last_run_at"])
 
+    async def test_account_work_hours_persist_and_apply_in_local_timezone(self):
+        coordinator = main.account_coordinator
+        route = "/api/accounts/1/work-hours"
+        hours = {"timezone": "Europe/Kyiv", "windows": [{"weekday": 0, "start": "22:00", "end": "02:00"}]}
+        async with self.backend() as (client, _):
+            await self.seed_chat_accounts()
+            self.assertIsNone((await client.get(route)).json())
+            invalid = await client.put(route, json={**hours, "timezone": "Invalid/Zone"})
+            self.assertEqual(invalid.status_code, 422)
+            invalid = await client.put(route, json={**hours, "windows": [{"weekday": 0, "start": "25:00", "end": "02:00"}]})
+            self.assertEqual(invalid.status_code, 422)
+            self.assertEqual((await client.put(route, json=hours)).json(), hours)
+
+        async with self.backend() as (client, _):
+            self.assertEqual((await client.get(route)).json(), hours)
+            with patch("coordinator_service.datetime", wraps=datetime) as clock:
+                clock.now.return_value = datetime(2026, 7, 7, 0, 0, tzinfo=timezone.utc)
+                async with self.sessions() as db:
+                    first = await coordinator.enqueue_task(db, "sync")
+                    claimed = await coordinator.claim_task(db)
+                    self.assertEqual((claimed.id, claimed.account_id), (first.id, 2))
+
+                clock.now.return_value = datetime(2026, 7, 6, 22, 30, tzinfo=timezone.utc)
+                async with self.sessions() as db:
+                    second = await coordinator.enqueue_task(db, "sync")
+                    claimed = await coordinator.claim_task(db)
+                    self.assertEqual((claimed.id, claimed.account_id), (second.id, 1))
+                    self.assertTrue(await coordinator.finish_task(db, first.id, attempt=1, success=True))
+                    self.assertTrue(await coordinator.finish_task(db, second.id, attempt=1, success=True))
+
+                clock.now.return_value = datetime(2026, 1, 5, 23, 30, tzinfo=timezone.utc)
+                async with self.sessions() as db:
+                    winter = await coordinator.enqueue_task(db, "sync")
+                    claimed = await coordinator.claim_task(db)
+                    self.assertEqual((claimed.id, claimed.account_id), (winter.id, 1))
+            self.assertEqual((await client.delete(route)).status_code, 204)
+            self.assertIsNone((await client.get(route)).json())
+
     async def test_shutdown_drains_active_job(self):
         entered = threading.Event()
         release = threading.Event()

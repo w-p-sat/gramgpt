@@ -19,10 +19,11 @@ from telethon.errors import FloodWaitError, UnauthorizedError
 
 from models import (
     CoordinatorControl, CoordinatorSchedule, CoordinatorTask, CoordinatorTaskActivity,
-    TelegramAccount, TelegramAccountAvailability,
+    TelegramAccount, TelegramAccountAvailability, TelegramAccountWorkHours,
     TelegramAccountChat, TelegramChat, TelegramSourcePermission,
 )
 from telegram_service import DialogSyncError
+from work_hours import work_hours_allow
 
 
 TaskType = Literal["monitoring", "inbound", "sync", "publication", "ai_analysis"]
@@ -212,7 +213,12 @@ class AccountCoordinator:
 
     async def claim_task(self, db: AsyncSession, task_types: tuple[TaskType, ...] | None = None) -> CoordinatorTask | None:
         settings = await asyncio.to_thread(self.get_settings)
-        now = datetime.now(timezone.utc).replace(tzinfo=None)
+        instant = datetime.now(timezone.utc)
+        now = instant.replace(tzinfo=None)
+        work_hours = await db.scalars(select(TelegramAccountWorkHours))
+        working_revisions = [
+            hours.revision for hours in work_hours if work_hours_allow(hours.timezone, hours.windows, instant)
+        ]
         rights = TelegramAccountChat.rights
         source_access = (
             select(TelegramAccountChat.account_id)
@@ -257,12 +263,17 @@ class AccountCoordinator:
         candidate_account = (
             select(TelegramAccount.id)
             .outerjoin(TelegramAccountAvailability)
+            .outerjoin(TelegramAccountWorkHours, TelegramAccountWorkHours.account_id == TelegramAccount.id)
             .where(
                 TelegramAccount.enabled.is_(True),
                 TelegramAccount.status == "connected",
                 ~active_task,
                 or_(CoordinatorTask.attempts == 0, CoordinatorTask.account_id == TelegramAccount.id),
                 or_(TelegramAccountAvailability.account_id.is_(None), TelegramAccountAvailability.state == "available"),
+                or_(
+                    TelegramAccountWorkHours.account_id.is_(None),
+                    TelegramAccountWorkHours.revision.in_(working_revisions),
+                ),
                 or_(
                     and_(CoordinatorTask.task_type == "sync", TelegramAccount.role.in_(("monitoring", "recruiting"))),
                     source_access,
