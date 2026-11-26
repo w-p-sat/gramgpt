@@ -1,5 +1,6 @@
 
 import { useEffect, useRef, useState } from 'react'
+import { DraftPlanner, SourcePolicyEditor, VacancyCatalog, VacancyImport, vacancyFormInput } from './VacancyWorkflows'
 
 import {
   LayoutDashboard, Send, Users, Radio, Search,
@@ -5025,11 +5026,9 @@ async function vacancyRequest(path, options) {
 }
 
 const templateFields = ['title', 'country', 'city', 'salary', 'terms', 'description', 'source', 'valid_until']
-const vacancyFormInput = 'rounded-lg border border-white/10 bg-[#090b0a] px-3 py-2 text-sm text-white'
 
-function TemplateEditor() {
+function TemplateEditor({ vacancies, onSaved }) {
   const [templates, setTemplates] = useState([])
-  const [vacancies, setVacancies] = useState([])
   const [form, setForm] = useState({ id: null, name: '', body: '' })
   const [vacancyId, setVacancyId] = useState('')
   const [preview, setPreview] = useState('')
@@ -5038,14 +5037,8 @@ function TemplateEditor() {
 
   useEffect(() => {
     const controller = new AbortController()
-    Promise.all([
-      vacancyRequest('publication-templates', { signal: controller.signal }),
-      vacancyRequest('vacancies?limit=200', { signal: controller.signal }),
-    ]).then(([saved, catalog]) => {
-      if (!controller.signal.aborted) {
-        setTemplates(saved)
-        setVacancies(catalog)
-      }
+    vacancyRequest('publication-templates', { signal: controller.signal }).then(saved => {
+      if (!controller.signal.aborted) setTemplates(saved)
     }).catch(() => {
       if (!controller.signal.aborted) setError('Не вдалося завантажити шаблони.')
     })
@@ -5072,6 +5065,7 @@ function TemplateEditor() {
       setTemplates(current => [...current.filter(item => item.id !== saved.id), saved].sort((a, b) => a.name.localeCompare(b.name, 'uk')))
       setForm(saved)
       setPreview('')
+      onSaved()
     } catch (error) {
       setError(error.message)
     } finally {
@@ -5190,6 +5184,7 @@ function PublicationCalendar({ revision }) {
               <p className="font-medium">{plan.vacancy_title}</p>
               <p className="text-xs text-gray-400">
                 <time dateTime={plan.scheduled_at}>{localDate(plan.scheduled_at)}</time> · {plan.source_title}
+                {plan.telegram_message_id && ` · ID повідомлення ${plan.telegram_message_id}`}
               </p>
             </div>
             <div className="flex items-center gap-3 text-xs text-gray-300">
@@ -5207,10 +5202,43 @@ function PublicationCalendar({ revision }) {
 }
 
 function VacancyAdminPage() {
-  return <div className="space-y-4">
-    <TemplateEditor />
-    <PublicationCalendar />
-  </div>
+  const [catalog, setCatalog] = useState({ vacancies: [], templates: [], drafts: [], chats: [], policies: [] })
+  const [revision, setRevision] = useState(0)
+  const [loadError, setLoadError] = useState(false)
+  const refresh = () => setRevision(value => value + 1)
+
+  useEffect(() => {
+    const controller = new AbortController()
+    Promise.all([
+      'vacancies?limit=200', 'publication-templates?limit=200', 'publication-drafts?limit=200',
+      'chats', 'publication-sources?limit=200',
+    ].map(path => vacancyRequest(path, { signal: controller.signal })))
+      .then(([vacancies, templates, drafts, chats, policies]) => {
+        if (!controller.signal.aborted) {
+          setCatalog({ vacancies, templates, drafts, chats, policies })
+          setLoadError(false)
+        }
+      }).catch(() => {
+        if (!controller.signal.aborted) setLoadError(true)
+      })
+    return () => controller.abort()
+  }, [revision])
+
+  return (
+    <div className="space-y-4">
+      <div className="flex flex-wrap items-center justify-end gap-3">
+        {loadError && <p role="alert" className="text-sm text-red-300">Не вдалося оновити дані розділу вакансій.</p>}
+        <button type="button" onClick={refresh} className="rounded-lg border border-white/10 px-3 py-2 text-sm">Оновити дані</button>
+      </div>
+      <VacancyCatalog Section={Section} vacancies={catalog.vacancies} request={vacancyRequest} refresh={refresh} />
+      <VacancyImport Section={Section} request={vacancyRequest} refresh={refresh} />
+      <TemplateEditor vacancies={catalog.vacancies} onSaved={refresh} />
+      <SourcePolicyEditor Section={Section} chats={catalog.chats} policies={catalog.policies} request={vacancyRequest} refresh={refresh} />
+      <DraftPlanner Section={Section} vacancies={catalog.vacancies} templates={catalog.templates} drafts={catalog.drafts}
+        policies={catalog.policies} request={vacancyRequest} refresh={refresh} />
+      <PublicationCalendar revision={revision} />
+    </div>
+  )
 }
 
 function Placeholder({ title }) {
