@@ -45,9 +45,11 @@ from models import (
     CoordinatorDispatchLease,
     CoordinatorSchedule,
     CoordinatorTask,
+    CoordinatorTaskActivity,
     MonitoredPost,
     PublicationPlan,
     TelegramAccount,
+    TelegramAccountAvailability,
     TelegramChannel,
     TelegramChat,
     TelegramChatMonitorState,
@@ -1498,6 +1500,40 @@ class ClassificationQueueAPITests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(record["preferences"]["occupation"], "Електрик")
             self.assertNotIn("telegram_user_id", exported.text)
             self.assertNotIn("Synthetic private content", exported.text)
+
+    async def test_dashboard_aggregates_local_records_in_the_requested_timezone(self):
+        instant = datetime(2026, 11, 26, 22, 30, tzinfo=timezone.utc)
+        now = instant.replace(tzinfo=None)
+        async with self.backend() as (client, _):
+            await self.seed_chat_accounts()
+            async with self.sessions() as db:
+                db.add(TelegramAccountAvailability(account_id=1, state="available", checked_at=now, last_success_at=now))
+                db.add(Candidate(telegram_user_id=77, status="new", created_at=now, expires_at=now + timedelta(days=30)))
+                db.add(CandidateInquiry(account_id=2, telegram_user_id=77, telegram_message_id=1,
+                                        text="Fixture", received_at=now, consent_confirmed_at=now))
+                for index, status in enumerate(("published", "simulated", "planned"), start=1):
+                    db.add(PublicationPlan(
+                        id=index, draft_id=index, vacancy_id=index, chat_id=-10042,
+                        policy_updated_at=now, scheduled_at=now, reviewed_at=now,
+                        status=status, dry_run=status != "published", finished_at=None if status == "planned" else now,
+                    ))
+                db.add(CoordinatorTaskActivity(
+                    task_id=8, attempt=1, task_type="monitoring", account_id=1,
+                    status="completed", occurred_at=now, duration_ms=100,
+                ))
+                await db.commit()
+            with patch("analytics_stats.datetime", wraps=datetime) as clock:
+                clock.now.return_value = instant
+                response = await client.get("/api/dashboard", params={"timezone": "Europe/Kyiv"})
+            self.assertEqual(response.status_code, 200)
+            stats = response.json()
+            self.assertEqual((stats["accounts"], stats["active_campaigns"], stats["messages_sent"], stats["leads"],
+                              stats["available_accounts"]), (5, 1, 1, 1, 1))
+            self.assertEqual(len(stats["activity"]), 7)
+            self.assertEqual(stats["activity"][-1], {"day": "2026-11-27", "messages": 1, "leads": 1})
+            self.assertEqual(stats["activity"][-2]["messages"], 0)
+            self.assertEqual(stats["recent_activity"][0]["task_type"], "monitoring")
+            self.assertEqual((await client.get("/api/dashboard", params={"timezone": "Invalid/Zone"})).status_code, 422)
 
     async def test_shutdown_drains_active_job(self):
         entered = threading.Event()

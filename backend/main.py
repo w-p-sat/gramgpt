@@ -4,6 +4,7 @@ from pathlib import Path
 from contextlib import asynccontextmanager, closing
 from datetime import datetime, timedelta, timezone
 from typing import Annotated
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from fastapi import FastAPI, Depends, HTTPException, Query, Request, Response
 from automation_control import AutomationSwitch, automation_allowed, emergency_stop, get_automation, reset_emergency, set_automation
@@ -58,6 +59,7 @@ from candidate_inquiries_api import candidate_inquiries_router
 from candidate_store import initialize_candidates
 from candidate_analysis_api import candidate_analysis_router
 from candidate_replies_api import candidate_replies_router
+from analytics_stats import dashboard_metrics
 
 
 from telegram_service import (
@@ -227,18 +229,14 @@ async def health():
 
 
 @app.get("/api/dashboard")
-async def dashboard(db: AsyncSession = Depends(get_db)):
-    result = await db.execute(select(TelegramAccount))
-    accounts = result.scalars().all()
-
-    return {
-        "accounts": len(accounts),
-        "active_campaigns": 0,
-        "messages_sent": 0,
-        "leads": 0,
-        "server_status": "online",
-        "last_update": datetime.now().isoformat()
-    }
+async def dashboard(
+    zone_name: str = Query(default="UTC", alias="timezone", max_length=64), db: AsyncSession = Depends(get_db),
+):
+    try:
+        zone = ZoneInfo(zone_name)
+    except (ZoneInfoNotFoundError, ValueError):
+        raise HTTPException(status_code=422, detail="Невідомий часовий пояс") from None
+    return await dashboard_metrics(db, zone)
 
 
 @app.get("/api/accounts")

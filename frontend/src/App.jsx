@@ -41,16 +41,6 @@ const navigation = [
   ]},
 ]
 
-const chartData = [
-  { day: 'Mon', messages: 120, leads: 32 },
-  { day: 'Tue', messages: 210, leads: 48 },
-  { day: 'Wed', messages: 180, leads: 39 },
-  { day: 'Thu', messages: 320, leads: 72 },
-  { day: 'Fri', messages: 260, leads: 61 },
-  { day: 'Sat', messages: 390, leads: 95 },
-  { day: 'Sun', messages: 340, leads: 83 },
-]
-
 function Sidebar({ active, setActive, mobileOpen, setMobileOpen }) {
   return (
     <>
@@ -180,27 +170,27 @@ function Dashboard({ apiData, apiStatus, setActive }) {
   return (
     <div className="space-y-6">
       <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
-        <StatCard title="Telegram accounts" value={apiData?.accounts ?? '0'} icon={Users} note="Saved accounts" />
-        <StatCard title="Active campaigns" value={apiData?.active_campaigns ?? '0'} icon={Send} note="Currently running" />
-        <StatCard title="Messages sent" value={apiData?.messages_sent ?? '0'} icon={MessageSquare} note="Total messages" />
-        <StatCard title="Total leads" value={apiData?.leads ?? '0'} icon={Target} note="Collected leads" />
+        <StatCard title="Акаунти Telegram" value={apiData?.accounts ?? '—'} icon={Users} note="Збережено локально" />
+        <StatCard title="Активні плани публікацій" value={apiData?.active_campaigns ?? '—'} icon={Send} note="Заплановані та в роботі" />
+        <StatCard title="Опубліковані оголошення" value={apiData?.messages_sent ?? '—'} icon={MessageSquare} note="Підтверджені публікації" />
+        <StatCard title="Вхідні звернення" value={apiData?.leads ?? '—'} icon={Target} note="У межах строку зберігання" />
       </div>
 
       <div className="grid gap-5 xl:grid-cols-3">
         <div className="rounded-2xl border border-white/[0.07] bg-[#111512] p-5 xl:col-span-2">
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div>
-              <h3 className="font-semibold text-white">Activity overview</h3>
-              <p className="mt-1 text-xs text-gray-500">Sample data · Last 7 days</p>
+              <h3 className="font-semibold text-white">Огляд активності</h3>
+              <p className="mt-1 text-xs text-gray-500">Останні 7 днів</p>
             </div>
             <div className="flex gap-4 text-[11px] text-gray-400">
-              <span className="flex items-center gap-2"><i className="h-2 w-2 rounded-full bg-[#a3ff12]"/> Messages</span>
-              <span className="flex items-center gap-2"><i className="h-2 w-2 rounded-full bg-[#547a37]"/> Leads</span>
+              <span className="flex items-center gap-2"><i className="h-2 w-2 rounded-full bg-[#a3ff12]"/> Публікації</span>
+              <span className="flex items-center gap-2"><i className="h-2 w-2 rounded-full bg-[#547a37]"/> Звернення</span>
             </div>
           </div>
           <div className="mt-6 h-[260px]">
             <ResponsiveContainer width="100%" height="100%">
-              <AreaChart data={chartData}>
+              <AreaChart data={apiData?.activity ?? []}>
                 <defs>
                   <linearGradient id="messagesFill" x1="0" y1="0" x2="0" y2="1">
                     <stop offset="0%" stopColor="#a3ff12" stopOpacity={0.2}/>
@@ -208,24 +198,24 @@ function Dashboard({ apiData, apiStatus, setActive }) {
                   </linearGradient>
                 </defs>
                 <CartesianGrid stroke="#ffffff0b" vertical={false}/>
-                <XAxis dataKey="day" stroke="#666" tickLine={false} axisLine={false} fontSize={11}/>
-                <YAxis stroke="#666" tickLine={false} axisLine={false} fontSize={11}/>
+                <XAxis dataKey="day" tickFormatter={day => day.slice(5).split('-').reverse().join('.')}
+                  stroke="#666" tickLine={false} axisLine={false} fontSize={11}/>
+                <YAxis stroke="#666" allowDecimals={false} tickLine={false} axisLine={false} fontSize={11}/>
                 <Tooltip contentStyle={{ background: '#171c18', border: '1px solid #ffffff18', borderRadius: 12, color: '#fff' }}/>
-                <Area type="monotone" dataKey="messages" stroke="#a3ff12" strokeWidth={2} fill="url(#messagesFill)"/>
-                <Area type="monotone" dataKey="leads" stroke="#547a37" strokeWidth={2} fill="transparent"/>
+                <Area type="monotone" dataKey="messages" name="Публікації" stroke="#a3ff12" strokeWidth={2} fill="url(#messagesFill)"/>
+                <Area type="monotone" dataKey="leads" name="Звернення" stroke="#547a37" strokeWidth={2} fill="transparent"/>
               </AreaChart>
             </ResponsiveContainer>
           </div>
         </div>
 
         <div className="rounded-2xl border border-white/[0.07] bg-[#111512] p-5">
-          <h3 className="font-semibold text-white">System status</h3>
-          <p className="mt-1 text-xs text-gray-500">Live connection status</p>
+          <h3 className="font-semibold text-white">Стан системи</h3>
           <div className="mt-6 space-y-5">
             {[
-              { label: 'API Server', status: apiStatus ? 'Connected' : 'Disconnected', icon: Server, ok: apiStatus },
-              { label: 'Database', status: 'Connected', icon: Globe, ok: apiStatus },
-              { label: 'Telegram', status: 'Not connected', icon: Send, ok: false },
+              { label: 'API', status: apiStatus ? 'Підключено' : 'Немає зв’язку', icon: Server, ok: apiStatus },
+              { label: 'SQLite', status: apiStatus ? 'Доступна' : 'Очікує відповіді API', icon: Globe, ok: apiStatus },
+              { label: 'Перевірені доступні акаунти', status: apiData?.available_accounts ?? '—', icon: Send, ok: apiData?.available_accounts > 0 },
             ].map(item => {
               const Icon = item.icon
               return (
@@ -250,15 +240,15 @@ function Dashboard({ apiData, apiStatus, setActive }) {
       <div className="grid gap-5 lg:grid-cols-2">
         <div className="rounded-2xl border border-white/[0.07] bg-[#111512] p-5">
           <div className="flex items-center justify-between">
-            <h3 className="font-semibold text-white">Quick actions</h3>
+            <h3 className="font-semibold text-white">Швидкий доступ</h3>
             <Zap size={17} className="text-[#a3ff12]"/>
           </div>
           <div className="mt-4 grid grid-cols-2 gap-3">
             {[
-              { label: 'Add account', icon: Plus, page: 'Accounts' },
-              { label: 'Find channels', icon: Search, page: 'Parser' },
-              { label: 'Create campaign', icon: Send, page: 'Campaigns' },
-              { label: 'AI assistant', icon: Bot, page: 'AI Assistant' },
+              { label: 'Акаунти', icon: Plus, page: 'Accounts' },
+              { label: 'Каталог чатів', icon: Search, page: 'Channels & Chats' },
+              { label: 'Вакансії', icon: Target, page: 'Вакансії' },
+              { label: 'Кандидати', icon: Users, page: 'Кандидати' },
             ].map(action => {
               const Icon = action.icon
               return (
@@ -275,14 +265,17 @@ function Dashboard({ apiData, apiStatus, setActive }) {
         </div>
         <div className="rounded-2xl border border-white/[0.07] bg-[#111512] p-5">
           <div className="flex items-center justify-between">
-            <h3 className="font-semibold text-white">Recent activity</h3>
+            <h3 className="font-semibold text-white">Останні завдання</h3>
             <Clock size={17} className="text-gray-500"/>
           </div>
-          <div className="mt-5 flex flex-col items-center justify-center py-7 text-center">
-            <div className="rounded-full bg-white/[0.04] p-4 text-gray-500"><Activity size={22}/></div>
-            <p className="mt-3 text-xs font-medium text-gray-300">No activity yet</p>
-            <p className="mt-1 text-[11px] text-gray-600">Your events will appear here</p>
-          </div>
+          {apiData?.recent_activity?.length > 0 ? (
+            <ul className="mt-4 divide-y divide-white/10">
+              {apiData.recent_activity.map(item => <li key={`${item.task_id}-${item.attempt}`} className="flex justify-between gap-3 py-2 text-xs">
+                <span>{coordinatorTaskTypes[item.task_type]} · {coordinatorTaskStates[item.status]}</span>
+                <time className="text-gray-400" dateTime={item.occurred_at}>{localDate(item.occurred_at)}</time>
+              </li>)}
+            </ul>
+          ) : <p className="mt-5 text-sm text-gray-400">{apiStatus ? 'Завершених спроб поки немає.' : 'Локальна статистика недоступна.'}</p>}
         </div>
       </div>
     </div>
@@ -5266,18 +5259,30 @@ export default function App() {
   const [loading, setLoading] = useState(true)
 
   useEffect(() => {
-    fetch(`${API_URL}/api/dashboard`)
+    const controller = new AbortController()
+    const zone = Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC'
+    const path = active === 'Dashboard' ? `dashboard?timezone=${encodeURIComponent(zone)}` : 'health'
+    fetch(`${API_URL}/api/${path}`, { signal: controller.signal })
       .then(response => {
         if (!response.ok) throw new Error('API unavailable')
         return response.json()
       })
       .then(data => {
-        setApiData(data)
+        if (controller.signal.aborted) return
+        if (active === 'Dashboard') setApiData(data)
         setApiStatus(true)
       })
-      .catch(() => setApiStatus(false))
-      .finally(() => setLoading(false))
-  }, [])
+      .catch(() => {
+        if (!controller.signal.aborted) {
+          setApiStatus(false)
+          if (active === 'Dashboard') setApiData(null)
+        }
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) setLoading(false)
+      })
+    return () => controller.abort()
+  }, [active])
 
   return (
     <div className="flex min-h-screen bg-[#090b0a] text-white">

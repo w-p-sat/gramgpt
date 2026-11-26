@@ -1,5 +1,5 @@
 import asyncio
-from datetime import datetime, time, timedelta, timezone
+from datetime import datetime, timezone
 from typing import Annotated, Literal
 from zoneinfo import ZoneInfo
 
@@ -13,6 +13,7 @@ from coordinator_service import account_coordinator
 from models import PublicationDraft, PublicationPlan, RecruitingSourcePolicy, TelegramChat, TelegramSourcePermission, Vacancy
 from publication_sources_api import require_approved_publication_source
 from vacancy_api import is_current_vacancy, utc_now
+from work_hours import local_day_bounds
 
 
 PlanStatus = Literal["planned", "processing", "published", "simulated", "cancelled", "failed", "review"]
@@ -54,9 +55,7 @@ class PublicationPlanView(BaseModel):
 def publication_day_bounds(instant: datetime, zone: str) -> tuple[datetime, datetime]:
     tz = ZoneInfo(zone)
     day = instant.replace(tzinfo=timezone.utc).astimezone(tz).date()
-    start = datetime.combine(day, time.min, tzinfo=tz).astimezone(timezone.utc).replace(tzinfo=None)
-    end = datetime.combine(day + timedelta(days=1), time.min, tzinfo=tz).astimezone(timezone.utc).replace(tzinfo=None)
-    return start, end
+    return local_day_bounds(day, tz)
 
 
 def publication_plans_router(get_db) -> APIRouter:
