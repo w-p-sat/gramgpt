@@ -1,6 +1,7 @@
 
 import asyncio
 import json
+import logging
 import sqlite3
 from collections.abc import Awaitable, Callable
 from contextlib import asynccontextmanager, closing
@@ -9,9 +10,9 @@ from pathlib import Path
 from datetime import datetime, timedelta, timezone
 from typing import Literal
 
-from sqlalchemy import and_, func, literal, or_, select, update
+from sqlalchemy import and_, delete, func, literal, or_, select, update
 from sqlalchemy.dialects.sqlite import insert
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm import aliased
 from pydantic import BaseModel
 from telethon.errors import FloodWaitError, UnauthorizedError
@@ -24,6 +25,9 @@ from telegram_service import DialogSyncError
 
 
 TaskType = Literal["monitoring", "inbound", "sync", "publication", "ai_analysis"]
+TaskStatus = Literal["pending", "running", "completed", "failed"]
+TaskHandler = Callable[[AsyncSession, CoordinatorTask], Awaitable[None]]
+logger = logging.getLogger(__name__)
 DEFAULT_TASK_PRIORITIES = {
     "monitoring": 0, "inbound": 0, "sync": 0, "publication": 0, "ai_analysis": 0,
 }
@@ -42,6 +46,20 @@ class TaskActivityEntry(BaseModel):
     error_category: str | None
     occurred_at: datetime
     duration_ms: int
+
+
+class CoordinatorTaskEntry(BaseModel):
+    id: int
+    task_type: TaskType
+    status: TaskStatus
+    priority: int
+    account_id: int | None
+    chat_id: int | None
+    attempts: int
+    last_error: str | None
+    created_at: datetime
+    started_at: datetime | None
+    finished_at: datetime | None
 
 
 def classify_task_error(error: Exception) -> tuple[str, int | None]:
@@ -83,6 +101,8 @@ class AccountCoordinator:
             "task_max_retries": 2,
         }
         self._workers: dict[str, BackgroundWorker] = {}
+        self._dispatch_task: asyncio.Task | None = None
+        self._dispatch_stop: asyncio.Event | None = None
 
         self.init_db()
         self.init_activity_log()
@@ -148,7 +168,7 @@ class AccountCoordinator:
             raise CoordinatorQueueFull
         return task
 
-    async def claim_task(self, db: AsyncSession) -> CoordinatorTask | None:
+    async def claim_task(self, db: AsyncSession, task_types: tuple[TaskType, ...] | None = None) -> CoordinatorTask | None:
         settings = await asyncio.to_thread(self.get_settings)
         now = datetime.now(timezone.utc).replace(tzinfo=None)
         rights = TelegramAccountChat.rights
@@ -223,10 +243,12 @@ class AccountCoordinator:
                 running_count < settings["task_concurrency"],
                 candidate_account.is_not(None),
             )
-            .order_by(CoordinatorTask.priority.desc(), CoordinatorTask.id)
-            .limit(1)
-            .cte("next_task")
-            .prefix_with("MATERIALIZED", dialect="sqlite")
+        )
+        if task_types is not None:
+            next_task = next_task.where(CoordinatorTask.task_type.in_(task_types))
+        next_task = (
+            next_task.order_by(CoordinatorTask.priority.desc(), CoordinatorTask.id)
+            .limit(1).cte("next_task").prefix_with("MATERIALIZED", dialect="sqlite")
         )
         task = await db.scalar(
             update(CoordinatorTask)
@@ -315,6 +337,104 @@ class AccountCoordinator:
                 task_id=row.task_id, attempt=row.attempt, task_type=row.task_type, account_id=row.account_id,
                 status=row.status, error_category=row.error_category,
                 occurred_at=row.occurred_at.replace(tzinfo=timezone.utc), duration_ms=row.duration_ms,
+            )
+            for row in rows
+        ]
+
+    @property
+    def dispatch_running(self) -> bool:
+        return self._dispatch_task is not None and not self._dispatch_task.done()
+
+    async def start_dispatch(self, sessions: async_sessionmaker, handlers: dict[TaskType, TaskHandler]) -> bool:
+        if self.dispatch_running:
+            return False
+        stop = asyncio.Event()
+        self._dispatch_stop = stop
+        self._dispatch_task = asyncio.create_task(self._dispatch(sessions, handlers, stop))
+        return True
+
+    async def stop_dispatch(self) -> None:
+        if self._dispatch_task is None:
+            return
+        self._dispatch_stop.set()
+        try:
+            await asyncio.shield(self._dispatch_task)
+        finally:
+            if self._dispatch_task.done():
+                self._dispatch_task = None
+                self._dispatch_stop = None
+
+    async def _dispatch(self, sessions, handlers, stop) -> None:
+        active = set()
+        try:
+            while not stop.is_set():
+                try:
+                    while not stop.is_set() and len(active) < 8:
+                        async with sessions() as db:
+                            task = await self.claim_task(db, task_types=tuple(handlers))
+                        if task is None:
+                            break
+                        active.add(asyncio.create_task(self._execute_task(sessions, handlers[task.task_type], task)))
+                except Exception:
+                    logger.warning("Coordinator could not claim a task")
+
+                if active:
+                    done, active = await asyncio.wait(active, timeout=0.5, return_when=asyncio.FIRST_COMPLETED)
+                    await self._collect_tasks(done)
+                else:
+                    try:
+                        await asyncio.wait_for(stop.wait(), timeout=0.5)
+                    except TimeoutError:
+                        pass
+        finally:
+            await self._collect_tasks(active)
+
+    async def _collect_tasks(self, tasks) -> None:
+        outcomes = await asyncio.gather(*tasks, return_exceptions=True)
+        if any(isinstance(outcome, Exception) for outcome in outcomes):
+            logger.warning("Coordinator could not persist a task outcome")
+
+    async def _execute_task(self, sessions, handler, task: CoordinatorTask) -> None:
+        async with sessions() as db:
+            try:
+                async with asyncio.timeout(65):
+                    await handler(db, task)
+            except Exception as error:
+                await db.rollback()
+                await self.fail_task(db, task.id, attempt=task.attempts, error=error)
+            else:
+                await self.finish_task(db, task.id, attempt=task.attempts, success=True)
+
+    async def pause_dispatch(self, db: AsyncSession) -> None:
+        await db.execute(insert(CoordinatorControl).values(id=1, pause_reason="manual").on_conflict_do_nothing())
+        await db.commit()
+
+    async def resume_dispatch(self, db: AsyncSession) -> bool:
+        now = datetime.now(timezone.utc).replace(tzinfo=None)
+        await db.execute(delete(CoordinatorControl).where(
+            CoordinatorControl.id == 1,
+            or_(CoordinatorControl.paused_until.is_(None), CoordinatorControl.paused_until <= now),
+        ))
+        still_paused = await db.get(CoordinatorControl, 1)
+        await db.commit()
+        return still_paused is None
+
+    async def task_stats(self, db: AsyncSession) -> dict[str, int]:
+        rows = await db.execute(select(CoordinatorTask.status, func.count()).group_by(CoordinatorTask.status))
+        return {"pending": 0, "running": 0, "completed": 0, "failed": 0, **dict(rows.all())}
+
+    async def task_list(self, db: AsyncSession, status: TaskStatus | None, limit: int, offset: int) -> list[CoordinatorTaskEntry]:
+        statement = select(CoordinatorTask).order_by(CoordinatorTask.id.desc()).limit(limit).offset(offset)
+        if status is not None:
+            statement = statement.where(CoordinatorTask.status == status)
+        rows = await db.scalars(statement)
+        return [
+            CoordinatorTaskEntry(
+                id=row.id, task_type=row.task_type, status=row.status, priority=row.priority,
+                account_id=row.account_id, chat_id=row.chat_id, attempts=row.attempts, last_error=row.last_error,
+                created_at=row.created_at.replace(tzinfo=timezone.utc),
+                started_at=row.started_at.replace(tzinfo=timezone.utc) if row.started_at else None,
+                finished_at=row.finished_at.replace(tzinfo=timezone.utc) if row.finished_at else None,
             )
             for row in rows
         ]

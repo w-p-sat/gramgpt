@@ -401,6 +401,63 @@ class ClassificationQueueAPITests(unittest.IsolatedAsyncioTestCase):
                 picked = await coordinator.claim_task(db)
                 self.assertEqual((picked.id, picked.account_id), (publication.id, 2))
 
+    async def test_coordinator_api_controls_dispatch_and_reports_task_state(self):
+        coordinator = main.account_coordinator
+        base = "/api/coordinator"
+        async with self.backend() as (client, _):
+            await self.seed_chat_accounts()
+            origin = "http://127.0.0.1:5173"
+            preflight = await client.options(base + "/start", headers={
+                "Origin": origin, "Access-Control-Request-Method": "POST",
+            })
+            self.assertEqual(preflight.headers.get("access-control-allow-origin"), origin)
+            self.assertFalse((await client.get(base + "/status")).json()["running"])
+            async with self.sessions() as db:
+                task = await coordinator.enqueue_task(db, "sync")
+                unsupported = await coordinator.enqueue_task(db, "inbound", priority=20)
+            self.assertTrue((await client.post(base + "/pause")).json()["paused"])
+
+            telegram = self.dialog_client([self.synthetic_channel()])
+            with patch("telegram_service.TelegramClient", return_value=telegram) as factory:
+                started = (await client.post(base + "/start")).json()
+                self.assertTrue(started["running"])
+                self.assertTrue(started["paused"])
+                self.assertEqual(started["tasks"]["pending"], 2)
+                factory.assert_not_called()
+                resumed = (await client.post(base + "/resume")).json()
+                self.assertFalse(resumed["paused"])
+                async with asyncio.timeout(5):
+                    while (await client.get(base + "/stats")).json()["completed"] != 1:
+                        await asyncio.sleep(0.02)
+                factory.assert_called_once()
+                telegram.disconnect.assert_awaited_once()
+
+            completed = (await client.get(base + "/tasks", params={"status": "completed"})).json()
+            self.assertEqual([(entry["id"], entry["account_id"], entry["attempts"]) for entry in completed],
+                             [(task.id, 1, 1)])
+            pending = (await client.get(base + "/tasks", params={"status": "pending"})).json()
+            self.assertEqual([entry["id"] for entry in pending], [unsupported.id])
+            self.assertFalse((await client.post(base + "/stop")).json()["running"])
+
+        async with self.backend() as (client, _):
+            state = (await client.get(base + "/status")).json()
+            self.assertFalse(state["running"])
+            self.assertEqual(state["tasks"]["completed"], 1)
+
+    async def test_coordinator_resume_rejects_unexpired_rate_limit(self):
+        base = "/api/coordinator"
+        async with self.backend() as (client, _):
+            async with self.sessions() as db:
+                db.add(CoordinatorControl(id=1, pause_reason="rate_limit", paused_until=datetime(2099, 1, 1)))
+                await db.commit()
+            self.assertEqual((await client.post(base + "/resume")).status_code, 409)
+            self.assertEqual((await client.get(base + "/status")).json()["pause_reason"], "rate_limit")
+            async with self.sessions() as db:
+                pause = await db.get(CoordinatorControl, 1)
+                pause.paused_until = datetime(2000, 1, 1)
+                await db.commit()
+            self.assertFalse((await client.post(base + "/resume")).json()["paused"])
+
     async def test_shutdown_drains_active_job(self):
         entered = threading.Event()
         release = threading.Event()

@@ -6,7 +6,9 @@ from datetime import datetime, timezone
 from typing import Annotated
 
 from fastapi import FastAPI, Depends, HTTPException, Query
-from coordinator_service import BackgroundWorker, TaskActivityEntry, TaskType, account_coordinator
+from coordinator_service import (
+    BackgroundWorker, CoordinatorTaskEntry, TaskActivityEntry, TaskStatus, TaskType, account_coordinator,
+)
 from ai_service import (
     GeminiError,
     JobRequestClassification,
@@ -31,7 +33,7 @@ from chat_sync_service import (
 )
 from monitor_service import channel_monitor
 from models import (
-    TelegramAccount, TelegramAccountAvailability, NeuroPreset, TelegramChannel,
+    CoordinatorControl, CoordinatorTask, TelegramAccount, TelegramAccountAvailability, NeuroPreset, TelegramChannel,
     MonitoredPost, CommentDraft, MessageClassification,
 )
 from telethon.errors import UnauthorizedError
@@ -66,6 +68,19 @@ async def lifespan(app: FastAPI):
     async def stop_monitor_worker():
         await channel_monitor.stop()
 
+    async def synchronize_task(db: AsyncSession, task: CoordinatorTask):
+        account = await db.get(TelegramAccount, task.account_id)
+        availability = await db.get(TelegramAccountAvailability, task.account_id)
+        if (
+            account is None or not account.enabled or account.status != "connected"
+            or account.role not in SYNC_ROLES or (availability is not None and availability.state != "available")
+        ):
+            raise ValueError("Account is unavailable")
+        await sync_account_chats(db, account)
+
+    async def start_dispatch_worker():
+        return await account_coordinator.start_dispatch(AsyncSessionLocal, {"sync": synchronize_task})
+
     try:
         load_monitor_settings()
         await control.load()
@@ -73,6 +88,7 @@ async def lifespan(app: FastAPI):
         async with account_coordinator.manage_background_workers(
             monitoring=BackgroundWorker(start_monitor_worker, stop_monitor_worker),
             classification=BackgroundWorker(control.start, control.stop),
+            coordinator=BackgroundWorker(start_dispatch_worker, account_coordinator.stop_dispatch),
         ):
             yield
     finally:
@@ -91,7 +107,7 @@ app.include_router(classification_queue_router)
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:5173"],
+    allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -1182,8 +1198,56 @@ async def update_coordinator_settings(
 
 
 @app.get("/api/coordinator/status")
-async def get_coordinator_status():
-    return account_coordinator.get_status()
+async def get_coordinator_status(db: AsyncSession = Depends(get_db)):
+    status = await asyncio.to_thread(account_coordinator.get_status)
+    pause = await db.get(CoordinatorControl, 1)
+    until = pause.paused_until if pause is not None else None
+    return {
+        **status,
+        "running": account_coordinator.dispatch_running,
+        "paused": pause is not None,
+        "pause_reason": pause.pause_reason if pause is not None else None,
+        "paused_until": until.replace(tzinfo=timezone.utc) if until else None,
+        "tasks": await account_coordinator.task_stats(db),
+    }
+
+
+@app.post("/api/coordinator/start")
+async def start_coordinator(db: AsyncSession = Depends(get_db)):
+    await account_coordinator.start_background_worker("coordinator")
+    return await get_coordinator_status(db)
+
+
+@app.post("/api/coordinator/stop")
+async def stop_coordinator(db: AsyncSession = Depends(get_db)):
+    await account_coordinator.stop_background_worker("coordinator")
+    return await get_coordinator_status(db)
+
+
+@app.post("/api/coordinator/pause")
+async def pause_coordinator(db: AsyncSession = Depends(get_db)):
+    await account_coordinator.pause_dispatch(db)
+    return await get_coordinator_status(db)
+
+
+@app.post("/api/coordinator/resume")
+async def resume_coordinator(db: AsyncSession = Depends(get_db)):
+    if not await account_coordinator.resume_dispatch(db):
+        raise HTTPException(status_code=409, detail="Ще триває обмеження Telegram")
+    return await get_coordinator_status(db)
+
+
+@app.get("/api/coordinator/stats")
+async def get_coordinator_stats(db: AsyncSession = Depends(get_db)):
+    return await account_coordinator.task_stats(db)
+
+
+@app.get("/api/coordinator/tasks")
+async def get_coordinator_tasks(
+    status: TaskStatus | None = None, limit: int = Query(default=50, ge=1, le=200),
+    offset: int = Query(default=0, ge=0), db: AsyncSession = Depends(get_db),
+) -> list[CoordinatorTaskEntry]:
+    return await account_coordinator.task_list(db, status, limit, offset)
 
 
 @app.get("/api/coordinator/task-activity")
