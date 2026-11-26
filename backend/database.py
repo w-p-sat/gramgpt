@@ -1,9 +1,12 @@
 
+import asyncio
+from contextlib import closing
 from pathlib import Path
 
 from sqlalchemy import event
 from sqlalchemy.ext.asyncio import create_async_engine, async_sessionmaker
 from sqlalchemy.orm import DeclarativeBase
+from backup_sqlite import create_backup, read_only
 
 
 # Основна папка проєкту
@@ -44,8 +47,32 @@ class Base(DeclarativeBase):
     pass
 
 
+def backup_pending_migration(path: Path):
+    if not path.is_file() or path.stat().st_size == 0:
+        return
+    with closing(read_only(path)) as connection:
+        schema = connection.execute("SELECT name, type FROM sqlite_master").fetchall()
+        names = {name for name, _ in schema}
+        pending = any(
+            not {column.name for column in table.columns}.issubset(
+                row[1] for row in connection.execute(f'PRAGMA table_info("{table.name}")')
+            )
+            for table in Base.metadata.tables.values()
+        )
+        pending |= not {
+            "ix_coordinator_tasks_dedup",
+            "ix_coordinator_schedules_account_type",
+            "ix_candidate_inquiries_key",
+        }.issubset(names)
+    if pending:
+        create_backup(path, path.parent / "backups")
+
+
 # Створення таблиць
 async def init_db():
+    db_file = engine.url.database
+    if db_file and db_file != ":memory:":
+        await asyncio.to_thread(backup_pending_migration, Path(db_file))
     async with engine.begin() as connection:
         await connection.run_sync(Base.metadata.create_all)
         for table in ("telegram_channels", "monitored_posts"):

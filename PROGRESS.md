@@ -1,6 +1,6 @@
 ﻿# Прогрес GramGPT
 
-Завершено 75 із 80 кроків (93,75%). Наступний крок — 76.
+Завершено 76 із 80 кроків (95%). Наступний крок — 77.
 
 | Крок | Статус | Файли та результат | Тести або проблеми |
 | --- | --- | --- | --- |
@@ -53,7 +53,8 @@
 | 73. Статистика джерел | completed | backend/analytics_stats.py, backend/main.py, backend/test_classification_queue_api.py, frontend/src/AnalyticsPage.jsx, frontend/src/App.jsx. Дозволені повідомлення, добровільні та релевантні звернення й помилки за джерелом. | 2 тести API, збірка, lint і браузерний тест пройшли. |
 | 74. Статистика Gemini | completed | backend/gemini_metrics.py, backend/models.py, backend/ai_service.py, backend/classification_service.py, backend/classification_queue.py, backend/candidate_analysis_api.py, backend/main.py, backend/test_classification_queue_api.py, frontend/src/AnalyticsPage.jsx. Виміряні лічильники й оцінка за доступними токенами. | 18 тестів класифікації та кешу і повторний тест лічильників пройшли. Збірка, lint і браузерний тест пройшли. |
 | 75. Періодичні звіти | completed | backend/analytics_reports.py, backend/main.py, backend/test_classification_queue_api.py, frontend/src/AnalyticsPage.jsx, frontend/src/App.jsx. Додано локальні звіти за день, тиждень і місяць із CSV. Конверсія показує частку звернень зі збереженою чернеткою відповіді. | Тест API для меж періодів і CSV, збірка та lint пройшли. |
-| 76–80 | pending | Послідовність у PLAN.md. | — |
+| 76. Резервне копіювання | completed | backend/backup_sqlite.py, backend/database.py, backend/test_backup_sqlite.py, docs/SQLITE_BACKUP.md. Додано перевірені копії SQLite, автоматичну копію перед зміною схеми та відновлення з попереднім знімком. Створено дві копії робочих баз у data/backups. | 3 тести SQLite та міграції пройшли. |
+| 77–80 | pending | Послідовність у PLAN.md. | — |
 
 Координатор перевіряє дозволи каталогу під час розподілу завдань. Вхідні звернення реєструються вручну з підтвердженням згоди й перевіркою одного повідомлення.
 
