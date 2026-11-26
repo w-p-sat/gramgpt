@@ -393,6 +393,71 @@ function AccountChatsPanel({ account, onClose }) {
   )
 }
 
+function ChatCatalogPage() {
+  const [chats, setChats] = useState(null)
+  const [error, setError] = useState(false)
+
+  useEffect(() => {
+    const controller = new AbortController()
+    async function load() {
+      try {
+        const response = await fetch(`${API_URL}/api/chats`, { signal: controller.signal })
+        if (!response.ok) throw new Error()
+        const catalog = await response.json()
+        if (!controller.signal.aborted) setChats(catalog)
+      } catch {
+        if (!controller.signal.aborted) setError(true)
+      }
+    }
+    load()
+    return () => controller.abort()
+  }, [])
+
+  return (
+    <Section title="Каталог чатів">
+      {error && <p role="alert" className="text-sm text-red-300">Не вдалося завантажити каталог чатів.</p>}
+      {!error && chats === null && <p role="status" className="text-sm text-gray-400">Завантаження каталогу…</p>}
+      {chats?.length === 0 && <p className="text-sm text-gray-400">Каталог порожній. Синхронізуйте чати на сторінці акаунтів.</p>}
+      {chats?.length > 0 && (
+        <div className="overflow-x-auto">
+          <table className="w-full text-left text-sm text-gray-300">
+            <thead className="border-b border-white/10 text-xs text-gray-400">
+              <tr>
+                {['Чат', 'Тип джерела', 'Акаунт', 'Доступ', 'Остання синхронізація'].map(label => (
+                  <th key={label} scope="col" className="px-3 py-2">{label}</th>
+                ))}
+              </tr>
+            </thead>
+            {chats.map(chat => (
+              <tbody key={chat.telegram_chat_id} className="border-b border-white/10">
+                <tr>
+                  <th scope="rowgroup" rowSpan={chat.accounts.length + 1} className="px-3 py-2 align-top text-white">
+                    {chat.title}
+                    <span className="block text-xs font-normal text-gray-400">
+                      {chat.username ? `@${chat.username} · ` : ''}{chat.telegram_chat_id}
+                    </span>
+                  </th>
+                  <td rowSpan={chat.accounts.length + 1} className="px-3 py-2 align-top">{chatTypeLabels[chat.chat_type] ?? chat.chat_type}</td>
+                  {chat.accounts.length === 0 && <td colSpan={3} className="px-3 py-2">Немає пов’язаних акаунтів</td>}
+                </tr>
+                {chat.accounts.map(account => (
+                  <tr key={account.account_id}>
+                    <td className="px-3 py-2">{account.name}</td>
+                    <td className={`px-3 py-2 ${account.active ? 'text-green-300' : 'text-gray-400'}`}>
+                      {account.active ? 'Доступний' : 'Доступ втрачено'}
+                    </td>
+                    <td className="px-3 py-2">{localDate(account.last_synced_at)}</td>
+                  </tr>
+                ))}
+              </tbody>
+            ))}
+          </table>
+        </div>
+      )}
+    </Section>
+  )
+}
+
 function AccountsPage() {
   const [accounts, setAccounts] = useState([])
   const [loading, setLoading] = useState(true)
@@ -4555,6 +4620,8 @@ export default function App() {
             <Dashboard apiData={apiData} apiStatus={apiStatus} setActive={setActive}/>
           ) : active === 'Accounts' ? (
             <AccountsPage/>
+          ) : active === 'Channels & Chats' ? (
+            <ChatCatalogPage/>
           ) : active === 'Neuro Commenting' ? (
             <NeuroCommentingPage/>
           ) : (

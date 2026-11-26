@@ -1,6 +1,6 @@
 from datetime import datetime, timezone
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from sqlalchemy import String, cast, literal, select, update
 from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -30,6 +30,48 @@ class AccountChatSnapshot(BaseModel):
     account_id: int
     last_synced_at: datetime | None
     chats: list[SyncedChat]
+
+
+class CatalogAccount(BaseModel):
+    account_id: int
+    name: str
+    active: bool
+    last_synced_at: datetime | None
+
+
+class CatalogChat(BaseModel):
+    telegram_chat_id: int
+    title: str
+    username: str | None
+    chat_type: str
+    accounts: list[CatalogAccount] = Field(default_factory=list)
+
+
+async def get_chat_catalog(db: AsyncSession) -> list[CatalogChat]:
+    rows = await db.execute(
+        select(
+            TelegramChat, TelegramAccount.id, TelegramAccount.name,
+            TelegramAccountChat.active, TelegramChatSyncState.last_synced_at,
+        )
+        .outerjoin(TelegramAccountChat, TelegramChat.telegram_chat_id == TelegramAccountChat.telegram_chat_id)
+        .outerjoin(TelegramAccount, TelegramAccount.id == TelegramAccountChat.account_id)
+        .outerjoin(TelegramChatSyncState, TelegramChatSyncState.account_id == TelegramAccount.id)
+        .order_by(TelegramChat.title, TelegramChat.telegram_chat_id, TelegramAccount.name, TelegramAccount.id)
+    )
+    catalog: dict[int, CatalogChat] = {}
+    for chat, account_id, name, active, last_synced_at in rows:
+        entry = catalog.get(chat.telegram_chat_id)
+        if entry is None:
+            entry = catalog[chat.telegram_chat_id] = CatalogChat(
+                telegram_chat_id=chat.telegram_chat_id, title=chat.title,
+                username=chat.username, chat_type=chat.chat_type,
+            )
+        if account_id is not None:
+            entry.accounts.append(CatalogAccount(
+                account_id=account_id, name=name, active=active,
+                last_synced_at=last_synced_at.replace(tzinfo=timezone.utc) if last_synced_at else None,
+            ))
+    return list(catalog.values())
 
 
 async def get_chat_snapshot(db: AsyncSession, account_id: int) -> AccountChatSnapshot:

@@ -450,6 +450,7 @@ class ClassificationQueueAPITests(unittest.IsolatedAsyncioTestCase):
             first = "/api/accounts/1/chats"
             second = "/api/accounts/2/chats"
             self.assertIsNone((await client.get(first)).json()["last_synced_at"])
+            self.assertEqual((await client.get("/api/chats")).json(), [])
             channel = self.synthetic_channel(username="initial")
             group = Channel(
                 id=43, title="Restricted group", photo=ChatPhotoEmpty(), date=None, megagroup=True,
@@ -492,11 +493,22 @@ class ClassificationQueueAPITests(unittest.IsolatedAsyncioTestCase):
                 telegram.disconnect.assert_awaited_once()
             async with self.sessions() as db:
                 self.assertEqual(len((await db.scalars(select(TelegramChat))).all()), 4)
+            catalog_response = await client.get("/api/chats")
+            self.assertEqual(catalog_response.status_code, 200)
+            catalog = catalog_response.json()
+            self.assertEqual(len(catalog), 4)
+            channel_entry = next(chat for chat in catalog if chat["chat_type"] == "channel")
+            self.assertEqual(channel_entry["title"], "Renamed channel")
+            self.assertEqual(channel_entry["accounts"], [
+                {"account_id": 1, "name": "Monitor", "active": False, "last_synced_at": update.json()["last_synced_at"]},
+                {"account_id": 2, "name": "Recruiter", "active": True, "last_synced_at": other.json()["last_synced_at"]},
+            ])
             self.assertEqual((await client.get("/api/channels")).json(), [])
             self.assertEqual((await self.request(client, "GET", "/auto-analysis"))["allowed_chat_ids"], [])
 
         async with self.backend() as (client, _):
             self.assertEqual((await client.get(first)).json(), update.json())
+            self.assertEqual((await client.get("/api/chats")).json(), catalog)
 
     async def test_chat_sync_rejects_ineligible_accounts_and_keeps_snapshot_on_failure(self):
         async with self.backend() as (client, _):

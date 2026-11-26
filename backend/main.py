@@ -21,7 +21,10 @@ from database import init_db, close_db, AsyncSessionLocal
 from classification_queue import ClassificationQueue
 from classification_queue_api import QueueControl, router as classification_queue_router
 from classification_service import classify_and_store, message_text_hash
-from chat_sync_service import AccountChatSnapshot, ChatSyncConflict, SYNC_ROLES, get_chat_snapshot, sync_account_chats
+from chat_sync_service import (
+    AccountChatSnapshot, CatalogChat, ChatSyncConflict, SYNC_ROLES,
+    get_chat_catalog, get_chat_snapshot, sync_account_chats,
+)
 from monitor_service import channel_monitor
 from models import TelegramAccount, NeuroPreset, TelegramChannel, MonitoredPost, CommentDraft, MessageClassification
 from schemas import (
@@ -270,6 +273,11 @@ async def update_account_enabled(
         raise HTTPException(status_code=404, detail="Account not found")
     await db.commit()
     return AccountRoleState.model_validate(updated)
+
+
+@app.get("/api/chats")
+async def list_telegram_chats(db: AsyncSession = Depends(get_db)) -> list[CatalogChat]:
+    return await get_chat_catalog(db)
 
 
 @app.get("/api/accounts/{account_id}/chats")
