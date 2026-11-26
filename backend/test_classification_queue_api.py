@@ -458,6 +458,66 @@ class ClassificationQueueAPITests(unittest.IsolatedAsyncioTestCase):
                 await db.commit()
             self.assertFalse((await client.post(base + "/resume")).json()["paused"])
 
+    async def test_schedule_survives_restart_and_enqueues_each_due_occurrence_atomically(self):
+        route = "/api/coordinator/schedules"
+        coordinator = main.account_coordinator
+        async with self.backend() as (client, _):
+            await self.seed_chat_accounts()
+            created = await client.post(route, json={"task_type": "sync", "run_at": "2000-01-01T09:00:00+02:00"})
+            self.assertEqual(created.status_code, 201)
+            schedule = created.json()
+            self.assertFalse(schedule["enabled"])
+            self.assertEqual(schedule["next_run_at"], "2000-01-01T07:00:00Z")
+            invalid = await client.post(route, json={"task_type": "sync", "run_at": "2000-01-01T09:00:00"})
+            self.assertEqual(invalid.status_code, 422)
+
+        async def schedule_due():
+            async with self.sessions() as db:
+                return await coordinator.schedule_due_task(db, ("sync",))
+
+        async with self.backend() as (client, _):
+            self.assertEqual((await client.get(route)).json(), [schedule])
+            self.assertFalse(await schedule_due())
+            schedule_route = f"{route}/{schedule['id']}"
+            self.assertEqual((await client.patch(schedule_route, json={"enabled": True})).status_code, 200)
+            self.assertEqual((await client.put("/api/coordinator/settings", json={"task_queue_limit": 1})).status_code, 200)
+            async with self.sessions() as db:
+                await coordinator.enqueue_task(db, "sync")
+            self.assertFalse(await schedule_due())
+            self.assertEqual((await client.get(route)).json()[0]["next_run_at"], schedule["next_run_at"])
+            async with self.sessions() as db:
+                task = await coordinator.claim_task(db)
+                await coordinator.finish_task(db, task.id, attempt=task.attempts, success=True)
+            results = await asyncio.gather(schedule_due(), schedule_due(), schedule_due())
+            self.assertCountEqual(results, [True, False, False])
+            planned = (await client.get(route)).json()[0]
+            self.assertIsNone(planned["next_run_at"])
+            self.assertFalse(planned["enabled"])
+            self.assertIsNotNone(planned["last_run_at"])
+            self.assertEqual((await client.patch(schedule_route, json={"enabled": True})).status_code, 409)
+            self.assertEqual((await client.get("/api/coordinator/stats")).json()["pending"], 1)
+
+    async def test_coordinator_dispatch_runs_due_recurring_schedule_only_when_started(self):
+        base = "/api/coordinator"
+        async with self.backend() as (client, _):
+            await self.seed_chat_accounts()
+            created = await client.post(base + "/schedules", json={
+                "task_type": "sync", "run_at": "2000-01-01T07:00:00Z", "interval_seconds": 3600, "enabled": True,
+            })
+            self.assertEqual(created.status_code, 201)
+            self.assertEqual((await client.get(base + "/stats")).json()["pending"], 0)
+            telegram = self.dialog_client([self.synthetic_channel()])
+            with patch("telegram_service.TelegramClient", return_value=telegram) as factory:
+                self.assertTrue((await client.post(base + "/start")).json()["running"])
+                async with asyncio.timeout(5):
+                    while (await client.get(base + "/stats")).json()["completed"] != 1:
+                        await asyncio.sleep(0.03)
+                self.assertFalse((await client.post(base + "/stop")).json()["running"])
+                factory.assert_called_once()
+            schedule = (await client.get(base + "/schedules")).json()[0]
+            self.assertTrue(schedule["enabled"])
+            self.assertGreater(schedule["next_run_at"], schedule["last_run_at"])
+
     async def test_shutdown_drains_active_job(self):
         entered = threading.Event()
         release = threading.Event()

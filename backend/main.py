@@ -7,7 +7,8 @@ from typing import Annotated
 
 from fastapi import FastAPI, Depends, HTTPException, Query
 from coordinator_service import (
-    BackgroundWorker, CoordinatorTaskEntry, TaskActivityEntry, TaskStatus, TaskType, account_coordinator,
+    BackgroundWorker, CoordinatorScheduleEntry, CoordinatorScheduleRequest, CoordinatorScheduleToggle,
+    CoordinatorTaskEntry, TaskActivityEntry, TaskStatus, TaskType, account_coordinator,
 )
 from ai_service import (
     GeminiError,
@@ -33,7 +34,8 @@ from chat_sync_service import (
 )
 from monitor_service import channel_monitor
 from models import (
-    CoordinatorControl, CoordinatorTask, TelegramAccount, TelegramAccountAvailability, NeuroPreset, TelegramChannel,
+    CoordinatorControl, CoordinatorSchedule, CoordinatorTask, TelegramAccount, TelegramAccountAvailability,
+    TelegramChat, NeuroPreset, TelegramChannel,
     MonitoredPost, CommentDraft, MessageClassification,
 )
 from telethon.errors import UnauthorizedError
@@ -1255,6 +1257,52 @@ async def get_coordinator_task_activity(
     limit: int = Query(default=50, ge=1, le=200), db: AsyncSession = Depends(get_db),
 ) -> list[TaskActivityEntry]:
     return await account_coordinator.task_activity(db, limit)
+
+
+@app.get("/api/coordinator/schedules")
+async def list_coordinator_schedules(
+    limit: int = Query(default=100, ge=1, le=200), offset: int = Query(default=0, ge=0),
+    db: AsyncSession = Depends(get_db),
+) -> list[CoordinatorScheduleEntry]:
+    schedules = await db.scalars(select(CoordinatorSchedule).order_by(
+        CoordinatorSchedule.next_run_at.asc().nulls_last(), CoordinatorSchedule.id,
+    ).limit(limit).offset(offset))
+    return [CoordinatorScheduleEntry.from_record(schedule) for schedule in schedules]
+
+
+@app.post("/api/coordinator/schedules", status_code=201)
+async def create_coordinator_schedule(
+    data: CoordinatorScheduleRequest, db: AsyncSession = Depends(get_db),
+) -> CoordinatorScheduleEntry:
+    if data.task_type == "sync" and data.chat_id is not None:
+        raise HTTPException(status_code=422, detail="Розклад синхронізації не потребує чату")
+    if data.task_type != "sync" and (data.chat_id is None or await db.get(TelegramChat, data.chat_id) is None):
+        raise HTTPException(status_code=404, detail="Джерело розкладу не знайдено")
+    schedule = CoordinatorSchedule(
+        task_type=data.task_type, chat_id=data.chat_id, enabled=data.enabled, interval_seconds=data.interval_seconds,
+        next_run_at=data.run_at.astimezone(timezone.utc).replace(tzinfo=None),
+    )
+    db.add(schedule)
+    await db.commit()
+    return CoordinatorScheduleEntry.from_record(schedule)
+
+
+@app.patch("/api/coordinator/schedules/{schedule_id}")
+async def update_coordinator_schedule(
+    schedule_id: int, data: CoordinatorScheduleToggle, db: AsyncSession = Depends(get_db),
+) -> CoordinatorScheduleEntry:
+    if not 0 < schedule_id < 2**63:
+        raise HTTPException(status_code=404, detail="Розклад не знайдено")
+    statement = update(CoordinatorSchedule).where(CoordinatorSchedule.id == schedule_id)
+    if data.enabled:
+        statement = statement.where(CoordinatorSchedule.next_run_at.is_not(None))
+    schedule = await db.scalar(statement.values(enabled=data.enabled).returning(CoordinatorSchedule))
+    if schedule is None:
+        if await db.get(CoordinatorSchedule, schedule_id) is None:
+            raise HTTPException(status_code=404, detail="Розклад не знайдено")
+        raise HTTPException(status_code=409, detail="Одноразовий розклад уже виконано")
+    await db.commit()
+    return CoordinatorScheduleEntry.from_record(schedule)
 
 
 

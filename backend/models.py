@@ -111,6 +111,19 @@ class CoordinatorTaskActivity(Base):
     duration_ms: Mapped[int] = mapped_column(Integer)
 
 
+class CoordinatorSchedule(Base):
+    __tablename__ = "coordinator_schedules"
+    __table_args__ = {"sqlite_autoincrement": True}
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    task_type: Mapped[str] = mapped_column(String(32))
+    chat_id: Mapped[int | None] = mapped_column(ForeignKey("telegram_chats.telegram_chat_id", ondelete="SET NULL"))
+    enabled: Mapped[bool] = mapped_column(Boolean, server_default="0")
+    interval_seconds: Mapped[int | None] = mapped_column(Integer)
+    next_run_at: Mapped[datetime | None] = mapped_column(DateTime, index=True)
+    last_run_at: Mapped[datetime | None] = mapped_column(DateTime)
+
+
 class TelegramAccount(Base):
     __tablename__ = "telegram_accounts"
     __table_args__ = (

@@ -10,15 +10,16 @@ from pathlib import Path
 from datetime import datetime, timedelta, timezone
 from typing import Literal
 
-from sqlalchemy import and_, delete, func, literal, or_, select, update
+from sqlalchemy import and_, case, delete, func, literal, or_, select, update
 from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm import aliased
-from pydantic import BaseModel
+from pydantic import AwareDatetime, BaseModel, Field, StrictBool
 from telethon.errors import FloodWaitError, UnauthorizedError
 
 from models import (
-    CoordinatorControl, CoordinatorTask, CoordinatorTaskActivity, TelegramAccount, TelegramAccountAvailability,
+    CoordinatorControl, CoordinatorSchedule, CoordinatorTask, CoordinatorTaskActivity,
+    TelegramAccount, TelegramAccountAvailability,
     TelegramAccountChat, TelegramChat, TelegramSourcePermission,
 )
 from telegram_service import DialogSyncError
@@ -60,6 +61,37 @@ class CoordinatorTaskEntry(BaseModel):
     created_at: datetime
     started_at: datetime | None
     finished_at: datetime | None
+
+
+class CoordinatorScheduleRequest(BaseModel):
+    task_type: Literal["monitoring", "sync", "publication", "ai_analysis"]
+    chat_id: int | None = Field(default=None, ge=-(2**63), le=2**63 - 1, strict=True)
+    run_at: AwareDatetime
+    interval_seconds: int | None = Field(default=None, ge=60, le=86400 * 365, strict=True)
+    enabled: StrictBool = False
+
+
+class CoordinatorScheduleToggle(BaseModel):
+    enabled: StrictBool
+
+
+class CoordinatorScheduleEntry(BaseModel):
+    id: int
+    task_type: TaskType
+    chat_id: int | None
+    enabled: bool
+    interval_seconds: int | None
+    next_run_at: datetime | None
+    last_run_at: datetime | None
+
+    @classmethod
+    def from_record(cls, row: CoordinatorSchedule) -> "CoordinatorScheduleEntry":
+        return cls(
+            id=row.id, task_type=row.task_type, chat_id=row.chat_id, enabled=row.enabled,
+            interval_seconds=row.interval_seconds,
+            next_run_at=row.next_run_at.replace(tzinfo=timezone.utc) if row.next_run_at else None,
+            last_run_at=row.last_run_at.replace(tzinfo=timezone.utc) if row.last_run_at else None,
+        )
 
 
 def classify_task_error(error: Exception) -> tuple[str, int | None]:
@@ -144,6 +176,17 @@ class AccountCoordinator:
         if dedupe_key is not None and not 1 <= len(dedupe_key) <= 128:
             raise ValueError("Invalid coordinator task deduplication key")
         settings = await asyncio.to_thread(self.get_settings)
+        try:
+            task = await self._insert_task(
+                db, task_type, priority, chat_id=chat_id, dedupe_key=dedupe_key, settings=settings,
+            )
+        except CoordinatorQueueFull:
+            await db.rollback()
+            raise
+        await db.commit()
+        return task
+
+    async def _insert_task(self, db, task_type, priority, *, chat_id, dedupe_key, settings) -> CoordinatorTask:
         if priority is None:
             priority = settings["task_priorities"][task_type]
         active_count = select(func.count()).select_from(CoordinatorTask).where(
@@ -163,7 +206,6 @@ class AccountCoordinator:
             task = await db.scalar(select(CoordinatorTask).where(
                 CoordinatorTask.task_type == task_type, CoordinatorTask.dedupe_key == dedupe_key,
             ))
-        await db.commit()
         if task is None:
             raise CoordinatorQueueFull
         return task
@@ -369,6 +411,8 @@ class AccountCoordinator:
         try:
             while not stop.is_set():
                 try:
+                    async with sessions() as db:
+                        await self.schedule_due_task(db, tuple(handlers))
                     while not stop.is_set() and len(active) < 8:
                         async with sessions() as db:
                             task = await self.claim_task(db, task_types=tuple(handlers))
@@ -438,6 +482,59 @@ class AccountCoordinator:
             )
             for row in rows
         ]
+
+    async def schedule_due_task(self, db: AsyncSession, task_types: tuple[TaskType, ...]) -> bool:
+        now = datetime.now(timezone.utc).replace(tzinfo=None)
+        schedule = CoordinatorSchedule
+        operation = case(
+            (schedule.task_type == "publication", "recruiting_publication"), else_=schedule.task_type,
+        )
+        source_allowed = select(TelegramSourcePermission.telegram_chat_id).where(
+            TelegramSourcePermission.telegram_chat_id == schedule.chat_id,
+            TelegramSourcePermission.operation == operation,
+            TelegramSourcePermission.allowed.is_(True),
+        ).exists()
+        eligible = (
+            schedule.enabled.is_(True),
+            schedule.task_type.in_(task_types),
+            schedule.next_run_at <= now,
+            ~select(CoordinatorControl.id).where(CoordinatorControl.id == 1).exists(),
+            or_(schedule.task_type == "sync", source_allowed),
+        )
+        due = (await db.execute(
+            select(schedule.id, schedule.task_type, schedule.chat_id, schedule.next_run_at, schedule.interval_seconds)
+            .where(*eligible).order_by(schedule.next_run_at, schedule.id).limit(1)
+        )).one_or_none()
+        await db.rollback()
+        if due is None:
+            return False
+
+        next_run = None
+        if due.interval_seconds:
+            elapsed = (now - due.next_run_at).total_seconds()
+            periods = 1 + int(elapsed // due.interval_seconds)
+            next_run = due.next_run_at + timedelta(seconds=periods * due.interval_seconds)
+        settings = await asyncio.to_thread(self.get_settings)
+        reserved = await db.scalar(
+            update(schedule).where(
+                schedule.id == due.id, schedule.next_run_at == due.next_run_at, *eligible,
+            ).values(
+                next_run_at=next_run, last_run_at=now, enabled=next_run is not None,
+            ).returning(schedule.id)
+        )
+        if reserved is None:
+            await db.rollback()
+            return False
+        try:
+            await self._insert_task(
+                db, due.task_type, None, chat_id=due.chat_id,
+                dedupe_key=f"schedule:{due.id}:{due.next_run_at.isoformat()}", settings=settings,
+            )
+        except CoordinatorQueueFull:
+            await db.rollback()
+            return False
+        await db.commit()
+        return True
 
     def init_db(self):
         with closing(sqlite3.connect(self.db_path)) as conn, conn:
