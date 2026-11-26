@@ -1,5 +1,5 @@
 
-import { useEffect, useRef, useState } from 'react'
+import { lazy, Suspense, useEffect, useRef, useState } from 'react'
 import { DraftPlanner, SourcePolicyEditor, VacancyCatalog, VacancyImport, vacancyFormInput } from './VacancyWorkflows'
 import CandidatesPage from './CandidatesPage'
 import AnalyticsPage from './AnalyticsPage'
@@ -7,17 +7,14 @@ import AnalyticsPage from './AnalyticsPage'
 import {
   LayoutDashboard, Send, Users, Radio, Search,
   Bot, BarChart3, Settings, Plus, Bell,
-  ChevronDown, Activity, ArrowUpRight,
+  Activity, ArrowUpRight,
   ArrowDownRight, MessageSquare, Zap,
   Globe, Clock, Menu, X, ShieldCheck,
   Server, Target, RefreshCw, Trash2,
   Smartphone, AlertCircle
 } from 'lucide-react'
 
-import {
-  AreaChart, Area, XAxis, YAxis,
-  CartesianGrid, Tooltip, ResponsiveContainer
-} from 'recharts'
+const DashboardChart = lazy(() => import('./DashboardChart'))
 
 const API_URL = 'http://127.0.0.1:8000'
 
@@ -190,23 +187,9 @@ function Dashboard({ apiData, apiStatus, setActive }) {
             </div>
           </div>
           <div className="mt-6 h-[260px]">
-            <ResponsiveContainer width="100%" height="100%">
-              <AreaChart data={apiData?.activity ?? []}>
-                <defs>
-                  <linearGradient id="messagesFill" x1="0" y1="0" x2="0" y2="1">
-                    <stop offset="0%" stopColor="#a3ff12" stopOpacity={0.2}/>
-                    <stop offset="100%" stopColor="#a3ff12" stopOpacity={0}/>
-                  </linearGradient>
-                </defs>
-                <CartesianGrid stroke="#ffffff0b" vertical={false}/>
-                <XAxis dataKey="day" tickFormatter={day => day.slice(5).split('-').reverse().join('.')}
-                  stroke="#666" tickLine={false} axisLine={false} fontSize={11}/>
-                <YAxis stroke="#666" allowDecimals={false} tickLine={false} axisLine={false} fontSize={11}/>
-                <Tooltip contentStyle={{ background: '#171c18', border: '1px solid #ffffff18', borderRadius: 12, color: '#fff' }}/>
-                <Area type="monotone" dataKey="messages" name="Публікації" stroke="#a3ff12" strokeWidth={2} fill="url(#messagesFill)"/>
-                <Area type="monotone" dataKey="leads" name="Звернення" stroke="#547a37" strokeWidth={2} fill="transparent"/>
-              </AreaChart>
-            </ResponsiveContainer>
+            <Suspense fallback={null}>
+              <DashboardChart data={apiData?.activity ?? []}/>
+            </Suspense>
           </div>
         </div>
 
@@ -728,7 +711,7 @@ function AccountsPage() {
   }
 
   useEffect(() => {
-    loadAccounts()
+    queueMicrotask(loadAccounts)
   }, [])
 
   async function updateAccounts(path, body) {
@@ -1490,7 +1473,7 @@ function Section({ title, description, children, badge }) {
             <p className="text-sm text-gray-400 mt-1">{description}</p>
           )}
         </div>
-        {badge && badge}
+        {badge}
       </div>
       {children}
     </section>
@@ -1687,6 +1670,61 @@ function PostClassification({ result }) {
   )
 }
 
+function AccountRoleSelector({ connectedAccounts, publisherAccountId, setPublisherAccountId,
+  recruiterAccountId, setRecruiterAccountId }) {
+  return (
+    <div className="grid gap-4 md:grid-cols-2">
+      <div>
+        <label className="mb-2 block text-sm text-white">
+          Account 1 — Test / Publisher
+        </label>
+
+        <select
+          value={publisherAccountId}
+          onChange={event => {
+            const newId = event.target.value
+            setPublisherAccountId(newId)
+
+            if (newId === recruiterAccountId) {
+              setRecruiterAccountId('')
+            }
+          }}
+          className="w-full rounded-xl border border-white/10 bg-[#111827] p-3 text-white"
+        >
+          <option value="">Вибери акаунт</option>
+
+          {connectedAccounts.map(account => (
+            <option key={account.id} value={String(account.id)}>
+              {account.name || account.phone}
+            </option>
+          ))}
+        </select>
+      </div>
+
+      <div>
+        <label className="mb-2 block text-sm text-white">
+          Account 2 — Recruiter / Monitor
+        </label>
+
+        <select
+          value={recruiterAccountId}
+          onChange={event => setRecruiterAccountId(event.target.value)}
+          className="w-full rounded-xl border border-white/10 bg-[#111827] p-3 text-white"
+        >
+          <option value="">Вибери акаунт</option>
+
+          {connectedAccounts
+            .filter(account => String(account.id) !== publisherAccountId)
+            .map(account => (
+              <option key={account.id} value={String(account.id)}>
+                {account.name || account.phone}
+              </option>
+            ))}
+        </select>
+      </div>
+    </div>
+  )
+}
 function NeuroCommentingPage() {
   const [monitorRunning, setMonitorRunning] = useState(false)
   const [monitoredPosts, setMonitoredPosts] = useState([])
@@ -2118,60 +2156,7 @@ const accountsReady =
   Boolean(recruiterAccount) &&
   publisherAccountId !== recruiterAccountId
 
-function AccountRoleSelector() {
-  return (
-    <div className="grid gap-4 md:grid-cols-2">
-      <div>
-        <label className="mb-2 block text-sm text-white">
-          Account 1 — Test / Publisher
-        </label>
 
-        <select
-          value={publisherAccountId}
-          onChange={event => {
-            const newId = event.target.value
-            setPublisherAccountId(newId)
-
-            if (newId === recruiterAccountId) {
-              setRecruiterAccountId('')
-            }
-          }}
-          className="w-full rounded-xl border border-white/10 bg-[#111827] p-3 text-white"
-        >
-          <option value="">Вибери акаунт</option>
-
-          {connectedAccounts.map(account => (
-            <option key={account.id} value={String(account.id)}>
-              {account.name || account.phone}
-            </option>
-          ))}
-        </select>
-      </div>
-
-      <div>
-        <label className="mb-2 block text-sm text-white">
-          Account 2 — Recruiter / Monitor
-        </label>
-
-        <select
-          value={recruiterAccountId}
-          onChange={event => setRecruiterAccountId(event.target.value)}
-          className="w-full rounded-xl border border-white/10 bg-[#111827] p-3 text-white"
-        >
-          <option value="">Вибери акаунт</option>
-
-          {connectedAccounts
-            .filter(account => String(account.id) !== publisherAccountId)
-            .map(account => (
-              <option key={account.id} value={String(account.id)}>
-                {account.name || account.phone}
-              </option>
-            ))}
-        </select>
-      </div>
-    </div>
-  )
-}
   function selectAllAccounts() {
     setSelectedAccounts(filteredAccounts.map(account => account.id))
   }
@@ -3559,7 +3544,9 @@ setGeneratedComments(previous => ({
   Save Coordinator Settings
 </button>
 </div>
-        <AccountRoleSelector />
+        <AccountRoleSelector connectedAccounts={connectedAccounts} publisherAccountId={publisherAccountId}
+          setPublisherAccountId={setPublisherAccountId} recruiterAccountId={recruiterAccountId}
+          setRecruiterAccountId={setRecruiterAccountId}/>
 
       <div className="mt-4">
         <label className="mb-2 block text-sm text-white">

@@ -1,6 +1,6 @@
 ﻿# Прогрес GramGPT
 
-Завершено 76 із 80 кроків (95%). Наступний крок — 77.
+Завершено 77 із 80 кроків (96,25%). Наступний крок — 78.
 
 | Крок | Статус | Файли та результат | Тести або проблеми |
 | --- | --- | --- | --- |
@@ -54,7 +54,8 @@
 | 74. Статистика Gemini | completed | backend/gemini_metrics.py, backend/models.py, backend/ai_service.py, backend/classification_service.py, backend/classification_queue.py, backend/candidate_analysis_api.py, backend/main.py, backend/test_classification_queue_api.py, frontend/src/AnalyticsPage.jsx. Виміряні лічильники й оцінка за доступними токенами. | 18 тестів класифікації та кешу і повторний тест лічильників пройшли. Збірка, lint і браузерний тест пройшли. |
 | 75. Періодичні звіти | completed | backend/analytics_reports.py, backend/main.py, backend/test_classification_queue_api.py, frontend/src/AnalyticsPage.jsx, frontend/src/App.jsx. Додано локальні звіти за день, тиждень і місяць із CSV. Конверсія показує частку звернень зі збереженою чернеткою відповіді. | Тест API для меж періодів і CSV, збірка та lint пройшли. |
 | 76. Резервне копіювання | completed | backend/backup_sqlite.py, backend/database.py, backend/test_backup_sqlite.py, docs/SQLITE_BACKUP.md. Додано перевірені копії SQLite, автоматичну копію перед зміною схеми та відновлення з попереднім знімком. Створено дві копії робочих баз у data/backups. | 3 тести SQLite та міграції пройшли. |
-| 77–80 | pending | Послідовність у PLAN.md. | — |
+| 77. Оптимізація ресурсів | completed | backend/classification_queue.py, backend/coordinator_service.py, frontend/src/App.jsx, frontend/src/DashboardChart.jsx. Прибрано холості записи планувальника, обмежено журнали, винесено графік в окремий пакет і виправлено попередження lint. | 8 тестів черги, масштабу і публікацій пройшли. Окремий синтетичний тест 50 акаунтів: пік 126,8 МіБ, 13,97 с CPU за 13,69 с. Збірка і lint пройшли без попереджень. |
+| 78–80 | pending | Послідовність у PLAN.md. | — |
 
 Координатор перевіряє дозволи каталогу під час розподілу завдань. Вхідні звернення реєструються вручну з підтвердженням згоди й перевіркою одного повідомлення.
 

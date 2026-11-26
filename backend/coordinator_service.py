@@ -502,6 +502,7 @@ class AccountCoordinator:
         active = set()
         loop = asyncio.get_running_loop()
         heartbeat = loop.time()
+        last_cleanup = heartbeat - 3600
         try:
             while not stop.is_set():
                 try:
@@ -512,6 +513,12 @@ class AccountCoordinator:
                             ).values(
                                 heartbeat_at=datetime.now(timezone.utc).replace(tzinfo=None),
                             ).returning(CoordinatorDispatchLease.id))
+                            if lease is not None and loop.time() - last_cleanup >= 3600:
+                                cutoff = datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(days=180)
+                                await db.execute(delete(CoordinatorTaskActivity).where(
+                                    CoordinatorTaskActivity.occurred_at < cutoff,
+                                ))
+                                last_cleanup = loop.time()
                             await db.commit()
                         if lease is None:
                             break
@@ -685,17 +692,23 @@ class AccountCoordinator:
                 CoordinatorDispatchLease.id == 1, CoordinatorDispatchLease.owner == owner,
             ).exists(),
         )
-        await db.execute(update(PublicationPlan).where(
+        invalid_plans = (
             PublicationPlan.status == "planned", PublicationPlan.scheduled_at <= now,
             ~current_publication(now), *assignment_enabled,
-        ).values(status="failed", finished_at=now))
+        )
+        if await db.scalar(select(PublicationPlan.id).where(*invalid_plans).limit(1)) is not None:
+            await db.execute(update(PublicationPlan).where(*invalid_plans).values(status="failed", finished_at=now))
         matching_plan = select(PublicationPlan.id).where(
             PublicationPlan.id == CoordinatorTask.publication_id, PublicationPlan.status == "planned",
         ).exists()
-        await db.execute(update(CoordinatorTask).where(
+        invalid_tasks = (
             CoordinatorTask.status == "pending", CoordinatorTask.publication_id.is_not(None),
             ~matching_plan, *assignment_enabled,
-        ).values(status="failed", last_error="publication_invalid", finished_at=now))
+        )
+        if await db.scalar(select(CoordinatorTask.id).where(*invalid_tasks).limit(1)) is not None:
+            await db.execute(update(CoordinatorTask).where(*invalid_tasks).values(
+                status="failed", last_error="publication_invalid", finished_at=now,
+            ))
         existing_task = select(CoordinatorTask.id).where(CoordinatorTask.publication_id == PublicationPlan.id).exists()
         due = (await db.execute(select(PublicationPlan.id, PublicationPlan.chat_id).where(
             PublicationPlan.status == "planned", PublicationPlan.scheduled_at <= now,
@@ -795,7 +808,7 @@ class AccountCoordinator:
 
         created_at = datetime.now(timezone.utc).isoformat()
 
-        with sqlite3.connect(self.db_path) as conn:
+        with closing(sqlite3.connect(self.db_path)) as conn, conn:
             cursor = conn.execute(
                 """
                 INSERT INTO coordinator_activity (
@@ -819,6 +832,8 @@ class AccountCoordinator:
             )
 
             activity_id = cursor.lastrowid
+            if activity_id % 100 == 0:
+                conn.execute("DELETE FROM coordinator_activity WHERE id <= ?", (activity_id - 10_000,))
 
         return {
             "id": activity_id,

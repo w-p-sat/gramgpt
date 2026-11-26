@@ -4,7 +4,7 @@ import time
 from collections.abc import Collection
 from datetime import datetime, timezone
 
-from sqlalchemy import and_, func, or_, select, update
+from sqlalchemy import and_, delete, func, or_, select, update
 from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm import aliased
@@ -246,10 +246,14 @@ class ClassificationQueue:
                 )
             )
             if category is not None:
-                db.add(ClassificationJobError(
+                event = ClassificationJobError(
                     job_id=job.id, category=category, status=status, attempt=job.attempts,
                     occurred_at=datetime.now(timezone.utc).replace(tzinfo=None),
-                ))
+                )
+                db.add(event)
+                await db.flush()
+                if event.id % 100 == 0:
+                    await db.execute(delete(ClassificationJobError).where(ClassificationJobError.id <= event.id - 10_000))
             await db.commit()
 
     async def _process(self, job: ClassificationJob) -> None:
