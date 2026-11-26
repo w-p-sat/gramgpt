@@ -530,6 +530,42 @@ class ClassificationQueueAPITests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((await client.get(first)).json(), update.json())
             self.assertEqual((await client.get("/api/chats")).json(), catalog)
 
+    async def test_source_permissions_default_off_and_persist_independently(self):
+        async with self.backend() as (client, _):
+            await self.seed_chat_accounts()
+            telegram = self.dialog_client([self.synthetic_channel()])
+            with patch("telegram_service.TelegramClient", return_value=telegram):
+                self.assertEqual((await client.post("/api/accounts/1/chats/sync")).status_code, 200)
+
+            async def permissions():
+                response = await client.get("/api/chats")
+                self.assertEqual(response.status_code, 200)
+                return response.json()[0]["permissions"]
+
+            self.assertEqual(await permissions(), {
+                "monitoring": False, "ai_analysis": False, "recruiting_publication": False,
+            })
+            route = "/api/chats/-1000000000042/permissions"
+            with patch("telegram_service.TelegramClient") as factory:
+                monitor, analysis = await asyncio.gather(
+                    client.put(route + "/monitoring", json={"allowed": True}),
+                    client.put(route + "/ai_analysis", json={"allowed": True}),
+                )
+                self.assertEqual((monitor.status_code, analysis.status_code), (200, 200))
+                self.assertEqual((await client.put(route + "/monitoring", json={"allowed": False})).status_code, 200)
+                self.assertEqual((await client.put(route + "/unknown", json={"allowed": True})).status_code, 422)
+                self.assertEqual((await client.put("/api/chats/99/permissions/monitoring",
+                                                   json={"allowed": True})).status_code, 404)
+                self.assertEqual((await client.put(route + "/recruiting_publication",
+                                                   json={"allowed": True})).status_code, 200)
+                factory.assert_not_called()
+            expected = {"monitoring": False, "ai_analysis": True, "recruiting_publication": True}
+            self.assertEqual(await permissions(), expected)
+            self.assertFalse((await self.request(client, "GET", "/auto-analysis"))["enabled"])
+
+        async with self.backend() as (client, _):
+            self.assertEqual(await permissions(), expected)
+
     async def test_source_import_normalizes_and_deduplicates_without_telegram(self):
         route = "/api/chat-sources"
         with patch("telegram_service.TelegramClient") as telegram:

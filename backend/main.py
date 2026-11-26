@@ -23,8 +23,9 @@ from classification_queue_api import QueueControl, router as classification_queu
 from classification_service import classify_and_store, message_text_hash
 from chat_sync_service import (
     AccountChatSnapshot, CatalogChat, ChatSyncConflict, SYNC_ROLES,
-    SourceImportRequest, SourceImportResult, get_chat_catalog, get_chat_snapshot,
-    get_source_references, import_source_references, sync_account_chats,
+    SourceImportRequest, SourceImportResult, SourceOperation, SourcePermissionUpdate,
+    get_chat_catalog, get_chat_snapshot, get_source_references, import_source_references,
+    set_source_permission, sync_account_chats,
 )
 from monitor_service import channel_monitor
 from models import TelegramAccount, NeuroPreset, TelegramChannel, MonitoredPost, CommentDraft, MessageClassification
@@ -279,6 +280,15 @@ async def update_account_enabled(
 @app.get("/api/chats")
 async def list_telegram_chats(db: AsyncSession = Depends(get_db)) -> list[CatalogChat]:
     return await get_chat_catalog(db)
+
+
+@app.put("/api/chats/{chat_id}/permissions/{operation}")
+async def update_chat_permission(
+    chat_id: int, operation: SourceOperation, data: SourcePermissionUpdate, db: AsyncSession = Depends(get_db),
+) -> SourcePermissionUpdate:
+    if not -(2**63) <= chat_id < 2**63 or not await set_source_permission(db, chat_id, operation, data.allowed):
+        raise HTTPException(status_code=404, detail="Chat not found")
+    return data
 
 
 @app.get("/api/chat-sources")

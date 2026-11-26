@@ -477,6 +477,50 @@ function SourceImportPanel() {
   )
 }
 
+const sourceOperations = [
+  ['monitoring', 'Моніторинг'],
+  ['ai_analysis', 'AI-аналіз'],
+  ['recruiting_publication', 'Рекрутингова публікація'],
+]
+
+function SourcePermissions({ chat }) {
+  const [permissions, setPermissions] = useState(chat.permissions)
+  const [saving, setSaving] = useState(false)
+  const [error, setError] = useState(false)
+
+  async function update(operation, allowed) {
+    setSaving(true)
+    setError(false)
+    try {
+      const response = await fetch(`${API_URL}/api/chats/${chat.telegram_chat_id}/permissions/${operation}`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ allowed }),
+      })
+      if (!response.ok) throw new Error()
+      setPermissions(current => ({ ...current, [operation]: allowed }))
+    } catch {
+      setError(true)
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  return (
+    <fieldset className="mt-3 space-y-1 text-xs font-normal text-gray-300" disabled={saving}>
+      <legend className="text-gray-400">Дозволи для завдань каталогу</legend>
+      {sourceOperations.map(([operation, label]) => (
+        <label key={operation} className="flex items-center gap-2">
+          <input type="checkbox" checked={permissions[operation]}
+            onChange={event => update(operation, event.target.checked)} className="accent-[#a3ff12]" />
+          {label}
+        </label>
+      ))}
+      {error && <p role="alert" className="text-red-300">Не вдалося зберегти дозвіл.</p>}
+    </fieldset>
+  )
+}
+
 function ChatCatalogPage() {
   const [chats, setChats] = useState(null)
   const [error, setError] = useState(false)
@@ -521,6 +565,7 @@ function ChatCatalogPage() {
                     <span className="block text-xs font-normal text-gray-400">
                       {chat.username ? `@${chat.username} · ` : ''}{chat.telegram_chat_id}
                     </span>
+                    <SourcePermissions chat={chat} />
                   </th>
                   <td rowSpan={chat.accounts.length + 1} className="px-3 py-2 align-top">{chatTypeLabels[chat.chat_type] ?? chat.chat_type}</td>
                   {chat.accounts.length === 0 && <td colSpan={4} className="px-3 py-2">Немає пов’язаних акаунтів</td>}

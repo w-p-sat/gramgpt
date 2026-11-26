@@ -119,6 +119,16 @@ class TelegramSourceReference(Base):
     reference: Mapped[str] = mapped_column(String(33), primary_key=True)
 
 
+class TelegramSourcePermission(Base):
+    __tablename__ = "telegram_source_permissions"
+
+    telegram_chat_id: Mapped[int] = mapped_column(
+        ForeignKey("telegram_chats.telegram_chat_id", ondelete="CASCADE"), primary_key=True,
+    )
+    operation: Mapped[str] = mapped_column(String(24), primary_key=True)
+    allowed: Mapped[bool] = mapped_column(Boolean)
+
+
 class TelegramAccountChat(Base):
     __tablename__ = "telegram_account_chats"
 

@@ -1,12 +1,16 @@
 import re
 from datetime import datetime, timezone
+from typing import Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, StrictBool
 from sqlalchemy import String, cast, literal, select, update
 from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from models import TelegramAccount, TelegramAccountChat, TelegramChat, TelegramChatSyncState, TelegramSourceReference
+from models import (
+    TelegramAccount, TelegramAccountChat, TelegramChat, TelegramChatSyncState,
+    TelegramSourcePermission, TelegramSourceReference,
+)
 from telegram_service import AccountDialog, list_account_dialogs
 
 
@@ -14,6 +18,34 @@ SYNC_ROLES = ("monitoring", "recruiting")
 PUBLIC_SOURCE_URL = re.compile(r"(?:https?://)?(?:t\.me|telegram\.me)/([a-z0-9_]+)/?", re.IGNORECASE | re.ASCII)
 USERNAME_REFERENCE = re.compile(r"[a-z][a-z0-9_]{3,30}[a-z0-9]", re.IGNORECASE | re.ASCII)
 ID_REFERENCE = re.compile(r"-?[0-9]{1,19}")
+SourceOperation = Literal["monitoring", "ai_analysis", "recruiting_publication"]
+
+
+class SourcePermissionUpdate(BaseModel):
+    allowed: StrictBool
+
+
+class SourcePermissions(BaseModel):
+    monitoring: bool = False
+    ai_analysis: bool = False
+    recruiting_publication: bool = False
+
+
+async def set_source_permission(
+    db: AsyncSession, chat_id: int, operation: SourceOperation, allowed: bool,
+) -> bool:
+    chat = await db.get(TelegramChat, chat_id)
+    if chat is None:
+        return False
+    statement = insert(TelegramSourcePermission).values(
+        telegram_chat_id=chat_id, operation=operation, allowed=allowed,
+    )
+    await db.execute(statement.on_conflict_do_update(
+        index_elements=[TelegramSourcePermission.telegram_chat_id, TelegramSourcePermission.operation],
+        set_={"allowed": statement.excluded.allowed},
+    ))
+    await db.commit()
+    return True
 
 
 class SourceImportRequest(BaseModel):
@@ -98,9 +130,14 @@ class CatalogChat(BaseModel):
     username: str | None
     chat_type: str
     accounts: list[CatalogAccount] = Field(default_factory=list)
+    permissions: SourcePermissions = Field(default_factory=SourcePermissions)
 
 
 async def get_chat_catalog(db: AsyncSession) -> list[CatalogChat]:
+    permissions: dict[int, dict[str, bool]] = {}
+    for permission in await db.scalars(select(TelegramSourcePermission)):
+        permissions.setdefault(permission.telegram_chat_id, {})[permission.operation] = permission.allowed
+
     rows = await db.execute(
         select(
             TelegramChat, TelegramAccount, TelegramAccountChat, TelegramChatSyncState.last_synced_at,
@@ -117,6 +154,7 @@ async def get_chat_catalog(db: AsyncSession) -> list[CatalogChat]:
             entry = catalog[chat.telegram_chat_id] = CatalogChat(
                 telegram_chat_id=chat.telegram_chat_id, title=chat.title,
                 username=chat.username, chat_type=chat.chat_type,
+                permissions=SourcePermissions.model_validate(permissions.get(chat.telegram_chat_id, {})),
             )
         if account is not None:
             rights = membership.rights if membership.active else None
