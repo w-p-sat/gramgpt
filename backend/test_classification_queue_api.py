@@ -567,6 +567,78 @@ class ClassificationQueueAPITests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(next(account for account in accounts if account["id"] == 1)["availability"], restored)
             self.assertEqual(next(account for account in accounts if account["id"] == 2)["availability"]["state"], "unknown")
 
+    async def assert_multi_account_catalog(self, total):
+        accounts = [
+            TelegramAccount(
+                id=index, name=f"Account {index:03d}", phone=f"{index:06d}", status="connected",
+                role="recruiting" if index % 2 == 0 else "monitoring",
+            )
+            for index in range(1, total + 1)
+        ]
+        async with self.backend() as (client, _):
+            async with self.sessions() as db:
+                db.add_all(accounts)
+                await db.commit()
+
+            def make_client(session_path, *_args, **_kwargs):
+                account_id = int(Path(session_path).name)
+                rights = ChatAdminRights(post_messages=True) if account_id % 2 == 0 else None
+                channel = self.synthetic_channel(admin_rights=rights)
+                return self.dialog_client([channel, channel])
+
+            with patch("telegram_service.TelegramClient", side_effect=make_client) as factory:
+                for start in range(1, total + 1, 5):
+                    responses = await asyncio.gather(*[
+                        client.post(f"/api/accounts/{index}/chats/sync")
+                        for index in range(start, min(start + 5, total + 1))
+                    ])
+                    for response in responses:
+                        self.assertEqual(response.status_code, 200, response.text)
+                        self.assertEqual(len(response.json()["chats"]), 1)
+                self.assertEqual(factory.call_count, total)
+
+            catalog = (await client.get("/api/chats")).json()
+            self.assertEqual(len(catalog), 1)
+            chat = catalog[0]
+            self.assertEqual(len(chat["accounts"]), total)
+            for access in chat["accounts"]:
+                recruiting = access["account_id"] % 2 == 0
+                self.assertEqual(access["role"], "recruiting" if recruiting else "monitoring")
+                self.assertTrue(access["available"])
+                self.assertEqual(access["rights"]["can_post"], recruiting)
+
+            with patch("telegram_service.TelegramClient", return_value=self.dialog_client([])):
+                refreshed = await client.post("/api/accounts/1/chats/sync")
+                self.assertEqual(refreshed.status_code, 200)
+            self.assertEqual((await client.patch("/api/accounts/2/enabled", json={"enabled": False})).status_code, 200)
+            permission = f"/api/chats/{chat['telegram_chat_id']}/permissions/monitoring"
+            self.assertEqual((await client.put(permission, json={"allowed": True})).status_code, 200)
+
+        async with self.backend() as (client, _):
+            catalog = (await client.get("/api/chats")).json()
+            self.assertEqual(len(catalog), 1)
+            chat = catalog[0]
+            self.assertEqual(len(chat["accounts"]), total)
+            self.assertFalse(chat["accounts"][0]["active"])
+            self.assertIsNone(chat["accounts"][0]["rights"])
+            self.assertFalse(chat["accounts"][1]["enabled"])
+            self.assertFalse(chat["accounts"][1]["available"])
+            self.assertEqual(chat["accounts"][1]["role"], "recruiting")
+            self.assertTrue(chat["accounts"][-1]["available"])
+            self.assertTrue(chat["permissions"]["monitoring"])
+            self.assertFalse(chat["permissions"]["ai_analysis"])
+            saved_accounts = (await client.get("/api/accounts")).json()
+            self.assertEqual(len(saved_accounts), total)
+
+    async def test_catalog_with_5_accounts(self):
+        await self.assert_multi_account_catalog(5)
+
+    async def test_catalog_with_20_accounts(self):
+        await self.assert_multi_account_catalog(20)
+
+    async def test_catalog_with_50_accounts(self):
+        await self.assert_multi_account_catalog(50)
+
     async def test_source_permissions_default_off_and_persist_independently(self):
         async with self.backend() as (client, _):
             await self.seed_chat_accounts()
