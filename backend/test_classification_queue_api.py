@@ -965,6 +965,63 @@ class ClassificationQueueAPITests(unittest.IsolatedAsyncioTestCase):
         async with self.backend() as (client, _):
             self.assertEqual((await client.get(route)).json(), [changed])
 
+    async def test_ai_vacancy_draft_uses_only_verified_facts_and_marks_stale_versions(self):
+        route = "/api/publication-drafts"
+        data = {
+            "title": "Монтажник", "country": "Польща", "city": "Краків",
+            "description": "Синтетичний опис", "source": "urn:test:restricted-reference",
+            "valid_until": "2099-01-01",
+        }
+        async with self.backend() as (client, _):
+            vacancy = (await client.post("/api/vacancies", json=data)).json()
+            vacancy_url = f"/api/vacancies/{vacancy['id']}"
+            payload = {"vacancy_id": vacancy["id"]}
+            with patch("ai_service._generate_text") as provider:
+                self.assertEqual((await client.post(route, json=payload)).status_code, 409)
+                provider.assert_not_called()
+                self.assertEqual((await client.post(vacancy_url + "/verify")).status_code, 200)
+                provider.return_value = '{"heading":"vacancy","sections":["description","location","valid_until"]}'
+                response = await client.post(route, json=payload)
+                self.assertEqual(response.status_code, 201)
+                draft = response.json()
+                self.assertTrue(draft["current"])
+                self.assertEqual(
+                    draft["text"], "Вакансія — Монтажник\n\nСинтетичний опис\n\nМісце роботи — Краків, Польща\n\nАктуальна до 2099-01-01",
+                )
+                self.assertNotIn(data["source"], repr(provider.call_args.kwargs["contents"]))
+                provider.return_value = '{"heading":"vacancy","sections":["description","location","salary","valid_until"]}'
+                rejected = await client.post(route, json=payload)
+                self.assertEqual(rejected.status_code, 502)
+                provider.return_value = '{"heading":"vacancy","sections":["description","description","valid_until"]}'
+                self.assertEqual((await client.post(route, json=payload)).status_code, 502)
+            self.assertEqual((await client.put(vacancy_url, json={**data, "description": "Оновлені умови"})).status_code, 200)
+        async with self.backend() as (client, _):
+            self.assertEqual((await client.get(route)).json(), [{**draft, "current": False}])
+
+    async def test_ai_vacancy_draft_is_not_saved_if_verified_data_changes_during_generation(self):
+        entered, release = threading.Event(), threading.Event()
+
+        def generate(*args, **kwargs):
+            entered.set()
+            release.wait(5)
+            return '{"heading":"title","sections":["location","description","valid_until"]}'
+
+        async with self.backend() as (client, _):
+            data = {"title": "Fixture", "country": "Poland", "description": "Fixture facts",
+                    "source": "urn:test:race", "valid_until": "2099-01-01"}
+            created = (await client.post("/api/vacancies", json=data)).json()
+            vacancy = f"/api/vacancies/{created['id']}"
+            self.assertEqual((await client.post(vacancy + "/verify")).status_code, 200)
+            with patch("ai_service._generate_text", side_effect=generate):
+                drafting = asyncio.create_task(client.post("/api/publication-drafts", json={"vacancy_id": created["id"]}))
+                try:
+                    self.assertTrue(await asyncio.to_thread(entered.wait, 5))
+                    self.assertEqual((await client.put(vacancy, json={**data, "description": "Changed facts"})).status_code, 200)
+                finally:
+                    release.set()
+                self.assertEqual((await drafting).status_code, 409)
+            self.assertEqual((await client.get("/api/publication-drafts")).json(), [])
+
     async def test_shutdown_drains_active_job(self):
         entered = threading.Event()
         release = threading.Event()

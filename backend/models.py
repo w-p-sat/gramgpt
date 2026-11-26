@@ -372,6 +372,17 @@ class PublicationTemplate(Base):
     updated_at: Mapped[datetime] = mapped_column(DateTime)
 
 
+class PublicationDraft(Base):
+    __tablename__ = "publication_drafts"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    vacancy_id: Mapped[int] = mapped_column(ForeignKey("vacancies.id"), index=True)
+    vacancy_updated_at: Mapped[datetime] = mapped_column(DateTime)
+    template_id: Mapped[int | None] = mapped_column(ForeignKey("publication_templates.id"))
+    text: Mapped[str] = mapped_column(String)
+    created_at: Mapped[datetime] = mapped_column(DateTime)
+
+
 class CommentDraft(Base):
     __tablename__ = "comment_drafts"
 
