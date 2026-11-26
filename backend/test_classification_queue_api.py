@@ -42,6 +42,7 @@ from models import (
     CandidateInquiry,
     CandidateInquiryAnalysis,
     CandidateInquiryReceipt,
+    CandidateReplyDraft,
     ClassificationJob,
     ClassificationJobError,
     CoordinatorControl,
@@ -1619,6 +1620,38 @@ class ClassificationQueueAPITests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("gemini-3.5-flash-lite", saved["pricing_source"])
         async with self.backend() as (client, _):
             self.assertEqual((await client.get("/api/analytics/gemini")).json(), [saved])
+
+    async def test_reports_use_local_calendar_periods_and_export_actual_inquiry_conversion(self):
+        now = datetime(2026, 11, 26, 12)
+        async with self.backend() as (client, _):
+            await self.seed_chat_accounts()
+            async with self.sessions() as db:
+                candidate = Candidate(telegram_user_id=77, status="new", created_at=now, expires_at=datetime(2099, 1, 1))
+                rows = [
+                    CandidateInquiry(account_id=2, telegram_user_id=77, telegram_message_id=index,
+                                     text="Synthetic private text", received_at=received, consent_confirmed_at=now)
+                    for index, received in enumerate((
+                        datetime(2026, 11, 25, 22, 1), datetime(2026, 11, 26, 12), datetime(2026, 11, 26, 22, 1),
+                    ), start=1)
+                ]
+                db.add_all([candidate, *rows])
+                await db.flush()
+                db.add(CandidateReplyDraft(candidate_id=candidate.id, inquiry_id=rows[0].id,
+                                           kind="clarification", text="Synthetic reply", created_at=now))
+                await db.commit()
+            route = "/api/analytics/reports"
+            scope = {"date": "2026-11-26", "timezone": "Europe/Kyiv"}
+            day = (await client.get(route, params={**scope, "period": "day"})).json()
+            self.assertEqual((day["inquiries"], day["with_reply"], day["conversion_percent"]), (2, 1, 50))
+            week = (await client.get(route, params={**scope, "period": "week"})).json()
+            self.assertEqual((week["start_date"], week["end_date"], week["inquiries"]), ("2026-11-23", "2026-11-29", 3))
+            month = (await client.get(route, params={**scope, "period": "month"})).json()
+            self.assertEqual((month["start_date"], month["end_date"], month["inquiries"]), ("2026-11-01", "2026-11-30", 3))
+            exported = await client.get(route, params={**scope, "period": "week", "format": "csv"})
+            self.assertEqual(exported.status_code, 200)
+            self.assertIn("attachment", exported.headers["Content-Disposition"])
+            self.assertIn("Конверсія", exported.content.decode("utf-8-sig"))
+            self.assertNotIn("Synthetic private text", exported.text)
 
     async def test_shutdown_drains_active_job(self):
         entered = threading.Event()

@@ -1,6 +1,6 @@
 ﻿# Прогрес GramGPT
 
-Завершено 74 із 80 кроків (92,5%). Наступний крок — 75.
+Завершено 75 із 80 кроків (93,75%). Наступний крок — 76.
 
 | Крок | Статус | Файли та результат | Тести або проблеми |
 | --- | --- | --- | --- |
@@ -52,7 +52,8 @@
 | 72. Статистика акаунтів | completed | backend/analytics_stats.py, backend/main.py, backend/test_classification_queue_api.py, frontend/src/AnalyticsPage.jsx, frontend/src/App.jsx. Доступність, завдання, помилки й виміряна тривалість. | 2 тести API, збірка, lint і браузерний тест пройшли. |
 | 73. Статистика джерел | completed | backend/analytics_stats.py, backend/main.py, backend/test_classification_queue_api.py, frontend/src/AnalyticsPage.jsx, frontend/src/App.jsx. Дозволені повідомлення, добровільні та релевантні звернення й помилки за джерелом. | 2 тести API, збірка, lint і браузерний тест пройшли. |
 | 74. Статистика Gemini | completed | backend/gemini_metrics.py, backend/models.py, backend/ai_service.py, backend/classification_service.py, backend/classification_queue.py, backend/candidate_analysis_api.py, backend/main.py, backend/test_classification_queue_api.py, frontend/src/AnalyticsPage.jsx. Виміряні лічильники й оцінка за доступними токенами. | 18 тестів класифікації та кешу і повторний тест лічильників пройшли. Збірка, lint і браузерний тест пройшли. |
-| 75–80 | pending | Послідовність у PLAN.md. | — |
+| 75. Періодичні звіти | completed | backend/analytics_reports.py, backend/main.py, backend/test_classification_queue_api.py, frontend/src/AnalyticsPage.jsx, frontend/src/App.jsx. Додано локальні звіти за день, тиждень і місяць із CSV. Конверсія показує частку звернень зі збереженою чернеткою відповіді. | Тест API для меж періодів і CSV, збірка та lint пройшли. |
+| 76–80 | pending | Послідовність у PLAN.md. | — |
 
 Координатор перевіряє дозволи каталогу під час розподілу завдань. Вхідні звернення реєструються вручну з підтвердженням згоди й перевіркою одного повідомлення.
 

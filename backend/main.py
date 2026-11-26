@@ -2,8 +2,8 @@ import asyncio
 import json
 from pathlib import Path
 from contextlib import asynccontextmanager, closing
-from datetime import datetime, timedelta, timezone
-from typing import Annotated
+from datetime import date, datetime, timedelta, timezone
+from typing import Annotated, Literal
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from fastapi import FastAPI, Depends, HTTPException, Query, Request, Response
@@ -60,6 +60,7 @@ from candidate_store import initialize_candidates, local_candidate_access
 from candidate_analysis_api import candidate_analysis_router
 from candidate_replies_api import candidate_replies_router
 from analytics_stats import account_metrics, dashboard_metrics, source_metrics
+from analytics_reports import ReportPeriod, period_report, report_csv
 from gemini_metrics import GeminiUsageTracker, gemini_usage_metrics, set_gemini_usage_tracker
 
 
@@ -236,15 +237,18 @@ async def health():
     return {"status": "healthy"}
 
 
+def report_timezone(zone_name: str) -> ZoneInfo:
+    try:
+        return ZoneInfo(zone_name)
+    except (ZoneInfoNotFoundError, ValueError):
+        raise HTTPException(status_code=422, detail="Невідомий часовий пояс") from None
+
+
 @app.get("/api/dashboard")
 async def dashboard(
     zone_name: str = Query(default="UTC", alias="timezone", max_length=64), db: AsyncSession = Depends(get_db),
 ):
-    try:
-        zone = ZoneInfo(zone_name)
-    except (ZoneInfoNotFoundError, ValueError):
-        raise HTTPException(status_code=422, detail="Невідомий часовий пояс") from None
-    return await dashboard_metrics(db, zone)
+    return await dashboard_metrics(db, report_timezone(zone_name))
 
 
 @app.get("/api/analytics/accounts")
@@ -261,6 +265,26 @@ async def get_source_metrics(db: AsyncSession = Depends(get_db)):
 async def get_gemini_metrics(request: Request, db: AsyncSession = Depends(get_db)):
     await request.app.state.gemini_usage.flush()
     return await gemini_usage_metrics(db)
+
+
+@app.get("/api/analytics/reports", dependencies=[Depends(local_candidate_access)])
+async def get_analytics_report(
+    period: ReportPeriod = "day", anchor: date | None = Query(default=None, alias="date"),
+    zone_name: str = Query(default="UTC", alias="timezone", max_length=64),
+    export_format: Literal["json", "csv"] = Query(default="json", alias="format"),
+    db: AsyncSession = Depends(get_db),
+):
+    try:
+        data = await period_report(db, report_timezone(zone_name), period, anchor)
+    except (OverflowError, ValueError):
+        raise HTTPException(status_code=422, detail="Дата поза межами підтримуваного періоду") from None
+    if export_format == "csv":
+        return Response(
+            report_csv(data), media_type="text/csv", headers={
+                "Cache-Control": "no-store", "Content-Disposition": f'attachment; filename="gramgpt-{period}-report.csv"',
+            },
+        )
+    return data
 
 
 @app.get("/api/accounts")

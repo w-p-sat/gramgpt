@@ -5345,7 +5345,7 @@ export default function App() {
           ) : active === 'Кандидати' ? (
             <CandidatesPage Section={Section} request={vacancyRequest} formatDate={localDate}/>
           ) : active === 'Analytics' ? (
-            <AnalyticsPage Section={Section} request={vacancyRequest} formatDate={localDate}
+            <AnalyticsPage Section={Section} request={vacancyRequest} apiUrl={API_URL} formatDate={localDate}
               availabilityLabels={availabilityLabels} chatTypeLabels={chatTypeLabels}/>
           ) : (
             <Placeholder title={active}/>

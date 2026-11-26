@@ -33,7 +33,85 @@ const geminiColumns = [
   ['retries', 'Повтори черги'], ['coverage', 'Запитів із токенами'], ['estimate', 'Оцінка, USD'],
 ]
 
-export default function AnalyticsPage({ Section, request, formatDate, availabilityLabels, chatTypeLabels }) {
+const reportMetrics = [
+  ['publications', 'Публікації'], ['inquiries', 'Вхідні звернення'], ['relevant', 'Релевантні звернення'],
+  ['with_reply', 'Звернення з чернеткою відповіді'], ['completed', 'Завершені завдання'], ['errors', 'Помилки завдань'],
+]
+
+function Reports({ Section, request, apiUrl, revision }) {
+  const [period, setPeriod] = useState('day')
+  const [date, setDate] = useState('')
+  const [snapshot, setSnapshot] = useState(null)
+  const [error, setError] = useState('')
+  const [exporting, setExporting] = useState(false)
+  const timezone = Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC'
+  const query = new URLSearchParams({ period, timezone, ...(date ? { date } : {}) }).toString()
+
+  useEffect(() => {
+    const controller = new AbortController()
+    request(`analytics/reports?${query}`, { signal: controller.signal }).then(report => {
+      if (!controller.signal.aborted) {
+        setSnapshot({ query, report })
+        setError('')
+      }
+    }).catch(() => {
+      if (!controller.signal.aborted) setError('Не вдалося завантажити звіт.')
+    })
+    return () => controller.abort()
+  }, [query, request, revision])
+
+  async function download() {
+    setExporting(true)
+    setError('')
+    try {
+      const response = await fetch(`${apiUrl}/api/analytics/reports?${query}&format=csv`)
+      if (!response.ok) throw new Error()
+      const url = URL.createObjectURL(await response.blob())
+      const link = document.createElement('a')
+      link.href = url
+      link.download = `gramgpt-${period}-report.csv`
+      link.click()
+      setTimeout(() => URL.revokeObjectURL(url), 0)
+    } catch {
+      setError('Не вдалося експортувати звіт.')
+    } finally {
+      setExporting(false)
+    }
+  }
+
+  const report = snapshot?.query === query ? snapshot.report : null
+  const input = 'rounded-lg border border-white/10 bg-[#090b0a] px-3 py-2 text-sm text-white'
+  return <Section title="Звіти">
+    <div className="flex flex-wrap items-end gap-3 text-sm text-gray-300">
+      <label className="grid gap-1">Період
+        <select className={input} value={period} onChange={event => setPeriod(event.target.value)}>
+          <option value="day">День</option><option value="week">Тиждень</option><option value="month">Місяць</option>
+        </select>
+      </label>
+      <label className="grid gap-1">Опорна дата
+        <input className={input} type="date" value={date} onChange={event => setDate(event.target.value)} />
+      </label>
+      <button type="button" disabled={exporting || !report} onClick={download}
+        className="rounded-lg border border-white/10 px-3 py-2 text-sm disabled:opacity-40">Експортувати CSV</button>
+    </div>
+    {error && <p role="alert" className="text-sm text-red-300">{error}</p>}
+    {report && <>
+      <p className="text-sm text-gray-400">
+        {report.start_date}{report.end_date !== report.start_date && ` – ${report.end_date}`} · {report.timezone}
+      </p>
+      <dl className="grid grid-cols-2 gap-2 sm:grid-cols-3">
+        {reportMetrics.map(([key, label]) => <div key={key} className="rounded-lg border border-white/10 p-3">
+          <dt className="text-xs text-gray-400">{label}</dt><dd className="mt-1 text-lg font-semibold">{report[key]}</dd>
+        </div>)}
+      </dl>
+      <p className="text-sm">
+        Частка звернень із чернеткою відповіді {report.conversion_percent === null ? '—' : `${durationFormat.format(report.conversion_percent)}%`}
+      </p>
+    </>}
+  </Section>
+}
+
+export default function AnalyticsPage({ Section, request, apiUrl, formatDate, availabilityLabels, chatTypeLabels }) {
   const [accounts, setAccounts] = useState(null)
   const [sources, setSources] = useState(null)
   const [gemini, setGemini] = useState(null)
@@ -87,5 +165,6 @@ export default function AnalyticsPage({ Section, request, formatDate, availabili
         </p>
       ))}
     </Section>
+    <Reports Section={Section} request={request} apiUrl={apiUrl} revision={revision} />
   </div>
 }
