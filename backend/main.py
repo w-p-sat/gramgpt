@@ -55,6 +55,7 @@ from publication_sources_api import publication_sources_router
 from publication_plans_api import publication_plans_router
 from publication_service import run_publication_task
 from candidate_inquiries_api import candidate_inquiries_router
+from candidate_store import initialize_candidates
 
 
 from telegram_service import (
@@ -72,6 +73,8 @@ from telegram_service import (
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     await init_db()
+    async with AsyncSessionLocal() as db:
+        await initialize_candidates(db)
     control = QueueControl(ClassificationQueue(allowed_chat_ids=(), sessions=AsyncSessionLocal))
     app.state.classification_queue = control
 

@@ -4,7 +4,7 @@ import tempfile
 import threading
 import unittest
 from contextlib import asynccontextmanager, closing
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
@@ -34,6 +34,7 @@ from coordinator_service import CoordinatorQueueFull
 from database import Base
 from models import (
     AutomationControl,
+    Candidate,
     CandidateInquiry,
     ClassificationJob,
     ClassificationJobError,
@@ -47,6 +48,7 @@ from models import (
     TelegramChannel,
     TelegramChat,
     TelegramChatMonitorState,
+    TelegramSourcePermission,
 )
 from telegram_service import PublicationNotSent, publish_recruiting_announcement
 
@@ -1212,6 +1214,44 @@ class ClassificationQueueAPITests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual([row.text for row in rows], ["Synthetic opt-in inquiry"])
         async with self.backend() as (client, _):
             self.assertEqual((await client.get(route)).json(), [saved])
+
+    async def test_candidate_retention_backfills_minimal_records_and_purges_inquiries(self):
+        now = datetime.now(timezone.utc).replace(tzinfo=None)
+        async with self.backend():
+            await self.seed_chat_accounts()
+            async with self.sessions() as db:
+                for user_id, confirmed in ((77, now - timedelta(days=120)), (78, now)):
+                    db.add(TelegramChat(telegram_chat_id=user_id, title="Synthetic private chat", chat_type="private", observed_at=now))
+                    db.add(TelegramSourcePermission(telegram_chat_id=user_id, operation="candidate_inquiry", allowed=True))
+                    db.add(CandidateInquiry(
+                        account_id=2, telegram_user_id=user_id, telegram_message_id=12, text="Synthetic private message",
+                        received_at=confirmed, consent_confirmed_at=confirmed,
+                    ))
+                await db.commit()
+
+        async with self.backend() as (client, _):
+            listed = await client.get("/api/candidates")
+            self.assertEqual(listed.status_code, 200)
+            self.assertEqual(listed.headers["Cache-Control"], "no-store")
+            self.assertNotIn("Synthetic private message", listed.text)
+            kept, = listed.json()
+            self.assertEqual((kept["status"], kept["inquiry_count"]), ("new", 1))
+            async with self.sessions() as db:
+                candidates = (await db.scalars(select(Candidate.telegram_user_id))).all()
+                self.assertEqual(candidates, [78])
+                expired = await db.get(TelegramSourcePermission, (77, "candidate_inquiry"))
+                self.assertFalse(expired.allowed)
+            async with AsyncClient(
+                transport=ASGITransport(app=main.app, client=("192.0.2.25", 1234)), base_url="http://test",
+            ) as remote:
+                self.assertEqual((await remote.get("/api/candidates")).status_code, 403)
+                self.assertEqual((await remote.get("/api/candidate-inquiries")).status_code, 403)
+            removed = await client.delete(f"/api/candidates/{kept['id']}")
+            self.assertEqual(removed.status_code, 204)
+            self.assertEqual((await client.get("/api/candidates")).json(), [])
+            self.assertEqual((await client.get("/api/candidate-inquiries")).json(), [])
+            async with self.sessions() as db:
+                self.assertFalse((await db.get(TelegramSourcePermission, (78, "candidate_inquiry"))).allowed)
 
     async def test_shutdown_drains_active_job(self):
         entered = threading.Event()

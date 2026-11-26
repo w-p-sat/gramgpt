@@ -1,6 +1,6 @@
 ﻿# Прогрес GramGPT
 
-Завершено 63 із 80 кроків (78,75%). Наступний крок — 64.
+Завершено 64 із 80 кроків (80%). Наступний крок — 65.
 
 | Крок | Статус | Файли та результат | Тести або проблеми |
 | --- | --- | --- | --- |
@@ -41,9 +41,10 @@
 | 61. Обробник публікацій | completed | backend/models.py, backend/database.py, backend/publication_rules.py, backend/publication_service.py, backend/publication_plans_api.py, backend/coordinator_service.py, backend/telegram_service.py, backend/main.py, backend/test_classification_queue_api.py. Обробник із симуляцією за замовчуванням і повторною перевіркою перед відправленням. | Пройшли тести підмінного Telegram, невизначеного результату, відкликання дозволу, відновлення та міграції. |
 | 62. Інтерфейс вакансій | completed | frontend/src/App.jsx, frontend/src/VacancyWorkflows.jsx. Каталог, імпорт, шаблони, джерела, чернетки, календар та історія. | 4 інтеграційні тести, збірка, lint і наскрізний браузерний тест пройшли. |
 | 63. Реєстрація вхідних звернень | completed | backend/models.py, backend/chat_sync_service.py, backend/telegram_service.py, backend/candidate_inquiries_api.py, backend/main.py, backend/test_classification_queue_api.py. Реєстрація підтвердженого прямого вхідного повідомлення з погодженого приватного чату. | 2 тести з підмінним Telegram пройшли. |
-| 64–80 | pending | Послідовність у PLAN.md. | — |
+| 64. База кандидатів | completed | backend/models.py, backend/candidate_store.py, backend/candidate_inquiries_api.py, backend/main.py, backend/test_classification_queue_api.py. Мінімальні картки, 90-денний строк, локальний доступ, очищення та видалення. | 3 тести міграції, конфіденційності й видалення пройшли. |
+| 65–80 | pending | Послідовність у PLAN.md. | — |
 
-Координатор перевіряє дозволи каталогу під час розподілу завдань. Поточний монітор та AI-черга використовують власні списки джерел. Розподіл вхідних звернень очікує на модель добровільних звернень із кроку 63.
+Координатор перевіряє дозволи каталогу під час розподілу завдань. Вхідні звернення реєструються вручну з підтвердженням згоди й перевіркою одного повідомлення.
 
 ## Початковий аудит
 

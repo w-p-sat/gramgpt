@@ -422,6 +422,16 @@ class PublicationPlan(Base):
     finished_at: Mapped[datetime | None] = mapped_column(DateTime)
 
 
+class Candidate(Base):
+    __tablename__ = "candidates"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    telegram_user_id: Mapped[int] = mapped_column(Integer, unique=True)
+    status: Mapped[str] = mapped_column(String(18))
+    created_at: Mapped[datetime] = mapped_column(DateTime)
+    expires_at: Mapped[datetime] = mapped_column(DateTime, index=True)
+
+
 class CandidateInquiry(Base):
     __tablename__ = "candidate_inquiries"
     __table_args__ = (UniqueConstraint("account_id", "telegram_user_id", "telegram_message_id"),)

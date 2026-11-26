@@ -2,15 +2,16 @@ import asyncio
 from datetime import datetime, timezone
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from pydantic import BaseModel, Field, StrictBool
-from sqlalchemy import and_, literal, or_, select
+from sqlalchemy import and_, func, literal, or_, select
 from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from chat_sync_service import SourcePermissionUpdate, set_source_permission
+from candidate_store import local_candidate_access, prune_expired_candidates, purge_candidate_data, register_candidate
 from models import (
-    CandidateInquiry, TelegramAccount, TelegramAccountAvailability, TelegramAccountChat,
+    Candidate, CandidateInquiry, TelegramAccount, TelegramAccountAvailability, TelegramAccountChat,
     TelegramChat, TelegramSourcePermission,
 )
 from telegram_service import DialogSyncError, read_inbound_inquiry
@@ -47,6 +48,21 @@ class InquirySource(BaseModel):
     allowed: bool
 
 
+class CandidateView(BaseModel):
+    id: int
+    status: str
+    inquiry_count: int
+    created_at: datetime
+    expires_at: datetime
+
+    @classmethod
+    def from_record(cls, row: Candidate, count: int) -> "CandidateView":
+        return cls(
+            id=row.id, status=row.status, inquiry_count=count,
+            created_at=row.created_at.replace(tzinfo=timezone.utc), expires_at=row.expires_at.replace(tzinfo=timezone.utc),
+        )
+
+
 def inquiry_access(account_id: int, user_id: int):
     return (
         select(TelegramAccount.phone)
@@ -66,13 +82,14 @@ def inquiry_access(account_id: int, user_id: int):
 
 
 def candidate_inquiries_router(get_db) -> APIRouter:
-    router = APIRouter(prefix="/api", tags=["candidate inquiries"])
+    router = APIRouter(prefix="/api", tags=["candidate inquiries"], dependencies=[Depends(local_candidate_access)])
     DB = Annotated[AsyncSession, Depends(get_db)]
 
     @router.get("/candidate-inquiry-sources")
     async def list_inquiry_sources(
         db: DB, limit: int = Query(default=100, ge=1, le=200), offset: int = Query(default=0, ge=0),
     ) -> list[InquirySource]:
+        await prune_expired_candidates(db)
         rows = await db.execute(
             select(TelegramChat.telegram_chat_id, TelegramChat.title, TelegramSourcePermission.allowed)
             .outerjoin(TelegramSourcePermission, and_(
@@ -92,6 +109,7 @@ def candidate_inquiries_router(get_db) -> APIRouter:
 
     @router.get("/candidate-inquiries")
     async def list_inquiries(db: DB, limit: int = Query(default=100, ge=1, le=200)) -> list[InquiryView]:
+        await prune_expired_candidates(db)
         rows = await db.scalars(select(CandidateInquiry).order_by(
             CandidateInquiry.received_at.desc(), CandidateInquiry.id.desc(),
         ).limit(limit))
@@ -101,6 +119,7 @@ def candidate_inquiries_router(get_db) -> APIRouter:
     async def register_inquiry(data: InquiryInput, db: DB) -> InquiryView:
         if not data.consent_confirmed:
             raise HTTPException(status_code=409, detail="Підтвердьте добровільне звернення кандидата")
+        await prune_expired_candidates(db)
         access = inquiry_access(data.account_id, data.telegram_user_id)
         phone = await db.scalar(access)
         if phone is None:
@@ -135,7 +154,29 @@ def candidate_inquiries_router(get_db) -> APIRouter:
             row = await db.scalar(select(CandidateInquiry).where(*identity))
         if row is None:
             raise HTTPException(status_code=409, detail="Доступ до звернення змінився")
+        await register_candidate(db, row.telegram_user_id, row.consent_confirmed_at)
         await db.commit()
         return InquiryView.from_record(row)
+
+    @router.get("/candidates")
+    async def list_candidates(
+        db: DB, status: str | None = None, limit: int = Query(default=100, ge=1, le=200), offset: int = Query(default=0, ge=0),
+    ) -> list[CandidateView]:
+        await prune_expired_candidates(db)
+        count = select(func.count()).select_from(CandidateInquiry).where(
+            CandidateInquiry.telegram_user_id == Candidate.telegram_user_id,
+        ).scalar_subquery()
+        statement = select(Candidate, count).order_by(Candidate.id.desc()).limit(limit).offset(offset)
+        if status is not None:
+            statement = statement.where(Candidate.status == status)
+        return [CandidateView.from_record(row, total) for row, total in await db.execute(statement)]
+
+    @router.delete("/candidates/{candidate_id}", status_code=204)
+    async def delete_candidate(candidate_id: int, db: DB) -> Response:
+        row = await db.get(Candidate, candidate_id) if 0 < candidate_id < 2**63 else None
+        if row is None:
+            raise HTTPException(status_code=404, detail="Кандидата не знайдено")
+        await purge_candidate_data(db, [row.telegram_user_id])
+        return Response(status_code=204, headers={"Cache-Control": "no-store"})
 
     return router
