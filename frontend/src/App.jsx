@@ -4721,8 +4721,60 @@ const coordinatorErrors = {
   unavailable: 'Тимчасова недоступність', permanent: 'Постійна помилка',
 }
 
+const scheduleGroups = {
+  sync: 'Моніторинг або рекрутинг', monitoring: 'Моніторинг', ai_analysis: 'Моніторинг',
+  publication: 'Рекрутинг',
+}
+const agendaDate = new Intl.DateTimeFormat('uk', { weekday: 'long', year: 'numeric', month: 'long', day: 'numeric' })
+const agendaTime = new Intl.DateTimeFormat('uk', { hour: '2-digit', minute: '2-digit' })
+const calendarPageSize = 100
+
+function TaskCalendar({ schedules, offset, loading, changeOffset }) {
+  const days = new Map()
+  const entries = schedules.map(schedule => ({ ...schedule, date: schedule.next_run_at ?? schedule.last_run_at }))
+    .filter(schedule => schedule.date)
+    .sort((left, right) => Date.parse(left.date) - Date.parse(right.date))
+  for (const schedule of entries) {
+    const day = agendaDate.format(new Date(schedule.date))
+    if (!days.has(day)) days.set(day, [])
+    days.get(day).push(schedule)
+  }
+
+  return (
+    <Section title="Календар завдань">
+      {entries.length === 0 && <p className="text-sm text-gray-400">Запланованих операцій поки немає.</p>}
+      {Array.from(days, ([day, items]) => (
+        <div key={day} className="border-t border-white/10 pt-3">
+          <h3 className="text-sm font-medium text-gray-300">{day}</h3>
+          <ul className="mt-2 divide-y divide-white/10">
+            {items.map(schedule => (
+              <li key={schedule.id} className="grid grid-cols-[auto_1fr] gap-x-4 gap-y-1 py-3 text-sm sm:grid-cols-[5rem_1fr_1fr_10rem]">
+                <time className="font-mono text-gray-300" dateTime={schedule.date}>{agendaTime.format(new Date(schedule.date))}</time>
+                <span>{coordinatorTaskTypes[schedule.task_type]}</span>
+                <span className="col-start-2 text-gray-400 sm:col-start-auto">{scheduleGroups[schedule.task_type] ?? '—'}</span>
+                <span className={`col-start-2 sm:col-start-auto ${schedule.enabled ? 'text-[#a3ff12]' : 'text-gray-400'}`}>
+                  {schedule.enabled ? 'Заплановано' : schedule.next_run_at ? 'Вимкнено' : 'Додано до черги'}
+                </span>
+              </li>
+            ))}
+          </ul>
+        </div>
+      ))}
+      {(offset > 0 || schedules.length === calendarPageSize) && (
+        <div className="flex gap-3 text-sm">
+          <button type="button" onClick={() => changeOffset(offset - calendarPageSize)}
+            disabled={loading || offset === 0} className="text-[#a3ff12] disabled:opacity-40">Попередня сторінка</button>
+          <button type="button" onClick={() => changeOffset(offset + calendarPageSize)}
+            disabled={loading || schedules.length < calendarPageSize} className="text-[#a3ff12] disabled:opacity-40">Наступна сторінка</button>
+        </div>
+      )}
+    </Section>
+  )
+}
+
 function CoordinatorPage() {
   const [snapshot, setSnapshot] = useState(null)
+  const [scheduleOffset, setScheduleOffset] = useState(0)
   const [busy, setBusy] = useState(false)
   const [loadError, setLoadError] = useState(false)
   const [commandError, setCommandError] = useState('')
@@ -4736,15 +4788,16 @@ function CoordinatorPage() {
       if (poll.pending) return
       poll.pending = true
       try {
-        const [status, tasks, activity, accounts] = await Promise.all(
-          [`${route}/status`, `${route}/tasks`, `${route}/task-activity`, `${API_URL}/api/accounts`].map(async url => {
+        const scheduleUrl = `${route}/schedules?limit=${calendarPageSize}&offset=${scheduleOffset}`
+        const [status, tasks, activity, accounts, schedules] = await Promise.all(
+          [`${route}/status`, `${route}/tasks`, `${route}/task-activity`, `${API_URL}/api/accounts`, scheduleUrl].map(async url => {
             const response = await fetch(url, { signal: controller.signal })
             if (!response.ok) throw new Error()
             return response.json()
           }),
         )
         if (!controller.signal.aborted) {
-          setSnapshot({ status, tasks, activity, accounts, receivedAt: Date.now() })
+          setSnapshot({ status, tasks, activity, accounts, schedules, scheduleOffset, receivedAt: Date.now() })
           setLoadError(false)
         }
       } catch {
@@ -4759,7 +4812,7 @@ function CoordinatorPage() {
       controller.abort()
       clearInterval(timer)
     }
-  }, [busy, route])
+  }, [busy, route, scheduleOffset])
 
   async function command(operation) {
     setBusy(true)
@@ -4830,6 +4883,8 @@ function CoordinatorPage() {
           </table>
         </div>}
       </Section>
+      {snapshot && <TaskCalendar schedules={snapshot.schedules} offset={snapshot.scheduleOffset}
+        loading={snapshot.scheduleOffset !== scheduleOffset && !loadError} changeOffset={setScheduleOffset} />}
       <div className="grid gap-4 xl:grid-cols-2">
         <Section title="Акаунти">
           {snapshot?.accounts.length === 0 && <p className="text-sm text-gray-400">Акаунтів поки немає.</p>}
