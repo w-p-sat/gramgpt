@@ -1,6 +1,7 @@
 
 import { useEffect, useRef, useState } from 'react'
 import { DraftPlanner, SourcePolicyEditor, VacancyCatalog, VacancyImport, vacancyFormInput } from './VacancyWorkflows'
+import CandidatesPage from './CandidatesPage'
 
 import {
   LayoutDashboard, Send, Users, Radio, Search,
@@ -31,6 +32,7 @@ const navigation = [
     { name: 'Parser', icon: Search },
     { name: 'Campaigns', icon: Send },
     { name: 'Вакансії', icon: Target },
+    { name: 'Кандидати', icon: Users },
   ]},
   { title: 'TOOLS', items: [
     { name: 'AI Assistant', icon: Bot },
@@ -5020,8 +5022,8 @@ function CoordinatorPage() {
 
 async function vacancyRequest(path, options) {
   const response = await fetch(`${API_URL}/api/${path}`, options)
-  const data = await response.json()
-  if (!response.ok) throw new Error(typeof data.detail === 'string' ? data.detail : 'Перевірте заповнені поля.')
+  const data = response.status === 204 ? null : await response.json().catch(() => null)
+  if (!response.ok) throw new Error(typeof data?.detail === 'string' ? data.detail : 'Не вдалося виконати запит. Перевірте заповнені поля.')
   return data
 }
 
@@ -5334,6 +5336,8 @@ export default function App() {
             <CoordinatorPage/>
           ) : active === 'Вакансії' ? (
             <VacancyAdminPage/>
+          ) : active === 'Кандидати' ? (
+            <CandidatesPage Section={Section} request={vacancyRequest} formatDate={localDate}/>
           ) : (
             <Placeholder title={active}/>
           )}

@@ -14,6 +14,7 @@ from vacancy_api import utc_now
 
 CANDIDATE_RETENTION_DAYS = 90
 ACTIVE_DIALOG_STATES = ("new", "in_review")
+CandidateStatus = Literal["new", "in_review", "human_review", "closed", "opted_out", "deletion_requested"]
 DialogAction = Literal["review", "handoff", "close", "opt_out", "request_deletion"]
 DIALOG_TRANSITIONS = {
     "review": (("new", "human_review"), "in_review"),

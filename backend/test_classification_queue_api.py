@@ -1460,6 +1460,45 @@ class ClassificationQueueAPITests(unittest.IsolatedAsyncioTestCase):
                 self.assertFalse((await db.get(TelegramSourcePermission, (77, "ai_analysis"))).allowed)
             self.assertEqual((await client.get(route)).json(), [])
 
+    async def test_crm_filters_histories_and_exports_only_confirmed_selected_fields(self):
+        now = datetime.now(timezone.utc).replace(tzinfo=None)
+        async with self.backend() as (client, _):
+            await self.seed_chat_accounts()
+            async with self.sessions() as db:
+                selected = Candidate(telegram_user_id=77, status="in_review", created_at=now, expires_at=now + timedelta(days=7))
+                withheld = Candidate(telegram_user_id=78, status="opted_out", created_at=now, expires_at=now + timedelta(days=7))
+                inquiry = CandidateInquiry(account_id=2, telegram_user_id=77, telegram_message_id=1,
+                                           text="Synthetic private content", received_at=now, consent_confirmed_at=now)
+                db.add_all([selected, withheld, inquiry])
+                await db.flush()
+                db.add(CandidateInquiryAnalysis(
+                    inquiry_id=inquiry.id, occupation="Електрик", country="Польща", intends_employment=True,
+                    confidence=0.88, relevant=True, analyzed_at=now,
+                ))
+                await db.commit()
+            response = await client.get("/api/candidates", params={"status": "in_review"})
+            self.assertEqual([item["id"] for item in response.json()], [selected.id])
+            history = f"/api/candidates/{selected.id}/history"
+            self.assertIsNone((await client.get(history)).json()[0]["text"])
+            details = (await client.get(history, params={"include_text": True})).json()[0]
+            self.assertEqual(details["text"], "Synthetic private content")
+            self.assertEqual(details["analysis"]["confidence"], 0.88)
+            route = "/api/candidates/export"
+            self.assertEqual((await client.post(route, json={"candidate_ids": [selected.id]})).status_code, 409)
+            rejected = await client.post(route, json={"candidate_ids": [withheld.id], "confirm": True})
+            self.assertEqual(rejected.status_code, 409)
+            exported = await client.post(route, json={
+                "candidate_ids": [selected.id], "confirm": True, "include_preferences": True,
+            })
+            self.assertEqual(exported.status_code, 200)
+            self.assertEqual(exported.headers["Cache-Control"], "no-store")
+            self.assertIn("attachment", exported.headers["Content-Disposition"])
+            record, = exported.json()["candidates"]
+            self.assertEqual(record["id"], selected.id)
+            self.assertEqual(record["preferences"]["occupation"], "Електрик")
+            self.assertNotIn("telegram_user_id", exported.text)
+            self.assertNotIn("Synthetic private content", exported.text)
+
     async def test_shutdown_drains_active_job(self):
         entered = threading.Event()
         release = threading.Event()

@@ -3,19 +3,23 @@ from datetime import datetime, timezone
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field, StrictBool
 from sqlalchemy import and_, func, literal, or_, select
 from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import aliased
 
+from candidate_analysis_api import CandidateAnalysisView
 from chat_sync_service import SourcePermissionUpdate, set_source_permission
 from candidate_matching import latest_candidate_analysis, matching_vacancies
 from candidate_store import (
-    ACTIVE_DIALOG_STATES, INBOUND_PRIVACY_SIGNALS, DialogAction, inquiry_by_receipt, inquiry_key, local_candidate_access,
+    ACTIVE_DIALOG_STATES, INBOUND_PRIVACY_SIGNALS, CandidateStatus, DialogAction, inquiry_by_receipt, inquiry_key, local_candidate_access,
     prune_expired_candidates, purge_candidate_data, record_inquiry_receipt, register_candidate, require_candidate, transition_dialog,
 )
 from models import (
-    Candidate, CandidateDialogEvent, CandidateInquiry, TelegramAccount, TelegramAccountAvailability, TelegramAccountChat,
+    Candidate, CandidateDialogEvent, CandidateInquiry, CandidateInquiryAnalysis,
+    TelegramAccount, TelegramAccountAvailability, TelegramAccountChat,
     TelegramChat, TelegramSourcePermission,
 )
 from telegram_service import DialogSyncError, read_inbound_inquiry
@@ -50,6 +54,7 @@ class InquirySource(BaseModel):
     telegram_user_id: int
     title: str
     allowed: bool
+    ai_allowed: bool
 
 
 class CandidateView(BaseModel):
@@ -90,6 +95,23 @@ class DialogView(BaseModel):
     events: list[DialogEventView]
 
 
+class InquiryHistoryItem(InquiryView):
+    text: str | None
+    analysis: CandidateAnalysisView | None
+
+
+class CandidateExportRequest(BaseModel):
+    candidate_ids: list[Annotated[int, Field(gt=0, lt=2**63, strict=True)]] = Field(min_length=1, max_length=100)
+    include_preferences: StrictBool = False
+    confirm: StrictBool = False
+
+
+def candidate_inquiry_count():
+    return select(func.count()).select_from(CandidateInquiry).where(
+        CandidateInquiry.telegram_user_id == Candidate.telegram_user_id,
+    ).scalar_subquery()
+
+
 def inquiry_access(account_id: int, user_id: int):
     return (
         select(TelegramAccount.phone)
@@ -120,16 +142,24 @@ def candidate_inquiries_router(get_db) -> APIRouter:
         db: DB, limit: int = Query(default=100, ge=1, le=200), offset: int = Query(default=0, ge=0),
     ) -> list[InquirySource]:
         await prune_expired_candidates(db)
+        ai_permission = aliased(TelegramSourcePermission)
         rows = await db.execute(
-            select(TelegramChat.telegram_chat_id, TelegramChat.title, TelegramSourcePermission.allowed)
+            select(TelegramChat.telegram_chat_id, TelegramChat.title, TelegramSourcePermission.allowed, ai_permission.allowed)
             .outerjoin(TelegramSourcePermission, and_(
                 TelegramSourcePermission.telegram_chat_id == TelegramChat.telegram_chat_id,
                 TelegramSourcePermission.operation == "candidate_inquiry",
             ))
+            .outerjoin(ai_permission, and_(
+                ai_permission.telegram_chat_id == TelegramChat.telegram_chat_id,
+                ai_permission.operation == "ai_analysis",
+            ))
             .where(TelegramChat.chat_type == "private")
             .order_by(TelegramChat.title, TelegramChat.telegram_chat_id).limit(limit).offset(offset)
         )
-        return [InquirySource(telegram_user_id=chat_id, title=title, allowed=bool(allowed)) for chat_id, title, allowed in rows]
+        return [
+            InquirySource(telegram_user_id=chat_id, title=title, allowed=bool(allowed), ai_allowed=bool(ai_allowed))
+            for chat_id, title, allowed, ai_allowed in rows
+        ]
 
     @router.put("/candidate-inquiry-sources/{user_id}")
     async def update_inquiry_source(user_id: int, data: SourcePermissionUpdate, db: DB) -> SourcePermissionUpdate:
@@ -196,16 +226,60 @@ def candidate_inquiries_router(get_db) -> APIRouter:
 
     @router.get("/candidates")
     async def list_candidates(
-        db: DB, status: str | None = None, limit: int = Query(default=100, ge=1, le=200), offset: int = Query(default=0, ge=0),
+        db: DB, status: CandidateStatus | None = None, limit: int = Query(default=100, ge=1, le=200),
+        offset: int = Query(default=0, ge=0),
     ) -> list[CandidateView]:
         await prune_expired_candidates(db)
-        count = select(func.count()).select_from(CandidateInquiry).where(
-            CandidateInquiry.telegram_user_id == Candidate.telegram_user_id,
-        ).scalar_subquery()
-        statement = select(Candidate, count).order_by(Candidate.id.desc()).limit(limit).offset(offset)
+        statement = select(Candidate, candidate_inquiry_count()).order_by(Candidate.id.desc()).limit(limit).offset(offset)
         if status is not None:
             statement = statement.where(Candidate.status == status)
         return [CandidateView.from_record(row, total) for row, total in await db.execute(statement)]
+
+    @router.post("/candidates/export")
+    async def export_candidates(data: CandidateExportRequest, db: DB) -> JSONResponse:
+        if not data.confirm:
+            raise HTTPException(status_code=409, detail="Підтвердьте експорт вибраних карток")
+        await prune_expired_candidates(db)
+        ids = set(data.candidate_ids)
+        rows = (await db.execute(select(Candidate, candidate_inquiry_count()).where(
+            Candidate.id.in_(ids), Candidate.status.not_in(("opted_out", "deletion_requested")),
+        ).order_by(Candidate.id))).all()
+        if len(rows) != len(ids):
+            raise HTTPException(status_code=409, detail="Деякі вибрані картки недоступні для експорту")
+        records = []
+        for candidate, total in rows:
+            record = CandidateView.from_record(candidate, total).model_dump(mode="json")
+            if data.include_preferences:
+                analysis = await latest_candidate_analysis(db, candidate.telegram_user_id)
+                if analysis is not None:
+                    record["preferences"] = {
+                        "occupation": analysis.occupation, "country": analysis.country,
+                        "intends_employment": analysis.intends_employment, "confidence": analysis.confidence,
+                    }
+            records.append(record)
+        return JSONResponse(
+            {"candidates": records}, headers={
+                "Cache-Control": "no-store", "Content-Disposition": 'attachment; filename="gramgpt-candidates.json"',
+            },
+        )
+
+    @router.get("/candidates/{candidate_id}/history")
+    async def candidate_history(
+        candidate_id: int, db: DB, include_text: bool = False, limit: int = Query(default=100, ge=1, le=200),
+    ) -> list[InquiryHistoryItem]:
+        await prune_expired_candidates(db)
+        candidate = await require_candidate(db, candidate_id)
+        allow_text = include_text and candidate.status not in ("opted_out", "deletion_requested")
+        rows = await db.execute(select(CandidateInquiry, CandidateInquiryAnalysis).outerjoin(CandidateInquiryAnalysis).where(
+            CandidateInquiry.telegram_user_id == candidate.telegram_user_id,
+        ).order_by(CandidateInquiry.received_at.desc(), CandidateInquiry.id.desc()).limit(limit))
+        return [
+            InquiryHistoryItem(
+                **InquiryView.from_record(inquiry).model_dump(), text=inquiry.text if allow_text else None,
+                analysis=CandidateAnalysisView.from_record(analysis) if analysis is not None else None,
+            )
+            for inquiry, analysis in rows
+        ]
 
     @router.delete("/candidates/{candidate_id}", status_code=204)
     async def delete_candidate(candidate_id: int, db: DB) -> Response:

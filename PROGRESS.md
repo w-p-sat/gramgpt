@@ -1,6 +1,6 @@
 ﻿# Прогрес GramGPT
 
-Завершено 69 із 80 кроків (86,25%). Наступний крок — 70.
+Завершено 70 із 80 кроків (87,5%). Наступний крок — 71.
 
 | Крок | Статус | Файли та результат | Тести або проблеми |
 | --- | --- | --- | --- |
@@ -47,7 +47,8 @@
 | 67. Підбір вакансій | completed | backend/candidate_inquiries_api.py, backend/candidate_matching.py, backend/candidate_store.py, backend/test_classification_queue_api.py. Зіставлення професії та країни з чинними перевіреними вакансіями. | 2 тести аналізу й актуальності підбору пройшли. |
 | 68. Чернетки відповідей | completed | backend/models.py, backend/candidate_store.py, backend/candidate_matching.py, backend/candidate_replies_api.py, backend/main.py, backend/test_classification_queue_api.py. Локальні чернетки з перевіреними фактами або уточненням. | 3 тести чернеток, відповідностей і конфіденційності пройшли. |
 | 69. Обробка діалогів | completed | backend/models.py, backend/candidate_store.py, backend/candidate_inquiries_api.py, backend/candidate_analysis_api.py, backend/candidate_replies_api.py, backend/test_classification_queue_api.py. Стани, передача людині, відмова й видалення. | 3 тести, включно із симуляцією діалогу, пройшли. |
-| 70–80 | pending | Послідовність у PLAN.md. | — |
+| 70. CRM кандидатів | completed | backend/candidate_inquiries_api.py, backend/candidate_store.py, backend/test_classification_queue_api.py, frontend/src/CandidatesPage.jsx, frontend/src/App.jsx. Фільтри, статуси, історія, відповідності та вибірковий експорт. | 3 тести API, збірка, lint і браузерний тест пройшли. |
+| 71–80 | pending | Послідовність у PLAN.md. | — |
 
 Координатор перевіряє дозволи каталогу під час розподілу завдань. Вхідні звернення реєструються вручну з підтвердженням згоди й перевіркою одного повідомлення.
 
