@@ -220,6 +220,15 @@ class TelegramSourcePermission(Base):
     allowed: Mapped[bool] = mapped_column(Boolean)
 
 
+class TelegramChatMonitorState(Base):
+    __tablename__ = "telegram_chat_monitor_state"
+
+    telegram_chat_id: Mapped[int] = mapped_column(
+        ForeignKey("telegram_chats.telegram_chat_id", ondelete="CASCADE"), primary_key=True,
+    )
+    last_scanned_at: Mapped[datetime] = mapped_column(DateTime)
+
+
 class TelegramAccountChat(Base):
     __tablename__ = "telegram_account_chats"
 

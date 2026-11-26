@@ -236,6 +236,7 @@ class AccountCoordinator:
                 or_(
                     and_(
                         CoordinatorTask.task_type.in_(("monitoring", "ai_analysis")),
+                        TelegramChat.chat_type.in_(("channel", "group", "supergroup")),
                         TelegramSourcePermission.operation == CoordinatorTask.task_type,
                         TelegramAccount.role == "monitoring",
                     ),
@@ -304,6 +305,10 @@ class AccountCoordinator:
             CoordinatorSchedule.id == CoordinatorTask.schedule_id,
             or_(CoordinatorSchedule.enabled.is_(True), CoordinatorSchedule.interval_seconds.is_(None)),
         ).exists()
+        monitor_running = select(busy_task.id).where(
+            busy_task.task_type == "monitoring", busy_task.status == "running",
+            busy_task.chat_id == CoordinatorTask.chat_id,
+        ).correlate(CoordinatorTask).exists()
         next_task = (
             select(CoordinatorTask.id, candidate_account.label("account_id"))
             .where(
@@ -311,6 +316,7 @@ class AccountCoordinator:
                 or_(CoordinatorTask.available_at.is_(None), CoordinatorTask.available_at <= now),
                 ~select(CoordinatorControl.id).where(CoordinatorControl.id == 1).exists(),
                 or_(and_(CoordinatorTask.schedule_id.is_(None), CoordinatorTask.targeted.is_(False)), active_schedule),
+                or_(CoordinatorTask.task_type != "monitoring", ~monitor_running),
                 running_count < settings["task_concurrency"],
                 candidate_account.is_not(None),
             )

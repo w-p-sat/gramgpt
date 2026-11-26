@@ -88,7 +88,9 @@ async def lifespan(app: FastAPI):
         await sync_account_chats(db, account)
 
     async def start_dispatch_worker():
-        return await account_coordinator.start_dispatch(AsyncSessionLocal, {"sync": synchronize_task})
+        return await account_coordinator.start_dispatch(
+            AsyncSessionLocal, {"sync": synchronize_task, "monitoring": channel_monitor.monitor_task},
+        )
 
     try:
         load_monitor_settings()

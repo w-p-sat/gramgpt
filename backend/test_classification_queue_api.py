@@ -7,7 +7,7 @@ from contextlib import asynccontextmanager, closing
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 try:
     from httpx2 import ASGITransport, AsyncClient
@@ -42,6 +42,7 @@ from models import (
     TelegramAccount,
     TelegramChannel,
     TelegramChat,
+    TelegramChatMonitorState,
 )
 
 
@@ -624,6 +625,74 @@ class ClassificationQueueAPITests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual((assigned.account_id, assigned.schedule_id, assigned.targeted), (2, created["id"], True))
             saved = (await client.get(route)).json()
             self.assertEqual((saved["id"], saved["interval_seconds"]), (created["id"], 1800))
+
+    async def test_coordinator_monitors_multiple_accounts_without_duplicate_reads_or_posts(self):
+        coordinator = main.account_coordinator
+        first_id, second_id = -1000000000042, -1000000000043
+        base = "/api/coordinator"
+        async with self.backend() as (client, _):
+            await self.seed_chat_accounts()
+            changed = await client.patch("/api/accounts/2/role", json={"role": "monitoring", "expected_role": "recruiting"})
+            self.assertEqual(changed.status_code, 200)
+            first = self.synthetic_channel(username="first_source")
+            second = Channel(id=43, title="Second source", photo=ChatPhotoEmpty(), date=None, megagroup=True)
+            with patch("telegram_service.TelegramClient", side_effect=[
+                self.dialog_client([first]), self.dialog_client([first, second]),
+            ]):
+                for account_id in (1, 2):
+                    self.assertEqual((await client.post(f"/api/accounts/{account_id}/chats/sync")).status_code, 200)
+            for chat_id in (first_id, second_id):
+                permission = f"/api/chats/{chat_id}/permissions/monitoring"
+                self.assertEqual((await client.put(permission, json={"allowed": True})).status_code, 200)
+            async with self.sessions() as db:
+                await coordinator.enqueue_task(db, "monitoring", priority=10, chat_id=first_id)
+                await coordinator.enqueue_task(db, "monitoring", priority=9, chat_id=first_id)
+                await coordinator.enqueue_task(db, "monitoring", priority=8, chat_id=second_id)
+
+            second_started = asyncio.Event()
+
+            async def posts(phone, channel, **options):
+                self.assertEqual(options["expected_chat_id"], channel)
+                if channel == second_id:
+                    second_started.set()
+                else:
+                    await second_started.wait()
+                return [{"id": 7, "chat_id": channel, "text": "Synthetic message"}]
+
+            async def run_until(count):
+                self.assertTrue((await client.post(base + "/start")).json()["running"])
+                async with asyncio.timeout(5):
+                    while (await client.get(base + "/stats")).json()["completed"] != count:
+                        await asyncio.sleep(0.03)
+                self.assertFalse((await client.post(base + "/stop")).json()["running"])
+
+            with patch("monitor_service.get_channel_posts", side_effect=posts) as fetch:
+                await run_until(3)
+                calls = [(call.kwargs["phone"], call.kwargs["channel"]) for call in fetch.await_args_list]
+                self.assertCountEqual(calls, [("000001", first_id), ("000002", second_id)])
+                self.assertEqual((await client.patch("/api/accounts/1/enabled", json={"enabled": False})).status_code, 200)
+                async with self.sessions() as db:
+                    previous = await db.get(TelegramChatMonitorState, first_id)
+                    previous.last_scanned_at = datetime(2000, 1, 1)
+                    await db.commit()
+                    await coordinator.enqueue_task(db, "monitoring", chat_id=first_id)
+                await run_until(4)
+                self.assertEqual((fetch.await_args.kwargs["phone"], fetch.await_args.kwargs["channel"]), ("000002", first_id))
+            async with self.sessions() as db:
+                rows = (await db.execute(select(MonitoredPost.telegram_chat_id, MonitoredPost.post_id))).all()
+                self.assertCountEqual(rows, [(first_id, 7), (second_id, 7)])
+
+    async def test_monitor_rejects_a_mismatched_telegram_peer_before_reading_messages(self):
+        expected = -1000000000043
+        telegram = self.dialog_client([])
+        telegram.get_entity = AsyncMock(return_value=self.synthetic_channel())
+        telegram.iter_messages = Mock()
+        with patch("telegram_service.TelegramClient", return_value=telegram):
+            with self.assertRaisesRegex(ValueError, "identity changed"):
+                await main.get_channel_posts("000001", expected, include_chat_id=True, expected_chat_id=expected)
+        telegram.get_entity.assert_awaited_once_with(expected)
+        telegram.iter_messages.assert_not_called()
+        telegram.disconnect.assert_awaited_once()
 
     async def test_shutdown_drains_active_job(self):
         entered = threading.Event()

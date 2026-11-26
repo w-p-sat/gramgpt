@@ -185,22 +185,34 @@ async def finish_login(phone: str, client: TelegramClient):
     }
 
     
-async def get_channel_posts(phone: str, channel: str, limit: int = 10, *, include_chat_id: bool = False):
+async def get_channel_posts(
+    phone: str, channel: str | int, limit: int = 10, *,
+    include_chat_id: bool = False, expected_chat_id: int | None = None,
+):
+    options = {"receive_updates": False, "flood_sleep_threshold": 0, "request_retries": 0} if expected_chat_id is not None else {}
     client = TelegramClient(
         str(get_session_path(phone)),
         TELEGRAM_API_ID,
-        TELEGRAM_API_HASH
+        TELEGRAM_API_HASH,
+        **options,
     )
 
-    await client.connect()
-
     try:
+        await client.connect()
         if not await client.is_user_authorized():
+            if expected_chat_id is not None:
+                raise DialogSyncError("unauthorized")
             raise ValueError("Telegram-акаунт не авторизований")
 
-        username = channel.strip().lstrip("@")
-        entity = await client.get_entity(username)
-        chat_id = get_peer_id(entity) if include_chat_id else None
+        identifier = channel.strip().lstrip("@") if isinstance(channel, str) else channel
+        if isinstance(identifier, str):
+            digits = identifier.removeprefix("-")
+            if digits.isascii() and digits.isdigit():
+                identifier = int(identifier)
+        entity = await client.get_entity(identifier)
+        chat_id = get_peer_id(entity) if include_chat_id or expected_chat_id is not None else None
+        if expected_chat_id is not None and chat_id != expected_chat_id:
+            raise ValueError("Telegram source identity changed")
 
         posts = []
 
