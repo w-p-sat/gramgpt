@@ -34,6 +34,7 @@ from database import Base
 from models import (
     ClassificationJob,
     ClassificationJobError,
+    CoordinatorTask,
     MonitoredPost,
     TelegramAccount,
     TelegramChannel,
@@ -163,6 +164,40 @@ class ClassificationQueueAPITests(unittest.IsolatedAsyncioTestCase):
                 stop.assert_awaited_once_with("classification")
         with self.assertRaises(KeyError):
             await coordinator.start_background_worker("classification")
+
+    async def test_coordinator_queue_claims_each_task_once_and_preserves_history(self):
+        coordinator = main.account_coordinator
+        async with self.backend():
+            async with self.sessions() as db:
+                low = await coordinator.enqueue_task(db, "monitoring", priority=1)
+                high = await coordinator.enqueue_task(db, "sync", priority=10)
+                tied = await coordinator.enqueue_task(db, "inbound", priority=10)
+                self.assertIsNone(high.started_at)
+                self.assertFalse(await coordinator.finish_task(db, high.id, success=True))
+                first = await coordinator.claim_task(db)
+                self.assertEqual(first.id, high.id)
+                self.assertGreaterEqual(first.started_at, first.created_at)
+
+            async def claim():
+                async with self.sessions() as db:
+                    task = await coordinator.claim_task(db)
+                    return task.id if task else None
+
+            results = await asyncio.gather(claim(), claim(), claim())
+            self.assertCountEqual(results, [low.id, tied.id, None])
+            async with self.sessions() as db:
+                self.assertTrue(await coordinator.finish_task(db, first.id, success=True))
+                self.assertFalse(await coordinator.finish_task(db, first.id, success=False))
+                self.assertTrue(await coordinator.finish_task(db, low.id, success=False))
+
+        async with self.backend():
+            async with self.sessions() as db:
+                self.assertIsNone(await coordinator.claim_task(db))
+                completed = await db.get(CoordinatorTask, high.id)
+                failed = await db.get(CoordinatorTask, low.id)
+                self.assertEqual((completed.task_type, completed.status), ("sync", "completed"))
+                self.assertEqual(failed.status, "failed")
+                self.assertGreaterEqual(completed.finished_at, completed.started_at)
 
     async def test_shutdown_drains_active_job(self):
         entered = threading.Event()

@@ -7,6 +7,15 @@ from contextlib import asynccontextmanager, closing
 from dataclasses import dataclass, field
 from pathlib import Path
 from datetime import datetime, timezone
+from typing import Literal
+
+from sqlalchemy import select, update
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from models import CoordinatorTask
+
+
+TaskType = Literal["monitoring", "inbound", "sync", "publication", "ai_analysis"]
 
 
 @dataclass
@@ -61,6 +70,45 @@ class AccountCoordinator:
         worker = self._workers[name]
         async with worker.lock:
             await worker.stop()
+
+    async def enqueue_task(self, db: AsyncSession, task_type: TaskType, priority: int = 0) -> CoordinatorTask:
+        task = CoordinatorTask(
+            task_type=task_type, priority=priority, status="pending",
+            created_at=datetime.now(timezone.utc).replace(tzinfo=None),
+        )
+        db.add(task)
+        await db.commit()
+        return task
+
+    async def claim_task(self, db: AsyncSession) -> CoordinatorTask | None:
+        next_task = (
+            select(CoordinatorTask.id)
+            .where(CoordinatorTask.status == "pending")
+            .order_by(CoordinatorTask.priority.desc(), CoordinatorTask.id)
+            .limit(1)
+            .scalar_subquery()
+        )
+        task = await db.scalar(
+            update(CoordinatorTask)
+            .where(CoordinatorTask.id == next_task, CoordinatorTask.status == "pending")
+            .values(status="running", started_at=datetime.now(timezone.utc).replace(tzinfo=None))
+            .returning(CoordinatorTask)
+        )
+        await db.commit()
+        return task
+
+    async def finish_task(self, db: AsyncSession, task_id: int, *, success: bool) -> bool:
+        task = await db.scalar(
+            update(CoordinatorTask)
+            .where(CoordinatorTask.id == task_id, CoordinatorTask.status == "running")
+            .values(
+                status="completed" if success else "failed",
+                finished_at=datetime.now(timezone.utc).replace(tzinfo=None),
+            )
+            .returning(CoordinatorTask.id)
+        )
+        await db.commit()
+        return task is not None
 
     def init_db(self):
         with closing(sqlite3.connect(self.db_path)) as conn, conn:
