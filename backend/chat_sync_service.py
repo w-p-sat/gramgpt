@@ -1,3 +1,4 @@
+import re
 from datetime import datetime, timezone
 
 from pydantic import BaseModel, Field
@@ -5,11 +6,58 @@ from sqlalchemy import String, cast, literal, select, update
 from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from models import TelegramAccount, TelegramAccountChat, TelegramChat, TelegramChatSyncState
+from models import TelegramAccount, TelegramAccountChat, TelegramChat, TelegramChatSyncState, TelegramSourceReference
 from telegram_service import AccountDialog, list_account_dialogs
 
 
 SYNC_ROLES = ("monitoring", "recruiting")
+PUBLIC_SOURCE_URL = re.compile(r"(?:https?://)?(?:t\.me|telegram\.me)/([a-z0-9_]+)/?", re.IGNORECASE | re.ASCII)
+USERNAME_REFERENCE = re.compile(r"[a-z][a-z0-9_]{3,30}[a-z0-9]", re.IGNORECASE | re.ASCII)
+ID_REFERENCE = re.compile(r"-?[0-9]{1,19}")
+
+
+class SourceImportRequest(BaseModel):
+    entries: list[str] = Field(min_length=1, max_length=500)
+
+
+class SourceImportResult(BaseModel):
+    added: int
+    duplicates: int
+    invalid_rows: list[int]
+
+
+def normalize_source_reference(entry: str) -> str | None:
+    entry = entry.strip()
+    if ID_REFERENCE.fullmatch(entry):
+        identifier = int(entry)
+        if identifier and -(2**63) <= identifier < 2**63:
+            return str(identifier)
+    url = PUBLIC_SOURCE_URL.fullmatch(entry)
+    username = url[1] if url else entry.removeprefix("@")
+    return f"@{username.lower()}" if USERNAME_REFERENCE.fullmatch(username) else None
+
+
+async def get_source_references(db: AsyncSession) -> list[str]:
+    return list(await db.scalars(select(TelegramSourceReference.reference).order_by(TelegramSourceReference.reference)))
+
+
+async def import_source_references(db: AsyncSession, entries: list[str]) -> SourceImportResult:
+    invalid_rows = []
+    references = set()
+    for row, entry in enumerate(entries, start=1):
+        reference = normalize_source_reference(entry)
+        if reference is None:
+            invalid_rows.append(row)
+        else:
+            references.add(reference)
+
+    added = 0
+    if references:
+        statement = insert(TelegramSourceReference).values([{"reference": item} for item in sorted(references)])
+        inserted = await db.scalars(statement.on_conflict_do_nothing().returning(TelegramSourceReference.reference))
+        added = len(inserted.all())
+        await db.commit()
+    return SourceImportResult(added=added, duplicates=len(entries) - len(invalid_rows) - added, invalid_rows=invalid_rows)
 
 
 class ChatSyncConflict(Exception):

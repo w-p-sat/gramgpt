@@ -23,7 +23,8 @@ from classification_queue_api import QueueControl, router as classification_queu
 from classification_service import classify_and_store, message_text_hash
 from chat_sync_service import (
     AccountChatSnapshot, CatalogChat, ChatSyncConflict, SYNC_ROLES,
-    get_chat_catalog, get_chat_snapshot, sync_account_chats,
+    SourceImportRequest, SourceImportResult, get_chat_catalog, get_chat_snapshot,
+    get_source_references, import_source_references, sync_account_chats,
 )
 from monitor_service import channel_monitor
 from models import TelegramAccount, NeuroPreset, TelegramChannel, MonitoredPost, CommentDraft, MessageClassification
@@ -278,6 +279,16 @@ async def update_account_enabled(
 @app.get("/api/chats")
 async def list_telegram_chats(db: AsyncSession = Depends(get_db)) -> list[CatalogChat]:
     return await get_chat_catalog(db)
+
+
+@app.get("/api/chat-sources")
+async def list_chat_sources(db: AsyncSession = Depends(get_db)) -> list[str]:
+    return await get_source_references(db)
+
+
+@app.post("/api/chat-sources/import")
+async def import_chat_sources(data: SourceImportRequest, db: AsyncSession = Depends(get_db)) -> SourceImportResult:
+    return await import_source_references(db, data.entries)
 
 
 @app.get("/api/accounts/{account_id}/chats")

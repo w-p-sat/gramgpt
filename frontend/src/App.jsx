@@ -393,6 +393,84 @@ function AccountChatsPanel({ account, onClose }) {
   )
 }
 
+function SourceImportPanel() {
+  const [input, setInput] = useState('')
+  const [references, setReferences] = useState(null)
+  const [result, setResult] = useState(null)
+  const [error, setError] = useState('')
+  const [saving, setSaving] = useState(false)
+  const route = `${API_URL}/api/chat-sources`
+
+  useEffect(() => {
+    const controller = new AbortController()
+    async function load() {
+      try {
+        const response = await fetch(route, { signal: controller.signal })
+        if (!response.ok) throw new Error()
+        const data = await response.json()
+        if (!controller.signal.aborted) setReferences(data)
+      } catch {
+        if (!controller.signal.aborted) setError('Не вдалося завантажити імпортовані джерела.')
+      }
+    }
+    load()
+    return () => controller.abort()
+  }, [route])
+
+  async function submit(event) {
+    event.preventDefault()
+    if (saving) return
+    const entries = input.replace(/\r/g, '').split('\n')
+    setResult(null)
+    if (entries.length > 500) {
+      setError('Зменште список до 500 рядків.')
+      return
+    }
+    setError('')
+    setSaving(true)
+    try {
+      const response = await fetch(`${route}/import`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ entries }),
+      })
+      if (!response.ok) throw new Error('Не вдалося імпортувати джерела.')
+      setResult(await response.json())
+      const refreshed = await fetch(route)
+      if (!refreshed.ok) throw new Error('Не вдалося оновити список імпортованих джерел.')
+      setReferences(await refreshed.json())
+    } catch (error) {
+      setError(error.message)
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  return (
+    <Section title="Імпорт джерел">
+      <form onSubmit={submit} className="space-y-3">
+        <label htmlFor="source-import" className="block text-sm text-gray-300">
+          Ім’я користувача, публічне посилання t.me або Telegram ID. По одному джерелу на рядок.
+        </label>
+        <textarea id="source-import" value={input} onChange={event => setInput(event.target.value)}
+          rows={4} className="w-full rounded-xl border border-white/10 bg-black/20 p-3 text-sm text-white" />
+        <button type="submit" disabled={saving || (!references && !error) || !input.trim()}
+          className="rounded-xl bg-[#a3ff12] px-3 py-2 text-sm font-semibold text-black disabled:opacity-40">
+          {saving ? 'Імпорт…' : 'Імпортувати'}
+        </button>
+      </form>
+      {result && <p role="status" className="text-sm text-gray-300">
+        Додано {result.added}. Дублікатів {result.duplicates}.
+        {result.invalid_rows.length > 0 && ` Перевірте рядки ${result.invalid_rows.join(', ')}.`}
+      </p>}
+      {error && <p role="alert" className="text-sm text-red-300">{error}</p>}
+      {references?.length > 0 && <ul className="flex flex-wrap gap-2 text-sm text-gray-300">
+        {references.map(reference => <li key={reference} className="rounded-lg bg-white/5 px-2 py-1">{reference}</li>)}
+      </ul>}
+    </Section>
+  )
+}
+
 function ChatCatalogPage() {
   const [chats, setChats] = useState(null)
   const [error, setError] = useState(false)
@@ -414,6 +492,7 @@ function ChatCatalogPage() {
   }, [])
 
   return (
+    <div className="space-y-4">
     <Section title="Каталог чатів">
       {error && <p role="alert" className="text-sm text-red-300">Не вдалося завантажити каталог чатів.</p>}
       {!error && chats === null && <p role="status" className="text-sm text-gray-400">Завантаження каталогу…</p>}
@@ -455,6 +534,8 @@ function ChatCatalogPage() {
         </div>
       )}
     </Section>
+    <SourceImportPanel />
+    </div>
   )
 }
 

@@ -113,6 +113,12 @@ class TelegramChat(Base):
     observed_at: Mapped[datetime] = mapped_column(DateTime)
 
 
+class TelegramSourceReference(Base):
+    __tablename__ = "telegram_source_references"
+
+    reference: Mapped[str] = mapped_column(String(33), primary_key=True)
+
+
 class TelegramAccountChat(Base):
     __tablename__ = "telegram_account_chats"
 

@@ -1,13 +1,14 @@
 ﻿# Прогрес GramGPT
 
-Завершено 29 із 80 кроків (36,25%). Наступний крок — 30.
+Завершено 30 із 80 кроків (37,5%). Наступний крок — 31.
 
 | Крок | Статус | Файли та результат | Тести або проблеми |
 | --- | --- | --- | --- |
 | 27. Синхронізація чатів | completed | Backend має каталог з унікальним Telegram ID, членство й права акаунта, API GET та POST. | Попередній локальний прогін: 37 тестів пройшли з підмінними клієнтами. |
 | 28. Інтерфейс синхронізації | completed | frontend/src/App.jsx, backend/test_classification_queue_api.py. Accounts показує чати, типи, права, доступ і час синхронізації. Контрольна точка 7f0b819. | 37 тестів backend, повторна перевірка міграції з копією SQLite через Backup API, збірка, lint і браузерний тест пройшли. |
 | 29. Центральна база чатів | completed | backend/chat_sync_service.py, backend/main.py, backend/test_classification_queue_api.py, frontend/src/App.jsx. Єдиний каталог і стан кожного пов’язаного акаунта. | 13 тестів API, збірка, lint і браузерний тест пройшли. |
-| 30–80 | pending | Послідовність у PLAN.md. | — |
+| 30. Імпорт джерел | completed | backend/models.py, backend/chat_sync_service.py, backend/main.py, backend/test_classification_queue_api.py, frontend/src/App.jsx. Імпорт імен, публічних посилань та ID із нормалізацією, дедуплікацією й номерами некоректних рядків. | 14 тестів API, перевірка імпорту після уточнення нормалізації, збірка, lint і браузерний тест. |
+| 31–80 | pending | Послідовність у PLAN.md. | — |
 
 ## Початковий аудит
 

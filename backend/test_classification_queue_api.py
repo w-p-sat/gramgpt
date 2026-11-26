@@ -510,6 +510,26 @@ class ClassificationQueueAPITests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((await client.get(first)).json(), update.json())
             self.assertEqual((await client.get("/api/chats")).json(), catalog)
 
+    async def test_source_import_normalizes_and_deduplicates_without_telegram(self):
+        route = "/api/chat-sources"
+        with patch("telegram_service.TelegramClient") as telegram:
+            async with self.backend() as (client, _):
+                entries = [
+                    " @Example_Source ", "https://T.ME/example_source/", "telegram.me/OTHER_SOURCE",
+                    "-001234", "-1234", "0", "9223372036854775808",
+                    "https://not-t.me/example_source", "t.me/+invite",
+                ]
+                response = await client.post(route + "/import", json={"entries": entries})
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(response.json(), {"added": 3, "duplicates": 2, "invalid_rows": [6, 7, 8, 9]})
+                repeated = await client.post(route + "/import", json={"entries": entries})
+                self.assertEqual(repeated.json(), {"added": 0, "duplicates": 5, "invalid_rows": [6, 7, 8, 9]})
+                self.assertEqual((await client.get("/api/chats")).json(), [])
+                self.assertEqual((await client.get("/api/channels")).json(), [])
+            async with self.backend() as (client, _):
+                self.assertEqual((await client.get(route)).json(), ["-1234", "@example_source", "@other_source"])
+            telegram.assert_not_called()
+
     async def test_chat_sync_rejects_ineligible_accounts_and_keeps_snapshot_on_failure(self):
         async with self.backend() as (client, _):
             await self.seed_chat_accounts()
