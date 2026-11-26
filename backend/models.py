@@ -72,6 +72,7 @@ class CoordinatorTask(Base):
     __table_args__ = (
         CheckConstraint("status IN ('pending', 'running', 'completed', 'failed')"),
         Index("ix_coordinator_tasks_claim", "status", "priority", "id"),
+        Index("ix_coordinator_tasks_dedup", "task_type", "dedupe_key", unique=True),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
@@ -80,6 +81,7 @@ class CoordinatorTask(Base):
     priority: Mapped[int] = mapped_column(Integer)
     chat_id: Mapped[int | None] = mapped_column(ForeignKey("telegram_chats.telegram_chat_id", ondelete="SET NULL"))
     account_id: Mapped[int | None] = mapped_column(ForeignKey("telegram_accounts.id", ondelete="SET NULL"))
+    dedupe_key: Mapped[str | None] = mapped_column(String(128))
     created_at: Mapped[datetime] = mapped_column(DateTime)
     started_at: Mapped[datetime | None] = mapped_column(DateTime)
     finished_at: Mapped[datetime | None] = mapped_column(DateTime)

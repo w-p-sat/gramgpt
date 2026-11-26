@@ -182,13 +182,16 @@ class ClassificationQueueAPITests(unittest.IsolatedAsyncioTestCase):
             async def claim():
                 async with self.sessions() as db:
                     task = await coordinator.claim_task(db)
-                    return task.id if task else None
+                    return (task.id, task.account_id) if task else None
 
             results = await asyncio.gather(claim(), claim(), claim())
-            self.assertCountEqual(results, [low.id, tied.id, None])
+            self.assertEqual(first.account_id, 1)
+            self.assertCountEqual(results, [(tied.id, 2), None, None])
             async with self.sessions() as db:
                 self.assertTrue(await coordinator.finish_task(db, first.id, success=True))
                 self.assertFalse(await coordinator.finish_task(db, first.id, success=False))
+                released = await coordinator.claim_task(db)
+                self.assertEqual((released.id, released.account_id), (low.id, 1))
                 self.assertTrue(await coordinator.finish_task(db, low.id, success=False))
 
         async with self.backend():
@@ -199,6 +202,26 @@ class ClassificationQueueAPITests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual((completed.task_type, completed.status), ("sync", "completed"))
                 self.assertEqual(failed.status, "failed")
                 self.assertGreaterEqual(completed.finished_at, completed.started_at)
+
+    async def test_coordinator_deduplicates_concurrent_enqueues_and_retries_of_completed_tasks(self):
+        coordinator = main.account_coordinator
+        async with self.backend():
+            await self.seed_chat_accounts()
+
+            async def enqueue():
+                async with self.sessions() as db:
+                    task = await coordinator.enqueue_task(db, "sync", dedupe_key="synthetic-sync-1")
+                    return task.id
+
+            first, second, third = await asyncio.gather(enqueue(), enqueue(), enqueue())
+            self.assertEqual((second, third), (first, first))
+            async with self.sessions() as db:
+                claimed = await coordinator.claim_task(db)
+                self.assertEqual(claimed.id, first)
+                self.assertTrue(await coordinator.finish_task(db, first, success=True))
+            self.assertEqual(await enqueue(), first)
+            async with self.sessions() as db:
+                self.assertIsNone(await coordinator.claim_task(db))
 
     async def test_coordinator_assigns_tasks_only_with_role_access_and_operation_permission(self):
         coordinator = main.account_coordinator

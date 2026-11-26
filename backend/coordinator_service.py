@@ -10,7 +10,9 @@ from datetime import datetime, timezone
 from typing import Literal
 
 from sqlalchemy import and_, or_, select, update
+from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import aliased
 
 from models import (
     CoordinatorTask, TelegramAccount, TelegramAccountAvailability,
@@ -75,13 +77,22 @@ class AccountCoordinator:
             await worker.stop()
 
     async def enqueue_task(
-        self, db: AsyncSession, task_type: TaskType, priority: int = 0, *, chat_id: int | None = None,
+        self, db: AsyncSession, task_type: TaskType, priority: int = 0, *,
+        chat_id: int | None = None, dedupe_key: str | None = None,
     ) -> CoordinatorTask:
-        task = CoordinatorTask(
+        if dedupe_key is not None and not 1 <= len(dedupe_key) <= 128:
+            raise ValueError("Invalid coordinator task deduplication key")
+        statement = insert(CoordinatorTask).values(
             task_type=task_type, priority=priority, status="pending", chat_id=chat_id,
-            created_at=datetime.now(timezone.utc).replace(tzinfo=None),
+            created_at=datetime.now(timezone.utc).replace(tzinfo=None), dedupe_key=dedupe_key,
         )
-        db.add(task)
+        task = await db.scalar(statement.on_conflict_do_nothing(
+            index_elements=[CoordinatorTask.task_type, CoordinatorTask.dedupe_key],
+        ).returning(CoordinatorTask))
+        if task is None:
+            task = (await db.scalars(select(CoordinatorTask).where(
+                CoordinatorTask.task_type == task_type, CoordinatorTask.dedupe_key == dedupe_key,
+            ))).one()
         await db.commit()
         return task
 
@@ -120,12 +131,20 @@ class AccountCoordinator:
             .correlate(CoordinatorTask, TelegramAccount)
             .exists()
         )
+        busy_task = aliased(CoordinatorTask)
+        active_task = (
+            select(busy_task.id)
+            .where(busy_task.account_id == TelegramAccount.id, busy_task.status == "running")
+            .correlate(TelegramAccount)
+            .exists()
+        )
         candidate_account = (
             select(TelegramAccount.id)
             .outerjoin(TelegramAccountAvailability)
             .where(
                 TelegramAccount.enabled.is_(True),
                 TelegramAccount.status == "connected",
+                ~active_task,
                 or_(TelegramAccountAvailability.account_id.is_(None), TelegramAccountAvailability.state == "available"),
                 or_(
                     and_(CoordinatorTask.task_type == "sync", TelegramAccount.role.in_(("monitoring", "recruiting"))),
