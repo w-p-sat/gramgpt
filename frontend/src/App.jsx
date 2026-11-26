@@ -4709,6 +4709,153 @@ setGeneratedComments(previous => ({
 }
 
 
+const coordinatorTaskTypes = {
+  sync: 'Синхронізація чатів', monitoring: 'Моніторинг', inbound: 'Вхідне звернення',
+  publication: 'Погоджена публікація', ai_analysis: 'AI-аналіз',
+}
+const coordinatorTaskStates = {
+  pending: 'У черзі', running: 'Виконується', completed: 'Завершено', failed: 'Помилка', retry: 'Очікує повтору',
+}
+const coordinatorErrors = {
+  rate_limit: 'Обмеження Telegram', unauthorized: 'Авторизацію втрачено', timeout: 'Перевищено час очікування',
+  unavailable: 'Тимчасова недоступність', permanent: 'Постійна помилка',
+}
+
+function CoordinatorPage() {
+  const [snapshot, setSnapshot] = useState(null)
+  const [busy, setBusy] = useState(false)
+  const [loadError, setLoadError] = useState(false)
+  const [commandError, setCommandError] = useState('')
+  const route = `${API_URL}/api/coordinator`
+
+  useEffect(() => {
+    if (busy) return
+    const controller = new AbortController()
+    const poll = { pending: false }
+    async function refresh() {
+      if (poll.pending) return
+      poll.pending = true
+      try {
+        const [status, tasks, activity, accounts] = await Promise.all(
+          [`${route}/status`, `${route}/tasks`, `${route}/task-activity`, `${API_URL}/api/accounts`].map(async url => {
+            const response = await fetch(url, { signal: controller.signal })
+            if (!response.ok) throw new Error()
+            return response.json()
+          }),
+        )
+        if (!controller.signal.aborted) {
+          setSnapshot({ status, tasks, activity, accounts, receivedAt: Date.now() })
+          setLoadError(false)
+        }
+      } catch {
+        if (!controller.signal.aborted) setLoadError(true)
+      } finally {
+        poll.pending = false
+      }
+    }
+    refresh()
+    const timer = setInterval(refresh, 3000)
+    return () => {
+      controller.abort()
+      clearInterval(timer)
+    }
+  }, [busy, route])
+
+  async function command(operation) {
+    setBusy(true)
+    setCommandError('')
+    try {
+      const response = await fetch(`${route}/${operation}`, { method: 'POST' })
+      if (response.status === 409 && operation === 'resume') throw new Error('Ще триває обмеження Telegram.')
+      if (!response.ok) throw new Error('Не вдалося виконати команду.')
+      const status = await response.json()
+      const receivedAt = Date.now()
+      setSnapshot(current => ({ ...current, status, receivedAt }))
+    } catch (error) {
+      setCommandError(error.message)
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const status = snapshot?.status
+  const cooldown = status?.paused_until && Date.parse(status.paused_until) > snapshot.receivedAt
+  const errors = snapshot?.activity.filter(item => item.error_category)
+  const accountNames = new Map(snapshot?.accounts.map(account => [account.id, account.name]))
+  const buttonClass = 'rounded-xl border border-white/10 bg-white/5 px-3 py-2 text-sm text-white disabled:opacity-40'
+
+  return (
+    <div className="space-y-4">
+      <Section title="Координатор завдань">
+        <div className="flex flex-wrap items-center gap-2">
+          <span role="status" className="mr-2 text-sm text-gray-300">
+            {status ? status.paused ? 'На паузі' : status.running ? 'Працює' : 'Зупинено' : 'Завантаження…'}
+          </span>
+          <button type="button" className={buttonClass} disabled={busy || !status || status.running} onClick={() => command('start')}>Запустити</button>
+          <button type="button" className={buttonClass} disabled={busy || !status?.running} onClick={() => command('stop')}>Зупинити</button>
+          <button type="button" className={buttonClass} disabled={busy || !status || status.paused} onClick={() => command('pause')}>Пауза</button>
+          <button type="button" className={buttonClass} disabled={busy || !status?.paused || cooldown} onClick={() => command('resume')}>Відновити</button>
+        </div>
+        {status?.pause_reason === 'rate_limit' && <p className="text-sm text-amber-300">
+          Обмеження Telegram до {localDate(status.paused_until)}
+        </p>}
+        {loadError && <p role="alert" className="text-sm text-red-300">Не вдалося оновити дані координатора.</p>}
+        {commandError && <p role="alert" className="text-sm text-red-300">{commandError}</p>}
+        {status && <dl className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+          {Object.entries(status.tasks).map(([state, count]) => (
+            <div key={state} className="rounded-xl border border-white/10 p-3">
+              <dt className="text-xs text-gray-400">{coordinatorTaskStates[state]}</dt>
+              <dd className="mt-1 text-lg font-semibold">{count}</dd>
+            </div>
+          ))}
+        </dl>}
+      </Section>
+      <Section title="Останні завдання">
+        {snapshot?.tasks.length === 0 && <p className="text-sm text-gray-400">Завдань поки немає.</p>}
+        {snapshot?.tasks.length > 0 && <div className="max-h-96 overflow-auto">
+          <table className="w-full text-left text-sm text-gray-300">
+            <thead className="text-xs text-gray-400">
+              <tr>{['Завдання', 'Стан', 'Акаунт', 'Створено'].map(label => (
+                <th key={label} scope="col" className="px-3 py-2">{label}</th>
+              ))}</tr>
+            </thead>
+            <tbody className="divide-y divide-white/10">
+              {snapshot.tasks.map(task => <tr key={task.id}>
+                <td className="px-3 py-2">#{task.id} · {coordinatorTaskTypes[task.task_type]}</td>
+                <td className="px-3 py-2">{coordinatorTaskStates[task.status]}</td>
+                <td className="px-3 py-2">{accountNames.get(task.account_id) ?? '—'}</td>
+                <td className="px-3 py-2">{localDate(task.created_at)}</td>
+              </tr>)}
+            </tbody>
+          </table>
+        </div>}
+      </Section>
+      <div className="grid gap-4 xl:grid-cols-2">
+        <Section title="Акаунти">
+          {snapshot?.accounts.length === 0 && <p className="text-sm text-gray-400">Акаунтів поки немає.</p>}
+          <ul className="max-h-72 divide-y divide-white/10 overflow-auto">
+            {snapshot?.accounts.map(account => <li key={account.id} className="flex justify-between gap-3 py-2 text-sm">
+              <span>{account.name}</span>
+              <span className="text-right text-gray-400">
+                {account.enabled === false ? 'Вимкнено' : availabilityLabels[account.availability?.state ?? 'unknown']}
+              </span>
+            </li>)}
+          </ul>
+        </Section>
+        <Section title="Останні помилки">
+          {errors?.length === 0 && <p className="text-sm text-gray-400">Помилок у журналі немає.</p>}
+          <ul className="max-h-72 divide-y divide-white/10 overflow-auto">
+            {errors?.map(item => <li key={`${item.task_id}-${item.attempt}`} className="py-2 text-sm">
+              <p className="text-amber-300">{coordinatorErrors[item.error_category] ?? 'Помилка завдання'}</p>
+              <p className="mt-1 text-xs text-gray-400">#{item.task_id} · {coordinatorTaskTypes[item.task_type]} · {localDate(item.occurred_at)}</p>
+            </li>)}
+          </ul>
+        </Section>
+      </div>
+    </div>
+  )
+}
+
 function Placeholder({ title }) {
   return (
     <div className="flex min-h-[380px] flex-col items-center justify-center rounded-2xl border border-white/[0.07] bg-[#111512] text-center">
@@ -4798,6 +4945,8 @@ export default function App() {
             <ChatCatalogPage/>
           ) : active === 'Neuro Commenting' ? (
             <NeuroCommentingPage/>
+          ) : active === 'Task Manager' ? (
+            <CoordinatorPage/>
           ) : (
             <Placeholder title={active}/>
           )}
