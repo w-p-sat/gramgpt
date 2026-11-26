@@ -235,9 +235,8 @@ async def check_telegram_account(phone: str):
         TELEGRAM_API_HASH
     )
 
-    await client.connect()
-
     try:
+        await client.connect()
         if not await client.is_user_authorized():
             return {
                 "connected": False,

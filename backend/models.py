@@ -103,6 +103,15 @@ class TelegramAccount(Base):
         default=datetime.utcnow
     )
 
+class TelegramAccountAvailability(Base):
+    __tablename__ = "telegram_account_availability"
+
+    account_id: Mapped[int] = mapped_column(ForeignKey("telegram_accounts.id", ondelete="CASCADE"), primary_key=True)
+    state: Mapped[str] = mapped_column(String(24))
+    checked_at: Mapped[datetime] = mapped_column(DateTime)
+    last_success_at: Mapped[datetime | None] = mapped_column(DateTime)
+
+
 class TelegramChat(Base):
     __tablename__ = "telegram_chats"
 

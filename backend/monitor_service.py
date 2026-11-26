@@ -8,7 +8,7 @@ from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from database import AsyncSessionLocal
-from models import MonitoredPost, TelegramChannel, TelegramAccount
+from models import MonitoredPost, TelegramChannel, TelegramAccount, TelegramAccountAvailability
 from telegram_service import get_channel_posts
 from post_filter import matches_keywords
 
@@ -48,6 +48,10 @@ class ChannelMonitor:
                 TelegramAccount.status == "connected",
                 TelegramAccount.enabled.is_(True),
                 TelegramAccount.role == "monitoring",
+                ~select(TelegramAccountAvailability.account_id).where(
+                    TelegramAccountAvailability.account_id == TelegramAccount.id,
+                    TelegramAccountAvailability.state != "available",
+                ).exists(),
             )
             channels = (await db.execute(
                 select(TelegramChannel.id, TelegramChannel.username)
@@ -59,6 +63,7 @@ class ChannelMonitor:
                 phone = await db.scalar(eligible_phone)
                 await db.rollback()
                 if phone is None:
+                    self.running = False
                     return
                 posts = await get_channel_posts(
                     phone=phone, channel=username, limit=10, include_chat_id=True,
@@ -124,7 +129,8 @@ class ChannelMonitor:
                 self.last_error = type(error).__name__
                 logger.warning("Monitor scan failed")
 
-            await asyncio.sleep(self.interval)
+            if self.running:
+                await asyncio.sleep(self.interval)
 
     def start(self):
         if self.task and not self.task.done():

@@ -2,7 +2,7 @@ import asyncio
 import json
 from pathlib import Path
 from contextlib import asynccontextmanager, closing
-from datetime import datetime
+from datetime import datetime, timezone
 
 from fastapi import FastAPI, Depends, HTTPException
 from coordinator_service import account_coordinator
@@ -14,7 +14,8 @@ from ai_service import (
 )
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field, model_validator
-from sqlalchemy import and_, select, update
+from sqlalchemy import String, and_, cast, func, literal, select, update
+from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from database import init_db, close_db, AsyncSessionLocal
@@ -28,7 +29,11 @@ from chat_sync_service import (
     set_source_permission, sync_account_chats,
 )
 from monitor_service import channel_monitor
-from models import TelegramAccount, NeuroPreset, TelegramChannel, MonitoredPost, CommentDraft, MessageClassification
+from models import (
+    TelegramAccount, TelegramAccountAvailability, NeuroPreset, TelegramChannel,
+    MonitoredPost, CommentDraft, MessageClassification,
+)
+from telethon.errors import UnauthorizedError
 from schemas import (
     AccountEnabledUpdate, AccountRoleState, AccountRoleUpdate,
     BulkAccountRoleUpdate, TelegramAccountCreate,
@@ -160,9 +165,10 @@ async def dashboard(db: AsyncSession = Depends(get_db)):
 @app.get("/api/accounts")
 async def get_accounts(db: AsyncSession = Depends(get_db)):
     result = await db.execute(
-        select(TelegramAccount).order_by(TelegramAccount.id.desc())
+        select(TelegramAccount, TelegramAccountAvailability)
+        .outerjoin(TelegramAccountAvailability)
+        .order_by(TelegramAccount.id.desc())
     )
-    accounts = result.scalars().all()
 
     return [
         {
@@ -172,10 +178,78 @@ async def get_accounts(db: AsyncSession = Depends(get_db)):
             "status": a.status,
             "role": a.role,
             "enabled": a.enabled,
-            "created_at": a.created_at.isoformat()
+            "created_at": a.created_at.isoformat(),
+            "availability": account_availability(state),
         }
-        for a in accounts
+        for a, state in result
     ]
+
+
+class AccountAvailability(BaseModel):
+    state: str = "unknown"
+    checked_at: datetime | None = None
+    last_success_at: datetime | None = None
+
+
+def account_availability(record: TelegramAccountAvailability | None) -> AccountAvailability:
+    if record is None:
+        return AccountAvailability()
+    return AccountAvailability(
+        state=record.state,
+        checked_at=record.checked_at.replace(tzinfo=timezone.utc),
+        last_success_at=record.last_success_at.replace(tzinfo=timezone.utc) if record.last_success_at else None,
+    )
+
+
+async def record_successful_login(account: TelegramAccount, db: AsyncSession) -> None:
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
+    account.status = "connected"
+    await db.merge(TelegramAccountAvailability(
+        account_id=account.id, state="available", checked_at=now, last_success_at=now,
+    ))
+    await db.commit()
+
+
+@app.post("/api/accounts/{account_id}/check")
+async def check_account_availability(account_id: int, db: AsyncSession = Depends(get_db)) -> AccountAvailability:
+    account = await get_account(account_id, db)
+    require_enabled_account(account)
+    phone = account.phone
+    created_at = await db.scalar(select(cast(TelegramAccount.created_at, String)).where(TelegramAccount.id == account_id))
+    await db.rollback()
+    checked_at = datetime.now(timezone.utc).replace(tzinfo=None)
+    try:
+        async with asyncio.timeout(15):
+            result = await check_telegram_account(phone)
+        state = "available" if result["connected"] else "unauthorized"
+    except UnauthorizedError:
+        state = "unauthorized"
+    except Exception:
+        state = "unavailable"
+
+    success_at = datetime.now(timezone.utc).replace(tzinfo=None) if state == "available" else None
+    eligible = select(TelegramAccount.id, literal(state), literal(checked_at), literal(success_at)).where(
+        TelegramAccount.id == account_id, TelegramAccount.phone == phone,
+        cast(TelegramAccount.created_at, String) == created_at, TelegramAccount.enabled.is_(True),
+    )
+    statement = insert(TelegramAccountAvailability).from_select(
+        ["account_id", "state", "checked_at", "last_success_at"], eligible,
+    )
+    await db.execute(statement.on_conflict_do_update(
+        index_elements=[TelegramAccountAvailability.account_id],
+        set_={
+            "state": state, "checked_at": checked_at,
+            "last_success_at": func.coalesce(statement.excluded.last_success_at, TelegramAccountAvailability.last_success_at),
+        },
+        where=TelegramAccountAvailability.checked_at < checked_at,
+    ))
+    await db.commit()
+    record = await db.get(TelegramAccountAvailability, account_id)
+    if record is None:
+        raise HTTPException(status_code=409, detail="Account changed during availability check")
+    if record.state != "available" and channel_monitor.account_id == account_id:
+        await channel_monitor.stop()
+    return account_availability(record)
 
 
 @app.post("/api/accounts")
@@ -358,8 +432,7 @@ async def connect_telegram_account(
         result = await send_login_code(account.phone)
 
         if result["status"] == "already_authorized":
-            account.status = "connected"
-            await db.commit()
+            await record_successful_login(account, db)
 
         return result
 
@@ -380,8 +453,7 @@ async def verify_telegram_code(
         result = await complete_login(account.phone, data.code)
 
         if result["status"] == "authorized":
-            account.status = "connected"
-            await db.commit()
+            await record_successful_login(account, db)
 
         return result
 
@@ -405,8 +477,7 @@ async def verify_telegram_password(
         )
 
         if result["status"] == "authorized":
-            account.status = "connected"
-            await db.commit()
+            await record_successful_login(account, db)
 
         return result
 
@@ -761,6 +832,10 @@ async def start_monitor(
     if account.role != "monitoring":
         raise HTTPException(status_code=409, detail="Monitoring role is required")
 
+    availability = await db.get(TelegramAccountAvailability, account.id)
+    if availability is not None and availability.state != "available":
+        raise HTTPException(status_code=409, detail="Перевірте доступність Telegram-акаунта")
+
     if account.status != "connected":
         raise HTTPException(
             status_code=400,
@@ -1073,12 +1148,11 @@ async def check_account_connection(data: TelegramAccountCheckRequest, db: AsyncS
         result = await check_telegram_account(data.phone)
         return result
 
-    except Exception as error:
-        print(f"Telegram account check error: {error}")
+    except Exception:
         raise HTTPException(
             status_code=503,
             detail="Не вдалося перевірити Telegram-акаунт"
-        )
+        ) from None
 class CoordinatorSettingsRequest(BaseModel):
     enabled: bool = False
     maxPostsPerGroupPerDay: int = Field(default=2, ge=1, le=2)

@@ -1,6 +1,6 @@
 ﻿# Прогрес GramGPT
 
-Завершено 32 із 80 кроків (40%). Наступний крок — 33.
+Завершено 33 із 80 кроків (41,25%). Наступний крок — 34.
 
 | Крок | Статус | Файли та результат | Тести або проблеми |
 | --- | --- | --- | --- |
@@ -10,7 +10,8 @@
 | 30. Імпорт джерел | completed | backend/models.py, backend/chat_sync_service.py, backend/main.py, backend/test_classification_queue_api.py, frontend/src/App.jsx. Імпорт імен, публічних посилань та ID із нормалізацією, дедуплікацією й номерами некоректних рядків. | 14 тестів API, перевірка імпорту після уточнення нормалізації, збірка, lint і браузерний тест. |
 | 31. Матриця доступу | completed | backend/chat_sync_service.py, backend/test_classification_queue_api.py, frontend/src/App.jsx. Каталог показує членство, роль, активність і права акаунта, обчислює доступ до читання. | 2 цільові тести API, збірка, lint і браузерний тест пройшли. |
 | 32. Дозволи джерел | completed | backend/models.py, backend/chat_sync_service.py, backend/main.py, backend/test_classification_queue_api.py, frontend/src/App.jsx. Окреме керування дозволами джерела, усі початково вимкнені. | 39 тестів backend, збірка, lint і браузерний тест. |
-| 33–80 | pending | Послідовність у PLAN.md. | — |
+| 33. Доступність акаунтів | completed | backend/main.py, backend/models.py, backend/monitor_service.py, backend/telegram_service.py, backend/test_classification_queue_api.py, frontend/src/App.jsx. Ручна перевірка, збереження стану й останнього успіху, зупинка монітора для недоступного акаунта. | 16 тестів API, збірка, lint і браузерний тест пройшли. |
+| 34–80 | pending | Послідовність у PLAN.md. | — |
 
 Дозволи каталогу збережено для завдань координатора. Поточний монітор та AI-черга використовують власні списки джерел.
 

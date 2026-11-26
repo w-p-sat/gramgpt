@@ -530,6 +530,43 @@ class ClassificationQueueAPITests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((await client.get(first)).json(), update.json())
             self.assertEqual((await client.get("/api/chats")).json(), catalog)
 
+    async def test_account_availability_preserves_last_success_and_stops_monitor(self):
+        route = "/api/accounts/1/check"
+        async with self.backend() as (client, _):
+            await self.seed_chat_accounts()
+            with patch.object(main, "check_telegram_account", new_callable=AsyncMock) as check:
+                self.assertEqual((await client.post("/api/accounts/4/check")).status_code, 409)
+                check.assert_not_awaited()
+                check.side_effect = [
+                    {"connected": True}, TimeoutError("Synthetic timeout"),
+                    {"connected": False}, {"connected": True},
+                ]
+                available = (await client.post(route)).json()
+                self.assertEqual(available["state"], "available")
+                self.assertIsNotNone(available["last_success_at"])
+                with (
+                    patch.object(main.channel_monitor, "account_id", 1),
+                    patch.object(main.channel_monitor, "stop", new_callable=AsyncMock) as stop,
+                ):
+                    unavailable = (await client.post(route)).json()
+                    self.assertEqual(unavailable["state"], "unavailable")
+                    self.assertEqual(unavailable["last_success_at"], available["last_success_at"])
+                    stop.assert_awaited_once()
+                denied = await client.post("/api/monitor/start", json={"account_id": 1, "channel_ids": [1]})
+                self.assertEqual(denied.status_code, 409)
+                unauthorized = (await client.post(route)).json()
+                self.assertEqual(unauthorized["state"], "unauthorized")
+                self.assertEqual(unauthorized["last_success_at"], available["last_success_at"])
+                restored = (await client.post(route)).json()
+                self.assertEqual(restored["state"], "available")
+                self.assertGreater(restored["last_success_at"], available["last_success_at"])
+                self.assertEqual(check.await_count, 4)
+
+        async with self.backend() as (client, _):
+            accounts = (await client.get("/api/accounts")).json()
+            self.assertEqual(next(account for account in accounts if account["id"] == 1)["availability"], restored)
+            self.assertEqual(next(account for account in accounts if account["id"] == 2)["availability"]["state"], "unknown")
+
     async def test_source_permissions_default_off_and_persist_independently(self):
         async with self.backend() as (client, _):
             await self.seed_chat_accounts()

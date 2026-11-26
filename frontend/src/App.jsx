@@ -296,6 +296,13 @@ function AccountRoleOptions() {
   return accountRoleOptions.map(([value, label]) => <option key={value} value={value}>{label}</option>)
 }
 
+const availabilityLabels = {
+  unknown: 'Ще не перевірено',
+  available: 'Доступний',
+  unauthorized: 'Авторизацію втрачено',
+  unavailable: 'Тимчасово недоступний',
+}
+
 const chatTypeLabels = {
   channel: 'Канал', supergroup: 'Супергрупа', group: 'Група', private: 'Приватний чат',
 }
@@ -680,6 +687,21 @@ function AccountsPage() {
     }
   }
 
+  async function checkAvailability(id) {
+    setEditingAccounts(true)
+    setError('')
+    try {
+      const response = await fetch(`${API_URL}/api/accounts/${id}/check`, { method: 'POST' })
+      if (!response.ok) throw new Error()
+      const availability = await response.json()
+      setAccounts(current => current.map(account => account.id === id ? { ...account, availability } : account))
+    } catch {
+      setError('Не вдалося перевірити доступність акаунта.')
+    } finally {
+      setEditingAccounts(false)
+    }
+  }
+
   async function applyBulkRole() {
     const roles = new Set(accounts.filter(account => selectedIds.includes(account.id)).map(account => account.role ?? null))
     const body = { account_ids: selectedIds, role: bulkRole === 'none' ? null : bulkRole }
@@ -1056,6 +1078,12 @@ function AccountsPage() {
                           ? 'Connected'
                           : 'Not connected'}
                       </span>
+                      <p className="mt-2 text-xs text-gray-400">
+                        {availabilityLabels[account.availability?.state ?? 'unknown']}
+                      </p>
+                      {account.availability?.last_success_at && <p className="mt-1 text-xs text-gray-400">
+                        Остання успішна перевірка {localDate(account.availability.last_success_at)}
+                      </p>}
                     </td>
 
                     <td className="px-3 py-4">
@@ -1083,7 +1111,13 @@ function AccountsPage() {
                           className="rounded-lg px-2 py-1 text-xs text-gray-300 hover:bg-white/10">
                           Чати
                         </button>
-                        {account.status !== 'connected' && (
+                        <button type="button" onClick={() => checkAvailability(account.id)}
+                          disabled={controlsDisabled || account.enabled === false}
+                          aria-label={`Перевірити доступність ${account.name}`}
+                          className="rounded-lg px-2 py-1 text-xs text-gray-300 hover:bg-white/10 disabled:opacity-40">
+                          Перевірити
+                        </button>
+                        {(account.status !== 'connected' || account.availability?.state === 'unauthorized') && (
                           <button
                             onClick={() => connectAccount(account)}
                             disabled={controlsDisabled || account.enabled === false}
