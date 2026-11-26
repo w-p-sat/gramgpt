@@ -1,17 +1,31 @@
 from datetime import datetime, timedelta
 from hashlib import sha256
 from ipaddress import ip_address
+from typing import Literal
 
 from fastapi import HTTPException, Request, Response
 from sqlalchemy import delete, func, literal, select, update
 from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from models import Candidate, CandidateInquiry, CandidateInquiryAnalysis, CandidateInquiryReceipt, CandidateReplyDraft, TelegramSourcePermission
+from models import Candidate, CandidateDialogEvent, CandidateInquiry, CandidateInquiryAnalysis, CandidateInquiryReceipt, CandidateReplyDraft, TelegramSourcePermission
 from vacancy_api import utc_now
 
 
 CANDIDATE_RETENTION_DAYS = 90
+ACTIVE_DIALOG_STATES = ("new", "in_review")
+DialogAction = Literal["review", "handoff", "close", "opt_out", "request_deletion"]
+DIALOG_TRANSITIONS = {
+    "review": (("new", "human_review"), "in_review"),
+    "handoff": (ACTIVE_DIALOG_STATES, "human_review"),
+    "close": (("new", "in_review", "human_review"), "closed"),
+    "opt_out": (("new", "in_review", "human_review", "closed"), "opted_out"),
+    "request_deletion": (("new", "in_review", "human_review", "closed", "opted_out"), "deletion_requested"),
+}
+INBOUND_PRIVACY_SIGNALS = {
+    "/stop": "opt_out", "стоп": "opt_out",
+    "/delete": "request_deletion", "видалити мої дані": "request_deletion",
+}
 
 
 def inquiry_key(user_id: int, received_at: datetime, text: str) -> str:
@@ -50,6 +64,29 @@ async def require_candidate(db: AsyncSession, candidate_id: int) -> Candidate:
     return row
 
 
+async def transition_dialog(db: AsyncSession, candidate: Candidate, action: DialogAction, origin: str) -> Candidate:
+    allowed, status = DIALOG_TRANSITIONS[action]
+    previous = candidate.status
+    if previous == status:
+        return candidate
+    if previous not in allowed:
+        raise HTTPException(status_code=409, detail="Ця дія недоступна для поточного стану діалогу")
+    changed = await db.scalar(update(Candidate).where(
+        Candidate.id == candidate.id, Candidate.status == previous, Candidate.expires_at > utc_now(),
+    ).values(status=status).returning(Candidate))
+    if changed is None:
+        raise HTTPException(status_code=409, detail="Стан діалогу вже змінився")
+    db.add(CandidateDialogEvent(
+        candidate_id=candidate.id, previous_status=previous, status=status, origin=origin, occurred_at=utc_now(),
+    ))
+    if status in ("opted_out", "deletion_requested"):
+        await db.execute(update(TelegramSourcePermission).where(
+            TelegramSourcePermission.telegram_chat_id == candidate.telegram_user_id,
+            TelegramSourcePermission.operation.in_(("candidate_inquiry", "ai_analysis")),
+        ).values(allowed=False))
+    return changed
+
+
 async def register_candidate(db: AsyncSession, user_id: int, confirmed_at: datetime) -> None:
     statement = insert(Candidate).values(
         telegram_user_id=user_id, status="new", created_at=confirmed_at,
@@ -85,10 +122,12 @@ async def initialize_candidates(db: AsyncSession) -> None:
 
 async def purge_candidate_data(db: AsyncSession, user_ids) -> None:
     await db.execute(update(TelegramSourcePermission).where(
-        TelegramSourcePermission.operation == "candidate_inquiry",
+        TelegramSourcePermission.operation.in_(("candidate_inquiry", "ai_analysis")),
         TelegramSourcePermission.telegram_chat_id.in_(user_ids),
     ).values(allowed=False))
     inquiry_ids = select(CandidateInquiry.id).where(CandidateInquiry.telegram_user_id.in_(user_ids))
+    candidate_ids = select(Candidate.id).where(Candidate.telegram_user_id.in_(user_ids))
+    await db.execute(delete(CandidateDialogEvent).where(CandidateDialogEvent.candidate_id.in_(candidate_ids)))
     await db.execute(delete(CandidateReplyDraft).where(CandidateReplyDraft.inquiry_id.in_(inquiry_ids)))
     await db.execute(delete(CandidateInquiryAnalysis).where(CandidateInquiryAnalysis.inquiry_id.in_(inquiry_ids)))
     await db.execute(delete(CandidateInquiryReceipt).where(CandidateInquiryReceipt.telegram_user_id.in_(user_ids)))

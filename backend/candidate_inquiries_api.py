@@ -11,11 +11,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from chat_sync_service import SourcePermissionUpdate, set_source_permission
 from candidate_matching import latest_candidate_analysis, matching_vacancies
 from candidate_store import (
-    inquiry_by_receipt, inquiry_key, local_candidate_access, prune_expired_candidates,
-    purge_candidate_data, record_inquiry_receipt, register_candidate, require_candidate,
+    ACTIVE_DIALOG_STATES, INBOUND_PRIVACY_SIGNALS, DialogAction, inquiry_by_receipt, inquiry_key, local_candidate_access,
+    prune_expired_candidates, purge_candidate_data, record_inquiry_receipt, register_candidate, require_candidate, transition_dialog,
 )
 from models import (
-    Candidate, CandidateInquiry, TelegramAccount, TelegramAccountAvailability, TelegramAccountChat,
+    Candidate, CandidateDialogEvent, CandidateInquiry, TelegramAccount, TelegramAccountAvailability, TelegramAccountChat,
     TelegramChat, TelegramSourcePermission,
 )
 from telegram_service import DialogSyncError, read_inbound_inquiry
@@ -74,6 +74,22 @@ class CandidateMatches(BaseModel):
     vacancies: list[VacancyView] = Field(default_factory=list)
 
 
+class DialogTransition(BaseModel):
+    action: DialogAction
+
+
+class DialogEventView(BaseModel):
+    previous_status: str
+    status: str
+    origin: str
+    occurred_at: datetime
+
+
+class DialogView(BaseModel):
+    status: str
+    events: list[DialogEventView]
+
+
 def inquiry_access(account_id: int, user_id: int):
     return (
         select(TelegramAccount.phone)
@@ -88,6 +104,9 @@ def inquiry_access(account_id: int, user_id: int):
             TelegramChat.telegram_chat_id == user_id, TelegramChat.chat_type == "private",
             TelegramAccountChat.active.is_(True), TelegramAccountChat.rights["can_read"].as_boolean().is_(True),
             TelegramSourcePermission.operation == "candidate_inquiry", TelegramSourcePermission.allowed.is_(True),
+            ~select(Candidate.id).where(
+                Candidate.telegram_user_id == user_id, Candidate.status.in_(("opted_out", "deletion_requested")),
+            ).exists(),
         )
     )
 
@@ -168,6 +187,10 @@ def candidate_inquiries_router(get_db) -> APIRouter:
             raise HTTPException(status_code=409, detail="Доступ до звернення змінився")
         await register_candidate(db, row.telegram_user_id, row.consent_confirmed_at)
         await record_inquiry_receipt(db, data.account_id, data.telegram_user_id, data.telegram_message_id, row.id)
+        signal = INBOUND_PRIVACY_SIGNALS.get(row.text.strip().casefold())
+        if signal:
+            candidate = await db.scalar(select(Candidate).where(Candidate.telegram_user_id == row.telegram_user_id))
+            await transition_dialog(db, candidate, signal, "inbound")
         await db.commit()
         return InquiryView.from_record(row)
 
@@ -198,7 +221,7 @@ def candidate_inquiries_router(get_db) -> APIRouter:
         await prune_expired_candidates(db)
         candidate = await require_candidate(db, candidate_id)
         analysis = await latest_candidate_analysis(db, candidate.telegram_user_id)
-        if analysis is None or candidate.status in ("opted_out", "closed"):
+        if analysis is None or candidate.status not in ACTIVE_DIALOG_STATES:
             return CandidateMatches()
         matched = (
             await matching_vacancies(db, analysis.occupation, analysis.country, limit)
@@ -208,5 +231,26 @@ def candidate_inquiries_router(get_db) -> APIRouter:
             inquiry_id=analysis.inquiry_id, occupation=analysis.occupation, country=analysis.country,
             vacancies=[VacancyView.from_record(vacancy) for vacancy in matched],
         )
+
+    @router.get("/candidates/{candidate_id}/dialog")
+    async def get_dialog(candidate_id: int, db: DB) -> DialogView:
+        await prune_expired_candidates(db)
+        candidate = await require_candidate(db, candidate_id)
+        events = await db.scalars(select(CandidateDialogEvent).where(
+            CandidateDialogEvent.candidate_id == candidate_id,
+        ).order_by(CandidateDialogEvent.id.desc()).limit(100))
+        return DialogView(status=candidate.status, events=[
+            DialogEventView(previous_status=row.previous_status, status=row.status, origin=row.origin,
+                            occurred_at=row.occurred_at.replace(tzinfo=timezone.utc))
+            for row in events
+        ])
+
+    @router.post("/candidates/{candidate_id}/dialog")
+    async def update_dialog(candidate_id: int, data: DialogTransition, db: DB) -> DialogView:
+        await prune_expired_candidates(db)
+        candidate = await require_candidate(db, candidate_id)
+        await transition_dialog(db, candidate, data.action, "operator")
+        await db.commit()
+        return await get_dialog(candidate_id, db)
 
     return router

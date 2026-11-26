@@ -35,6 +35,7 @@ from database import Base
 from models import (
     AutomationControl,
     Candidate,
+    CandidateDialogEvent,
     CandidateInquiry,
     CandidateInquiryAnalysis,
     CandidateInquiryReceipt,
@@ -1416,6 +1417,48 @@ class ClassificationQueueAPITests(unittest.IsolatedAsyncioTestCase):
                 no_match = (await client.post(route, json=entry)).json()
                 self.assertEqual(no_match["kind"], "no_match")
                 telegram.assert_not_called()
+
+    async def test_dialog_simulation_handoffs_opt_outs_and_deletion_without_sending(self):
+        route = "/api/candidate-inquiries"
+        user = User(id=77, first_name="Fixture")
+        async with self.backend() as (client, _):
+            await self.seed_chat_accounts()
+            with patch("telegram_service.TelegramClient", return_value=self.dialog_client([user])):
+                self.assertEqual((await client.post("/api/accounts/2/chats/sync")).status_code, 200)
+            self.assertEqual((await client.put("/api/candidate-inquiry-sources/77", json={"allowed": True})).status_code, 200)
+            self.assertEqual((await client.put("/api/chats/77/permissions/ai_analysis", json={"allowed": True})).status_code, 200)
+            payload = {"account_id": 2, "telegram_user_id": 77, "telegram_message_id": 1, "consent_confirmed": True}
+            with patch("candidate_inquiries_api.read_inbound_inquiry", side_effect=[
+                InboundInquiryMessage("Synthetic inquiry", datetime(2026, 1, 2)),
+                InboundInquiryMessage("/stop", datetime(2026, 1, 3)),
+            ]) as reader, patch("telegram_service.TelegramClient") as telegram:
+                record = (await client.post(route, json=payload)).json()
+                candidate, = (await client.get("/api/candidates")).json()
+                root = f"/api/candidates/{candidate['id']}"
+                dialog = root + "/dialog"
+                self.assertEqual((await client.post(dialog, json={"action": "handoff"})).json()["status"], "human_review")
+                reply = await client.post(root + "/reply-drafts", json={"inquiry_id": record["id"]})
+                self.assertEqual(reply.status_code, 409)
+                with patch("candidate_analysis_api.classify_job_request") as ai:
+                    denied = await client.post(f"{route}/{record['id']}/analysis", json={"consent_confirmed": True})
+                    self.assertEqual(denied.status_code, 409)
+                    ai.assert_not_called()
+                self.assertEqual((await client.post(dialog, json={"action": "review"})).json()["status"], "in_review")
+                self.assertEqual((await client.post(route, json={**payload, "telegram_message_id": 2})).status_code, 201)
+                stopped = (await client.get(dialog)).json()
+                self.assertEqual(stopped["status"], "opted_out")
+                self.assertEqual(stopped["events"][0]["origin"], "inbound")
+                self.assertEqual((await client.post(route, json={**payload, "telegram_message_id": 3})).status_code, 409)
+                self.assertEqual((await client.post(dialog, json={"action": "review"})).status_code, 409)
+                deletion = (await client.post(dialog, json={"action": "request_deletion"})).json()
+                self.assertEqual(deletion["status"], "deletion_requested")
+                self.assertEqual((await client.delete(root)).status_code, 204)
+                self.assertEqual(reader.await_count, 2)
+                telegram.assert_not_called()
+            async with self.sessions() as db:
+                self.assertEqual((await db.scalars(select(CandidateDialogEvent))).all(), [])
+                self.assertFalse((await db.get(TelegramSourcePermission, (77, "ai_analysis"))).allowed)
+            self.assertEqual((await client.get(route)).json(), [])
 
     async def test_shutdown_drains_active_job(self):
         entered = threading.Event()

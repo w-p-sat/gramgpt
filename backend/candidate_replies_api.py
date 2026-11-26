@@ -8,12 +8,11 @@ from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from candidate_matching import matching_vacancies, preference_match
-from candidate_store import local_candidate_access, prune_expired_candidates, require_candidate
+from candidate_store import ACTIVE_DIALOG_STATES, local_candidate_access, prune_expired_candidates, require_candidate
 from models import Candidate, CandidateInquiry, CandidateInquiryAnalysis, CandidateReplyDraft, TelegramSourcePermission, Vacancy
 from vacancy_api import is_current_vacancy, require_vacancy, utc_now
 
 
-ACTIVE_DIALOG_STATES = ("new", "in_review")
 RECRUITING_INTRO = "Вітаю! На зв’язку рекрутинговий сервіс GramGPT."
 
 

@@ -1,6 +1,6 @@
 ﻿# Прогрес GramGPT
 
-Завершено 68 із 80 кроків (85%). Наступний крок — 69.
+Завершено 69 із 80 кроків (86,25%). Наступний крок — 70.
 
 | Крок | Статус | Файли та результат | Тести або проблеми |
 | --- | --- | --- | --- |
@@ -46,7 +46,8 @@
 | 66. AI-аналіз вхідних звернень | completed | backend/models.py, backend/candidate_store.py, backend/candidate_analysis_api.py, backend/candidate_matching.py, backend/main.py, backend/test_classification_queue_api.py. Окрема згода, приховування контактів і збереження наміру, професії, країни, релевантності й упевненості. | 3 тести аналізу, дедуплікації й видалення пройшли. |
 | 67. Підбір вакансій | completed | backend/candidate_inquiries_api.py, backend/candidate_matching.py, backend/candidate_store.py, backend/test_classification_queue_api.py. Зіставлення професії та країни з чинними перевіреними вакансіями. | 2 тести аналізу й актуальності підбору пройшли. |
 | 68. Чернетки відповідей | completed | backend/models.py, backend/candidate_store.py, backend/candidate_matching.py, backend/candidate_replies_api.py, backend/main.py, backend/test_classification_queue_api.py. Локальні чернетки з перевіреними фактами або уточненням. | 3 тести чернеток, відповідностей і конфіденційності пройшли. |
-| 69–80 | pending | Послідовність у PLAN.md. | — |
+| 69. Обробка діалогів | completed | backend/models.py, backend/candidate_store.py, backend/candidate_inquiries_api.py, backend/candidate_analysis_api.py, backend/candidate_replies_api.py, backend/test_classification_queue_api.py. Стани, передача людині, відмова й видалення. | 3 тести, включно із симуляцією діалогу, пройшли. |
+| 70–80 | pending | Послідовність у PLAN.md. | — |
 
 Координатор перевіряє дозволи каталогу під час розподілу завдань. Вхідні звернення реєструються вручну з підтвердженням згоди й перевіркою одного повідомлення.
 

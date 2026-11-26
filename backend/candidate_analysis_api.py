@@ -11,7 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from ai_service import GeminiError, classify_job_request
 from candidate_matching import matching_vacancies
-from candidate_store import local_candidate_access, prune_expired_candidates
+from candidate_store import ACTIVE_DIALOG_STATES, local_candidate_access, prune_expired_candidates
 from models import Candidate, CandidateInquiry, CandidateInquiryAnalysis, TelegramSourcePermission
 from vacancy_api import utc_now
 
@@ -57,7 +57,7 @@ def analysis_access(inquiry_id: int, now: datetime):
         select(CandidateInquiry)
         .join(Candidate, Candidate.telegram_user_id == CandidateInquiry.telegram_user_id)
         .where(
-            CandidateInquiry.id == inquiry_id, Candidate.expires_at > now, Candidate.status != "opted_out",
+            CandidateInquiry.id == inquiry_id, Candidate.expires_at > now, Candidate.status.in_(ACTIVE_DIALOG_STATES),
             permitted("candidate_inquiry"), permitted("ai_analysis"),
         )
     )

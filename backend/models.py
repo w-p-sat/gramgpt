@@ -484,6 +484,17 @@ class CandidateReplyDraft(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime)
 
 
+class CandidateDialogEvent(Base):
+    __tablename__ = "candidate_dialog_events"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    candidate_id: Mapped[int] = mapped_column(ForeignKey("candidates.id", ondelete="CASCADE"), index=True)
+    previous_status: Mapped[str] = mapped_column(String(18))
+    status: Mapped[str] = mapped_column(String(18))
+    origin: Mapped[str] = mapped_column(String(12))
+    occurred_at: Mapped[datetime] = mapped_column(DateTime)
+
+
 class CommentDraft(Base):
     __tablename__ = "comment_drafts"
 
