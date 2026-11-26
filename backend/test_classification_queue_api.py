@@ -34,6 +34,7 @@ from coordinator_service import CoordinatorQueueFull
 from database import Base
 from models import (
     AutomationControl,
+    CandidateInquiry,
     ClassificationJob,
     ClassificationJobError,
     CoordinatorControl,
@@ -1172,6 +1173,45 @@ class ClassificationQueueAPITests(unittest.IsolatedAsyncioTestCase):
         revoked.assert_awaited_once()
         sender.send_message.assert_not_awaited()
         sender.disconnect.assert_awaited_once()
+
+    async def test_candidate_inquiry_requires_consent_permission_and_an_authentic_incoming_message(self):
+        route = "/api/candidate-inquiries"
+        user = User(id=77, first_name="Synthetic candidate")
+        async with self.backend() as (client, _):
+            await self.seed_chat_accounts()
+            with patch("telegram_service.TelegramClient", return_value=self.dialog_client([user])):
+                self.assertEqual((await client.post("/api/accounts/2/chats/sync")).status_code, 200)
+            entry = {"account_id": 2, "telegram_user_id": 77, "telegram_message_id": 9}
+            reader = self.dialog_client([])
+            reader.get_entity = AsyncMock(return_value=user)
+            reading = dict(id=9, sender_id=77, date=datetime(2026, 1, 2, tzinfo=timezone.utc),
+                           message="Synthetic opt-in inquiry", fwd_from=None)
+            reader.get_messages = AsyncMock(side_effect=[
+                SimpleNamespace(**{**reading, "out": True}), SimpleNamespace(**{**reading, "out": False}),
+            ])
+            reader.send_message = AsyncMock()
+            with patch("telegram_service.TelegramClient", return_value=reader) as factory:
+                self.assertEqual((await client.post(route, json=entry)).status_code, 409)
+                consent = {**entry, "consent_confirmed": True}
+                self.assertEqual((await client.post(route, json=consent)).status_code, 409)
+                factory.assert_not_called()
+                self.assertEqual((await client.put("/api/candidate-inquiry-sources/77", json={"allowed": True})).status_code, 200)
+                outgoing = await client.post(route, json=consent)
+                self.assertEqual(outgoing.status_code, 409)
+                accepted = await client.post(route, json=consent)
+                self.assertEqual(accepted.status_code, 201)
+                saved = accepted.json()
+                self.assertEqual(saved["telegram_user_id"], 77)
+                self.assertEqual(saved["received_at"], "2026-01-02T00:00:00Z")
+                self.assertNotIn("Synthetic opt-in inquiry", accepted.text)
+                self.assertEqual((await client.post(route, json=consent)).json(), saved)
+                self.assertEqual(reader.get_messages.await_count, 2)
+                reader.send_message.assert_not_awaited()
+            async with self.sessions() as db:
+                rows = (await db.scalars(select(CandidateInquiry))).all()
+                self.assertEqual([row.text for row in rows], ["Synthetic opt-in inquiry"])
+        async with self.backend() as (client, _):
+            self.assertEqual((await client.get(route)).json(), [saved])
 
     async def test_shutdown_drains_active_job(self):
         entered = threading.Event()

@@ -422,6 +422,19 @@ class PublicationPlan(Base):
     finished_at: Mapped[datetime | None] = mapped_column(DateTime)
 
 
+class CandidateInquiry(Base):
+    __tablename__ = "candidate_inquiries"
+    __table_args__ = (UniqueConstraint("account_id", "telegram_user_id", "telegram_message_id"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    account_id: Mapped[int | None] = mapped_column(ForeignKey("telegram_accounts.id", ondelete="SET NULL"))
+    telegram_user_id: Mapped[int] = mapped_column(Integer, index=True)
+    telegram_message_id: Mapped[int] = mapped_column(Integer)
+    text: Mapped[str] = mapped_column(String(4000))
+    received_at: Mapped[datetime] = mapped_column(DateTime)
+    consent_confirmed_at: Mapped[datetime] = mapped_column(DateTime)
+
+
 class CommentDraft(Base):
     __tablename__ = "comment_drafts"
 

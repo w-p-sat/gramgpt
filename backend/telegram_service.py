@@ -1,6 +1,7 @@
 
 import asyncio
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 
 from telethon import TelegramClient
@@ -45,6 +46,12 @@ class DialogSyncError(Exception):
 
 class PublicationNotSent(ValueError):
     pass
+
+
+@dataclass(frozen=True)
+class InboundInquiryMessage:
+    text: str
+    received_at: datetime
 
 
 def account_dialog(entity) -> AccountDialog | None:
@@ -266,6 +273,35 @@ async def publish_recruiting_announcement(phone: str, chat_id: int, text: str, c
         if type(message.id) is not int or message.id <= 0:
             raise RuntimeError("Publication outcome is unavailable")
         return message.id
+    finally:
+        await client.disconnect()
+
+
+async def read_inbound_inquiry(phone: str, telegram_user_id: int, message_id: int) -> InboundInquiryMessage:
+    client = TelegramClient(
+        str(get_session_path(phone)), TELEGRAM_API_ID, TELEGRAM_API_HASH,
+        receive_updates=False, flood_sleep_threshold=0, request_retries=0,
+    )
+    try:
+        await client.connect()
+        if not await client.is_user_authorized():
+            raise DialogSyncError("unauthorized")
+        user = await client.get_entity(telegram_user_id)
+        if not isinstance(user, User) or user.id != telegram_user_id or user.is_self or user.deleted:
+            raise ValueError("Candidate conversation is unavailable")
+        message = await client.get_messages(user, ids=message_id)
+        if (
+            message is None or message.id != message_id or message.out or message.sender_id != telegram_user_id
+            or message.fwd_from is not None
+        ):
+            raise ValueError("Message is not a direct inbound inquiry")
+        text = (message.message or "").strip()
+        if not 1 <= len(text) <= 4000 or not isinstance(message.date, datetime):
+            raise ValueError("Inquiry does not contain valid text")
+        received = message.date
+        if received.tzinfo is None:
+            received = received.replace(tzinfo=timezone.utc)
+        return InboundInquiryMessage(text, received.astimezone(timezone.utc).replace(tzinfo=None))
     finally:
         await client.disconnect()
 

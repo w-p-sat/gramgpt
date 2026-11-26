@@ -1,0 +1,141 @@
+import asyncio
+from datetime import datetime, timezone
+from typing import Annotated
+
+from fastapi import APIRouter, Depends, HTTPException, Query
+from pydantic import BaseModel, Field, StrictBool
+from sqlalchemy import and_, literal, or_, select
+from sqlalchemy.dialects.sqlite import insert
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from chat_sync_service import SourcePermissionUpdate, set_source_permission
+from models import (
+    CandidateInquiry, TelegramAccount, TelegramAccountAvailability, TelegramAccountChat,
+    TelegramChat, TelegramSourcePermission,
+)
+from telegram_service import DialogSyncError, read_inbound_inquiry
+from vacancy_api import utc_now
+
+
+class InquiryInput(BaseModel):
+    account_id: int = Field(gt=0, lt=2**63, strict=True)
+    telegram_user_id: int = Field(gt=0, lt=2**63, strict=True)
+    telegram_message_id: int = Field(gt=0, lt=2**31, strict=True)
+    consent_confirmed: StrictBool = False
+
+
+class InquiryView(BaseModel):
+    id: int
+    account_id: int | None
+    telegram_user_id: int
+    telegram_message_id: int
+    received_at: datetime
+    consent_confirmed_at: datetime
+
+    @classmethod
+    def from_record(cls, row: CandidateInquiry) -> "InquiryView":
+        return cls(
+            id=row.id, account_id=row.account_id, telegram_user_id=row.telegram_user_id,
+            telegram_message_id=row.telegram_message_id, received_at=row.received_at.replace(tzinfo=timezone.utc),
+            consent_confirmed_at=row.consent_confirmed_at.replace(tzinfo=timezone.utc),
+        )
+
+
+class InquirySource(BaseModel):
+    telegram_user_id: int
+    title: str
+    allowed: bool
+
+
+def inquiry_access(account_id: int, user_id: int):
+    return (
+        select(TelegramAccount.phone)
+        .join(TelegramAccountChat, TelegramAccountChat.account_id == TelegramAccount.id)
+        .join(TelegramChat, TelegramChat.telegram_chat_id == TelegramAccountChat.telegram_chat_id)
+        .join(TelegramSourcePermission, TelegramSourcePermission.telegram_chat_id == TelegramChat.telegram_chat_id)
+        .outerjoin(TelegramAccountAvailability, TelegramAccountAvailability.account_id == TelegramAccount.id)
+        .where(
+            TelegramAccount.id == account_id, TelegramAccount.enabled.is_(True),
+            TelegramAccount.role == "recruiting", TelegramAccount.status == "connected",
+            or_(TelegramAccountAvailability.account_id.is_(None), TelegramAccountAvailability.state == "available"),
+            TelegramChat.telegram_chat_id == user_id, TelegramChat.chat_type == "private",
+            TelegramAccountChat.active.is_(True), TelegramAccountChat.rights["can_read"].as_boolean().is_(True),
+            TelegramSourcePermission.operation == "candidate_inquiry", TelegramSourcePermission.allowed.is_(True),
+        )
+    )
+
+
+def candidate_inquiries_router(get_db) -> APIRouter:
+    router = APIRouter(prefix="/api", tags=["candidate inquiries"])
+    DB = Annotated[AsyncSession, Depends(get_db)]
+
+    @router.get("/candidate-inquiry-sources")
+    async def list_inquiry_sources(
+        db: DB, limit: int = Query(default=100, ge=1, le=200), offset: int = Query(default=0, ge=0),
+    ) -> list[InquirySource]:
+        rows = await db.execute(
+            select(TelegramChat.telegram_chat_id, TelegramChat.title, TelegramSourcePermission.allowed)
+            .outerjoin(TelegramSourcePermission, and_(
+                TelegramSourcePermission.telegram_chat_id == TelegramChat.telegram_chat_id,
+                TelegramSourcePermission.operation == "candidate_inquiry",
+            ))
+            .where(TelegramChat.chat_type == "private")
+            .order_by(TelegramChat.title, TelegramChat.telegram_chat_id).limit(limit).offset(offset)
+        )
+        return [InquirySource(telegram_user_id=chat_id, title=title, allowed=bool(allowed)) for chat_id, title, allowed in rows]
+
+    @router.put("/candidate-inquiry-sources/{user_id}")
+    async def update_inquiry_source(user_id: int, data: SourcePermissionUpdate, db: DB) -> SourcePermissionUpdate:
+        if not 0 < user_id < 2**63 or not await set_source_permission(db, user_id, "candidate_inquiry", data.allowed):
+            raise HTTPException(status_code=404, detail="Приватний чат не знайдено")
+        return data
+
+    @router.get("/candidate-inquiries")
+    async def list_inquiries(db: DB, limit: int = Query(default=100, ge=1, le=200)) -> list[InquiryView]:
+        rows = await db.scalars(select(CandidateInquiry).order_by(
+            CandidateInquiry.received_at.desc(), CandidateInquiry.id.desc(),
+        ).limit(limit))
+        return [InquiryView.from_record(row) for row in rows]
+
+    @router.post("/candidate-inquiries", status_code=201)
+    async def register_inquiry(data: InquiryInput, db: DB) -> InquiryView:
+        if not data.consent_confirmed:
+            raise HTTPException(status_code=409, detail="Підтвердьте добровільне звернення кандидата")
+        access = inquiry_access(data.account_id, data.telegram_user_id)
+        phone = await db.scalar(access)
+        if phone is None:
+            raise HTTPException(status_code=409, detail="Потрібні дозвіл джерела та доступ активного рекрутингового акаунта")
+        identity = (
+            CandidateInquiry.account_id == data.account_id, CandidateInquiry.telegram_user_id == data.telegram_user_id,
+            CandidateInquiry.telegram_message_id == data.telegram_message_id,
+        )
+        existing = await db.scalar(select(CandidateInquiry).where(*identity))
+        if existing is not None:
+            return InquiryView.from_record(existing)
+        await db.rollback()
+        try:
+            async with asyncio.timeout(20):
+                message = await read_inbound_inquiry(phone, data.telegram_user_id, data.telegram_message_id)
+        except ValueError:
+            raise HTTPException(status_code=409, detail="Потрібне пряме вхідне повідомлення кандидата") from None
+        except DialogSyncError as error:
+            status = 409 if error.category == "unauthorized" else 503
+            raise HTTPException(status_code=status, detail="Не вдалося підтвердити доступ до звернення") from None
+        except Exception:
+            raise HTTPException(status_code=503, detail="Не вдалося прочитати повідомлення") from None
+        statement = insert(CandidateInquiry).from_select(
+            ["account_id", "telegram_user_id", "telegram_message_id", "text", "received_at", "consent_confirmed_at"],
+            select(
+                literal(data.account_id), literal(data.telegram_user_id), literal(data.telegram_message_id),
+                literal(message.text), literal(message.received_at), literal(utc_now()),
+            ).where(access.where(TelegramAccount.phone == phone).exists()),
+        )
+        row = await db.scalar(statement.on_conflict_do_nothing().returning(CandidateInquiry))
+        if row is None:
+            row = await db.scalar(select(CandidateInquiry).where(*identity))
+        if row is None:
+            raise HTTPException(status_code=409, detail="Доступ до звернення змінився")
+        await db.commit()
+        return InquiryView.from_record(row)
+
+    return router

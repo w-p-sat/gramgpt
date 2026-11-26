@@ -54,6 +54,7 @@ from publication_drafts_api import publication_drafts_router
 from publication_sources_api import publication_sources_router
 from publication_plans_api import publication_plans_router
 from publication_service import run_publication_task
+from candidate_inquiries_api import candidate_inquiries_router
 
 
 from telegram_service import (
@@ -184,6 +185,7 @@ app.include_router(publication_templates_router(get_db))
 app.include_router(publication_drafts_router(get_db))
 app.include_router(publication_sources_router(get_db))
 app.include_router(publication_plans_router(get_db))
+app.include_router(candidate_inquiries_router(get_db))
 
 
 async def get_account(account_id: int, db: AsyncSession):

@@ -18,7 +18,7 @@ SYNC_ROLES = ("monitoring", "recruiting")
 PUBLIC_SOURCE_URL = re.compile(r"(?:https?://)?(?:t\.me|telegram\.me)/([a-z0-9_]+)/?", re.IGNORECASE | re.ASCII)
 USERNAME_REFERENCE = re.compile(r"[a-z][a-z0-9_]{3,30}[a-z0-9]", re.IGNORECASE | re.ASCII)
 ID_REFERENCE = re.compile(r"-?[0-9]{1,19}")
-SourceOperation = Literal["monitoring", "ai_analysis", "recruiting_publication"]
+SourceOperation = Literal["monitoring", "ai_analysis", "recruiting_publication", "candidate_inquiry"]
 
 
 class SourcePermissionUpdate(BaseModel):
@@ -35,7 +35,7 @@ async def set_source_permission(
     db: AsyncSession, chat_id: int, operation: SourceOperation, allowed: bool,
 ) -> bool:
     chat = await db.get(TelegramChat, chat_id)
-    if chat is None:
+    if chat is None or (operation == "candidate_inquiry" and chat.chat_type != "private"):
         return False
     await write_source_permission(db, chat_id, operation, allowed)
     await db.commit()

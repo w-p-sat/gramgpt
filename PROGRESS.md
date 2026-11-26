@@ -1,6 +1,6 @@
 ﻿# Прогрес GramGPT
 
-Завершено 62 із 80 кроків (77,5%). Наступний крок — 63.
+Завершено 63 із 80 кроків (78,75%). Наступний крок — 64.
 
 | Крок | Статус | Файли та результат | Тести або проблеми |
 | --- | --- | --- | --- |
@@ -40,7 +40,8 @@
 | 60. Планування публікацій | completed | backend/models.py, backend/publication_plans_api.py, backend/main.py, backend/test_classification_queue_api.py, frontend/src/App.jsx. Календар, скасування, перевірка актуальності й атомарне резервування ліміту. | 2 тести API, збірка, lint і браузерний тест пройшли. |
 | 61. Обробник публікацій | completed | backend/models.py, backend/database.py, backend/publication_rules.py, backend/publication_service.py, backend/publication_plans_api.py, backend/coordinator_service.py, backend/telegram_service.py, backend/main.py, backend/test_classification_queue_api.py. Обробник із симуляцією за замовчуванням і повторною перевіркою перед відправленням. | Пройшли тести підмінного Telegram, невизначеного результату, відкликання дозволу, відновлення та міграції. |
 | 62. Інтерфейс вакансій | completed | frontend/src/App.jsx, frontend/src/VacancyWorkflows.jsx. Каталог, імпорт, шаблони, джерела, чернетки, календар та історія. | 4 інтеграційні тести, збірка, lint і наскрізний браузерний тест пройшли. |
-| 63–80 | pending | Послідовність у PLAN.md. | — |
+| 63. Реєстрація вхідних звернень | completed | backend/models.py, backend/chat_sync_service.py, backend/telegram_service.py, backend/candidate_inquiries_api.py, backend/main.py, backend/test_classification_queue_api.py. Реєстрація підтвердженого прямого вхідного повідомлення з погодженого приватного чату. | 2 тести з підмінним Telegram пройшли. |
+| 64–80 | pending | Послідовність у PLAN.md. | — |
 
 Координатор перевіряє дозволи каталогу під час розподілу завдань. Поточний монітор та AI-черга використовують власні списки джерел. Розподіл вхідних звернень очікує на модель добровільних звернень із кроку 63.
 
