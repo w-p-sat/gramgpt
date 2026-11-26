@@ -827,6 +827,57 @@ class ClassificationQueueAPITests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(cleared["automation"], {"enabled": False, "emergency_stopped": False})
             self.assertEqual((await client.post(base + "/start")).status_code, 409)
 
+    async def test_scheduler_respects_persisted_pause_hours_and_one_shot_after_restart(self):
+        base = "/api/coordinator"
+        schedule_url = base + "/schedules"
+        group_hours = {"timezone": "Europe/Kyiv", "windows": [{"weekday": 0, "start": "22:00", "end": "02:00"}]}
+        override = {"timezone": "Europe/Kyiv", "windows": [{"weekday": 1, "start": "03:00", "end": "04:00"}]}
+        telegram = self.dialog_client([self.synthetic_channel()])
+        with (
+            patch("coordinator_service.datetime", wraps=datetime) as clock,
+            patch("telegram_service.TelegramClient", return_value=telegram) as factory,
+        ):
+            clock.now.return_value = datetime(2026, 7, 7, 0, 10, tzinfo=timezone.utc)
+            async with self.backend() as (client, _):
+                await self.seed_chat_accounts()
+                self.assertEqual((await client.patch("/api/accounts/2/enabled", json={"enabled": False})).status_code, 200)
+                self.assertEqual((await client.put(base + "/role-work-hours/monitoring", json=group_hours)).status_code, 200)
+                created = await client.post(schedule_url, json={
+                    "task_type": "sync", "run_at": "2026-07-07T03:00:00+03:00", "enabled": True,
+                })
+                self.assertEqual(created.status_code, 201)
+                self.assertTrue((await client.post(base + "/pause")).json()["paused"])
+                self.assertTrue((await client.post(base + "/start")).json()["running"])
+                await asyncio.sleep(0.6)
+                self.assertEqual((await client.get(base + "/stats")).json()["pending"], 0)
+                factory.assert_not_called()
+
+            async with self.backend() as (client, _):
+                state = (await client.get(base + "/status")).json()
+                self.assertFalse(state["running"])
+                self.assertTrue(state["paused"])
+                self.assertEqual((await client.get(schedule_url)).json(), [created.json()])
+                self.assertFalse((await client.post(base + "/resume")).json()["paused"])
+                self.assertTrue((await client.post(base + "/start")).json()["running"])
+                async with asyncio.timeout(8):
+                    while (await client.get(base + "/stats")).json()["pending"] != 1:
+                        await asyncio.sleep(0.06)
+                factory.assert_not_called()
+                self.assertEqual((await client.put("/api/accounts/1/work-hours", json=override)).status_code, 200)
+                async with asyncio.timeout(8):
+                    while (await client.get(base + "/stats")).json()["completed"] != 1:
+                        await asyncio.sleep(0.06)
+                self.assertFalse((await client.post(base + "/stop")).json()["running"])
+                factory.assert_called_once()
+
+            async with self.backend() as (client, _):
+                self.assertFalse((await client.get(base + "/status")).json()["running"])
+                remaining = (await client.get(schedule_url)).json()[0]
+                self.assertIsNone(remaining["next_run_at"])
+                self.assertFalse(remaining["enabled"])
+                self.assertEqual((await client.get(base + "/stats")).json()["completed"], 1)
+                factory.assert_called_once()
+
     async def test_shutdown_drains_active_job(self):
         entered = threading.Event()
         release = threading.Event()
