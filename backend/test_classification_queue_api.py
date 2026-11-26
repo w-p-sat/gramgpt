@@ -878,6 +878,39 @@ class ClassificationQueueAPITests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual((await client.get(base + "/stats")).json()["completed"], 1)
                 factory.assert_called_once()
 
+    async def test_vacancy_catalog_verifies_current_records_and_rechecks_edits(self):
+        route = "/api/vacancies"
+        fixture = {
+            "title": "Синтетична вакансія", "country": "Україна", "city": "Київ",
+            "salary": "1000 EUR", "terms": "Умови тестового прикладу",
+            "description": "Опис синтетичної вакансії", "source": "urn:test:vacancy-1",
+            "valid_until": "2099-01-01",
+        }
+        async with self.backend() as (client, _):
+            self.assertEqual((await client.post(route, json={**fixture, "source": " "})).status_code, 422)
+            created = await client.post(route, json=fixture)
+            self.assertEqual(created.status_code, 201)
+            record = created.json()
+            self.assertEqual((record["status"], record["verified_at"], record["current"]), ("draft", None, False))
+            self.assertEqual((await client.post(route, json={**fixture, "title": " синтетична   вакансія "})).status_code, 409)
+            vacancy = f"{route}/{record['id']}"
+            verified = (await client.post(vacancy + "/verify", json={"expected_updated_at": record["updated_at"]})).json()
+            self.assertTrue(verified["current"])
+            self.assertIsNotNone(verified["verified_at"])
+            self.assertEqual((await client.get(route, params={"status": "verified"})).json(), [verified])
+            edited = (await client.put(vacancy, json={**fixture, "salary": None})).json()
+            self.assertEqual((edited["status"], edited["salary"], edited["verified_at"]), ("draft", None, None))
+            stale = await client.post(vacancy + "/verify", json={"expected_updated_at": verified["updated_at"]})
+            self.assertEqual(stale.status_code, 409)
+            expired = (await client.put(vacancy, json={**fixture, "valid_until": "2000-01-01"})).json()
+            self.assertFalse(expired["current"])
+            self.assertEqual((await client.post(vacancy + "/verify")).status_code, 409)
+            archived = (await client.post(vacancy + "/archive")).json()
+            self.assertEqual(archived["status"], "archived")
+            self.assertEqual((await client.put(vacancy, json=fixture)).status_code, 409)
+        async with self.backend() as (client, _):
+            self.assertEqual((await client.get(vacancy)).json(), archived)
+
     async def test_shutdown_drains_active_job(self):
         entered = threading.Event()
         release = threading.Event()

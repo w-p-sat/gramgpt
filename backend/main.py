@@ -48,6 +48,7 @@ from schemas import (
 )
 from comment_service import get_post_comments
 from work_hours import WorkHours, save_work_hours
+from vacancy_api import vacancy_router
 
 
 from telegram_service import (
@@ -168,6 +169,9 @@ class NeuroPresetUpdate(BaseModel):
 async def get_db():
     async with AsyncSessionLocal() as session:
         yield session
+
+
+app.include_router(vacancy_router(get_db))
 
 
 async def get_account(account_id: int, db: AsyncSession):

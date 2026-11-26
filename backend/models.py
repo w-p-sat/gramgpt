@@ -1,7 +1,7 @@
 
-from datetime import datetime
+from datetime import date, datetime
 
-from sqlalchemy import Boolean, CheckConstraint, DateTime, Float, ForeignKey, Index, Integer, JSON, String, UniqueConstraint, true
+from sqlalchemy import Boolean, CheckConstraint, Date, DateTime, Float, ForeignKey, Index, Integer, JSON, String, UniqueConstraint, true
 from sqlalchemy.orm import Mapped, mapped_column
 
 from database import Base
@@ -342,6 +342,26 @@ class MonitoredPost(Base):
             name="uq_monitored_channel_post"
         ),
     )
+class Vacancy(Base):
+    __tablename__ = "vacancies"
+    __table_args__ = (CheckConstraint("status IN ('draft', 'verified', 'archived')"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    fingerprint: Mapped[str] = mapped_column(String(64), unique=True)
+    title: Mapped[str] = mapped_column(String(160))
+    country: Mapped[str] = mapped_column(String(90))
+    city: Mapped[str | None] = mapped_column(String(120))
+    salary: Mapped[str | None] = mapped_column(String(200))
+    terms: Mapped[str | None] = mapped_column(String(4000))
+    description: Mapped[str] = mapped_column(String(8000))
+    source: Mapped[str] = mapped_column(String(2000))
+    valid_until: Mapped[date | None] = mapped_column(Date)
+    status: Mapped[str] = mapped_column(String(12), index=True)
+    verified_at: Mapped[datetime | None] = mapped_column(DateTime)
+    created_at: Mapped[datetime] = mapped_column(DateTime)
+    updated_at: Mapped[datetime] = mapped_column(DateTime)
+
+
 class CommentDraft(Base):
     __tablename__ = "comment_drafts"
 

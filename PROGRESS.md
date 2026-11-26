@@ -1,6 +1,6 @@
 ﻿# Прогрес GramGPT
 
-Завершено 54 із 80 кроків (67,5%). Наступний крок — 55.
+Завершено 55 із 80 кроків (68,75%). Наступний крок — 56.
 
 | Крок | Статус | Файли та результат | Тести або проблеми |
 | --- | --- | --- | --- |
@@ -32,7 +32,8 @@
 | 52. Відновлення після переривання | completed | backend/models.py, backend/coordinator_service.py, backend/main.py, backend/test_classification_queue_api.py. Диспетчер має персистентне блокування власника й відновлює безпечні завдання. | 3 тести переривання, захисту від повторного запуску й сумісності пройшли. |
 | 53. Глобальне управління автоматизацією | completed | backend/automation_control.py, backend/models.py, backend/coordinator_service.py, backend/main.py, backend/monitor_service.py, backend/classification_queue.py, backend/classification_queue_api.py, backend/test_classification_queue_api.py, frontend/src/App.jsx. Загальний перемикач, пауза й аварійне блокування. | 4 тести API, збірка, lint і браузерна перевірка пройшли. |
 | 54. Тестування планувальника | completed | backend/test_classification_queue_api.py. Наскрізний сценарій паузи, перезапуску, нічного графіка, індивідуального перевизначення та одноразового запуску. | 65 тестів backend пройшли. |
-| 55–80 | pending | Послідовність у PLAN.md. | — |
+| 55. База вакансій | completed | backend/models.py, backend/vacancy_api.py, backend/main.py, backend/test_classification_queue_api.py. Каталог із полями вакансії, актуальністю, перевіркою й архівуванням. | 2 тести каталогу та міграції пройшли. |
+| 56–80 | pending | Послідовність у PLAN.md. | — |
 
 Координатор перевіряє дозволи каталогу під час розподілу завдань. Поточний монітор та AI-черга використовують власні списки джерел. Розподіл вхідних звернень очікує на модель добровільних звернень із кроку 63.
 
