@@ -694,6 +694,51 @@ class ClassificationQueueAPITests(unittest.IsolatedAsyncioTestCase):
         telegram.iter_messages.assert_not_called()
         telegram.disconnect.assert_awaited_once()
 
+    async def test_coordinator_analysis_uses_existing_queue_and_rechecks_source_permission(self):
+        coordinator = main.account_coordinator
+        base = "/api/coordinator"
+        authorized, withheld = -1000000000042, -1000000000043
+        async with self.backend() as (client, queue):
+            await self.seed_chat_accounts()
+            second = Channel(id=43, title="Unapproved source", photo=ChatPhotoEmpty(), date=None, megagroup=True)
+            telegram = self.dialog_client([self.synthetic_channel(), second])
+            with patch("telegram_service.TelegramClient", return_value=telegram):
+                self.assertEqual((await client.post("/api/accounts/1/chats/sync")).status_code, 200)
+            async with self.sessions() as db:
+                tracked = TelegramChannel(username="approved_source", telegram_chat_id=authorized)
+                db.add(tracked)
+                await db.flush()
+                db.add(MonitoredPost(channel_id=tracked.id, post_id=7, text="Synthetic opt-in",
+                                     telegram_chat_id=authorized))
+                await db.commit()
+                await coordinator.enqueue_task(db, "ai_analysis", chat_id=authorized)
+                await coordinator.enqueue_task(db, "ai_analysis", chat_id=withheld)
+            await self.request(client, "PUT", "/auto-analysis", json={
+                "enabled": True, "allowed_chat_ids": [authorized, withheld],
+            })
+            route = f"/api/chats/{authorized}/permissions/ai_analysis"
+            self.assertEqual((await client.put(route, json={"allowed": True})).status_code, 200)
+            self.assertTrue((await client.post(base + "/start")).json()["running"])
+            await self.wait_for(client, "/counts", "completed", 1)
+            self.classify.assert_called_once()
+            async with self.sessions() as db:
+                await coordinator.enqueue_task(db, "ai_analysis", chat_id=authorized)
+            async with asyncio.timeout(10):
+                while (await client.get(base + "/stats")).json()["completed"] != 2:
+                    await asyncio.sleep(0.06)
+            self.classify.assert_called_once()
+            self.assertEqual((await client.get(base + "/stats")).json()["pending"], 1)
+
+            self.assertEqual((await client.put(route, json={"allowed": False})).status_code, 200)
+            job_id = await queue.enqueue(authorized, 8, "Revoked synthetic text", catalog_permission_required=True)
+            await self.wait_for(client, "/counts", "pending", 1)
+            self.assertFalse((await client.post(base + "/stop")).json()["running"])
+            self.assertFalse(queue.running)
+            self.classify.assert_called_once()
+            async with self.sessions() as db:
+                job = await db.get(ClassificationJob, job_id)
+                self.assertEqual((job.status, job.attempts), ("pending", 0))
+
     async def test_shutdown_drains_active_job(self):
         entered = threading.Event()
         release = threading.Event()

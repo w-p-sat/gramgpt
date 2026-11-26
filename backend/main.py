@@ -5,7 +5,7 @@ from contextlib import asynccontextmanager, closing
 from datetime import datetime, timedelta, timezone
 from typing import Annotated
 
-from fastapi import FastAPI, Depends, HTTPException, Query, Response
+from fastapi import FastAPI, Depends, HTTPException, Query, Request, Response
 from coordinator_service import (
     BackgroundWorker, CoordinatorScheduleEntry, CoordinatorScheduleRequest, CoordinatorScheduleToggle,
     CoordinatorTaskEntry, TaskActivityEntry, TaskStatus, TaskType, account_coordinator,
@@ -88,9 +88,24 @@ async def lifespan(app: FastAPI):
         await sync_account_chats(db, account)
 
     async def start_dispatch_worker():
+        await control.enable_coordinator_analysis()
         return await account_coordinator.start_dispatch(
-            AsyncSessionLocal, {"sync": synchronize_task, "monitoring": channel_monitor.monitor_task},
+            AsyncSessionLocal, {"sync": synchronize_task, "monitoring": monitor_source_task, "ai_analysis": analyze_source_task},
         )
+
+    async def monitor_source_task(db: AsyncSession, task: CoordinatorTask):
+        await channel_monitor.monitor_task(db, task)
+        await control.enqueue_catalog_posts(db, task.chat_id)
+
+    async def analyze_source_task(db: AsyncSession, task: CoordinatorTask):
+        await control.enqueue_catalog_posts(db, task.chat_id)
+
+    async def stop_dispatch_worker():
+        control.queue.catalog_dispatch_enabled = False
+        try:
+            await account_coordinator.stop_dispatch()
+        finally:
+            await control.stop_for_coordinator()
 
     try:
         load_monitor_settings()
@@ -99,7 +114,7 @@ async def lifespan(app: FastAPI):
         async with account_coordinator.manage_background_workers(
             monitoring=BackgroundWorker(start_monitor_worker, stop_monitor_worker),
             classification=BackgroundWorker(control.start, control.stop),
-            coordinator=BackgroundWorker(start_dispatch_worker, account_coordinator.stop_dispatch),
+            coordinator=BackgroundWorker(start_dispatch_worker, stop_dispatch_worker),
         ):
             yield
     finally:
@@ -1321,15 +1336,18 @@ async def stop_coordinator(db: AsyncSession = Depends(get_db)):
 
 
 @app.post("/api/coordinator/pause")
-async def pause_coordinator(db: AsyncSession = Depends(get_db)):
+async def pause_coordinator(request: Request, db: AsyncSession = Depends(get_db)):
     await account_coordinator.pause_dispatch(db)
+    await request.app.state.classification_queue.stop_for_coordinator()
     return await get_coordinator_status(db)
 
 
 @app.post("/api/coordinator/resume")
-async def resume_coordinator(db: AsyncSession = Depends(get_db)):
+async def resume_coordinator(request: Request, db: AsyncSession = Depends(get_db)):
     if not await account_coordinator.resume_dispatch(db):
         raise HTTPException(status_code=409, detail="Ще триває обмеження Telegram")
+    if account_coordinator.dispatch_running:
+        await request.app.state.classification_queue.enable_coordinator_analysis()
     return await get_coordinator_status(db)
 
 

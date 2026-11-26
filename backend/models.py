@@ -37,6 +37,7 @@ class ClassificationJob(Base):
     attempts: Mapped[int] = mapped_column(Integer, default=0)
     available_at: Mapped[float] = mapped_column(Float, default=0)
     last_error: Mapped[str | None] = mapped_column(String)
+    catalog_permission_required: Mapped[bool] = mapped_column(Boolean, server_default="0")
 
 
 class ClassificationQueueSettings(Base):

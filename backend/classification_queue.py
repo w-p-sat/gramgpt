@@ -4,7 +4,7 @@ import time
 from collections.abc import Collection
 from datetime import datetime, timezone
 
-from sqlalchemy import func, select, update
+from sqlalchemy import and_, func, or_, select, update
 from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm import aliased
@@ -12,7 +12,20 @@ from sqlalchemy.orm import aliased
 from ai_service import GeminiError
 from classification_service import classify_and_store, message_text_hash
 from database import AsyncSessionLocal
-from models import ClassificationJob, ClassificationJobError
+from models import ClassificationJob, ClassificationJobError, CoordinatorControl, MonitorAISettings, TelegramSourcePermission
+
+
+def catalog_analysis_gate(job):
+    source_allowed = select(TelegramSourcePermission.telegram_chat_id).where(
+        TelegramSourcePermission.telegram_chat_id == job.chat_id,
+        TelegramSourcePermission.operation == "ai_analysis",
+        TelegramSourcePermission.allowed.is_(True),
+    ).correlate(job).exists()
+    auto_enabled = select(MonitorAISettings.id).where(
+        MonitorAISettings.id == 1, MonitorAISettings.enabled.is_(True),
+    ).exists()
+    unpaused = ~select(CoordinatorControl.id).where(CoordinatorControl.id == 1).exists()
+    return or_(job.catalog_permission_required.is_(False), and_(source_allowed, auto_enabled, unpaused))
 
 
 class ClassificationQueue:
@@ -48,6 +61,8 @@ class ClassificationQueue:
         self._claim_lock = asyncio.Lock()
         self._stopping = asyncio.Event()
         self._paused = False
+        self._catalog_only = False
+        self.catalog_dispatch_enabled = False
 
     @property
     def paused(self) -> bool:
@@ -79,18 +94,18 @@ class ClassificationQueue:
 
     async def enqueue(
         self, chat_id: int, message_id: int, post_text: str, *,
-        db: AsyncSession | None = None, revision: str | None = None,
+        db: AsyncSession | None = None, revision: str | None = None, catalog_permission_required: bool = False,
     ) -> int:
         if db is not None:
-            return await self._enqueue(db, chat_id, message_id, post_text, revision)
+            return await self._enqueue(db, chat_id, message_id, post_text, revision, catalog_permission_required)
         async with self.sessions() as session:
-            job_id = await self._enqueue(session, chat_id, message_id, post_text, revision)
+            job_id = await self._enqueue(session, chat_id, message_id, post_text, revision, catalog_permission_required)
             await session.commit()
             return job_id
 
     async def _enqueue(
         self, db: AsyncSession, chat_id: int, message_id: int,
-        post_text: str, revision: str | None,
+        post_text: str, revision: str | None, catalog_permission_required: bool,
     ) -> int:
         if chat_id not in self.allowed_chat_ids:
             raise PermissionError("Message source is not allowed for classification")
@@ -103,7 +118,7 @@ class ClassificationQueue:
         await db.execute(
             insert(ClassificationJob).values(
                 chat_id=chat_id, message_id=message_id, text_hash=text_hash,
-                post_text=post_text, status="pending",
+                post_text=post_text, status="pending", catalog_permission_required=catalog_permission_required,
             ).on_conflict_do_nothing(
                 index_elements=["chat_id", "message_id", "text_hash"],
             )
@@ -116,8 +131,9 @@ class ClassificationQueue:
             )
         )).scalar_one()
 
-    async def start(self) -> None:
+    async def start(self, *, catalog_only: bool = False) -> None:
         async with self._control:
+            self._catalog_only = catalog_only
             if self.running:
                 return
             if self._workers:
@@ -171,13 +187,22 @@ class ClassificationQueue:
                 older.message_id == ClassificationJob.message_id,
                 older.id < ClassificationJob.id,
                 older.status.in_(("pending", "processing")),
-            ).correlate(ClassificationJob).exists()
+                catalog_analysis_gate(older),
+            ).correlate(ClassificationJob)
+            if not self.catalog_dispatch_enabled:
+                earlier_revision = earlier_revision.where(older.catalog_permission_required.is_(False))
             next_id = select(ClassificationJob.id).where(
                 ClassificationJob.chat_id.in_(self.allowed_chat_ids),
                 ClassificationJob.status == "pending",
                 ClassificationJob.available_at <= time.time(),
-                ~earlier_revision,
-            ).order_by(ClassificationJob.id).limit(1).scalar_subquery()
+                catalog_analysis_gate(ClassificationJob),
+                ~earlier_revision.exists(),
+            )
+            if self._catalog_only:
+                next_id = next_id.where(ClassificationJob.catalog_permission_required.is_(True))
+            if not self.catalog_dispatch_enabled:
+                next_id = next_id.where(ClassificationJob.catalog_permission_required.is_(False))
+            next_id = next_id.order_by(ClassificationJob.id).limit(1).scalar_subquery()
             async with self.sessions() as db:
                 result = await db.execute(
                     update(ClassificationJob).where(
@@ -225,6 +250,18 @@ class ClassificationQueue:
     async def _process(self, job: ClassificationJob) -> None:
         try:
             async with self.sessions() as db:
+                if job.catalog_permission_required and (
+                    not self.catalog_dispatch_enabled or job.chat_id not in self.allowed_chat_ids or not await db.scalar(
+                        select(ClassificationJob.id).where(
+                            ClassificationJob.id == job.id, catalog_analysis_gate(ClassificationJob),
+                        )
+                    )
+                ):
+                    await db.execute(update(ClassificationJob).where(ClassificationJob.id == job.id).values(
+                        status="pending", attempts=func.max(ClassificationJob.attempts - 1, 0),
+                    ))
+                    await db.commit()
+                    return
                 await classify_and_store(
                     db, job.chat_id, job.message_id, job.post_text, timeout=self.timeout,
                 )

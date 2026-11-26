@@ -7,9 +7,12 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import func, select
 
-from classification_queue import ClassificationQueue
+from classification_queue import ClassificationQueue, catalog_analysis_gate
 from coordinator_service import account_coordinator
-from models import ClassificationJob, ClassificationJobError, ClassificationQueueSettings, MonitorAISettings
+from models import (
+    ClassificationJob, ClassificationJobError, ClassificationQueueSettings, CoordinatorControl,
+    MonitorAISettings, MonitoredPost, TelegramSourcePermission,
+)
 
 
 router = APIRouter(prefix="/api/classification-queue", tags=["classification queue"])
@@ -50,14 +53,40 @@ class QueueControl:
         self.queue = queue
         self.lock = asyncio.Lock()
         self.auto_analysis = AutoAnalysisSettings()
+        self._coordinator_started = False
 
     async def start(self) -> None:
         async with self.lock:
             await self.queue.start()
+            self._coordinator_started = False
 
     async def stop(self) -> None:
         async with self.lock:
             await self.queue.stop()
+            self._coordinator_started = False
+
+    async def stop_for_coordinator(self) -> None:
+        async with self.lock:
+            self.queue.catalog_dispatch_enabled = False
+            if self._coordinator_started:
+                await self.queue.stop()
+                self._coordinator_started = False
+
+    async def enable_coordinator_analysis(self) -> None:
+        async with self.lock:
+            self.queue.catalog_dispatch_enabled = True
+            if self.queue.running or not self.auto_analysis.enabled:
+                return
+            async with self.queue.sessions() as db:
+                pending = await db.scalar(select(ClassificationJob.id).where(
+                    ClassificationJob.catalog_permission_required.is_(True),
+                    ClassificationJob.chat_id.in_(self.auto_analysis.allowed_chat_ids),
+                    ClassificationJob.status.in_(("pending", "processing")),
+                    catalog_analysis_gate(ClassificationJob),
+                ).limit(1))
+            if pending is not None:
+                await self.queue.start(catalog_only=True)
+                self._coordinator_started = True
 
     async def load(self) -> None:
         async with self.queue.sessions() as db:
@@ -78,6 +107,36 @@ class QueueControl:
         if settings.enabled and chat_id in settings.allowed_chat_ids:
             await self.queue.enqueue(chat_id, message_id, text, db=db, revision=revision)
 
+    async def enqueue_catalog_posts(self, db: AsyncSession, chat_id: int) -> None:
+        async with self.lock:
+            settings = self.auto_analysis
+            if not self.queue.catalog_dispatch_enabled or not settings.enabled or chat_id not in settings.allowed_chat_ids:
+                return
+            if await db.get(CoordinatorControl, 1) is not None:
+                return
+            permission = await db.get(TelegramSourcePermission, (chat_id, "ai_analysis"))
+            if permission is None or not permission.allowed:
+                return
+            already_requested = select(ClassificationJob.id).where(
+                ClassificationJob.chat_id == chat_id,
+                ClassificationJob.message_id == MonitoredPost.post_id,
+                ClassificationJob.post_text == MonitoredPost.text,
+            ).correlate(MonitoredPost).exists()
+            posts = (await db.execute(
+                select(MonitoredPost.post_id, MonitoredPost.text)
+                .where(MonitoredPost.telegram_chat_id == chat_id, func.length(func.trim(MonitoredPost.text)) > 0, ~already_requested)
+                .order_by(MonitoredPost.id).limit(50)
+            )).all()
+            for post in posts:
+                if post.text.strip():
+                    await self.queue.enqueue(
+                        chat_id, post.post_id, post.text, db=db, catalog_permission_required=True,
+                    )
+            await db.commit()
+            if not self.queue.running:
+                await self.queue.start(catalog_only=True)
+                self._coordinator_started = True
+
     async def update_auto_analysis(self, settings: AutoAnalysisSettings) -> None:
         async with self.lock:
             async with self.queue.sessions() as db:
@@ -89,6 +148,9 @@ class QueueControl:
                     saved.allowed_chat_ids = settings.allowed_chat_ids
                 await self.queue.set_allowed_chat_ids(settings.allowed_chat_ids, db=db)
             self.auto_analysis = settings
+            if not settings.enabled and self._coordinator_started:
+                await self.queue.stop()
+                self._coordinator_started = False
 
     def apply_settings(self, settings: QueueSettings) -> None:
         self.queue.concurrency = settings.concurrency
@@ -124,7 +186,7 @@ class QueueControl:
                 self.apply_settings(settings)
             finally:
                 if running:
-                    await self.queue.start()
+                    await self.queue.start(catalog_only=self._coordinator_started)
 
 
 def get_control(request: Request) -> QueueControl:

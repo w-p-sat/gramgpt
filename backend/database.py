@@ -100,6 +100,11 @@ async def init_db():
             "CREATE UNIQUE INDEX IF NOT EXISTS ix_coordinator_schedules_account_type "
             "ON coordinator_schedules (task_type, account_id)"
         )
+        columns = await connection.exec_driver_sql("PRAGMA table_info(classification_jobs)")
+        if "catalog_permission_required" not in {row[1] for row in columns}:
+            await connection.exec_driver_sql(
+                "ALTER TABLE classification_jobs ADD COLUMN catalog_permission_required BOOLEAN NOT NULL DEFAULT 0"
+            )
 
 
 # Закриття підключення
