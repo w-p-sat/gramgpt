@@ -4,7 +4,6 @@ from pathlib import Path
 from contextlib import asynccontextmanager, closing
 from datetime import datetime, timezone
 from typing import Annotated
-from uuid import uuid4
 
 from fastapi import FastAPI, Depends, HTTPException, Query, Response
 from coordinator_service import (
@@ -35,18 +34,19 @@ from chat_sync_service import (
 )
 from monitor_service import channel_monitor
 from models import (
-    CoordinatorControl, CoordinatorSchedule, CoordinatorTask, TelegramAccount, TelegramAccountAvailability,
+    CoordinatorControl, CoordinatorRoleWorkHours, CoordinatorSchedule, CoordinatorTask,
+    TelegramAccount, TelegramAccountAvailability,
     TelegramAccountWorkHours,
     TelegramChat, NeuroPreset, TelegramChannel,
     MonitoredPost, CommentDraft, MessageClassification,
 )
 from telethon.errors import UnauthorizedError
 from schemas import (
-    AccountEnabledUpdate, AccountRoleState, AccountRoleUpdate,
+    AccountEnabledUpdate, AccountRole, AccountRoleState, AccountRoleUpdate,
     BulkAccountRoleUpdate, TelegramAccountCreate,
 )
 from comment_service import get_post_comments
-from work_hours import WorkHours
+from work_hours import WorkHours, save_work_hours
 
 
 from telegram_service import (
@@ -417,10 +417,7 @@ async def read_account_work_hours(account_id: int, db: AsyncSession = Depends(ge
 @app.put("/api/accounts/{account_id}/work-hours")
 async def save_account_work_hours(account_id: int, data: WorkHours, db: AsyncSession = Depends(get_db)) -> WorkHours:
     await get_account(account_id, db)
-    fields = {**data.model_dump(), "revision": uuid4().hex}
-    statement = insert(TelegramAccountWorkHours).values(account_id=account_id, **fields)
-    await db.execute(statement.on_conflict_do_update(index_elements=[TelegramAccountWorkHours.account_id], set_=fields))
-    await db.commit()
+    await save_work_hours(db, TelegramAccountWorkHours, account_id, data)
     return data
 
 
@@ -1218,6 +1215,25 @@ class CoordinatorSettingsRequest(BaseModel):
 @app.get("/api/coordinator/settings")
 async def get_coordinator_settings():
     return await asyncio.to_thread(account_coordinator.get_settings)
+
+
+@app.get("/api/coordinator/role-work-hours/{role}")
+async def read_role_work_hours(role: AccountRole, db: AsyncSession = Depends(get_db)) -> WorkHours | None:
+    hours = await db.get(CoordinatorRoleWorkHours, role)
+    return WorkHours.model_validate(hours, from_attributes=True) if hours is not None else None
+
+
+@app.put("/api/coordinator/role-work-hours/{role}")
+async def save_role_work_hours(role: AccountRole, data: WorkHours, db: AsyncSession = Depends(get_db)) -> WorkHours:
+    await save_work_hours(db, CoordinatorRoleWorkHours, role, data)
+    return data
+
+
+@app.delete("/api/coordinator/role-work-hours/{role}", status_code=204)
+async def clear_role_work_hours(role: AccountRole, db: AsyncSession = Depends(get_db)) -> Response:
+    await db.execute(delete(CoordinatorRoleWorkHours).where(CoordinatorRoleWorkHours.role == role))
+    await db.commit()
+    return Response(status_code=204)
 
 
 @app.put("/api/coordinator/settings")

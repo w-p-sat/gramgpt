@@ -1,7 +1,13 @@
 from datetime import datetime
+from uuid import uuid4
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from pydantic import BaseModel, Field, field_validator, model_validator
+from sqlalchemy import select
+from sqlalchemy.dialects.sqlite import insert
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from models import CoordinatorRoleWorkHours, TelegramAccountWorkHours
 
 
 LOCAL_TIME = r"^(?:[01][0-9]|2[0-3]):[0-5][0-9]$"
@@ -49,3 +55,19 @@ def work_hours_allow(zone: str, windows: list[dict], instant: datetime) -> bool:
         elif (weekday == day and minute >= start) or ((weekday - 1) % 7 == day and minute < end):
             return True
     return False
+
+
+async def working_revisions(db: AsyncSession, model: type, instant: datetime) -> list[str]:
+    rows = await db.scalars(select(model))
+    return [row.revision for row in rows if work_hours_allow(row.timezone, row.windows, instant)]
+
+
+async def save_work_hours(
+    db: AsyncSession, model: type[CoordinatorRoleWorkHours] | type[TelegramAccountWorkHours],
+    identity: str | int, hours: WorkHours,
+) -> None:
+    key = model.role if model is CoordinatorRoleWorkHours else model.account_id
+    fields = {**hours.model_dump(), "revision": uuid4().hex}
+    statement = insert(model).values({key: identity, **fields})
+    await db.execute(statement.on_conflict_do_update(index_elements=[key], set_=fields))
+    await db.commit()

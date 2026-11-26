@@ -556,6 +556,37 @@ class ClassificationQueueAPITests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((await client.delete(route)).status_code, 204)
             self.assertIsNone((await client.get(route)).json())
 
+    async def test_role_work_hours_are_inherited_and_can_be_overridden(self):
+        coordinator = main.account_coordinator
+        group = "/api/coordinator/role-work-hours/monitoring"
+        individual = "/api/accounts/1/work-hours"
+        closed = {"timezone": "Europe/Kyiv", "windows": []}
+        opened = {"timezone": "Europe/Kyiv", "windows": [{"weekday": 0, "start": "10:00", "end": "16:00"}]}
+        async with self.backend() as (client, _):
+            await self.seed_chat_accounts()
+            self.assertIsNone((await client.get(group)).json())
+            self.assertEqual((await client.put(group, json=closed)).json(), closed)
+
+        async with self.backend() as (client, _):
+            self.assertEqual((await client.get(group)).json(), closed)
+
+            async def claim_and_finish():
+                async with self.sessions() as db:
+                    await coordinator.enqueue_task(db, "sync")
+                    claimed = await coordinator.claim_task(db)
+                    self.assertTrue(await coordinator.finish_task(db, claimed.id, attempt=claimed.attempts, success=True))
+                    return claimed.account_id
+
+            with patch("coordinator_service.datetime", wraps=datetime) as clock:
+                clock.now.return_value = datetime(2026, 1, 5, 10, 0, tzinfo=timezone.utc)
+                self.assertEqual(await claim_and_finish(), 2)
+                self.assertEqual((await client.put(individual, json=opened)).json(), opened)
+                self.assertEqual(await claim_and_finish(), 1)
+                self.assertEqual((await client.delete(individual)).status_code, 204)
+                self.assertEqual(await claim_and_finish(), 2)
+                self.assertEqual((await client.delete(group)).status_code, 204)
+                self.assertEqual(await claim_and_finish(), 1)
+
     async def test_shutdown_drains_active_job(self):
         entered = threading.Event()
         release = threading.Event()

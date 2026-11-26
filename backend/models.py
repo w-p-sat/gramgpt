@@ -178,6 +178,16 @@ class TelegramAccountWorkHours(Base):
     revision: Mapped[str] = mapped_column(String(32))
 
 
+class CoordinatorRoleWorkHours(Base):
+    __tablename__ = "coordinator_role_work_hours"
+    __table_args__ = (CheckConstraint("role IN ('monitoring', 'recruiting')"),)
+
+    role: Mapped[str] = mapped_column(String(10), primary_key=True)
+    timezone: Mapped[str] = mapped_column(String(64))
+    windows: Mapped[list[dict]] = mapped_column(JSON)
+    revision: Mapped[str] = mapped_column(String(32))
+
+
 class TelegramChat(Base):
     __tablename__ = "telegram_chats"
 
