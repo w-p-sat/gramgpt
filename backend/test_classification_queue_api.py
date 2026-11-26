@@ -1050,6 +1050,55 @@ class ClassificationQueueAPITests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(revoked.status_code, 200)
             self.assertEqual((await client.get(route)).json(), [{**approved, "enabled": False}])
 
+    async def test_publication_calendar_reserves_quota_and_rejects_duplicate_or_expired_drafts(self):
+        route = "/api/publication-plans"
+        chat_id = -1000000000042
+        async with self.backend() as (client, _):
+            await self.seed_chat_accounts()
+            with patch("telegram_service.TelegramClient", return_value=self.dialog_client([self.synthetic_channel()])):
+                self.assertEqual((await client.post("/api/accounts/1/chats/sync")).status_code, 200)
+            policy = (await client.put(f"/api/publication-sources/{chat_id}", json={
+                "rules": "Тестові правила", "timezone": "Europe/Kyiv", "max_posts_per_day": 1, "enabled": True,
+            })).json()
+            template = (await client.post("/api/publication-templates", json={"name": "Fixture", "body": "{title}"})).json()
+            drafts = []
+            for index in (1, 2):
+                vacancy = (await client.post("/api/vacancies", json={
+                    "title": f"Fixture {index}", "country": "Poland", "description": "Fixture",
+                    "source": f"urn:test:plan-{index}", "valid_until": "2099-12-31",
+                })).json()
+                self.assertEqual((await client.post(f"/api/vacancies/{vacancy['id']}/verify")).status_code, 200)
+                drafted = await client.post("/api/publication-drafts", json={"vacancy_id": vacancy["id"], "template_id": template["id"]})
+                self.assertEqual(drafted.status_code, 201)
+                drafts.append(drafted.json()["id"])
+
+            common = {"chat_id": chat_id, "rules_reviewed_at": policy["updated_at"]}
+            first_plan = {"draft_id": drafts[0], **common}
+            expired = await client.post(route, json={**first_plan, "scheduled_at": "2100-01-02T00:00:00Z"})
+            self.assertEqual(expired.status_code, 409)
+            past = await client.post(route, json={**first_plan, "scheduled_at": "2000-01-02T00:00:00Z"})
+            self.assertEqual(past.status_code, 422)
+            stale_rules = await client.post(route, json={
+                **first_plan, "scheduled_at": "2099-01-01T09:00:00+02:00", "rules_reviewed_at": "2000-01-01T00:00:00Z",
+            })
+            self.assertEqual(stale_rules.status_code, 409)
+            results = await asyncio.gather(
+                client.post(route, json={**first_plan, "scheduled_at": "2099-01-01T09:00:00+02:00"}),
+                client.post(route, json={"draft_id": drafts[1], **common, "scheduled_at": "2099-01-01T11:00:00+02:00"}),
+            )
+            self.assertCountEqual([response.status_code for response in results], [201, 409])
+            planned = next(response.json() for response in results if response.status_code == 201)
+            self.assertTrue(planned["dry_run"])
+            duplicate = await client.post(route, json={
+                "draft_id": planned["draft_id"], **common, "scheduled_at": "2099-01-02T09:00:00+02:00",
+            })
+            self.assertEqual(duplicate.status_code, 409)
+            cancelled = (await client.post(f"{route}/{planned['id']}/cancel")).json()
+            self.assertEqual(cancelled["status"], "cancelled")
+
+        async with self.backend() as (client, _):
+            self.assertEqual((await client.get(route)).json(), [cancelled])
+
     async def test_shutdown_drains_active_job(self):
         entered = threading.Event()
         release = threading.Event()

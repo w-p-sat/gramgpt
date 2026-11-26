@@ -5147,8 +5147,70 @@ function TemplateEditor() {
   )
 }
 
+const publicationLabels = {
+  planned: 'Заплановано', processing: 'Виконується', published: 'Опубліковано',
+  simulated: 'Симуляція завершена', cancelled: 'Скасовано', failed: 'Помилка', review: 'Потребує перевірки',
+}
+
+function PublicationCalendar({ revision }) {
+  const [plans, setPlans] = useState(null)
+  const [cancelling, setCancelling] = useState(null)
+  const [error, setError] = useState('')
+
+  useEffect(() => {
+    const controller = new AbortController()
+    vacancyRequest('publication-plans', { signal: controller.signal }).then(data => {
+      if (!controller.signal.aborted) setPlans(data)
+    }).catch(() => {
+      if (!controller.signal.aborted) setError('Не вдалося завантажити календар публікацій.')
+    })
+    return () => controller.abort()
+  }, [revision])
+
+  async function cancel(id) {
+    setCancelling(id)
+    setError('')
+    try {
+      const saved = await vacancyRequest(`publication-plans/${id}/cancel`, { method: 'POST' })
+      setPlans(current => current.map(plan => plan.id === id ? saved : plan))
+    } catch (error) {
+      setError(error.message)
+    } finally {
+      setCancelling(null)
+    }
+  }
+
+  return (
+    <Section title="Календар публікацій">
+      {plans?.length === 0 && <p className="text-sm text-gray-400">Запланованих публікацій поки немає.</p>}
+      {plans?.length > 0 && <ul className="divide-y divide-white/10">
+        {plans.map(plan => (
+          <li key={plan.id} className="flex flex-wrap items-center justify-between gap-3 py-3 text-sm">
+            <div>
+              <p className="font-medium">{plan.vacancy_title}</p>
+              <p className="text-xs text-gray-400">
+                <time dateTime={plan.scheduled_at}>{localDate(plan.scheduled_at)}</time> · {plan.source_title}
+              </p>
+            </div>
+            <div className="flex items-center gap-3 text-xs text-gray-300">
+              {plan.dry_run && <span>Симуляція</span>}
+              <span>{publicationLabels[plan.status]}</span>
+              {plan.status === 'planned' && <button type="button" onClick={() => cancel(plan.id)} disabled={cancelling !== null}
+                className="rounded-lg border border-white/10 px-2 py-1 disabled:opacity-40">Скасувати</button>}
+            </div>
+          </li>
+        ))}
+      </ul>}
+      {error && <p role="alert" className="text-sm text-red-300">{error}</p>}
+    </Section>
+  )
+}
+
 function VacancyAdminPage() {
-  return <TemplateEditor />
+  return <div className="space-y-4">
+    <TemplateEditor />
+    <PublicationCalendar />
+  </div>
 }
 
 function Placeholder({ title }) {

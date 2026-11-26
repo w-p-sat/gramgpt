@@ -1,7 +1,7 @@
 
 from datetime import date, datetime
 
-from sqlalchemy import Boolean, CheckConstraint, Date, DateTime, Float, ForeignKey, Index, Integer, JSON, String, UniqueConstraint, true
+from sqlalchemy import Boolean, CheckConstraint, Date, DateTime, Float, ForeignKey, Index, Integer, JSON, String, UniqueConstraint, text, true
 from sqlalchemy.orm import Mapped, mapped_column
 
 from database import Base
@@ -394,6 +394,28 @@ class PublicationDraft(Base):
     template_id: Mapped[int | None] = mapped_column(ForeignKey("publication_templates.id"))
     text: Mapped[str] = mapped_column(String)
     created_at: Mapped[datetime] = mapped_column(DateTime)
+
+
+class PublicationPlan(Base):
+    __tablename__ = "publication_plans"
+    __table_args__ = (
+        CheckConstraint("status IN ('planned', 'processing', 'published', 'simulated', 'cancelled', 'failed', 'review')"),
+        Index(
+            "ix_publication_plans_unique_active", "vacancy_id", "chat_id", unique=True,
+            sqlite_where=text("status IN ('planned', 'processing', 'published', 'review')"),
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    draft_id: Mapped[int] = mapped_column(ForeignKey("publication_drafts.id"))
+    vacancy_id: Mapped[int] = mapped_column(ForeignKey("vacancies.id"))
+    chat_id: Mapped[int] = mapped_column(ForeignKey("telegram_chats.telegram_chat_id"))
+    policy_updated_at: Mapped[datetime] = mapped_column(DateTime)
+    scheduled_at: Mapped[datetime] = mapped_column(DateTime, index=True)
+    reviewed_at: Mapped[datetime] = mapped_column(DateTime)
+    status: Mapped[str] = mapped_column(String(14))
+    dry_run: Mapped[bool] = mapped_column(Boolean, server_default="1")
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime)
 
 
 class CommentDraft(Base):
