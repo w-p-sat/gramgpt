@@ -16,6 +16,7 @@ import {
 } from 'lucide-react'
 
 const DashboardChart = lazy(() => import('./DashboardChart'))
+const ParsersPage = lazy(() => import('./ParsersPage'))
 
 const API_URL = 'http://127.0.0.1:8000'
 
@@ -469,7 +470,7 @@ function AccountChatsPanel({ account, onClose }) {
   )
 }
 
-function SourceImportPanel({ chats }) {
+function SourceImportPanel({ chats, importPath = '/api/chat-sources/import' }) {
   const [input, setInput] = useState('')
   const [references, setReferences] = useState(null)
   const [result, setResult] = useState(null)
@@ -477,7 +478,7 @@ function SourceImportPanel({ chats }) {
   const [saving, setSaving] = useState(false)
   const route = `${API_URL}/api/chat-sources`
   const synchronized = new Set((chats ?? []).flatMap(chat => [
-    String(chat.telegram_chat_id), chat.username?.toLowerCase(),
+    String(chat.telegram_chat_id), chat.username && `@${chat.username.toLowerCase()}`,
   ]))
 
   useEffect(() => {
@@ -508,7 +509,7 @@ function SourceImportPanel({ chats }) {
     setError('')
     setSaving(true)
     try {
-      const response = await fetch(`${route}/import`, {
+      const response = await fetch(`${API_URL}${importPath}`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ entries }),
@@ -1530,7 +1531,7 @@ const aiQueueErrors = {
   unexpected_error: 'Неочікувана помилка AI',
 }
 
-function AIAnalysisPanel() {
+function AIAnalysisPanel({ focusedSource, clearFocus }) {
   const [queue, setQueue] = useState(null)
   const [settings, setSettings] = useState(null)
   const [neuroForm, setNeuroForm] = useState(null)
@@ -1539,6 +1540,11 @@ function AIAnalysisPanel() {
   const [pollError, setPollError] = useState(false)
   const [actionError, setActionError] = useState(false)
   const revision = useRef(0)
+  const focusRef = useRef(null)
+
+  useEffect(() => {
+    if (focusedSource) focusRef.current?.scrollIntoView({ block: 'start' })
+  }, [focusedSource])
 
   useEffect(() => {
     const controller = new AbortController()
@@ -1600,6 +1606,9 @@ function AIAnalysisPanel() {
 
   const { status, counts, auto, errors, neuro } = queue ?? {}
   const channels = (catalog || []).filter(chat => ['group', 'supergroup', 'channel'].includes(chat.chat_type))
+  const focusedId = focusedSource?.telegram_chat_id
+  const focusIndex = channels.findIndex(chat => chat.telegram_chat_id === focusedId)
+  if (focusIndex > 0) channels.unshift(...channels.splice(focusIndex, 1))
   const selectedIds = auto?.allowed_chat_ids ?? []
   const missingIds = selectedIds.filter(id => !channels.some(channel => channel.telegram_chat_id === id))
   const disabled = busy || pollError || !queue
@@ -1613,12 +1622,17 @@ function AIAnalysisPanel() {
   }
 
   return (
+    <div ref={focusRef} className="scroll-mt-6">
     <Section title="Автоматичний AI-аналіз" badge={
       <span role="status" className={status?.running && !status.paused ? 'text-sm text-green-400' : 'text-sm text-gray-400'}>
         {!status ? 'Невідомо' : status.running ? (status.paused ? 'На паузі' : 'Працює') :
           (status.paused ? 'Зупинено · на паузі' : 'Зупинено')}
       </span>
     }>
+      {focusedSource && <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[#a3ff12]/30 p-3 text-sm">
+        <span>Джерело з Parsers <strong>{focusedSource.title}</strong></span>
+        <button type="button" className="text-[#a3ff12] underline" onClick={clearFocus}>Прибрати виділення</button>
+      </div>}
       <fieldset disabled={disabled} className="space-y-3 disabled:opacity-60">
         <Toggle label="Аналізувати нові повідомлення" checked={auto?.enabled ?? false}
           onChange={enabled => change('auto-analysis', { ...auto, enabled })} />
@@ -1628,7 +1642,7 @@ function AIAnalysisPanel() {
           {catalog && channels.length === 0 && <p className="text-sm text-gray-400">У каталозі ще немає джерел.</p>}
           <div className="grid gap-2 sm:grid-cols-2">
             {channels.map(channel => (
-              <label key={channel.telegram_chat_id} className="flex items-center gap-2 text-sm text-gray-300">
+              <label key={channel.telegram_chat_id} className={`flex items-center gap-2 text-sm ${channel.telegram_chat_id === focusedId ? 'font-semibold text-[#a3ff12]' : 'text-gray-300'}`}>
                 <input type="checkbox" className="accent-violet-500"
                   disabled={!channel.permissions.ai_analysis && !selectedIds.includes(channel.telegram_chat_id)}
                   checked={selectedIds.includes(channel.telegram_chat_id)}
@@ -1720,6 +1734,7 @@ function AIAnalysisPanel() {
       {pollError && <p role="status" className="text-sm text-red-300">Не вдалося оновити стан AI-черги.</p>}
       {actionError && <p role="alert" className="text-sm text-red-300">Не вдалося застосувати зміни до AI-черги.</p>}
     </Section>
+    </div>
   )
 }
 
@@ -1791,7 +1806,7 @@ function AccountRoleSelector({ connectedAccounts, publisherAccountId, setPublish
     </div>
   )
 }
-function NeuroCommentingPage({ setActive }) {
+function NeuroCommentingPage({ setActive, focusedSource, clearFocus }) {
   const [monitorRunning, setMonitorRunning] = useState(false)
   const [monitorLastError, setMonitorLastError] = useState(null)
   const [monitoredPosts, setMonitoredPosts] = useState([])
@@ -3754,7 +3769,7 @@ setGeneratedComments(previous => ({
           {coordinatorErrors[monitorLastError] ?? 'Помилка прямого циклу моніторингу'}
         </p>}
 
-          <AIAnalysisPanel />
+          <AIAnalysisPanel focusedSource={focusedSource} clearFocus={clearFocus} />
 
           <details className="mt-6 rounded-2xl border border-white/10 bg-white/[0.03] p-5">
             <summary className="cursor-pointer text-lg font-semibold text-white">
@@ -5337,6 +5352,7 @@ export default function App() {
   localStorage.setItem('gramgpt_active_page', active)
   }, [active])
   const [mobileOpen, setMobileOpen] = useState(false)
+  const [focusedNeuroSource, setFocusedNeuroSource] = useState(null)
   const [apiData, setApiData] = useState(null)
   const [apiStatus, setApiStatus] = useState(false)
   const [loading, setLoading] = useState(true)
@@ -5419,7 +5435,15 @@ export default function App() {
           ) : active === 'Channels & Chats' ? (
             <ChatCatalogPage/>
           ) : active === 'Neuro Commenting' ? (
-            <NeuroCommentingPage setActive={setActive}/>
+            <NeuroCommentingPage setActive={setActive} focusedSource={focusedNeuroSource}
+              clearFocus={() => setFocusedNeuroSource(null)} />
+          ) : active === 'Parser' ? (
+            <Suspense fallback={<p role="status" className="text-sm text-gray-400">Завантаження Parsers…</p>}>
+              <ParsersPage Section={Section} SourceImportPanel={SourceImportPanel} request={vacancyRequest}
+                apiUrl={API_URL} formatDate={localDate} availabilityLabels={availabilityLabels}
+                chatTypeLabels={chatTypeLabels} openCoordinator={() => setActive('Task Manager')}
+                openNeuro={source => { setFocusedNeuroSource(source); setActive('Neuro Commenting') }} />
+            </Suspense>
           ) : active === 'Task Manager' ? (
             <CoordinatorPage/>
           ) : active === 'Вакансії' ? (

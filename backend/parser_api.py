@@ -1,9 +1,9 @@
 import unicodedata
 from datetime import timedelta, timezone
-from typing import Literal
+from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query
-from pydantic import AwareDatetime
+from pydantic import AwareDatetime, BaseModel, Field
 from sqlalchemy import and_, func, or_, select, update
 from sqlalchemy.dialects.sqlite import insert
 
@@ -41,6 +41,10 @@ def result_data(row):
         "edited_at": stamp(row.edited_at), "imported_at": stamp(row.imported_at), "kind": row.kind,
         "content": row.content, "ai_status": "blocked",
     }
+
+
+class ResultDeletion(BaseModel):
+    record_ids: list[Annotated[int, Field(strict=True, gt=0, le=2**63 - 1)]] = Field(min_length=1, max_length=500)
 
 
 async def require_row(db, model, identity):
@@ -98,6 +102,10 @@ def search_results(run_id, chat_id, kind, q, date_from, date_to, sort):
 
 def parser_router(get_db):
     router = APIRouter(prefix="/api/parsers", tags=["Parsers"])
+
+    @router.get("/capabilities")
+    async def capabilities():
+        return {"ai_status": "blocked", "ai_reason": "telegram_content_not_authorized"}
 
     @router.get("/sources")
     async def sources(db=Depends(get_db)):
@@ -198,10 +206,15 @@ def parser_router(get_db):
         items = [
             {"chat_id": row.chat_id, "cursor": row.cursor, "status": row.status, "task_status": task_status,
              "last_error": row.last_error, "stop_reason": row.stop_reason,
+             "duplicates": row.duplicates,
              **{key: getattr(row, key) for key in counters}}
             for row, task_status in rows
         ]
-        return {**run_data(run), "sources": items, "totals": {key: sum(item[key] for item in items) for key in counters}}
+        totals = {key: sum(item[key] for item in items) for key in counters}
+        totals["duplicates"] = (
+            None if any(item["duplicates"] is None for item in items) else sum(item["duplicates"] for item in items)
+        )
+        return {**run_data(run), "sources": items, "totals": totals}
 
     transitions = {"pause": ("running", "paused"), "resume": ("paused", "running"), "stop": (ACTIVE, "stopped")}
 
@@ -256,7 +269,7 @@ def parser_router(get_db):
         stmt = search_results(run_id, chat_id, kind, q, date_from, date_to, sort)
         total = await db.scalar(select(func.count()).select_from(stmt.order_by(None).subquery()))
         rows = await db.scalars(stmt.offset(offset).limit(limit))
-        return {"total": total, "items": [result_data(row) for row in rows]}
+        return {"total": total, "items": [{"record_id": row.id, **result_data(row)} for row in rows]}
 
     @router.get("/runs/{run_id}/export")
     async def export(run_id: int, format: Literal["csv", "xlsx", "json"] = "csv",
@@ -288,15 +301,22 @@ def parser_router(get_db):
 
         return export_response(items(), format, run_id)
 
-    @router.delete("/runs/{run_id}/results")
-    async def delete_results(run_id: int, db=Depends(get_db)):
+    async def remove_run_results(db, run_id, record_ids=None):
         await write_transaction(db)
         run = await require_row(db, ParserRun, run_id)
         if run.status in ACTIVE:
             raise HTTPException(409, "Спочатку зупиніть запуск")
-        removed = await prune_results(db, utcnow(), run_id)
+        removed = await prune_results(db, utcnow(), run_id, record_ids)
         await db.commit()
         return {"deleted": removed}
+
+    @router.delete("/runs/{run_id}/results")
+    async def delete_results(run_id: int, db=Depends(get_db)):
+        return await remove_run_results(db, run_id)
+
+    @router.post("/runs/{run_id}/results/delete")
+    async def delete_selected_results(run_id: int, data: ResultDeletion, db=Depends(get_db)):
+        return await remove_run_results(db, run_id, sorted(set(data.record_ids)))
 
     @router.get("/storage")
     async def get_storage(db=Depends(get_db)):

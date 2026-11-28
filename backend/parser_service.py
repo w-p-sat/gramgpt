@@ -143,12 +143,14 @@ async def create_run(db, profile, trigger, now):
     return run
 
 
-async def prune_results(db, now, run_id=None):
+async def prune_results(db, now, run_id=None, record_ids=None):
     deletion = delete(ParserRunMessage)
     if run_id is None:
         deletion = deletion.where(ParserRunMessage.expires_at <= now)
     else:
         deletion = deletion.where(ParserRunMessage.run_id == run_id)
+        if record_ids is not None:
+            deletion = deletion.where(ParserRunMessage.record_id.in_(record_ids))
     count = (await db.execute(deletion)).rowcount
     await db.execute(delete(ParserMessage).where(
         ~select(ParserRunMessage.record_id).where(ParserRunMessage.record_id == ParserMessage.id).exists()
@@ -346,6 +348,7 @@ class ParserService:
             existing = await db.scalar(select(ParserMessage).where(
                 ParserMessage.chat_id == source.chat_id, ParserMessage.message_id == message.id,
             ))
+            reused = existing is not None
             if existing is None and not matches:
                 continue
             if matches and links >= max_links and (
@@ -378,6 +381,8 @@ class ParserService:
             ).on_conflict_do_nothing()
             linked = (await db.execute(link)).rowcount
             source.saved += linked
+            if matches and reused and source.duplicates is not None:
+                source.duplicates += 1
             links += linked
         source.pages += 1
         if source.status == "pending" and source.scanned >= options["max_messages_per_source"]:

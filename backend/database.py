@@ -142,6 +142,10 @@ async def init_db():
             await connection.exec_driver_sql(
                 "ALTER TABLE neuro_automation_settings ADD COLUMN draft_use_gemini BOOLEAN NOT NULL DEFAULT 0"
             )
+        columns = await connection.exec_driver_sql("PRAGMA table_info(parser_run_sources)")
+        parser_columns = {row[1] for row in columns}
+        if parser_columns and "duplicates" not in parser_columns:
+            await connection.exec_driver_sql("ALTER TABLE parser_run_sources ADD COLUMN duplicates INTEGER")
         columns = await connection.exec_driver_sql("PRAGMA table_info(publication_plans)")
         plan_columns = {row[1] for row in columns}
         for name, definition in (

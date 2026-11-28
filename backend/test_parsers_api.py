@@ -89,6 +89,9 @@ class ParsersAPITests(unittest.IsolatedAsyncioTestCase):
     async def test_catalog_profile_permissions_and_pool_limit(self):
         async with self.backend(automation_on=False) as (client, _):
             await self.seed(100)
+            self.assertEqual(await self.api(client, "GET", "/capabilities"), {
+                "ai_status": "blocked", "ai_reason": "telegram_content_not_authorized",
+            })
             scopes = await self.api(client, "GET", "/sources")
             self.assertEqual({row["telegram_chat_id"] for row in scopes}, {CHAT, -101})
             self.assertTrue(all(not row["permissions"]["parser_read"] for row in scopes))
@@ -137,9 +140,12 @@ class ParsersAPITests(unittest.IsolatedAsyncioTestCase):
             run_id = await self.start(client, profile)
             await self.api(client, "POST", f"/profiles/{profile['id']}/start", 409)
             await self.api(client, "DELETE", f"/profiles/{profile['id']}", 409)
+            await self.api(client, "POST", f"/runs/{run_id}/results/delete", 409, json={"record_ids": [1]})
             await self.dispatch(client)
             state = await self.wait_run(client, run_id, lambda item: item["status"] == "completed")
-            self.assertEqual(state["totals"], {"pages": 2, "scanned": 69, "saved": 67, "filtered": 1, "skipped": 1})
+            self.assertEqual(state["totals"], {
+                "pages": 2, "scanned": 69, "saved": 67, "filtered": 1, "skipped": 1, "duplicates": 0,
+            })
             self.assertEqual(state["sources"][0]["stop_reason"], "date_boundary")
             self.assertEqual([call.args[2] for call in self.read.await_args_list], [0, 21])
             endpoint = f"/runs/{run_id}"
@@ -169,16 +175,25 @@ class ParsersAPITests(unittest.IsolatedAsyncioTestCase):
             messages[3] = self.message(67, "Шукаю роботу водієм", edit_date=self.now + timedelta(seconds=1))
             messages[4] = self.message(66, "Updated +380 67 123 4567", edit_date=self.now + timedelta(seconds=1))
             second = await self.start(client, profile)
-            await self.wait_run(client, second, lambda item: item["status"] == "completed")
+            second_state = await self.wait_run(client, second, lambda item: item["status"] == "completed")
+            self.assertEqual(second_state["totals"]["duplicates"], 66)
             edited = await self.api(client, "GET", endpoint + "/results", params={"q": "водієм"})
             self.assertEqual([row["message_id"] for row in edited["items"]], [67])
             self.assertEqual((await self.api(client, "GET", "/storage"))["messages"], 66)
             history = await self.api(client, "GET", "/runs", params={"profile_id": profile["id"]})
             self.assertEqual([row["id"] for row in history], [second, run_id])
+            record_id = edited["items"][0]["record_id"]
+            await self.api(client, "POST", endpoint + "/results/delete", 422, json={"record_ids": []})
+            removed = await self.api(client, "POST", endpoint + "/results/delete", json={
+                "record_ids": [record_id, record_id, 99999],
+            })
+            self.assertEqual(removed, {"deleted": 1})
+            self.assertEqual((await self.api(client, "GET", endpoint + "/results"))["total"], 65)
+            self.assertEqual((await self.api(client, "GET", f"/runs/{second}/results"))["total"], 66)
             await self.allow(client, False)
             self.assertEqual((await self.api(client, "GET", endpoint + "/results"))["total"], 0)
             self.assertEqual((await self.api(client, "GET", endpoint + "/export", params={"format": "json"})), [])
-            self.assertEqual(await self.api(client, "DELETE", endpoint + "/results"), {"deleted": 66})
+            self.assertEqual(await self.api(client, "DELETE", endpoint + "/results"), {"deleted": 65})
             self.assertEqual((await self.api(client, "GET", "/storage"))["messages"], 66)
             await self.api(client, "DELETE", f"/profiles/{profile['id']}")
             self.assertEqual((await self.api(client, "GET", "/storage"))["messages"], 0)
@@ -378,6 +393,23 @@ class ParsersAPITests(unittest.IsolatedAsyncioTestCase):
         with closing(sqlite3.connect(self.db_path)) as db:
             self.assertEqual(db.execute("SELECT value FROM legacy_fixture").fetchone(), ("preserved",))
             self.assertEqual(db.execute("PRAGMA integrity_check").fetchone(), ("ok",))
+
+    async def test_duplicate_counter_migration_preserves_legacy_unknown_value(self):
+        async with self.backend() as (client, _):
+            await self.seed()
+            run = await self.start(client, await self.profile(client))
+        with closing(sqlite3.connect(self.db_path)) as db:
+            db.execute("ALTER TABLE parser_run_sources DROP COLUMN duplicates")
+            db.commit()
+        with patch.object(fixtures.database, "engine", self.engine), patch.object(main, "init_db", fixtures.database.init_db):
+            async with self.backend() as (client, _):
+                state = await self.api(client, "GET", f"/runs/{run}")
+                self.assertIsNone(state["sources"][0]["duplicates"])
+                self.assertIsNone(state["totals"]["duplicates"])
+                self.assertEqual(state["sources"][0]["chat_id"], CHAT)
+        (backup,) = (self.db_path.parent / "backups").glob("*.db")
+        with closing(sqlite3.connect(backup)) as db:
+            self.assertNotIn("duplicates", [row[1] for row in db.execute("PRAGMA table_info(parser_run_sources)")])
 
     async def test_offline_ai_reuses_queue_and_result_without_live_client(self):
         with self.assertRaises(ValueError):

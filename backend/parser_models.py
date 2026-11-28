@@ -52,6 +52,7 @@ class ParserRunSource(Base):
     saved: Mapped[int] = mapped_column(default=0)
     filtered: Mapped[int] = mapped_column(default=0)
     skipped: Mapped[int] = mapped_column(default=0)
+    duplicates: Mapped[int | None] = mapped_column(default=0)
     status: Mapped[str] = mapped_column(default="pending")
     last_error: Mapped[str | None]
     stop_reason: Mapped[str | None]
