@@ -42,6 +42,7 @@ async def classify_and_store(
     *,
     timeout: float | None = None,
     analysis_instruction: str = "",
+    operation=None,
 ) -> JobRequestClassification:
     identity = (chat_id, message_id)
     text_hash = message_text_hash(post_text)
@@ -55,11 +56,12 @@ async def classify_and_store(
 
         # Release the read transaction before waiting for Gemini.
         await db.rollback()
+        classify = operation or classify_job_request
         if timeout is None:
-            classification = await asyncio.to_thread(classify_job_request, post_text)
+            classification = await asyncio.to_thread(classify, post_text)
         else:
             options = {"analysis_instruction": analysis_instruction} if analysis_instruction else {}
-            classification = await run_gemini_with_timeout(classify_job_request, post_text, timeout, **options)
+            classification = await run_gemini_with_timeout(classify, post_text, timeout, **options)
         values = {
             **classification.model_dump(),
             "text_hash": text_hash,

@@ -296,6 +296,61 @@ async def get_channel_posts(
         await client.disconnect()
 
 
+@dataclass(frozen=True)
+class ParserTelegramMessage:
+    id: int
+    date: datetime
+    edit_date: datetime | None
+    kind: str
+    content: str
+    has_contact_entity: bool = False
+
+
+@guarded_telegram_read
+async def read_parser_page(
+    phone: str, chat_id: int, cursor: int, limit: int, *, before: datetime,
+) -> list[ParserTelegramMessage]:
+    if not 1 <= limit <= 50 or cursor < 0:
+        raise ValueError("Invalid history page")
+    client = TelegramClient(
+        str(get_session_path(phone)), TELEGRAM_API_ID, TELEGRAM_API_HASH,
+        receive_updates=False, flood_sleep_threshold=0, request_retries=0,
+    )
+    try:
+        await client.connect()
+        if not await client.is_user_authorized():
+            raise DialogSyncError("unauthorized")
+        entity = await client.get_entity(chat_id)
+        if not isinstance(entity, (Channel, Chat)) or get_peer_id(entity) != chat_id:
+            raise ValueError("Unexpected history source")
+        results = []
+        options = {"offset_id": cursor} if cursor else {"offset_date": before}
+        async for message in client.iter_messages(entity, limit=limit, **options):
+            media = type(message.media).__name__
+            kind = {
+                "MessageMediaPhoto": "photo", "MessageMediaDocument": "document",
+                "MessageMediaPoll": "poll", "MessageMediaWebPage": "text",
+            }.get(media, "text" if message.media is None else "other")
+            if getattr(message, "action", None) is not None:
+                kind = "service"
+            private_entity = any(
+                type(item).__name__ in {
+                    "MessageEntityEmail", "MessageEntityPhone", "MessageEntityMention",
+                    "MessageEntityMentionName", "MessageEntityTextUrl", "MessageEntityUrl",
+                }
+                for item in (getattr(message, "entities", None) or ())
+            )
+            results.append(ParserTelegramMessage(
+                message.id, message.date, getattr(message, "edit_date", None), kind,
+                getattr(message, "message", None) or "",
+                private_entity or media in ("MessageMediaContact", "MessageMediaGeo", "MessageMediaVenue")
+                or bool(getattr(message, "ttl_period", None)),
+            ))
+        return results
+    finally:
+        await client.disconnect()
+
+
 async def publish_recruiting_announcement(phone: str, chat_id: int, text: str, can_send) -> int:
     client = TelegramClient(
         str(get_session_path(phone)), TELEGRAM_API_ID, TELEGRAM_API_HASH,

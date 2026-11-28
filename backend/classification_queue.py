@@ -46,6 +46,7 @@ class ClassificationQueue:
         max_attempts: int = 3,
         retry_delay: float = 5,
         poll_interval: float = 0.5,
+        classify=None,
     ):
         if concurrency < 1 or max_attempts < 1:
             raise ValueError("concurrency and max_attempts must be positive")
@@ -61,6 +62,7 @@ class ClassificationQueue:
         self.max_attempts = max_attempts
         self.retry_delay = retry_delay
         self.poll_interval = poll_interval
+        self._classify = classify
         self._workers: list[asyncio.Task] = []
         self._control = asyncio.Lock()
         self._claim_lock = asyncio.Lock()
@@ -282,7 +284,7 @@ class ClassificationQueue:
                     record_gemini_usage(MODEL, retries=1)
                 controls = await db.get(NeuroAutomationSettings, 1)
                 instruction = controls.analysis_instruction if controls is not None else ""
-                classification = await classify_and_store(
+                classification = await (self._classify or classify_and_store)(
                     db, job.chat_id, job.message_id, job.post_text, timeout=self.timeout, analysis_instruction=instruction,
                 )
                 if job.catalog_permission_required and classification.is_job_seeker:

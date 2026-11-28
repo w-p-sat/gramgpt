@@ -28,16 +28,17 @@ from models import (
 from publication_rules import current_publication
 from telegram_service import DialogSyncError
 from work_hours import working_revisions
+from parser_service import eligible_for_parser_task
 
 
-TaskType = Literal["monitoring", "inbound", "sync", "publication", "ai_analysis"]
+TaskType = Literal["monitoring", "inbound", "sync", "publication", "ai_analysis", "parser_read"]
 TaskStatus = Literal["pending", "running", "completed", "failed"]
 TaskHandler = Callable[[AsyncSession, CoordinatorTask], Awaitable[None]]
 logger = logging.getLogger(__name__)
 DEFAULT_TASK_PRIORITIES = {
     "monitoring": 0, "inbound": 0, "sync": 0, "publication": 0, "ai_analysis": 0,
 }
-RESTARTABLE_TASK_TYPES = frozenset(("sync", "monitoring", "ai_analysis"))
+RESTARTABLE_TASK_TYPES = frozenset(("sync", "monitoring", "ai_analysis", "parser_read"))
 DISPATCH_HEARTBEAT_SECONDS = 5
 DISPATCH_LEASE_SECONDS = 120
 
@@ -204,7 +205,7 @@ class AccountCoordinator:
         schedule_id=None, target_account_id=None, publication_id=None,
     ) -> CoordinatorTask:
         if priority is None:
-            priority = settings["task_priorities"][task_type]
+            priority = settings["task_priorities"].get(task_type, 0)
         active_count = select(func.count()).select_from(CoordinatorTask).where(
             CoordinatorTask.status.in_(("pending", "running")),
         ).scalar_subquery()
@@ -251,7 +252,7 @@ class AccountCoordinator:
                 TelegramSourcePermission.allowed.is_(True),
                 or_(
                     and_(
-                        CoordinatorTask.task_type.in_(("monitoring", "ai_analysis")),
+                        CoordinatorTask.task_type.in_(("monitoring", "ai_analysis", "parser_read")),
                         TelegramChat.chat_type.in_(("channel", "group", "supergroup")),
                         TelegramSourcePermission.operation == CoordinatorTask.task_type,
                         TelegramAccount.role == "monitoring",
@@ -308,6 +309,7 @@ class AccountCoordinator:
                     and_(CoordinatorTask.task_type == "sync", TelegramAccount.role.in_(("monitoring", "recruiting"))),
                     source_access,
                 ),
+                or_(CoordinatorTask.task_type != "parser_read", eligible_for_parser_task(CoordinatorTask, TelegramAccount)),
             )
             .correlate(CoordinatorTask)
             .order_by(TelegramAccount.id)
@@ -332,7 +334,7 @@ class AccountCoordinator:
                 or_(CoordinatorTask.available_at.is_(None), CoordinatorTask.available_at <= now),
                 automation_allowed(),
                 or_(and_(CoordinatorTask.schedule_id.is_(None), CoordinatorTask.targeted.is_(False)), active_schedule),
-                or_(CoordinatorTask.task_type.not_in(("monitoring", "publication")), ~exclusive_source_busy),
+                or_(CoordinatorTask.task_type.not_in(("monitoring", "publication", "parser_read")), ~exclusive_source_busy),
                 running_count < settings["task_concurrency"],
                 candidate_account.is_not(None),
             )
@@ -449,7 +451,9 @@ class AccountCoordinator:
     def dispatch_running(self) -> bool:
         return self._dispatch_task is not None and not self._dispatch_task.done()
 
-    async def start_dispatch(self, sessions: async_sessionmaker, handlers: dict[TaskType, TaskHandler]) -> bool:
+    async def start_dispatch(
+        self, sessions: async_sessionmaker, handlers: dict[TaskType, TaskHandler], *, prepare=None,
+    ) -> bool:
         if self.dispatch_running:
             return False
         owner = uuid4().hex
@@ -457,7 +461,7 @@ class AccountCoordinator:
             await self._acquire_dispatch(db, owner)
         stop = asyncio.Event()
         self._dispatch_stop = stop
-        self._dispatch_task = asyncio.create_task(self._dispatch(sessions, handlers, stop, owner))
+        self._dispatch_task = asyncio.create_task(self._dispatch(sessions, handlers, stop, owner, prepare))
         return True
 
     async def _acquire_dispatch(self, db: AsyncSession, owner: str) -> None:
@@ -500,10 +504,10 @@ class AccountCoordinator:
                 self._dispatch_task = None
                 self._dispatch_stop = None
 
-    async def _dispatch(self, sessions, handlers, stop, owner: str) -> None:
+    async def _dispatch(self, sessions, handlers, stop, owner: str, prepare=None) -> None:
         active = set()
         loop = asyncio.get_running_loop()
-        scheduled_types = tuple(kind for kind in handlers if kind != "publication")
+        scheduled_types = tuple(kind for kind in handlers if kind not in ("publication", "parser_read"))
         heartbeat = loop.time()
         last_cleanup = heartbeat - 3600
         try:
@@ -534,6 +538,9 @@ class AccountCoordinator:
                                 db, scheduled_types, lease_owner=owner, settings=settings,
                             ):
                                 break
+                    if prepare is not None and not stop.is_set():
+                        async with sessions() as db:
+                            await prepare(db, settings, slots)
                     if "publication" in handlers:
                         async with sessions() as db:
                             await self.schedule_due_publication(db, owner)

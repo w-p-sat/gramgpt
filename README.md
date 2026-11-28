@@ -38,11 +38,13 @@ npm.cmd --prefix frontend ci
 
 [Покроковий посібник з Neuro Commenting](NEURO_COMMENTING_GUIDE.md)
 
+[API й офлайн-перевірки Parsers](docs/PARSERS_BACKEND.md)
+
 ## Офлайн-перевірки
 
 ```powershell
 Push-Location backend
-& .venv/Scripts/python.exe -m unittest test_classification_queue test_classification_queue_api test_classification_storage test_job_classification test_backup_sqlite
+& .venv/Scripts/python.exe -m unittest test_classification_queue test_classification_queue_api test_classification_storage test_job_classification test_backup_sqlite test_parsers_api
 Pop-Location
 & backend/.venv/Scripts/python.exe -m unittest discover -s scripts -p test_local_services.py
 npm.cmd --prefix frontend run build
