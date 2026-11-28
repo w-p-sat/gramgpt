@@ -36,6 +36,8 @@ npm.cmd --prefix frontend ci
 
 Основна база зберігається у `data/gramgpt.db`, база старого координатора — у `backend/data/coordinator.db`, Telegram-сесії — у `backend/sessions/`. Перед зміною схеми наявної основної бази backend створює перевірену копію. [Резервне копіювання та відновлення SQLite](docs/SQLITE_BACKUP.md)
 
+[Покроковий посібник з Neuro Commenting](NEURO_COMMENTING_GUIDE.md)
+
 ## Офлайн-перевірки
 
 ```powershell
