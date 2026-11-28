@@ -19,10 +19,9 @@ def message_text_hash(post_text: str) -> str:
     return sha256(post_text.encode("utf-8")).hexdigest()
 
 
-async def _classify_with_timeout(post_text: str, timeout: float, analysis_instruction: str) -> JobRequestClassification:
-    options = {"analysis_instruction": analysis_instruction} if analysis_instruction else {}
+async def run_gemini_with_timeout(operation, post_text: str, timeout: float, **options):
     call = asyncio.create_task(asyncio.to_thread(
-        classify_job_request, post_text, timeout_ms=max(1, int(timeout * 1000)), **options,
+        operation, post_text, timeout_ms=max(1, int(timeout * 1000)), **options,
     ))
     try:
         return await asyncio.wait_for(asyncio.shield(call), timeout)
@@ -59,7 +58,8 @@ async def classify_and_store(
         if timeout is None:
             classification = await asyncio.to_thread(classify_job_request, post_text)
         else:
-            classification = await _classify_with_timeout(post_text, timeout, analysis_instruction)
+            options = {"analysis_instruction": analysis_instruction} if analysis_instruction else {}
+            classification = await run_gemini_with_timeout(classify_job_request, post_text, timeout, **options)
         values = {
             **classification.model_dump(),
             "text_hash": text_hash,

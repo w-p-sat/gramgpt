@@ -64,6 +64,7 @@ class NeuroAutomationSettings(Base):
     analysis_instruction: Mapped[str] = mapped_column(String(1000))
     draft_enabled: Mapped[bool] = mapped_column(Boolean)
     draft_text: Mapped[str] = mapped_column(String(1000))
+    draft_use_gemini: Mapped[bool] = mapped_column(Boolean, default=False, server_default="0")
 
 
 class ClassificationJobError(Base):

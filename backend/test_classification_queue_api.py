@@ -1738,7 +1738,7 @@ class ClassificationQueueAPITests(unittest.IsolatedAsyncioTestCase):
 
     async def test_neuro_prompt_and_local_draft_survive_restart_and_preserve_operator_edit(self):
         settings = {"analysis_instruction": "Synthetic classification instruction", "draft_enabled": True,
-                    "draft_text": "Synthetic local reply"}
+                    "draft_text": "Synthetic local reply", "draft_use_gemini": False}
         async with self.backend() as (client, _):
             fetch = await self.prepare_monitor()
             self.assertFalse((await self.request(client, "GET", "/neuro-settings"))["draft_enabled"])
@@ -1789,6 +1789,46 @@ class ClassificationQueueAPITests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(start.status_code, 409)
                     await main.channel_monitor.check_channels()
                     fetch.assert_not_awaited()
+
+    async def test_neuro_gemini_drafts_are_local_and_recheck_consent_before_saving(self):
+        entered = threading.Event()
+        release = threading.Event()
+        settings = {"draft_enabled": True, "draft_use_gemini": True, "draft_text": "Synthetic instruction"}
+
+        def generate(post_text, **_options):
+            if post_text == "Second inquiry":
+                entered.set()
+                if not release.wait(5):
+                    raise AssertionError("Synthetic generator was not released")
+            return "Synthetic Gemini reply"
+
+        with patch("classification_queue.generate_comment", side_effect=generate) as generator:
+            async with self.backend() as (client, _):
+                fetch = await self.prepare_monitor()
+                await self.request(client, "PUT", "/neuro-settings", json=settings)
+                await self.request(client, "PUT", "/auto-analysis", json={"enabled": True, "allowed_chat_ids": [-100]})
+                fetch.return_value = [{"chat_id": -100, "id": 1, "text": "First inquiry"}]
+                await main.channel_monitor.check_channels()
+                await self.request(client, "POST", "/start")
+                await self.wait_for(client, "/counts", "completed", 1)
+                draft = (await client.get("/api/monitor/posts")).json()[0]["comment_draft"]
+                self.assertEqual(draft, {"text": "Synthetic Gemini reply", "status": "draft"})
+                self.assertIn(settings["draft_text"], generator.call_args.kwargs["custom_prompt"])
+
+            async with self.backend() as (client, _):
+                self.assertTrue((await self.request(client, "GET", "/neuro-settings"))["draft_use_gemini"])
+                fetch.return_value = [{"chat_id": -100, "id": 2, "text": "Second inquiry"}]
+                await main.channel_monitor.check_channels()
+                await self.request(client, "POST", "/start")
+                try:
+                    self.assertTrue(await asyncio.to_thread(entered.wait, 5))
+                    revoked = await client.put("/api/chats/-100/permissions/ai_analysis", json={"allowed": False})
+                    self.assertEqual(revoked.status_code, 200)
+                finally:
+                    release.set()
+                await self.wait_for(client, "/counts", "completed", 2)
+                async with self.sessions() as db:
+                    self.assertEqual(len((await db.scalars(select(CommentDraft))).all()), 1)
 
     async def test_neuro_draft_rechecks_source_opt_in_after_classification(self):
         entered = threading.Event()
@@ -2065,6 +2105,29 @@ class ClassificationQueueAPITests(unittest.IsolatedAsyncioTestCase):
                         task = await db.get(CoordinatorTask, 9)
                         self.assertEqual((task.status, task.priority, task.chat_id, task.account_id),
                                          ("pending", 3, None, None))
+
+    async def test_neuro_migration_preserves_template_and_backs_up_before_adding_gemini_option(self):
+        async with self.engine.begin() as connection:
+            await connection.exec_driver_sql(
+                "CREATE TABLE neuro_automation_settings (id INTEGER PRIMARY KEY, "
+                "analysis_instruction VARCHAR NOT NULL, draft_enabled BOOLEAN NOT NULL, draft_text VARCHAR NOT NULL)"
+            )
+            await connection.exec_driver_sql(
+                "INSERT INTO neuro_automation_settings VALUES (1, 'Legacy prompt', 1, 'Legacy draft')"
+            )
+        with patch.object(database, "engine", self.engine), patch.object(main, "init_db", database.init_db):
+            async with self.backend() as (client, _):
+                settings = await self.request(client, "GET", "/neuro-settings")
+                self.assertEqual(settings, {
+                    "analysis_instruction": "Legacy prompt", "draft_enabled": True,
+                    "draft_text": "Legacy draft", "draft_use_gemini": False,
+                })
+        backups = list((self.db_path.parent / "backups").glob("*.db"))
+        self.assertEqual(len(backups), 1)
+        with closing(sqlite3.connect(backups[0])) as backup:
+            self.assertEqual(backup.execute("PRAGMA integrity_check").fetchone(), ("ok",))
+            self.assertEqual(backup.execute("SELECT * FROM neuro_automation_settings").fetchone(),
+                             (1, "Legacy prompt", 1, "Legacy draft"))
 
     def dialog_client(self, entities, *, failure=None, authorized=True):
         async def dialogs(**options):

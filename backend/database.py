@@ -137,6 +137,11 @@ async def init_db():
             "UPDATE classification_jobs SET catalog_permission_required=1 "
             "WHERE catalog_permission_required=0 AND status IN ('pending', 'processing')"
         )
+        columns = await connection.exec_driver_sql("PRAGMA table_info(neuro_automation_settings)")
+        if "draft_use_gemini" not in {row[1] for row in columns}:
+            await connection.exec_driver_sql(
+                "ALTER TABLE neuro_automation_settings ADD COLUMN draft_use_gemini BOOLEAN NOT NULL DEFAULT 0"
+            )
         columns = await connection.exec_driver_sql("PRAGMA table_info(publication_plans)")
         plan_columns = {row[1] for row in columns}
         for name, definition in (

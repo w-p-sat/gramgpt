@@ -39,6 +39,7 @@ class NeuroSettings(BaseModel):
 
     analysis_instruction: str = Field(default="", max_length=1000)
     draft_enabled: bool = False
+    draft_use_gemini: bool = False
     draft_text: str = Field(default="Дякую за повідомлення. Які умови роботи для вас пріоритетні?",
                             min_length=1, max_length=1000)
 

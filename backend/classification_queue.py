@@ -9,9 +9,9 @@ from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm import aliased
 
-from ai_service import MODEL, GeminiError
+from ai_service import MODEL, GeminiError, generate_comment
 from automation_control import automation_allowed
-from classification_service import classify_and_store, message_text_hash
+from classification_service import classify_and_store, message_text_hash, run_gemini_with_timeout
 from database import AsyncSessionLocal
 from gemini_metrics import record_gemini_usage
 from models import (
@@ -306,7 +306,7 @@ class ClassificationQueue:
             .exists()
         )
         source = (
-            select(MonitoredPost.channel_id, MonitoredPost.post_id, NeuroAutomationSettings.draft_text, literal("draft"))
+            select(NeuroAutomationSettings.draft_text, NeuroAutomationSettings.draft_use_gemini)
             .select_from(MonitoredPost)
             .join(NeuroAutomationSettings, NeuroAutomationSettings.id == 1)
             .join(ClassificationJob, ClassificationJob.id == job.id)
@@ -314,11 +314,37 @@ class ClassificationQueue:
                 MonitoredPost.telegram_chat_id == job.chat_id, MonitoredPost.post_id == job.message_id,
                 MonitoredPost.text == job.post_text, NeuroAutomationSettings.draft_enabled.is_(True),
                 catalog_analysis_gate(ClassificationJob), automation_allowed(), opted_in,
+                ~select(CommentDraft.id).where(
+                    CommentDraft.channel_id == MonitoredPost.channel_id,
+                    CommentDraft.post_id == MonitoredPost.post_id,
+                ).correlate(MonitoredPost).exists(),
             )
             .order_by(MonitoredPost.id)
             .limit(1)
         )
-        statement = insert(CommentDraft).from_select(["channel_id", "post_id", "text", "status"], source)
+        settings = (await db.execute(source)).one_or_none()
+        if settings is None:
+            return
+        template, use_gemini = settings
+        draft = template
+        if use_gemini:
+            await db.rollback()
+            draft = await run_gemini_with_timeout(
+                generate_comment, job.post_text, self.timeout, prompt_type="question",
+                custom_prompt=(
+                    "Підготуй коротку чернетку відповіді на добровільне звернення про пошук роботи. "
+                    "Уточни умови, потрібні кандидату. Не пропонуй конкретні вакансії, "
+                    "не проси контактні чи інші персональні дані. "
+                    f"Побажання до чернетки: {template}"
+                ),
+            )
+        current_source = source.where(
+            NeuroAutomationSettings.draft_use_gemini == use_gemini,
+            NeuroAutomationSettings.draft_text == template,
+        ).with_only_columns(MonitoredPost.channel_id, MonitoredPost.post_id, literal(draft), literal("draft"))
+        statement = insert(CommentDraft).from_select(
+            ["channel_id", "post_id", "text", "status"], current_source,
+        )
         await db.execute(statement.on_conflict_do_nothing(index_elements=[CommentDraft.channel_id, CommentDraft.post_id]))
         await db.commit()
 

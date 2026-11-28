@@ -1695,7 +1695,11 @@ function AIAnalysisPanel() {
           </label>
           <Toggle label="Створювати локальні чернетки для дописів про пошук роботи" checked={neuroValues.draft_enabled}
             onChange={draft_enabled => setNeuroForm({ ...neuroValues, draft_enabled })} />
-          <label className="grid gap-1 text-sm">Текст автоматичної чернетки
+          {neuroValues.draft_enabled && <Toggle label="Генерувати текст чернетки через Gemini"
+            checked={neuroValues.draft_use_gemini ?? false}
+            onChange={draft_use_gemini => setNeuroForm({ ...neuroValues, draft_use_gemini })} />}
+          <label className="grid gap-1 text-sm">
+            {neuroValues.draft_use_gemini ? 'Інструкція для автоматичної Gemini-чернетки' : 'Текст автоматичної чернетки'}
             <textarea className="rounded-xl border border-white/10 bg-black/20 p-2" required maxLength={1000}
               value={neuroValues.draft_text} onChange={event => setNeuroForm({ ...neuroValues, draft_text: event.target.value })} />
           </label>
