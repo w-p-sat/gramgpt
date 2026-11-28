@@ -7,15 +7,38 @@ import os
 import subprocess
 import sys
 import unittest
+from datetime import date, timedelta
 from pathlib import Path
 from zipfile import ZipFile
 
 import uvicorn
 import websockets
+from sqlalchemy import update
 from starlette.staticfiles import StaticFiles
+from telethon.errors import FloodWaitError, SlowModeWaitError
 
 from test_classification_queue_api import AsyncClient, main
-from test_mailing_api import CHAT, MailingAPITests, png_fixture
+from test_mailing_api import CHAT, MailingAPITests, mp4_fixture, png_fixture
+from mailing_models import MailingMedia
+from models import CoordinatorControl, CoordinatorTask, PublicationTemplate, Vacancy
+
+
+async def seed_catalog(fixture, client):
+    video = await fixture.request(client, "POST", "/media", 201, content=mp4_fixture())
+    now = fixture.aware_now().replace(tzinfo=None)
+    async with fixture.sessions() as db:
+        db.add_all(Vacancy(
+            fingerprint=f"fixture-{i}", title=f"Vacancy {i}", country="Poland", description="Synthetic",
+            source=f"urn:test:catalog:{i}", valid_until=date(2099, 12, 31), status="verified",
+            verified_at=now, created_at=now, updated_at=now,
+        ) for i in range(201))
+        db.add_all(PublicationTemplate(name=f"A {i:03d}", name_key=f"a {i:03d}", body="{title}", updated_at=now)
+                   for i in range(201))
+        db.add_all(MailingMedia(id=f"{i:032x}", kind="photo", suffix=".png", sha256="0" * 64,
+                               size=1, uploaded_at=now + timedelta(seconds=1))
+                   for i in range(201))
+        await db.commit()
+    return video
 
 
 class ChromePage:
@@ -74,7 +97,8 @@ class ChromePage:
             f".map(n => n.textContent).join('').trim() === {json.dumps(label)})"
             "?.querySelector('input,select,textarea')"
         )
-        await self.wait(f"Boolean({selector})")
+        await self.wait(f"(() => {{const e = {selector}; return Boolean(e && (e.tagName !== 'SELECT' || "
+                        f"[...e.options].some(option => option.value === {json.dumps(value)})));}})()")
         await self.evaluate(f"""(() => {{
           const element = {selector};
           if (element.type === 'checkbox') {{
@@ -89,7 +113,7 @@ class ChromePage:
         return await self.evaluate(f"fetch({json.dumps('/api/' + path)}, {{method: {json.dumps(method)}}}).then(r => r.json())")
 
 
-async def exercise(page, fixture, base_url, downloads):
+async def exercise(page, fixture, base_url, downloads, video):
     await page.call("Page.enable")
     await page.call("Browser.setDownloadBehavior", behavior="allow", downloadPath=str(downloads))
     await page.call("Page.navigate", url=base_url + "/index.html")
@@ -120,6 +144,11 @@ async def exercise(page, fixture, base_url, downloads):
     await page.click("Зберегти правила й погодження")
     await page.contains("Рекламні публікації погоджено")
     await page.click("Редактор")
+    for label in ("Перевірена вакансія", "Текстовий шаблон", "Збережене вкладення"):
+        for _ in range(8):
+            await page.click(f"Наступна сторінка — {label}")
+    await page.fill("Збережене вкладення", video["id"])
+    await page.wait("Boolean(document.querySelector('video[aria-label]'))")
     await page.contains("Driver · Switzerland")
     await page.fill("Перевірена вакансія", str(fixture.vacancy))
     await page.fill("Текстовий шаблон", str(fixture.template))
@@ -190,7 +219,10 @@ async def exercise(page, fixture, base_url, downloads):
     await page.fill("Тестовий режим без надсилання", False)
     await page.click("Зберегти профіль")
     await page.click("Управління")
-    fixture.sender.side_effect = TimeoutError("Synthetic Telegram outcome")
+    fixture.sender.side_effect = [
+        FloodWaitError(request=None, capture=60), SlowModeWaitError(request=None, capture=60),
+        TimeoutError("Synthetic Telegram outcome"),
+    ]
     await page.click("Симулювати кампанію")
     await page.contains("Умови виконано")
     await page.fill("Підтверджую цей матеріал, групи й час публікації", True)
@@ -199,22 +231,48 @@ async def exercise(page, fixture, base_url, downloads):
     await page.contains("Запуск додано до спільного календаря.")
     runs = await page.request("chat-mailings/runs")
     await fixture.make_due(runs[0]["id"])
+    for attempt, label in enumerate(("Telegram FloodWait", "Повільний режим Telegram (Slow Mode)"), 1):
+        await page.contains(label)
+        await page.contains("Обмеження Telegram до")
+        await page.click("Відновити координатор")
+        await page.contains("Ще триває обмеження Telegram")
+        assert fixture.sender.await_count == attempt
+        # Move only the temporary fixture's cooldown forward.
+        now = fixture.aware_now().replace(tzinfo=None) - timedelta(seconds=1)
+        async with fixture.sessions() as db:
+            await db.execute(update(CoordinatorControl).values(paused_until=now))
+            await db.execute(update(CoordinatorTask).where(CoordinatorTask.status == "pending").values(available_at=now))
+            await db.commit()
+        await page.click("Відновити координатор")
     await page.contains("Потребує звірки")
     await page.contains("Вичерпано час очікування")
     await page.fill("ID знайденого повідомлення", "42")
     await page.click("Підтвердити публікацію")
     await page.contains("Результат звірки збережено.")
-    fixture.sender.assert_awaited_once()
+    assert fixture.sender.await_count == 3
+    assert len({call.args[0] for call in fixture.sender.await_args_list}) == 1
+    await page.click("Симулювати кампанію")
+    await page.contains("Вакансія вже запланована або опублікована в цій групі")
     await page.click("Аварійна зупинка")
     await page.contains("Діє аварійна зупинка")
     await page.call("Page.reload")
     await page.click("Campaigns")
     await page.contains("Браузерна кампанія")
-    print("Chrome: profiles, 100 accounts, membership, approval, media, preview, simulation, pause/resume/stop, CSV/XLSX, review, emergency stop, reload.", flush=True)
+    print("Chrome: profiles, 100 accounts, access, 200+ records, media, simulation, controls, FloodWait/Slow Mode, review, reports, deduplication, reload.", flush=True)
+
+
+async def check_sections(page, url):
+    await page.call("Page.navigate", url=url)
+    sections = ("Dashboard", "Analytics", "Accounts", "Channels & Chats", "Neuro Commenting",
+                "Parser", "Campaigns", "Вакансії", "Кандидати", "Task Manager")
+    for title in sections:
+        await page.click(title)
+        await page.wait(f"[...document.querySelectorAll('h1,h2')].some(e => e.textContent.trim() === {json.dumps(title)})")
+    print(f"Chrome: {len(sections)} sections at {url}", flush=True)
 
 
 async def run(dist, fixture):
-    async with asyncio.timeout(180):
+    async with asyncio.timeout(240):
         base = "http://127.0.0.1:18783"
         main.app.mount("/", StaticFiles(directory=dist, html=True))
         server = uvicorn.Server(uvicorn.Config(main.app, host="127.0.0.1", port=18783, log_level="warning"))
@@ -228,6 +286,7 @@ async def run(dist, fixture):
                 raise RuntimeError("Isolated API unavailable")
             async with AsyncClient(base_url=base) as client:
                 await fixture.seed(client, 101, approve=False)
+                video = await seed_catalog(fixture, client)
                 from unittest.mock import AsyncMock, patch
                 from telegram_service import AccountDialog
                 dialogs = AsyncMock(return_value=[
@@ -253,7 +312,14 @@ async def run(dist, fixture):
                     page = ChromePage(socket)
                     try:
                         await page.call("Emulation.setTimezoneOverride", timezoneId="UTC")
-                        await exercise(page, fixture, base, downloads)
+                        if "--benchmark" in sys.argv:
+                            from mailing_benchmark import measure
+                            await measure(page, fixture, client, base)
+                        else:
+                            await exercise(page, fixture, base, downloads, video)
+                            await check_sections(page, base + "/index.html")
+                            if "--working" in sys.argv:
+                                await check_sections(page, "http://127.0.0.1:5173/")
                     finally:
                         page.reader.cancel()
                         await asyncio.gather(page.reader, return_exceptions=True)

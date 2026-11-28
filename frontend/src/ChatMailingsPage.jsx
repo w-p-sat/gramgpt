@@ -1,6 +1,6 @@
 import { useCallback, useState } from 'react'
 import { button, primary, grid, input, root, route, json, useData, statuses, errors, dateLabel } from './mailingData'
-import { Field, Check, Feedback, Hours, PanePages } from './MailingControls'
+import { CatalogPicker, Field, Check, Feedback, Hours, PanePages } from './MailingControls'
 import { Media, Recruiters, Sources } from './MailingEditor'
 import { Counts, History, RunJournal, TaskTable } from './MailingHistory'
 
@@ -73,13 +73,15 @@ function Profiles({ Section, request, revision, profile, onSelect, perform, dirt
   </Section>
 }
 
-function Templates({ request, perform, revision, items, selected, onSelect }) {
-  const current = items.find(item => item.id === selected)
+function Templates({ request, perform, revision, selected, onSelect }) {
+  const result = useData(request, selected ? `publication-templates/${selected}` : null, revision)
+  const current = result.data
   return <div className="space-y-3">
-    <Field label="Текстовий шаблон"><select className={input} value={selected || ''} onChange={e => onSelect(Number(e.target.value) || '')}>
-      <option value="">Вибрати шаблон</option>{items.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}
-    </select></Field>
-    <TemplateForm key={`${current?.id}:${current?.updated_at}`} item={current} request={request} perform={perform} onSelect={onSelect} revision={revision} />
+    <CatalogPicker request={request} revision={revision} path="publication-templates" label="Текстовий шаблон"
+      placeholder="Вибрати шаблон" value={selected} selected={current} onChange={id => onSelect(Number(id) || '')}
+      describe={item => item.name} />
+    <Feedback result={result} />
+    {(!selected || current) && <TemplateForm key={`${current?.id}:${current?.updated_at}`} item={current} request={request} perform={perform} onSelect={onSelect} />}
   </div>
 }
 
@@ -222,9 +224,8 @@ export default function ChatMailingsPage({ Section, SourceImportPanel, apiUrl })
   const accounts = useData(request, 'accounts', revision)
   const chats = useData(request, 'chats', revision)
   const policies = useData(request, 'publication-sources?limit=200', revision)
-  const vacancies = useData(request, 'vacancies?status=verified&limit=200', revision)
-  const templates = useData(request, 'publication-templates?limit=200', revision)
-  const media = useData(request, tab === 'sources' && form.media_id ? root + '/media?limit=200' : null, revision)
+  const vacancy = useData(request, tab === 'editor' && form.vacancy_id ? `vacancies/${form.vacancy_id}` : null, revision)
+  const media = useData(request, tab === 'sources' && form.media_id ? `${root}/media/${form.media_id}/metadata` : null, revision)
   const coordinator = useData(request, 'coordinator/status', revision, 3000)
   const recruiters = accounts.data?.filter(a => a.role === 'recruiting') ?? empty
   const catalog = chats.data?.filter(chat => ['group', 'supergroup', 'channel'].includes(chat.chat_type)) ?? empty
@@ -313,13 +314,14 @@ export default function ChatMailingsPage({ Section, SourceImportPanel, apiUrl })
     {tab === 'sources' && <Section title="Спільний каталог і правила"><Feedback result={chats} /><Feedback result={policies} /><Sources
       chats={catalog} policies={policies.data ?? empty} accountIds={form.account_ids} selected={form.chat_ids}
       setSelected={ids => edit('chat_ids', ids)} request={request} perform={perform} revision={revision} SourceImportPanel={SourceImportPanel}
-      mediaKind={media.data?.find(item => item.id === form.media_id)?.kind} /></Section>}
+      mediaKind={media.data?.kind} /></Section>}
     {tab === 'editor' && <Section title="Редактор публікацій">
-      <Feedback result={vacancies} /><Feedback result={templates} />
-      <Field label="Перевірена вакансія"><select className={input} value={form.vacancy_id} onChange={e => edit('vacancy_id', Number(e.target.value) || '')}>
-        <option value="">Вибрати вакансію</option>{vacancies.data?.filter(item => item.current).map(item => <option key={item.id} value={item.id}>{item.title} · {item.country}</option>)}
-      </select></Field>
-      <Templates request={request} perform={perform} revision={revision} items={templates.data ?? empty} selected={form.template_id} onSelect={id => edit('template_id', id)} />
+      <Feedback result={vacancy} />
+      <CatalogPicker request={request} revision={revision} path="vacancies" params={{ status: 'verified' }}
+        label="Перевірена вакансія" placeholder="Вибрати вакансію" value={form.vacancy_id} selected={vacancy.data}
+        onChange={id => edit('vacancy_id', Number(id) || '')} accept={item => item.current}
+        describe={item => `${item.title} · ${item.country}${item.current ? '' : ' · втратила чинність'}`} />
+      <Templates request={request} perform={perform} revision={revision} selected={form.template_id} onSelect={id => edit('template_id', id)} />
       <Media apiUrl={apiUrl} request={request} perform={perform} revision={revision} value={form.media_id} onChange={id => edit('media_id', id)} />
       <EditorPreview key={`${profile?.revision}:${revision}`} profile={profile} chats={catalog} request={request}
         perform={operation => operation().catch(error => setResult({ error: error.message }))} dirty={dirty} accounts={recruiters} />

@@ -269,6 +269,23 @@ class MailingAPITests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("duplicate", loser["detail"]["sources"][0]["errors"])
             self.sender.assert_not_awaited()
 
+    async def test_vacancy_calendar_and_campaign_share_one_deduplication_key(self):
+        async with self.backend() as (client, _):
+            await self.seed(client)
+            profile = await self.profile(client, enabled=True)
+            draft = await self.request(client, "POST", "/publication-drafts", 201, base="/api", json={
+                "vacancy_id": self.vacancy, "template_id": self.template,
+            })
+            body = {"draft_id": draft["id"], "chat_id": CHAT, "rules_reviewed_at": self.policy["updated_at"],
+                    "scheduled_at": profile["scheduled_at"]}
+            standalone = await self.request(client, "POST", "/publication-plans", 201, base="/api", json=body)
+            rejected = await self.start(client, profile, 409)
+            self.assertIn("duplicate", rejected["detail"]["sources"][0]["errors"])
+            await self.request(client, "POST", f"/publication-plans/{standalone['id']}/cancel", base="/api")
+            await self.start(client, profile)
+            await self.request(client, "POST", "/publication-plans", 409, base="/api", json=body)
+            self.sender.assert_not_awaited()
+
     async def test_timeout_holds_shared_key_and_operator_can_confirm(self):
         async with self.backend() as (client, _):
             await self.seed(client)

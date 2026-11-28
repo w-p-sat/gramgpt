@@ -1,4 +1,27 @@
-import { button, input } from './mailingData'
+import { useState } from 'react'
+import { button, input, route, useData } from './mailingData'
+
+export function CatalogPicker({ request, revision, path, params, label, placeholder, value, selected, onChange, describe, accept }) {
+  const [page, setPage] = useState(0)
+  const size = 25
+  const result = useData(request, route(path, { ...params, limit: size + 1, offset: page * size }), revision)
+  const rows = (result.data ?? []).slice(0, size).filter(row => !accept || accept(row))
+  return <div className="space-y-2">
+    <Field label={label}><select className={input} value={value || ''} onChange={event => onChange(event.target.value)}>
+      <option value="">{placeholder}</option>
+      {value && !rows.some(row => row.id === value) && <option value={value}>{selected ? describe(selected) : value}</option>}
+      {rows.map(row => <option key={row.id} value={row.id}>{describe(row)}</option>)}
+    </select></Field>
+    <Feedback result={result} />
+    <div className="flex flex-wrap items-center gap-2 text-sm">
+      <button type="button" className={button} aria-label={`Попередня сторінка — ${label}`} disabled={!page}
+        onClick={() => setPage(page - 1)}>Попередня</button>
+      <span>Сторінка {page + 1}</span>
+      <button type="button" className={button} aria-label={`Наступна сторінка — ${label}`} disabled={(result.data?.length ?? 0) <= size}
+        onClick={() => setPage(page + 1)}>Наступна</button>
+    </div>
+  </div>
+}
 
 export function Feedback({ result }) {
   return result?.error ? <p role="alert" className="text-sm text-red-300">{result.error}</p>

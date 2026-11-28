@@ -1,6 +1,6 @@
 import { useState } from 'react'
 import { button, primary, grid, input, root, json, useData } from './mailingData'
-import { Field, Check, Feedback, Hours, PanePages } from './MailingControls'
+import { CatalogPicker, Field, Check, Feedback, Hours, PanePages } from './MailingControls'
 import { HoursLoader } from './NeuroControls'
 
 const local = value => String(value ?? '').toLocaleLowerCase('uk')
@@ -165,9 +165,9 @@ export function Sources({ chats, policies, accountIds, selected, setSelected, re
 }
 
 export function Media({ apiUrl, request, perform, revision, value, onChange }) {
-  const library = useData(request, root + '/media?limit=200', revision)
+  const metadata = useData(request, value ? `${root}/media/${value}/metadata` : null, revision)
   const storage = useData(request, root + '/storage', revision)
-  const selected = library.data?.find(file => file.id === value)
+  const selected = metadata.data
   const [file, setFile] = useState(null)
   async function upload() {
     await perform(async () => {
@@ -178,14 +178,10 @@ export function Media({ apiUrl, request, perform, revision, value, onChange }) {
     })
   }
   return <div className="space-y-2">
-    <Feedback result={library} /><Feedback result={storage} />
-    <Field label="Збережене вкладення"><select value={value ?? ''} className={input} onChange={e => onChange(e.target.value || null)}>
-      <option value="">Без вкладення</option>
-      {value && !selected && <option value={value}>{value}</option>}
-      {library.data?.map(media => <option key={media.id} value={media.id}>
-        {media.kind === 'photo' ? 'Фото' : 'Відео'} · {miB(media.size)} · {media.id.slice(0, 8)}
-      </option>)}
-    </select></Field>
+    <Feedback result={metadata} /><Feedback result={storage} />
+    <CatalogPicker request={request} revision={revision} path={root + '/media'} label="Збережене вкладення"
+      placeholder="Без вкладення" value={value} selected={selected} onChange={id => onChange(id || null)}
+      describe={media => `${media.kind === 'photo' ? 'Фото' : 'Відео'} · ${miB(media.size)} · ${media.id.slice(0, 8)}`} />
     {selected && <div className="space-y-2">
       <p className="text-sm text-gray-400">Розмір вкладення {selected.size.toLocaleString('uk')} байт</p>
       {selected.kind === 'photo' ? <img className="max-h-56 rounded-lg" alt="Фото кампанії" src={`${apiUrl}/api/${root}/media/${value}`} />

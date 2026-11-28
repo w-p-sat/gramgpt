@@ -108,6 +108,10 @@ def publication_templates_router(get_db) -> APIRouter:
             raise HTTPException(status_code=409, detail="Шаблон із такою назвою вже існує") from None
         return TemplateView.from_record(row)
 
+    @router.get("/{template_id}")
+    async def read_template(template_id: int, db: DB) -> TemplateView:
+        return TemplateView.from_record(await require_template(db, template_id))
+
     @router.post("/{template_id}/preview")
     async def preview_template(template_id: int, data: TemplatePreviewRequest, db: DB) -> TemplatePreview:
         template = await require_template(db, template_id)

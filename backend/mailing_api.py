@@ -349,6 +349,10 @@ def mailing_router(get_db):
     async def upload(request: Request, db: DB):
         return media_data(await upload_media(db, request))
 
+    @router.get("/media/{media_id}/metadata")
+    async def read_media_metadata(media_id: str, db: DB):
+        return media_data(await required(db, MailingMedia, media_id))
+
     @router.get("/media/{media_id}")
     async def download(media_id: str, db: DB):
         row = await required(db, MailingMedia, media_id)
