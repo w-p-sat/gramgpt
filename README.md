@@ -38,7 +38,7 @@ npm.cmd --prefix frontend ci
 
 [Покроковий посібник з Neuro Commenting](NEURO_COMMENTING_GUIDE.md)
 
-[API й офлайн-перевірки Parsers](docs/PARSERS_BACKEND.md)
+[Посібник Parsers](PARSERS_GUIDE.md) · [API й офлайн-перевірки Parsers](docs/PARSERS_BACKEND.md)
 
 ## Офлайн-перевірки
 

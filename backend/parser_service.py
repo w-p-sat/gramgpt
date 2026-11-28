@@ -15,7 +15,7 @@ from models import (
 )
 from parser_models import (
     ParserMessage, ParserProfile, ParserRun, ParserRunAccount, ParserRunMessage,
-    ParserRunSource, ParserStorageSettings, ParserTaskLink,
+    ParserRunSource, ParserStorageSettings, ParserStorageUsage, ParserTaskLink,
 )
 from post_filter import matches_keywords
 from telegram_service import read_parser_page
@@ -152,13 +152,18 @@ async def prune_results(db, now, run_id=None, record_ids=None):
         if record_ids is not None:
             deletion = deletion.where(ParserRunMessage.record_id.in_(record_ids))
     count = (await db.execute(deletion)).rowcount
-    await db.execute(delete(ParserMessage).where(
+    orphaned = (await db.execute(delete(ParserMessage).where(
         ~select(ParserRunMessage.record_id).where(ParserRunMessage.record_id == ParserMessage.id).exists()
-    ))
+    ))).rowcount
+    if count or orphaned:
+        await db.execute(delete(ParserStorageUsage))
     return count
 
 
 async def storage_usage(db):
+    cached = await db.get(ParserStorageUsage, 1, populate_existing=True)
+    if cached is not None:
+        return cached.messages, cached.text_bytes, cached.result_links
     return (await db.execute(select(
         func.count(ParserMessage.id), func.coalesce(func.sum(
             func.length(cast(ParserMessage.content, LargeBinary)) +
@@ -312,6 +317,20 @@ class ParserService:
         max_bytes = limits.max_text_bytes if limits else DEFAULT_MAX_BYTES
         max_links = limits.max_result_links if limits else DEFAULT_MAX_LINKS
         total, size, links = await storage_usage(db)
+        prior = {
+            row.message_id: row for row in await db.scalars(select(ParserMessage).where(
+                ParserMessage.chat_id == source.chat_id,
+                ParserMessage.message_id.in_([message.id for message in messages]),
+            ))
+        }
+        already_linked = set()
+        if prior:
+            already_linked = set(await db.scalars(select(ParserRunMessage.record_id).where(
+                ParserRunMessage.run_id == run.id,
+                ParserRunMessage.record_id.in_([message.id for message in prior.values()]),
+            )))
+        pending_links = []
+        new_messages = []
         stop_reason = "history_end" if len(messages) < limit else None
         for message in messages:
             published = utc_naive(message.date)
@@ -329,31 +348,28 @@ class ParserService:
             ).strip()
             encoded = content.encode("utf-8")
             edited = utc_naive(message.edit_date) if message.edit_date else None
+            existing = prior.get(message.id)
             # Drop uncertain payloads rather than retaining raw contact details.
             if message.has_contact_entity or CONTACT.search(content) or len(encoded) > 4096:
                 source.skipped += 1
-                if edited is not None:
-                    removed = await db.execute(delete(ParserMessage).where(
-                        ParserMessage.chat_id == source.chat_id, ParserMessage.message_id == message.id,
-                        func.coalesce(ParserMessage.edited_at, ParserMessage.published_at) < edited,
+                if edited is not None and existing is not None and edited > (existing.edited_at or existing.published_at):
+                    total -= 1
+                    size -= len(existing.content.encode("utf-8")) + len(existing.search_text.encode("utf-8"))
+                    links -= await db.scalar(select(func.count()).select_from(ParserRunMessage).where(
+                        ParserRunMessage.record_id == existing.id,
                     ))
-                    if removed.rowcount:
-                        total, size, links = await storage_usage(db)
+                    await db.delete(existing)
                 continue
             matches = not ((options["kinds"] and message.kind not in options["kinds"]) or (
                 options["keywords"] and not matches_keywords(content, options["keywords"])
             ))
             if not matches:
                 source.filtered += 1
-            existing = await db.scalar(select(ParserMessage).where(
-                ParserMessage.chat_id == source.chat_id, ParserMessage.message_id == message.id,
-            ))
             reused = existing is not None
             if existing is None and not matches:
                 continue
-            if matches and links >= max_links and (
-                existing is None or await db.get(ParserRunMessage, (run.id, existing.id)) is None
-            ):
+            add_link = matches and (existing is None or existing.id not in already_linked)
+            if add_link and links >= max_links:
                 source.status, source.last_error = "failed", "storage_limit"
                 break
             if existing is None or (edited or published) >= (existing.edited_at or existing.published_at):
@@ -367,23 +383,37 @@ class ParserService:
                 if existing is None:
                     existing = ParserMessage(chat_id=source.chat_id, message_id=message.id,
                                              published_at=published, imported_at=now)
-                    db.add(existing)
+                    new_messages.append(existing)
                     total += 1
                 existing.content, existing.kind = content, message.kind
                 existing.search_text = folded
                 existing.text_hash, existing.edited_at = message_text_hash(content), edited
                 size += extra
-                await db.flush()
-            if not matches:
-                continue
-            link = insert(ParserRunMessage).values(
-                run_id=run.id, record_id=existing.id, expires_at=now + timedelta(days=options["retention_days"]),
-            ).on_conflict_do_nothing()
-            linked = (await db.execute(link)).rowcount
-            source.saved += linked
+            if add_link:
+                pending_links.append(existing)
+                source.saved += 1
+                links += 1
             if matches and reused and source.duplicates is not None:
                 source.duplicates += 1
-            links += linked
+        await db.flush()
+        new_ids = {}
+        if new_messages:
+            fields = ("chat_id", "message_id", "published_at", "imported_at", "content",
+                      "kind", "search_text", "text_hash", "edited_at")
+            created = await db.execute(insert(ParserMessage).values([
+                {field: getattr(message, field) for field in fields} for message in new_messages
+            ]).returning(ParserMessage.message_id, ParserMessage.id))
+            new_ids = dict(created.all())
+        if pending_links:
+            expires = now + timedelta(days=options["retention_days"])
+            await db.execute(insert(ParserRunMessage), [
+                {"run_id": run.id, "record_id": message.id or new_ids[message.message_id], "expires_at": expires}
+                for message in pending_links
+            ])
+        usage = dict(messages=total, text_bytes=size, result_links=links)
+        await db.execute(insert(ParserStorageUsage).values(id=1, **usage).on_conflict_do_update(
+            index_elements=[ParserStorageUsage.id], set_=usage,
+        ))
         source.pages += 1
         if source.status == "pending" and source.scanned >= options["max_messages_per_source"]:
             stop_reason = "message_limit"

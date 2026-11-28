@@ -4,7 +4,7 @@ from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import AwareDatetime, BaseModel, Field
-from sqlalchemy import and_, func, or_, select, update
+from sqlalchemy import delete, func, select, tuple_, update
 from sqlalchemy.dialects.sqlite import insert
 
 from automation_control import automation_allowed
@@ -12,7 +12,8 @@ from chat_sync_service import SourceImportRequest, get_chat_catalog, import_sour
 from models import CoordinatorTask, CoordinatorTaskActivity, TelegramAccount, TelegramChat, TelegramSourcePermission
 from parser_exports import export_response
 from parser_models import (
-    ParserMessage, ParserProfile, ParserRun, ParserRunMessage, ParserRunSource, ParserStorageSettings, ParserTaskLink,
+    ParserMessage, ParserProfile, ParserRun, ParserRunMessage, ParserRunSource, ParserStorageSettings,
+    ParserStorageUsage, ParserTaskLink,
 )
 from parser_service import (
     ACTIVE, CHAT_TYPES, MessageKind, ParserOptions, StorageLimits, allowed_source,
@@ -75,11 +76,14 @@ async def set_profile(db, row, options):
     return profile_data(row)
 
 
-def search_results(run_id, chat_id, kind, q, date_from, date_to, sort):
+def validate_result_scope(chat_id, date_from, date_to):
     if date_from and date_to and date_from >= date_to:
         raise HTTPException(422, "Початок інтервалу має передувати кінцю")
     if chat_id is not None and not -(2**63) <= chat_id < 2**63:
         raise HTTPException(422, "Недопустимий ідентифікатор джерела")
+
+
+def search_results(run_id, chat_id, kind, q, date_from, date_to, sort, *, export=False):
     conditions = [
         ParserRunMessage.run_id == run_id, ParserRunMessage.expires_at > utcnow(),
         allowed_source(ParserMessage.chat_id),
@@ -94,7 +98,13 @@ def search_results(run_id, chat_id, kind, q, date_from, date_to, sort):
         conditions.append(ParserMessage.published_at >= utc_naive(date_from))
     if date_to:
         conditions.append(ParserMessage.published_at < utc_naive(date_to))
-    stmt = select(ParserMessage).join(ParserRunMessage, ParserRunMessage.record_id == ParserMessage.id).where(*conditions)
+    if export:
+        membership = select(ParserRunMessage.record_id).where(
+            ParserRunMessage.record_id == ParserMessage.id, *conditions[:2],
+        ).correlate(ParserMessage).exists()
+        stmt = select(ParserMessage).where(membership, *conditions[2:])
+    else:
+        stmt = select(ParserMessage).join(ParserRunMessage, ParserRunMessage.record_id == ParserMessage.id).where(*conditions)
     if sort == "oldest":
         return stmt.order_by(ParserMessage.published_at, ParserMessage.id)
     return stmt.order_by(ParserMessage.published_at.desc(), ParserMessage.id.desc())
@@ -167,6 +177,7 @@ def parser_router(get_db):
             raise HTTPException(409, "Спочатку зупиніть активний запуск")
         await db.delete(row)
         await db.flush()
+        await db.execute(delete(ParserStorageUsage))
         await prune_results(db, utcnow())
         await db.commit()
         return {"deleted": True}
@@ -266,9 +277,13 @@ def parser_router(get_db):
                       date_to: AwareDatetime | None = None, sort: Literal["newest", "oldest"] = "newest",
                       limit: int = Query(50, ge=1, le=100), offset: int = Query(0, ge=0), db=Depends(get_db)):
         await require_row(db, ParserRun, run_id)
+        validate_result_scope(chat_id, date_from, date_to)
         stmt = search_results(run_id, chat_id, kind, q, date_from, date_to, sort)
         total = await db.scalar(select(func.count()).select_from(stmt.order_by(None).subquery()))
-        rows = await db.scalars(stmt.offset(offset).limit(limit))
+        if offset >= total:
+            return {"total": total, "items": []}
+        ordered = search_results(run_id, chat_id, kind, q, date_from, date_to, sort, export=True)
+        rows = await db.scalars(ordered.offset(offset).limit(limit))
         return {"total": total, "items": [{"record_id": row.id, **result_data(row)} for row in rows]}
 
     @router.get("/runs/{run_id}/export")
@@ -278,19 +293,16 @@ def parser_router(get_db):
                      date_to: AwareDatetime | None = None, sort: Literal["newest", "oldest"] = "newest",
                      db=Depends(get_db)):
         await require_row(db, ParserRun, run_id)
-        stmt = search_results(run_id, chat_id, kind, q, date_from, date_to, sort)
-
+        validate_result_scope(chat_id, date_from, date_to)
         async def items():
             cursor = None
             while True:
-                page = stmt.limit(50)
+                page = search_results(run_id, chat_id, kind, q, date_from, date_to, sort, export=True).limit(250)
                 if cursor is not None:
-                    date, identity = cursor
-                    column = ParserMessage.published_at
-                    earlier = column < date if sort == "newest" else column > date
-                    other = ParserMessage.id < identity if sort == "newest" else ParserMessage.id > identity
-                    page = page.where(or_(earlier, and_(column == date, other)))
-                rows = (await db.scalars(page.where(ParserRunMessage.expires_at > utcnow()))).all()
+                    key = tuple_(ParserMessage.published_at, ParserMessage.id)
+                    bound = tuple_(*cursor)
+                    page = page.where(key < bound if sort == "newest" else key > bound)
+                rows = (await db.scalars(page)).all()
                 if not rows:
                     break
                 cursor = (rows[-1].published_at, rows[-1].id)

@@ -96,6 +96,15 @@ class ParserStorageSettings(Base):
     max_result_links: Mapped[int]
 
 
+class ParserStorageUsage(Base):
+    __tablename__ = "parser_storage_usage"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    messages: Mapped[int]
+    text_bytes: Mapped[int]
+    result_links: Mapped[int]
+
+
 class ParserTaskLink(Base):
     __tablename__ = "parser_task_links"
     __table_args__ = (

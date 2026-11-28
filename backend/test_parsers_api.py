@@ -180,6 +180,7 @@ class ParsersAPITests(unittest.IsolatedAsyncioTestCase):
             edited = await self.api(client, "GET", endpoint + "/results", params={"q": "водієм"})
             self.assertEqual([row["message_id"] for row in edited["items"]], [67])
             self.assertEqual((await self.api(client, "GET", "/storage"))["messages"], 66)
+            self.assertEqual((await self.api(client, "GET", "/storage"))["result_links"], 132)
             history = await self.api(client, "GET", "/runs", params={"profile_id": profile["id"]})
             self.assertEqual([row["id"] for row in history], [second, run_id])
             record_id = edited["items"][0]["record_id"]
@@ -190,6 +191,7 @@ class ParsersAPITests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(removed, {"deleted": 1})
             self.assertEqual((await self.api(client, "GET", endpoint + "/results"))["total"], 65)
             self.assertEqual((await self.api(client, "GET", f"/runs/{second}/results"))["total"], 66)
+            self.assertEqual((await self.api(client, "GET", "/storage"))["result_links"], 131)
             await self.allow(client, False)
             self.assertEqual((await self.api(client, "GET", endpoint + "/results"))["total"], 0)
             self.assertEqual((await self.api(client, "GET", endpoint + "/export", params={"format": "json"})), [])
