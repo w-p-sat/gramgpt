@@ -4,6 +4,7 @@ import { DraftPlanner, SourcePolicyEditor, VacancyCatalog, VacancyImport, vacanc
 import CandidatesPage from './CandidatesPage'
 import AnalyticsPage from './AnalyticsPage'
 import NeuroControls from './NeuroControls'
+import { uiError } from './uk'
 
 import {
   LayoutDashboard, Send, Users, Radio, Search,
@@ -11,7 +12,7 @@ import {
   Activity, ArrowUpRight,
   ArrowDownRight, MessageSquare, Zap,
   Globe, Clock, Menu, X, ShieldCheck,
-  Server, Target, RefreshCw, Trash2,
+  Server, Target, RefreshCw, Trash2, Eye, Heart,
   Smartphone, AlertCircle
 } from 'lucide-react'
 
@@ -22,25 +23,41 @@ const ChatMailingsPage = lazy(() => import('./ChatMailingsPage'))
 const API_URL = import.meta.env.VITE_API_URL ?? 'http://127.0.0.1:8000'
 
 const navigation = [
-  { title: 'OVERVIEW', items: [
+  { title: 'ОГЛЯД', items: [
     { name: 'Dashboard', icon: LayoutDashboard },
     { name: 'Analytics', icon: BarChart3 },
   ]},
-  { title: 'TELEGRAM', items: [
+  { title: 'РОБОТА З TELEGRAM', items: [
     { name: 'Accounts', icon: Users },
     { name: 'Channels & Chats', icon: Radio },
     { name: 'Neuro Commenting', icon: MessageSquare },
     { name: 'Parser', icon: Search },
     { name: 'Campaigns', icon: Send },
+    { name: 'Neuro Chatting', icon: MessageSquare },
+    { name: 'Neurodialogs', icon: Users },
+    { name: 'DM Mailings', icon: Send },
+    { name: 'Mass Reactions', icon: Heart },
+    { name: 'Mass Looking', icon: Eye },
     { name: 'Вакансії', icon: Target },
     { name: 'Кандидати', icon: Users },
   ]},
-  { title: 'TOOLS', items: [
+  { title: 'ІНСТРУМЕНТИ', items: [
     { name: 'AI Assistant', icon: Bot },
     { name: 'Task Manager', icon: Target },
     { name: 'Activity Monitor', icon: Activity },
   ]},
 ]
+
+const pageLabels = {
+  Dashboard: 'Головна', Analytics: 'Аналітика', Accounts: 'Акаунти',
+  'Channels & Chats': 'Канали та чати', 'Neuro Commenting': 'AI-коментування',
+  Parser: 'Парсер', Campaigns: 'Розсилки в чати', 'AI Assistant': 'AI-помічник',
+  'Task Manager': 'Менеджер завдань', 'Activity Monitor': 'Моніторинг активності',
+  'Neuro Chatting': 'AI-спілкування в чатах', Neurodialogs: 'AI-діалоги',
+  'DM Mailings': 'Особисті розсилки', 'Mass Reactions': 'Масові реакції',
+  'Mass Looking': 'Масові перегляди', Settings: 'Налаштування',
+}
+const legacyActivityLabels = { group_added: 'Додано групу', success: 'Успішно', error: 'Помилка', draft: 'Чернетка' }
 
 function Sidebar({ active, setActive, mobileOpen, setMobileOpen }) {
   return (
@@ -65,7 +82,7 @@ function Sidebar({ active, setActive, mobileOpen, setMobileOpen }) {
                 Gram<span className="text-[#a3ff12]">GPT</span>
               </div>
               <div className="text-[10px] tracking-[2px] text-gray-500">
-                CONTROL CENTER
+                ЦЕНТР КЕРУВАННЯ
               </div>
             </div>
           </div>
@@ -101,10 +118,10 @@ function Sidebar({ active, setActive, mobileOpen, setMobileOpen }) {
                           : 'text-gray-400 hover:bg-white/[0.04] hover:text-white'
                       }`}
                     >
-                      <Icon size={17}/>
-                      <span>{item.name}</span>
+                      <Icon size={17} className="shrink-0"/>
+                      <span className="min-w-0 break-words leading-snug">{pageLabels[item.name] ?? item.name}</span>
                       {selected && (
-                        <span className="ml-auto h-1.5 w-1.5 rounded-full bg-[#a3ff12]"/>
+                        <span className="ml-auto h-1.5 w-1.5 shrink-0 rounded-full bg-[#a3ff12]"/>
                       )}
                     </button>
                   )
@@ -123,7 +140,7 @@ function Sidebar({ active, setActive, mobileOpen, setMobileOpen }) {
                 : 'text-gray-400 hover:bg-white/[0.04]'
             }`}
           >
-            <Settings size={17}/> Settings
+            <Settings size={17}/> {pageLabels.Settings}
           </button>
 
           <div className="mt-4 flex items-center gap-3 rounded-xl bg-white/[0.03] p-3">
@@ -131,8 +148,8 @@ function Sidebar({ active, setActive, mobileOpen, setMobileOpen }) {
               G
             </div>
             <div className="min-w-0 flex-1">
-              <div className="text-xs font-semibold text-white">Local Workspace</div>
-              <div className="text-[10px] text-gray-500">Personal edition</div>
+              <div className="text-xs font-semibold text-white">Локальний простір</div>
+              <div className="text-[10px] text-gray-500">Персональна версія</div>
             </div>
             <div className="h-2 w-2 rounded-full bg-[#a3ff12]"/>
           </div>
@@ -218,8 +235,8 @@ function Dashboard({ apiData, apiStatus, setActive }) {
             })}
           </div>
           <div className="mt-7 rounded-xl border border-[#a3ff12]/10 bg-[#a3ff12]/[0.04] p-3">
-            <div className="flex items-center gap-2 text-xs font-semibold text-[#a3ff12]"><ShieldCheck size={15}/> Local environment</div>
-            <p className="mt-2 text-[11px] leading-relaxed text-gray-500">Your workspace is running locally on this computer.</p>
+            <div className="flex items-center gap-2 text-xs font-semibold text-[#a3ff12]"><ShieldCheck size={15}/> Локальне середовище</div>
+            <p className="mt-2 text-[11px] leading-relaxed text-gray-500">Робочий простір працює на цьому комп’ютері.</p>
           </div>
         </div>
       </div>
@@ -428,7 +445,7 @@ function AccountChatsPanel({ account, onClose }) {
       }
       setSnapshot(await response.json())
     } catch (error) {
-      setError(error.message)
+      setError(uiError(error.message))
     } finally {
       setSyncing(false)
     }
@@ -521,7 +538,7 @@ function SourceImportPanel({ chats, importPath = '/api/chat-sources/import' }) {
       if (!refreshed.ok) throw new Error('Не вдалося оновити список імпортованих джерел.')
       setReferences(await refreshed.json())
     } catch (error) {
-      setError(error.message)
+      setError(uiError(error.message))
     } finally {
       setSaving(false)
     }
@@ -704,14 +721,14 @@ function AccountsPage() {
 
     try {
       const response = await fetch(`${API_URL}/api/accounts`)
-      if (!response.ok) throw new Error('Could not load accounts')
+      if (!response.ok) throw new Error('Не вдалося завантажити акаунти')
 
       const data = await response.json()
       setAccounts(data)
       setSelectedIds(current => current.filter(id => data.some(account => account.id === id)))
       return true
     } catch (err) {
-      setError(err.message || 'API connection error')
+      setError(uiError(err.message, 'Помилка з’єднання з API'))
       return false
     } finally {
       setLoading(false)
@@ -741,16 +758,16 @@ function AccountsPage() {
       }
       if (!response.ok) {
         const detail = result?.detail
-        const message = typeof detail === 'string' ? detail
+        const message = typeof detail === 'string' ? uiError(detail)
           : detail?.missing_account_ids ? `Акаунти не знайдено: ${detail.missing_account_ids.join(', ')}`
-          : Array.isArray(detail) ? detail.map(item => item.msg).join('; ') : ''
+          : Array.isArray(detail) ? uiError(detail) : ''
         throw new Error(message || `Не вдалося змінити акаунти (HTTP ${response.status}).`)
       }
       const changed = new Map((Array.isArray(result) ? result : [result]).map(account => [account.id, account]))
       setAccounts(current => current.map(account => ({ ...account, ...changed.get(account.id) })))
       return true
     } catch (err) {
-      setError(err.message || 'Помилка з’єднання з API.')
+      setError(uiError(err.message, 'Помилка з’єднання з API.'))
       return false
     } finally {
       setEditingAccounts(false)
@@ -797,7 +814,7 @@ function AccountsPage() {
       const data = await response.json()
 
       if (!response.ok) {
-        throw new Error(data.detail || 'Could not add account')
+        throw new Error(uiError(data.detail, 'Не вдалося додати акаунт'))
       }
 
       setName('')
@@ -805,14 +822,14 @@ function AccountsPage() {
       setModalOpen(false)
       await loadAccounts()
     } catch (err) {
-      setError(err.message || 'Something went wrong')
+      setError(uiError(err.message, 'Сталася помилка'))
     } finally {
       setSaving(false)
     }
   }
 
   async function deleteAccount(id) {
-    if (!window.confirm('Delete this account from GramGPT?')) return
+    if (!window.confirm('Видалити цей акаунт із GramGPT?')) return
 
     try {
       const response = await fetch(`${API_URL}/api/accounts/${id}`, {
@@ -822,12 +839,12 @@ function AccountsPage() {
       const data = await response.json()
 
       if (!response.ok) {
-        throw new Error(data.detail || 'Could not delete account')
+        throw new Error(uiError(data.detail, 'Не вдалося видалити акаунт'))
       }
 
       await loadAccounts()
     } catch (err) {
-      setError(err.message || 'Delete failed')
+      setError(uiError(err.message, 'Не вдалося видалити'))
     }
   }
 
@@ -849,7 +866,7 @@ function AccountsPage() {
       const data = await response.json()
 
       if (!response.ok) {
-        throw new Error(data.detail || 'Could not connect Telegram')
+        throw new Error(uiError(data.detail, 'Не вдалося підключити Telegram'))
       }
 
       if (data.status === 'code_sent') {
@@ -858,11 +875,11 @@ function AccountsPage() {
         setAuthStep('success')
         await loadAccounts()
       } else {
-        throw new Error('Unexpected Telegram response')
+        throw new Error('Неочікувана відповідь Telegram')
       }
     } catch (err) {
       setAuthStep('error')
-      setAuthError(err.message || 'Telegram connection failed')
+      setAuthError(uiError(err.message, 'Не вдалося підключити Telegram'))
     } finally {
       setAuthLoading(false)
     }
@@ -889,7 +906,7 @@ function AccountsPage() {
       const data = await response.json()
 
       if (!response.ok) {
-        throw new Error(data.detail || 'Code verification failed')
+        throw new Error(uiError(data.detail, 'Не вдалося перевірити код'))
       }
 
       if (data.status === 'password_required') {
@@ -899,10 +916,10 @@ function AccountsPage() {
         setAuthCode('')
         await loadAccounts()
       } else {
-        throw new Error('Unexpected Telegram response')
+        throw new Error('Неочікувана відповідь Telegram')
       }
     } catch (err) {
-      setAuthError(err.message || 'Invalid code')
+      setAuthError(uiError(err.message, 'Неправильний код'))
     } finally {
       setAuthLoading(false)
     }
@@ -929,7 +946,7 @@ function AccountsPage() {
       const data = await response.json()
 
       if (!response.ok) {
-        throw new Error(data.detail || 'Password verification failed')
+        throw new Error(uiError(data.detail, 'Не вдалося перевірити пароль'))
       }
 
       if (data.status === 'authorized') {
@@ -938,10 +955,10 @@ function AccountsPage() {
         setAuthPassword('')
         await loadAccounts()
       } else {
-        throw new Error('Unexpected Telegram response')
+        throw new Error('Неочікувана відповідь Telegram')
       }
     } catch (err) {
-      setAuthError(err.message || 'Invalid password')
+      setAuthError(uiError(err.message, 'Неправильний пароль'))
     } finally {
       setAuthLoading(false)
     }
@@ -973,22 +990,22 @@ function AccountsPage() {
     <div className="space-y-6">
       <div className="grid gap-4 sm:grid-cols-3">
         <StatCard
-          title="Total accounts"
+          title="Усього акаунтів"
           value={accounts.length}
           icon={Users}
-          note="Saved in your database"
+          note="Збережено в локальній базі"
         />
         <StatCard
-          title="Connected"
+          title="Підключено"
           value={connected}
           icon={ShieldCheck}
-          note="Authorized Telegram accounts"
+          note="Авторизовані акаунти Telegram"
         />
         <StatCard
-          title="Not connected"
+          title="Не підключено"
           value={accounts.length - connected}
           icon={Smartphone}
-          note="Awaiting authorization"
+          note="Очікують авторизації"
         />
       </div>
 
@@ -1008,10 +1025,10 @@ function AccountsPage() {
         <div className="flex flex-wrap items-center justify-between gap-4">
           <div>
             <h2 className="text-lg font-semibold text-white">
-              Telegram accounts
+              Акаунти Telegram
             </h2>
             <p className="mt-1 text-xs text-gray-500">
-              Manage accounts stored in your local workspace.
+              Керуйте акаунтами, збереженими в локальному робочому просторі.
             </p>
           </div>
 
@@ -1021,7 +1038,7 @@ function AccountsPage() {
               disabled={controlsDisabled}
               className="flex items-center gap-2 rounded-xl border border-white/[0.08] px-4 py-2.5 text-xs text-gray-300 hover:bg-white/[0.04]"
             >
-              <RefreshCw size={15} /> Refresh
+              <RefreshCw size={15} /> Оновити
             </button>
 
             <button
@@ -1031,7 +1048,7 @@ function AccountsPage() {
               }}
               className="flex items-center gap-2 rounded-xl bg-[#a3ff12] px-4 py-2.5 text-xs font-bold text-black hover:bg-[#b5ff45]"
             >
-              <Plus size={16} /> Add account
+              <Plus size={16} /> Додати акаунт
             </button>
           </div>
         </div>
@@ -1080,12 +1097,12 @@ function AccountsPage() {
             <thead>
               <tr className="border-b border-white/[0.07] text-[10px] uppercase tracking-wider text-gray-500">
                 <th className="px-3 py-4 font-medium"><span className="sr-only">Вибір акаунта</span></th>
-                <th className="px-3 py-4 font-medium">Account</th>
-                <th className="px-3 py-4 font-medium">Phone</th>
-                <th className="px-3 py-4 font-medium">Status</th>
+                <th className="px-3 py-4 font-medium">Акаунт</th>
+                <th className="px-3 py-4 font-medium">Телефон</th>
+                <th className="px-3 py-4 font-medium">Стан</th>
                 <th className="px-3 py-4 font-medium">Роль</th>
                 <th className="px-3 py-4 font-medium">Активність</th>
-                <th className="px-3 py-4 text-right font-medium">Actions</th>
+                <th className="px-3 py-4 text-right font-medium">Дії</th>
               </tr>
             </thead>
 
@@ -1093,13 +1110,13 @@ function AccountsPage() {
               {loading ? (
                 <tr>
                   <td colSpan="7" className="py-12 text-center text-sm text-gray-500">
-                    Loading accounts...
+                    Завантаження акаунтів…
                   </td>
                 </tr>
               ) : visibleAccounts.length === 0 ? (
                 <tr>
                   <td colSpan="7" className="py-12 text-center text-sm text-gray-500">
-                    {accounts.length ? 'Немає акаунтів за цими фільтрами.' : 'No accounts yet. Add your first account.'}
+                    {accounts.length ? 'Немає акаунтів за цими фільтрами.' : 'Акаунтів поки немає. Додайте перший акаунт.'}
                   </td>
                 </tr>
               ) : (
@@ -1145,8 +1162,8 @@ function AccountsPage() {
                         }`}
                       >
                         {account.status === 'connected'
-                          ? 'Connected'
-                          : 'Not connected'}
+                          ? 'Підключено'
+                          : 'Не підключено'}
                       </span>
                       <p className="mt-2 text-xs text-gray-400">
                         {availabilityLabels[account.availability?.state ?? 'unknown']}
@@ -1195,7 +1212,7 @@ function AccountsPage() {
                           >
                             <span className="flex items-center gap-1.5">
                               <Smartphone size={13} />
-                              Connect
+                              Підключити
                             </span>
                           </button>
                         )}
@@ -1204,7 +1221,7 @@ function AccountsPage() {
                           onClick={() => deleteAccount(account.id)}
                           disabled={controlsDisabled}
                           className="rounded-lg p-2 text-gray-500 hover:bg-red-400/10 hover:text-red-400"
-                          title="Delete account"
+                          title="Видалити акаунт"
                         >
                           <Trash2 size={16} />
                         </button>
@@ -1218,7 +1235,7 @@ function AccountsPage() {
         </div>
 
         <div className="mt-4 text-[10px] text-gray-600">
-          Showing {visibleAccounts.length} of {accounts.length} account(s)
+          Показано {visibleAccounts.length} із {accounts.length} акаунтів
         </div>
       </div>
 
@@ -1238,10 +1255,10 @@ function AccountsPage() {
             <div className="flex items-center justify-between">
               <div>
                 <h2 className="text-lg font-semibold text-white">
-                  Add Telegram account
+                  Додати акаунт Telegram
                 </h2>
                 <p className="mt-1 text-xs text-gray-500">
-                  Save an account to your workspace.
+                  Збережіть акаунт у робочому просторі.
                 </p>
               </div>
 
@@ -1255,26 +1272,26 @@ function AccountsPage() {
 
             <form onSubmit={addAccount} className="mt-6 space-y-4">
               <div>
-                <label className="mb-2 block text-xs text-gray-400">
-                  Account name
+                <label htmlFor="accounts-name" className="mb-2 block text-xs text-gray-400">
+                  Назва акаунта
                 </label>
                 <input
                   required
-                  value={name}
+                  id="accounts-name" value={name}
                   onChange={event => setName(event.target.value)}
-                  placeholder="e.g. Main account"
+                  placeholder="Наприклад, основний акаунт"
                   className="w-full rounded-xl border border-white/10 bg-[#090b0a] px-4 py-3 text-sm text-white outline-none placeholder:text-gray-600 focus:border-[#a3ff12]/50"
                 />
               </div>
 
               <div>
-                <label className="mb-2 block text-xs text-gray-400">
-                  Phone number
+                <label htmlFor="accounts-phone" className="mb-2 block text-xs text-gray-400">
+                  Номер телефону
                 </label>
                 <input
                   required
                   type="tel"
-                  value={phone}
+                  id="accounts-phone" value={phone}
                   onChange={event => setPhone(event.target.value)}
                   placeholder="+48123456789"
                   className="w-full rounded-xl border border-white/10 bg-[#090b0a] px-4 py-3 text-sm text-white outline-none placeholder:text-gray-600 focus:border-[#a3ff12]/50"
@@ -1282,8 +1299,8 @@ function AccountsPage() {
               </div>
 
               <p className="text-[11px] leading-relaxed text-gray-500">
-                This saves the account details. You can connect it to Telegram
-                after adding it.
+                Дані акаунта буде збережено. Підключіть його до Telegram
+                після додавання.
               </p>
 
               {error && (
@@ -1296,7 +1313,7 @@ function AccountsPage() {
                   onClick={() => setModalOpen(false)}
                   className="flex-1 rounded-xl border border-white/10 px-4 py-3 text-xs text-gray-300 hover:bg-white/[0.04]"
                 >
-                  Cancel
+                  Скасувати
                 </button>
 
                 <button
@@ -1304,7 +1321,7 @@ function AccountsPage() {
                   disabled={saving}
                   className="flex-1 rounded-xl bg-[#a3ff12] px-4 py-3 text-xs font-bold text-black disabled:opacity-50"
                 >
-                  {saving ? 'Saving...' : 'Save account'}
+                  {saving ? 'Збереження…' : 'Зберегти акаунт'}
                 </button>
               </div>
             </form>
@@ -1319,7 +1336,7 @@ function AccountsPage() {
             <div className="flex items-center justify-between">
               <div>
                 <h2 className="text-lg font-semibold text-white">
-                  Telegram authorization
+                  Авторизація в Telegram
                 </h2>
                 <p className="mt-1 text-xs text-gray-500">
                   {authAccount.name} · {authAccount.phone}
@@ -1339,10 +1356,10 @@ function AccountsPage() {
               <div className="py-10 text-center">
                 <RefreshCw size={28} className="mx-auto animate-spin text-[#a3ff12]" />
                 <p className="mt-4 text-sm text-white">
-                  Requesting Telegram login code...
+                  Запит коду входу в Telegram…
                 </p>
                 <p className="mt-2 text-xs text-gray-500">
-                  Please wait.
+                  Зачекайте.
                 </p>
               </div>
             )}
@@ -1351,22 +1368,22 @@ function AccountsPage() {
               <form onSubmit={verifyCode} className="mt-6 space-y-4">
                 <div className="rounded-xl border border-[#a3ff12]/10 bg-[#a3ff12]/[0.04] p-3">
                   <p className="text-xs leading-relaxed text-gray-300">
-                    Telegram has sent a login code. Check your Telegram app
-                    and enter the code below.
+                    Telegram надіслав код входу. Відкрийте застосунок Telegram
+                    і введіть код нижче.
                   </p>
                 </div>
 
                 <div>
-                  <label className="mb-2 block text-xs text-gray-400">
-                    Login code
+                  <label htmlFor="accounts-authCode" className="mb-2 block text-xs text-gray-400">
+                    Код входу
                   </label>
                   <input
                     required
                     autoFocus
                     autoComplete="one-time-code"
-                    value={authCode}
+                    id="accounts-authCode" value={authCode}
                     onChange={event => setAuthCode(event.target.value)}
-                    placeholder="Enter Telegram code"
+                    placeholder="Введіть код із Telegram"
                     className="w-full rounded-xl border border-white/10 bg-[#090b0a] px-4 py-3 text-sm text-white outline-none placeholder:text-gray-600 focus:border-[#a3ff12]/50"
                   />
                 </div>
@@ -1380,7 +1397,7 @@ function AccountsPage() {
                   disabled={authLoading || !authCode.trim()}
                   className="w-full rounded-xl bg-[#a3ff12] px-4 py-3 text-xs font-bold text-black disabled:opacity-50"
                 >
-                  {authLoading ? 'Checking...' : 'Verify code'}
+                  {authLoading ? 'Перевірка…' : 'Перевірити код'}
                 </button>
               </form>
             )}
@@ -1389,23 +1406,23 @@ function AccountsPage() {
               <form onSubmit={verifyPassword} className="mt-6 space-y-4">
                 <div className="rounded-xl border border-[#a3ff12]/10 bg-[#a3ff12]/[0.04] p-3">
                   <p className="text-xs leading-relaxed text-gray-300">
-                    This Telegram account has two-step verification enabled.
-                    Enter your Telegram 2FA password.
+                    Для цього акаунта Telegram увімкнено двоетапну перевірку.
+                    Введіть пароль двоетапної перевірки Telegram.
                   </p>
                 </div>
 
                 <div>
-                  <label className="mb-2 block text-xs text-gray-400">
-                    Two-step verification password
+                  <label htmlFor="accounts-authPassword" className="mb-2 block text-xs text-gray-400">
+                    Пароль двоетапної перевірки
                   </label>
                   <input
                     required
                     autoFocus
                     type="password"
                     autoComplete="current-password"
-                    value={authPassword}
+                    id="accounts-authPassword" value={authPassword}
                     onChange={event => setAuthPassword(event.target.value)}
-                    placeholder="Enter your 2FA password"
+                    placeholder="Введіть пароль двоетапної перевірки"
                     className="w-full rounded-xl border border-white/10 bg-[#090b0a] px-4 py-3 text-sm text-white outline-none placeholder:text-gray-600 focus:border-[#a3ff12]/50"
                   />
                 </div>
@@ -1419,7 +1436,7 @@ function AccountsPage() {
                   disabled={authLoading || !authPassword}
                   className="w-full rounded-xl bg-[#a3ff12] px-4 py-3 text-xs font-bold text-black disabled:opacity-50"
                 >
-                  {authLoading ? 'Checking...' : 'Verify password'}
+                  {authLoading ? 'Перевірка…' : 'Перевірити пароль'}
                 </button>
               </form>
             )}
@@ -1430,16 +1447,16 @@ function AccountsPage() {
                   <ShieldCheck size={30} />
                 </div>
                 <h3 className="mt-4 text-lg font-semibold text-white">
-                  Telegram connected!
+                  Telegram підключено
                 </h3>
                 <p className="mt-2 text-xs text-gray-400">
-                  The account has been authorized successfully.
+                  Акаунт успішно авторизовано.
                 </p>
                 <button
                   onClick={closeAuthModal}
                   className="mt-6 w-full rounded-xl bg-[#a3ff12] px-4 py-3 text-xs font-bold text-black"
                 >
-                  Done
+                  Готово
                 </button>
               </div>
             )}
@@ -1448,21 +1465,21 @@ function AccountsPage() {
               <div className="mt-6 space-y-4">
                 <div className="rounded-xl border border-red-400/20 bg-red-400/5 p-3">
                   <p className="text-xs text-red-300">
-                    {authError || 'Telegram connection failed.'}
+                    {authError || 'Не вдалося підключити Telegram.'}
                   </p>
                 </div>
                 <button
                   onClick={closeAuthModal}
                   className="w-full rounded-xl border border-white/10 px-4 py-3 text-xs text-gray-300 hover:bg-white/[0.04]"
                 >
-                  Close
+                  Закрити
                 </button>
               </div>
             )}
 
             <p className="mt-5 text-[10px] leading-relaxed text-gray-600">
-              Never share your Telegram login code or 2FA password with anyone.
-              They are sent only to your local backend for authorization.
+              Нікому не повідомляйте код входу або пароль двоетапної перевірки Telegram.
+              Вони надсилаються до локального сервера для авторизації.
             </p>
           </div>
         </div>
@@ -1655,7 +1672,7 @@ function AIAnalysisPanel({ focusedSource, clearFocus }) {
             {missingIds.map(id => (
               <label key={`external-${id}`} className="flex items-center gap-2 text-sm text-gray-400">
                 <input type="checkbox" checked className="accent-violet-500" onChange={() => selectSource(id, false)} />
-                Chat ID {id} · поза списком
+                Ідентифікатор чату {id} · поза списком
               </label>
             ))}
           </div>
@@ -1942,7 +1959,7 @@ async function toggleCoordinatorGroup(groupId, enabled) {
     if (!response.ok) {
       throw new Error(
         typeof result.detail === 'string'
-          ? result.detail
+          ? uiError(result.detail)
           : 'Не вдалося змінити статус групи'
       )
     }
@@ -1955,7 +1972,7 @@ async function toggleCoordinatorGroup(groupId, enabled) {
       )
     )
   } catch (error) {
-    window.alert(`Помилка: ${error.message}`)
+    window.alert(`Помилка: ${uiError(error.message)}`)
   }
 }
 
@@ -1979,7 +1996,7 @@ async function assignCoordinatorGroup(groupId, accountId) {
     if (!response.ok) {
       throw new Error(
         typeof result.detail === 'string'
-          ? result.detail
+          ? uiError(result.detail)
           : 'Не вдалося призначити акаунт'
       )
     }
@@ -1995,7 +2012,7 @@ async function assignCoordinatorGroup(groupId, accountId) {
       )
     )
   } catch (error) {
-    window.alert(`Помилка: ${error.message}`)
+    window.alert(`Помилка: ${uiError(error.message)}`)
   }
 }
 
@@ -2026,7 +2043,7 @@ async function addCoordinatorGroup() {
     if (!response.ok) {
       throw new Error(
         typeof result.detail === 'string'
-          ? result.detail
+          ? uiError(result.detail)
           : 'Не вдалося додати групу'
       )
     }
@@ -2036,7 +2053,7 @@ async function addCoordinatorGroup() {
 
     window.alert('Telegram-групу успішно додано')
   } catch (error) {
-    window.alert(`Помилка: ${error.message}`)
+    window.alert(`Помилка: ${uiError(error.message)}`)
   } finally {
     setAddingCoordinatorGroup(false)
   }
@@ -2061,7 +2078,7 @@ async function saveCoordinatorSettings() {
 
     window.alert('Налаштування координатора збережено')
   } catch (error) {
-    window.alert(`Помилка: ${error.message}`)
+    window.alert(`Помилка: ${uiError(error.message)}`)
   }
 }
 
@@ -2150,12 +2167,12 @@ useEffect(() => {
   const [applySuccessMessage, setApplySuccessMessage] = useState('')
 
   const promptOptions = [
-    { value: 'positive', label: 'Positive comment' },
-    { value: 'intimate', label: 'Intimate' },
-    { value: 'emotional', label: 'Emotional response' },
-    { value: 'question', label: 'Question to author' },
-    { value: 'review', label: 'Short review' },
-    { value: 'analytical', label: 'Analytical approach' },
+    { value: 'positive', label: 'Позитивний коментар' },
+    { value: 'intimate', label: 'Довірливий тон' },
+    { value: 'emotional', label: 'Емоційна відповідь' },
+    { value: 'question', label: 'Запитання до автора' },
+    { value: 'review', label: 'Короткий відгук' },
+    { value: 'analytical', label: 'Аналітичний підхід' },
   ]
 
   useEffect(() => {
@@ -2175,7 +2192,7 @@ useEffect(() => {
           setAccountId(String(connected[0].id))
         }
       } catch (err) {
-        setError(err.message)
+        setError(uiError(err.message))
       }
     }
 
@@ -2192,7 +2209,7 @@ useEffect(() => {
         const data = await response.json()
         setPresets(data)
       } catch (err) {
-        setError(err.message)
+        setError(uiError(err.message))
       }
     }
 
@@ -2374,7 +2391,7 @@ async function savePreset(nameOverride, forceCreate = false) {
         : 'Новий пресет успішно створено'
     )
   } catch (err) {
-    setError(err.message)
+    setError(uiError(err.message))
   }
 }
 function exportPresets() {
@@ -2488,7 +2505,7 @@ async function importPresets(event) {
     setImportMessage('')
 
   } catch (err) {
-    setError(err.message || 'Не вдалося прочитати файл')
+    setError(uiError(err.message, 'Не вдалося прочитати файл'))
     setImportPreview(null)
   } finally {
     event.target.value = ''
@@ -2530,7 +2547,7 @@ async function confirmImportPresets() {
     setImportPreview(null)
 
   } catch (err) {
-    setError(err.message || 'Не вдалося імпортувати пресети')
+    setError(uiError(err.message, 'Не вдалося імпортувати пресети'))
   }
 }
 async function duplicatePreset(preset) {
@@ -2558,7 +2575,7 @@ async function duplicatePreset(preset) {
     setImportMessage(`Створено копію: ${newName}`)
     setError('')
   } catch (err) {
-    setError(err.message)
+    setError(uiError(err.message))
   }
 }
 function editPreset(preset) {
@@ -2589,13 +2606,13 @@ async function loadChannelPosts(channel) {
 
     if (!response.ok) {
       const data = await response.json().catch(() => ({}))
-      throw new Error(data.detail || 'Не вдалося отримати дописи')
+      throw new Error(uiError(data.detail, 'Не вдалося отримати дописи'))
     }
 
     const data = await response.json()
     setChannelPosts(data.posts)
   } catch (error) {
-    window.alert(error.message)
+    window.alert(uiError(error.message))
   } finally {
     setPostsLoading(false)
   }
@@ -2620,7 +2637,7 @@ async function deleteDatabaseChannel(channel) {
 
     await loadDatabaseChannels()
   } catch (error) {
-    window.alert(error.message)
+    window.alert(uiError(error.message))
   }
 }
 
@@ -2639,7 +2656,7 @@ async function loadDatabaseChannels(quiet = false) {
   } catch (error) {
     if (quiet) return
     console.error('Помилка завантаження каналів:', error)
-    setError(error.message)
+    setError(uiError(error.message))
   } finally {
     if (!quiet) setChannelsLoading(false)
   }
@@ -2790,7 +2807,7 @@ async function deletePreset(id) {
     setError('')
     setImportMessage('Пресет успішно видалено')
   } catch (err) {
-    setError(err.message)
+    setError(uiError(err.message))
   }
 }
 async function deleteSelectedPresets() {
@@ -2824,7 +2841,7 @@ async function deleteSelectedPresets() {
     setImportMessage('Вибрані пресети успішно видалено')
     setError('')
   } catch (err) {
-    setError(err.message)
+    setError(uiError(err.message))
   }
 }
   function addPrompt() {
@@ -2885,12 +2902,12 @@ async function deleteSelectedPresets() {
       const data = await response.json()
 
       if (!response.ok) {
-        throw new Error(data.detail || 'Не вдалося отримати коментарі')
+        throw new Error(uiError(data.detail, 'Не вдалося отримати коментарі'))
       }
 
       setComments(data.comments || [])
     } catch (err) {
-      setError(err.message || 'Помилка завантаження')
+      setError(uiError(err.message, 'Помилка завантаження'))
     } finally {
       setLoadingComments(false)
     }
@@ -2982,13 +2999,13 @@ useEffect(() => {
       const data = await response.json()
 
       if (!response.ok) {
-        throw new Error(data.detail || 'Не вдалося зупинити моніторинг')
+        throw new Error(uiError(data.detail, 'Не вдалося зупинити моніторинг'))
       }
 
       setError('')
       setApplySuccessMessage(data.message)
     } catch (err) {
-      setError(err.message)
+      setError(uiError(err.message))
     }
   }
 
@@ -3001,7 +3018,7 @@ useEffect(() => {
   }
       if (!recruiterAccountId || !recruiterAccount) {
               window.alert(
-                'Спочатку вибери підключений акаунт Recruiter / Monitor'
+                'Спочатку виберіть підключений акаунт із роллю рекрутингу або моніторингу'
               )
               return
             }
@@ -3049,13 +3066,13 @@ useEffect(() => {
       const data = await response.json()
 
       if (!response.ok) {
-        throw new Error(data.detail || 'Не вдалося запустити моніторинг')
+        throw new Error(uiError(data.detail, 'Не вдалося запустити моніторинг'))
       }
 
       setError('')
       setApplySuccessMessage(data.message)
     } catch (err) {
-      setError(err.message)
+      setError(uiError(err.message))
     }
   }
 
@@ -3085,7 +3102,7 @@ useEffect(() => {
         'Налаштування моніторингу успішно передано на сервер'
       )
     } catch (err) {
-      setError(err.message)
+      setError(uiError(err.message))
     }
   }
 
@@ -3104,7 +3121,7 @@ useEffect(() => {
 
     const run = {
       id: Date.now(),
-      date: new Date().toLocaleString(),
+      date: new Date().toLocaleString('uk-UA'),
       accounts: selectedAccounts.length,
       channels: channels.length,
       status: 'Чернетка',
@@ -3226,7 +3243,7 @@ setGeneratedComments(previous => ({
 
   } catch (error) {
     console.error('Gemini error:', error)
-    window.alert(error.message)
+    window.alert(uiError(error.message))
   } finally {
     setGeneratingCommentId(null)
   }
@@ -3251,7 +3268,7 @@ setGeneratedComments(previous => ({
             <MessageSquare size={22} />
           </div>
           <div>
-            <h2 className="text-xl font-bold text-white">Нейрокомментинг</h2>
+            <h2 className="text-xl font-bold text-white">AI-коментування</h2>
             <p className="mt-1 text-xs text-gray-500">
               Налаштування моніторингу каналів та AI-чернеток коментарів
             </p>
@@ -3292,7 +3309,7 @@ setGeneratedComments(previous => ({
           <div className="w-full max-w-md rounded-2xl border border-white/10 bg-[#172033] p-5 shadow-2xl space-y-4">
             <div className="flex items-center justify-between">
               <h3 className="text-lg font-semibold text-white">
-                Import preview
+                Попередній перегляд імпорту
               </h3>
 
               <button
@@ -3342,14 +3359,14 @@ setGeneratedComments(previous => ({
                 disabled={importPreview.presets.length === 0}
                 className="flex-1 rounded-xl bg-blue-600 px-4 py-3 text-sm font-medium text-white hover:bg-blue-500 disabled:opacity-40"
               >
-                Confirm import
+                Підтвердити імпорт
               </button>
 
               <button
                 onClick={() => setImportPreview(null)}
                 className="flex-1 rounded-xl border border-white/10 px-4 py-3 text-sm text-gray-300 hover:bg-white/5"
               >
-                Cancel
+                Скасувати
               </button>
             </div>
           </div>
@@ -3380,7 +3397,7 @@ setGeneratedComments(previous => ({
 
       <div className="mb-6 rounded-2xl border border-white/10 bg-[#111827] p-5">
         <h3 className="mb-2 text-lg font-semibold text-white">
-          Telegram Account Roles
+          Ролі акаунтів Telegram
         </h3>
 
         <p className="mb-4 text-sm text-gray-400">
@@ -3402,7 +3419,7 @@ setGeneratedComments(previous => ({
   <div className="mb-4 flex items-center justify-between">
     <div>
       <h4 className="font-semibold text-white">
-        Account Coordinator
+        Координатор акаунтів
       </h4>
       <p className="text-xs text-gray-400">
         Координація груп, лімітів та підтвердження публікацій
@@ -3476,7 +3493,7 @@ setGeneratedComments(previous => ({
   
 <div className="mt-5 border-t border-white/10 pt-5">
   <h4 className="mb-2 font-semibold text-white">
-    Telegram Groups
+    Групи Telegram
   </h4>
 
   <p className="mb-3 text-xs text-gray-400">
@@ -3498,7 +3515,7 @@ setGeneratedComments(previous => ({
       disabled={addingCoordinatorGroup}
       className="rounded-xl border border-[#a3ff12]/40 px-5 py-3 font-medium text-[#a3ff12] transition hover:bg-[#a3ff12]/10 disabled:opacity-50"
     >
-      {addingCoordinatorGroup ? 'Adding...' : 'Add Group'}
+      {addingCoordinatorGroup ? 'Додавання…' : 'Додати групу'}
     </button>
   </div>
 
@@ -3512,7 +3529,7 @@ setGeneratedComments(previous => ({
     onClick={loadCoordinatorActivity}
     className="rounded-xl border border-white/20 bg-white/10 px-4 py-2 text-sm text-white transition hover:bg-white/20"
   >
-    Activity Log
+    Журнал активності
   </button>
 
   <span className="text-xs text-gray-400">
@@ -3533,22 +3550,22 @@ setGeneratedComments(previous => ({
       >
         <div className="flex items-center justify-between gap-3">
           <span className="text-sm font-medium text-white">
-            {activity.action_type}
+            {coordinatorTaskTypes[activity.action_type] ?? legacyActivityLabels[activity.action_type] ?? 'Дія координатора'}
           </span>
 
           <span className="text-xs text-gray-400">
-            {activity.status}
+            {coordinatorTaskStates[activity.status] ?? legacyActivityLabels[activity.status] ?? 'Невідомий стан'}
           </span>
         </div>
 
         <p className="mt-2 text-xs text-gray-400">
-          Account: {activity.account_id ?? '—'}
+          Акаунт: {activity.account_id ?? '—'}
           {' | '}
-          Group: {activity.group_id ?? '—'}
+          Група: {activity.group_id ?? '—'}
         </p>
 
         <p className="mt-1 text-xs text-gray-500">
-          {new Date(activity.created_at).toLocaleString()}
+          {new Date(activity.created_at).toLocaleString('uk-UA')}
         </p>
 
         {activity.details && (
@@ -3578,7 +3595,7 @@ setGeneratedComments(previous => ({
           </p>
 
           <p className="mt-1 text-xs text-gray-400">
-            Account: {group.assigned_account_id ?? 'Не призначено'}
+            Акаунт: {group.assigned_account_id ?? 'Не призначено'}
           </p>
 
 <select
@@ -3611,7 +3628,7 @@ setGeneratedComments(previous => ({
       : 'border-gray-400/30 bg-gray-400/10 text-gray-400 hover:bg-gray-400/20'
   }`}
 >
-  {group.enabled ? '● Active' : '○ Disabled'}
+  {group.enabled ? '● Активна' : '○ Вимкнена'}
 </button>
 
       </div>
@@ -3627,7 +3644,7 @@ setGeneratedComments(previous => ({
   onClick={saveCoordinatorSettings}
   className="mt-5 w-full rounded-xl bg-[#a3ff12] px-4 py-3 font-semibold text-black transition hover:bg-[#baff40]"
 >
-  Save Coordinator Settings
+  Зберегти налаштування координатора
 </button>
 </div>
         <AccountRoleSelector connectedAccounts={connectedAccounts} publisherAccountId={publisherAccountId}
@@ -3669,9 +3686,9 @@ setGeneratedComments(previous => ({
       >
         <div className="grid gap-3 sm:grid-cols-3">
           {[
-            ['random', 'Random', 'Випадковий відбір'],
-            ['keywords', 'By keywords', 'За ключовими словами'],
-            ['all', 'All posts', 'Усі відповідні дописи'],
+            ['random', 'Випадково', 'Випадковий відбір'],
+            ['keywords', 'За ключовими словами', 'За ключовими словами'],
+            ['all', 'Усі дописи', 'Усі відповідні дописи'],
           ].map(([value, label, description]) => (
             <button
               key={value}
@@ -3821,7 +3838,7 @@ setGeneratedComments(previous => ({
                       >
                         {generatingCommentId === `${post.channel}:${post.post_id}`
                           ? 'Gemini генерує...'
-                          : 'Generate AI Comment'}
+                          : 'Згенерувати AI-коментар'}
                       </button>
 
                       {generatedComments[`${post.channel}:${post.post_id}`] === '' &&
@@ -3873,7 +3890,7 @@ setGeneratedComments(previous => ({
                                   throw new Error('Не вдалося зберегти зміни')
                                 }
                               } catch (error) {
-                                window.alert(error.message)
+                                window.alert(uiError(error.message))
                               }
                             }}
                             rows={3}
@@ -3912,7 +3929,7 @@ setGeneratedComments(previous => ({
                 : 'border-white/10'
             }`}
           >
-            <span className="text-sm font-semibold text-white">By quantity</span>
+            <span className="text-sm font-semibold text-white">За кількістю</span>
             <span className="mt-1 block text-[11px] text-gray-500">
               За кількістю дописів
             </span>
@@ -3925,7 +3942,7 @@ setGeneratedComments(previous => ({
                 : 'border-white/10'
             }`}
           >
-            <span className="text-sm font-semibold text-white">By time</span>
+            <span className="text-sm font-semibold text-white">За часом</span>
             <span className="mt-1 block text-[11px] text-gray-500">
               За часовим проміжком
             </span>
@@ -3933,7 +3950,7 @@ setGeneratedComments(previous => ({
         </div>
 
         <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
-          <Field label="Max comments">
+          <Field label="Максимум коментарів">
             <input
               type="number"
               min="1"
@@ -3942,7 +3959,7 @@ setGeneratedComments(previous => ({
               className={inputClass}
             />
           </Field>
-          <Field label="Max comments per account (0 = ∞)">
+          <Field label="Максимум коментарів на акаунт (0 = ∞)">
             <input
               type="number"
               min="0"
@@ -3951,7 +3968,7 @@ setGeneratedComments(previous => ({
               className={inputClass}
             />
           </Field>
-          <Field label="Max comments in one channel (0 = ∞)">
+          <Field label="Максимум коментарів на канал (0 = ∞)">
             <input
               type="number"
               min="0"
@@ -3960,7 +3977,7 @@ setGeneratedComments(previous => ({
               className={inputClass}
             />
           </Field>
-          <Field label="Min words in post">
+          <Field label="Мінімум слів у дописі">
             <input
               type="number"
               min="0"
@@ -3975,9 +3992,9 @@ setGeneratedComments(previous => ({
       <Section title="Які дописи обробляти">
         <div className="grid gap-3 sm:grid-cols-3">
           {[
-            ['new', 'New posts'],
-            ['existing', 'Existing posts'],
-            ['both', 'Existing first, then new'],
+            ['new', 'Нові дописи'],
+            ['existing', 'Наявні дописи'],
+            ['both', 'Спочатку наявні, потім нові'],
           ].map(([value, label]) => (
             <button
               key={value}
@@ -4008,7 +4025,7 @@ setGeneratedComments(previous => ({
             />
             <span className="flex items-center gap-2">
               <Plus size={14} />
-              Upload JSON schema
+              Завантажити схему JSON
             </span>
           </label>
           {importMessage && (
@@ -4027,7 +4044,7 @@ setGeneratedComments(previous => ({
             onClick={() => setChannelSource('manual')}
             className={channelSource === 'manual' ? greenButton : buttonClass}
           >
-            Manual input
+            Ручне введення
           </button>
           <button
             onClick={() => setChannelSource('subscriptions')}
@@ -4035,7 +4052,7 @@ setGeneratedComments(previous => ({
               channelSource === 'subscriptions' ? greenButton : buttonClass
             }
           >
-            By account subscriptions
+            За підписками акаунта
           </button>
           <button
             
@@ -4048,7 +4065,7 @@ setGeneratedComments(previous => ({
               channelSource === 'database' ? greenButton : buttonClass
             }
           >
-            From database
+            З бази даних
           </button>
         </div>
 
@@ -4079,7 +4096,7 @@ setGeneratedComments(previous => ({
 
                     <div className="mt-3 flex flex-wrap gap-4 text-xs text-gray-400">
                       <span>
-                        {new Date(post.date).toLocaleString()}
+                        {new Date(post.date).toLocaleString('uk-UA')}
                       </span>
                       <span>Перегляди: {post.views}</span>
                       <span>Коментарі: {post.replies}</span>
@@ -4196,7 +4213,7 @@ setGeneratedComments(previous => ({
                 : 'border-white/10'
             }`}
           >
-            <span className="text-sm font-semibold text-white">Use AI prompt</span>
+            <span className="text-sm font-semibold text-white">Використати AI-промпт</span>
             <span className="mt-1 block text-[11px] text-gray-500">
               Генерація чернеток за промптом
             </span>
@@ -4209,7 +4226,7 @@ setGeneratedComments(previous => ({
                 : 'border-white/10'
             }`}
           >
-            <span className="text-sm font-semibold text-white">My prompt</span>
+            <span className="text-sm font-semibold text-white">Мій промпт</span>
             <span className="mt-1 block text-[11px] text-gray-500">
               Власний текст інструкції
             </span>
@@ -4217,7 +4234,7 @@ setGeneratedComments(previous => ({
         </div>
 
         {promptMode === 'ai' ? (
-          <Field label="System prompts">
+          <Field label="Системні промпти">
             <select
               value={promptType}
               onChange={event => setPromptType(event.target.value)}
@@ -4231,7 +4248,7 @@ setGeneratedComments(previous => ({
             </select>
           </Field>
         ) : (
-          <Field label="Custom prompt">
+          <Field label="Власний промпт">
             <textarea
               rows={4}
               value={customPrompt}
@@ -4244,12 +4261,12 @@ setGeneratedComments(previous => ({
 
         <div className="flex flex-wrap items-center justify-between gap-3">
           <span className="text-xs text-gray-400">
-            My prompts: {myPrompts.length}
+            Мої промпти: {myPrompts.length}
           </span>
           <button onClick={addPrompt} className={buttonClass}>
             <span className="flex items-center gap-2">
               <Plus size={14} />
-              Save my prompt
+              Зберегти мій промпт
             </span>
           </button>
         </div>
@@ -4268,31 +4285,31 @@ setGeneratedComments(previous => ({
               }
               className="ml-3 text-red-400"
             >
-              Remove
+              Прибрати
             </button>
           </div>
         ))}
 
         <div className="grid gap-3 sm:grid-cols-2">
           <Toggle
-            label="Comment with stickers"
+            label="Коментарі зі стікерами"
             checked={stickers}
             onChange={setStickers}
             description="Додатковий формат чернеток зі стікерами"
           />
           <Toggle
-            label="Image to comment"
+            label="Зображення в коментарі"
             checked={imageComment}
             onChange={setImageComment}
             description="Фото з текстовим підписом"
           />
           <Toggle
-            label="Write on behalf of channel"
+            label="Писати від імені каналу"
             checked={writeAsChannel}
             onChange={setWriteAsChannel}
           />
           <Toggle
-            label="Comment deletion control"
+            label="Контроль видалення коментарів"
             checked={deleteControl}
             onChange={setDeleteControl}
           />
@@ -4301,54 +4318,54 @@ setGeneratedComments(previous => ({
 
       <Section title="Мова та робочий час">
         <div className="grid gap-4 sm:grid-cols-2">
-          <Field label="Language detection">
+          <Field label="Визначення мови">
             <select
               value={languageMode}
               onChange={event => setLanguageMode(event.target.value)}
               className={selectClass}
             >
-              <option value="auto">Auto</option>
-              <option value="manual">Manual</option>
+              <option value="auto">Автоматично</option>
+              <option value="manual">Вручну</option>
             </select>
           </Field>
 
           {languageMode === 'manual' && (
-            <Field label="Manual language">
+            <Field label="Вибір мови вручну">
               <select
                 value={manualLanguage}
                 onChange={event => setManualLanguage(event.target.value)}
                 className={selectClass}
               >
-                <option value="uk">Ukrainian</option>
-                <option value="ru">Russian</option>
-                <option value="en">English</option>
-                <option value="de">German</option>
-                <option value="pl">Polish</option>
+                <option value="uk">Українська</option>
+                <option value="ru">Російська</option>
+                <option value="en">Англійська</option>
+                <option value="de">Німецька</option>
+                <option value="pl">Польська</option>
               </select>
             </Field>
           )}
 
-          <Field label="Working hours">
+          <Field label="Робочі години">
             <select
               value={workingHours}
               onChange={event => setWorkingHours(event.target.value)}
               className={selectClass}
             >
-              <option value="always">Work always</option>
-              <option value="schedule">Scheduled hours</option>
+              <option value="always">Без обмеження часу</option>
+              <option value="schedule">За графіком</option>
             </select>
           </Field>
         </div>
 
         <Toggle
-          label="Auto-responder"
+          label="Автовідповідач"
           checked={autoResponder}
           onChange={setAutoResponder}
           description="Налаштування тексту автоматичної відповіді"
         />
 
         {autoResponder && (
-          <Field label="Auto-responder text">
+          <Field label="Текст автоматичної відповіді">
             <textarea
               rows={3}
               value={autoResponderText}
@@ -4360,7 +4377,7 @@ setGeneratedComments(previous => ({
         )}
 
         <Toggle
-          label="Neuro Dialogues"
+          label="AI-діалоги"
           checked={neuroDialogues}
           onChange={setNeuroDialogues}
           description="Окремий режим роботи з діалогами"
@@ -4372,7 +4389,7 @@ setGeneratedComments(previous => ({
         description="Параметри інтервалів та обробки помилок API"
       >
         <div className="grid gap-4 sm:grid-cols-3">
-          <Field label="Min delay (sec)">
+          <Field label="Мінімальна затримка, с">
             <input
               type="number"
               min="0"
@@ -4381,7 +4398,7 @@ setGeneratedComments(previous => ({
               className={inputClass}
             />
           </Field>
-          <Field label="Recommended delay (sec)">
+          <Field label="Рекомендована затримка, с">
             <input
               type="number"
               min="0"
@@ -4392,7 +4409,7 @@ setGeneratedComments(previous => ({
               className={inputClass}
             />
           </Field>
-          <Field label="Max delay (sec)">
+          <Field label="Максимальна затримка, с">
             <input
               type="number"
               min="0"
@@ -4401,7 +4418,7 @@ setGeneratedComments(previous => ({
               className={inputClass}
             />
           </Field>
-          <Field label="FloodWait delay (sec)">
+          <Field label="Пауза за FloodWait, с">
             <input
               type="number"
               min="0"
@@ -4410,7 +4427,7 @@ setGeneratedComments(previous => ({
               className={inputClass}
             />
           </Field>
-          <Field label="Errors before quarantine">
+          <Field label="Кількість помилок до карантину">
             <input
               type="number"
               min="1"
@@ -4427,7 +4444,7 @@ setGeneratedComments(previous => ({
         </div>
 
         <Toggle
-          label="Special settings"
+          label="Спеціальні налаштування"
           checked={specialSettings}
           onChange={setSpecialSettings}
           description="Додаткові параметри конфігурації"
@@ -4451,20 +4468,20 @@ setGeneratedComments(previous => ({
           />
           <div className="flex flex-wrap gap-2">
             <button onClick={savePreset} className={greenButton}>
-              {editingPresetId !== null ? 'Update preset' : 'Save preset'}
+              {editingPresetId !== null ? 'Оновити набір налаштувань' : 'Зберегти набір налаштувань'}
             </button>
 
             <button
               onClick={exportPresets}
               className={buttonClass}
             >
-              Export JSON
+              Експортувати JSON
             </button>
             <button
                 onClick={exportSelectedPresets}
                 className={buttonClass}
               >
-                Export selected
+                Експортувати вибране
             </button>
             <button
               onClick={toggleAllPresets}
@@ -4472,8 +4489,8 @@ setGeneratedComments(previous => ({
               disabled={presets.length === 0}
             >
               {presets.length > 0 && selectedPresetIds.length === presets.length
-                ? 'Deselect all'
-                : 'Select all'}
+                ? 'Зняти весь вибір'
+                : 'Вибрати все'}
             </button>
             <button
               onClick={deleteSelectedPresets}
@@ -4483,7 +4500,7 @@ setGeneratedComments(previous => ({
               Delete selected ({selectedPresetIds.length})
             </button>
             <label className={`${buttonClass} cursor-pointer`}>
-              Import JSON
+              Імпортувати JSON
               <input
                 type="file"
                 accept=".json,application/json"
@@ -4510,7 +4527,7 @@ setGeneratedComments(previous => ({
               type="text"
               value={presetSearch}
               onChange={(e) => setPresetSearch(e.target.value)}
-              placeholder="Search presets..."
+              placeholder="Пошук наборів налаштувань…"
               className="w-full rounded-xl border border-white/10 bg-white/5 px-3 py-2 text-sm text-white outline-none"
             />
             <select
@@ -4520,10 +4537,10 @@ setGeneratedComments(previous => ({
               style={{ colorScheme: 'dark' }}
             >
               <option value="newest" className="bg-slate-800 text-white">
-                Newest first
+                Спочатку нові
               </option>
               <option value="oldest" className="bg-slate-800 text-white">
-                Oldest first
+                Спочатку старі
               </option>
               <option value="name" className="bg-slate-800 text-white">
                 Name A–Z
@@ -4565,32 +4582,32 @@ setGeneratedComments(previous => ({
                         )
                       }}
                     />
-                    Select
+                    Вибрати
                   </label>
                   <button
                     onClick={() => applyPreset(preset)}
                     className={buttonClass}
                   >
-                    Apply
+                    Застосувати
                   </button>
 
                   <button
                     onClick={() => editPreset(preset)}
                     className={buttonClass}
                   >
-                    Edit
+                    Редагувати
                   </button>
                   <button
                     onClick={() => duplicatePreset(preset)}
                     className={buttonClass}
                   >
-                    Duplicate
+                    Копіювати
                   </button>
                   <button
                     onClick={() => deletePreset(preset.id)}
                     className="rounded-xl border border-red-400/20 px-3 py-2 text-xs text-red-400"
                   >
-                    Delete
+                    Видалити
                   </button>
               </div>
               </div>
@@ -4605,10 +4622,10 @@ setGeneratedComments(previous => ({
       >
         <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
           {[
-            ['Accounts', selectedAccounts.length],
-            ['Channels', channels.length],
-            ['Max comments', maxComments],
-            ['Probability', `${probability}%`],
+            ['Акаунти', selectedAccounts.length],
+            ['Канали', channels.length],
+            ['Максимум коментарів', maxComments],
+            ['Імовірність', `${probability}%`],
           ].map(([label, value]) => (
             <div
               key={label}
@@ -4623,7 +4640,7 @@ setGeneratedComments(previous => ({
         <button onClick={createDraftRun} className={greenButton}>
           <span className="flex items-center gap-2">
             <Plus size={15} />
-            Create draft run
+            Створити чернетку запуску
           </span>
         </button>
         <p className="text-[11px] text-gray-600">
@@ -4655,10 +4672,10 @@ setGeneratedComments(previous => ({
                   <p className="mt-1 text-[10px] text-gray-500">{run.date}</p>
                 </div>
                 <div className="flex flex-wrap gap-3 text-[11px] text-gray-400">
-                  <span>Accounts: {run.accounts}</span>
-                  <span>Channels: {run.channels}</span>
-                  <span>Limit: {run.comments}</span>
-                  <span className="text-yellow-400">{run.status}</span>
+                  <span>Акаунти: {run.accounts}</span>
+                  <span>Канали: {run.channels}</span>
+                  <span>Ліміт: {run.comments}</span>
+                  <span className="text-yellow-400">{legacyActivityLabels[run.status] ?? 'Невідомий стан'}</span>
                 </div>
               </div>
             ))}
@@ -4672,7 +4689,7 @@ setGeneratedComments(previous => ({
         badge={`${filteredAccounts.length} / ${connectedAccounts.length}`}
       >
         <div className="grid gap-3 sm:grid-cols-3">
-          <Field label="Search by ID, phone, username">
+          <Field label="Пошук за ID, номером телефону чи іменем користувача">
             <input
               value={searchAccount}
               onChange={event => setSearchAccount(event.target.value)}
@@ -4680,32 +4697,32 @@ setGeneratedComments(previous => ({
               placeholder="Пошук..."
             />
           </Field>
-          <Field label="Country">
+          <Field label="Країна">
             <select
               value={countryFilter}
               onChange={event => setCountryFilter(event.target.value)}
               className={selectClass}
             >
-              <option value="all">All countries</option>
+              <option value="all">Усі країни</option>
             </select>
           </Field>
-          <Field label="Role">
+          <Field label="Роль">
             <select
               value={roleFilter}
               onChange={event => setRoleFilter(event.target.value)}
               className={selectClass}
             >
-              <option value="all">All roles</option>
+              <option value="all">Усі ролі</option>
             </select>
           </Field>
         </div>
 
         <div className="flex flex-wrap gap-2">
           <button onClick={selectAllAccounts} className={buttonClass}>
-            Add all
+            Додати всі
           </button>
           <button onClick={removeAllAccounts} className={buttonClass}>
-            Remove all
+            Прибрати всі
           </button>
         </div>
 
@@ -4728,13 +4745,13 @@ setGeneratedComments(previous => ({
                 />
                 <div className="min-w-0 flex-1">
                   <p className="truncate text-xs font-medium text-white">
-                    {account.name || 'Telegram account'}
+                    {account.name || 'Акаунт Telegram'}
                   </p>
                   <p className="mt-1 text-[10px] text-gray-500">
                     ID: {account.id} · {account.phone}
                   </p>
                 </div>
-                <span className="text-[10px] text-[#a3ff12]">Connected</span>
+                <span className="text-[10px] text-[#a3ff12]">Підключено</span>
               </label>
             ))}
           </div>
@@ -4744,14 +4761,14 @@ setGeneratedComments(previous => ({
       <Section
         title="Вибрані акаунти"
         description="Акаунти, включені до поточної конфігурації"
-        badge={`${selectedAccounts.length} selected`}
+        badge={`Вибрано ${selectedAccounts.length}`}
       >
         <div className="flex flex-wrap items-center justify-between gap-3">
           <p className="text-xs text-gray-400">
             Вибрано акаунтів: {selectedAccounts.length}
           </p>
           <button onClick={removeAllAccounts} className={buttonClass}>
-            Remove all
+            Прибрати всі
           </button>
         </div>
 
@@ -4777,13 +4794,13 @@ setGeneratedComments(previous => ({
         description="Завантаження коментарів до конкретного публічного допису"
       >
         <form onSubmit={loadComments} className="space-y-4">
-          <Field label="Telegram account">
+          <Field label="Акаунт Telegram">
             <select
               value={accountId}
               onChange={event => setAccountId(event.target.value)}
               className={selectClass}
             >
-              <option value="">Select connected account</option>
+              <option value="">Вибрати підключений акаунт</option>
               {connectedAccounts.map(account => (
                 <option key={account.id} value={account.id}>
                   {account.name} · {account.phone}
@@ -4792,7 +4809,7 @@ setGeneratedComments(previous => ({
             </select>
           </Field>
 
-          <Field label="Telegram post link">
+          <Field label="Посилання на допис у Telegram">
             <input
               value={postLink}
               onChange={event => setPostLink(event.target.value)}
@@ -4823,7 +4840,7 @@ setGeneratedComments(previous => ({
                 <p className="text-[10px] text-gray-500">
                   ID: {comment.id} ·{' '}
                   {comment.date
-                    ? new Date(comment.date).toLocaleString()
+                    ? new Date(comment.date).toLocaleString('uk-UA')
                     : ''}
                 </p>
                 <p className="mt-2 whitespace-pre-wrap text-xs text-gray-200">
@@ -4836,16 +4853,16 @@ setGeneratedComments(previous => ({
       </Section>
 
       <Section
-        title="AI Account Protection"
+        title="AI-захист акаунтів"
         description="Діагностика стану Telegram-акаунтів"
-        badge="NEW"
+        badge="НОВЕ"
       >
         <div className="rounded-xl border border-white/[0.06] bg-white/[0.02] p-4">
           <div className="flex items-center gap-3">
             <ShieldCheck size={22} className="text-[#a3ff12]" />
             <div>
               <p className="text-sm font-semibold text-white">
-                Account health monitoring
+                Моніторинг стану акаунтів
               </p>
               <p className="mt-1 text-[11px] text-gray-500">
                 Контроль помилок авторизації, FloodWait та доступності акаунтів
@@ -4990,7 +5007,7 @@ function CoordinatorPage() {
       const receivedAt = Date.now()
       setSnapshot(current => ({ ...current, status, receivedAt }))
     } catch (error) {
-      setCommandError(error.message)
+      setCommandError(uiError(error.message))
     } finally {
       setBusy(false)
     }
@@ -5004,7 +5021,7 @@ function CoordinatorPage() {
         method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ enabled: !schedule.enabled }),
       })
     } catch (error) {
-      setCommandError(error.message)
+      setCommandError(uiError(error.message))
     } finally {
       setBusy(false)
     }
@@ -5113,9 +5130,12 @@ function CoordinatorPage() {
 }
 
 async function vacancyRequest(path, options) {
-  const response = await fetch(`${API_URL}/api/${path}`, options)
+  const response = await fetch(`${API_URL}/api/${path}`, options).catch(error => {
+    if (error.name === 'AbortError') throw error
+    throw new Error(uiError(error.message, 'Не вдалося з’єднатися з локальним сервером.'))
+  })
   const data = response.status === 204 ? null : await response.json().catch(() => null)
-  if (!response.ok) throw new Error(typeof data?.detail === 'string' ? data.detail : 'Не вдалося виконати запит. Перевірте заповнені поля.')
+  if (!response.ok) throw new Error(uiError(data?.detail))
   return data
 }
 
@@ -5161,7 +5181,7 @@ function TemplateEditor({ vacancies, onSaved }) {
       setPreview('')
       onSaved()
     } catch (error) {
-      setError(error.message)
+      setError(uiError(error.message))
     } finally {
       setBusy(false)
     }
@@ -5178,7 +5198,7 @@ function TemplateEditor({ vacancies, onSaved }) {
       })
       setPreview(rendered.text)
     } catch (error) {
-      setError(error.message)
+      setError(uiError(error.message))
     } finally {
       setBusy(false)
     }
@@ -5262,7 +5282,7 @@ function PublicationCalendar({ revision }) {
       const saved = await vacancyRequest(`publication-plans/${id}/cancel`, { method: 'POST' })
       setPlans(current => current.map(plan => plan.id === id ? saved : plan))
     } catch (error) {
-      setError(error.message)
+      setError(uiError(error.message))
     } finally {
       setCancelling(null)
     }
@@ -5340,7 +5360,7 @@ function Placeholder({ title }) {
     <div className="flex min-h-[380px] flex-col items-center justify-center rounded-2xl border border-white/[0.07] bg-[#111512] text-center">
       <div className="rounded-2xl bg-[#a3ff12]/10 p-4 text-[#a3ff12]"><Settings size={25}/></div>
       <h2 className="mt-5 text-xl font-semibold text-white">{title}</h2>
-      <p className="mt-2 max-w-sm text-sm text-gray-500">This module will be implemented in the next development stages.</p>
+      <p className="mt-2 max-w-sm text-sm text-gray-500">Розділ ще в розробці.</p>
     </div>
   )
 }
@@ -5396,10 +5416,10 @@ export default function App() {
       <div className="min-w-0 flex-1">
         <header className="sticky top-0 z-30 flex h-[76px] items-center justify-between border-b border-white/[0.06] bg-[#090b0a]/90 px-5 backdrop-blur-xl lg:px-8">
           <div className="flex items-center gap-3">
-            <button onClick={() => setMobileOpen(true)} className="text-gray-400 lg:hidden"><Menu size={21}/></button>
+            <button aria-label="Відкрити меню" onClick={() => setMobileOpen(true)} className="text-gray-400 lg:hidden"><Menu size={21}/></button>
             <div>
-              <div className="text-sm font-semibold text-white">{active}</div>
-              <div className="mt-1 text-[10px] text-gray-500">GramGPT / {active}</div>
+              <div className="text-sm font-semibold text-white">{pageLabels[active] ?? active}</div>
+              <div className="mt-1 text-[10px] text-gray-500">GramGPT / {pageLabels[active] ?? active}</div>
             </div>
           </div>
           <div className="flex items-center gap-3">
@@ -5407,9 +5427,9 @@ export default function App() {
               apiStatus ? 'border-[#a3ff12]/20 bg-[#a3ff12]/[0.05] text-[#a3ff12]' : 'border-red-400/20 bg-red-400/5 text-red-400'
             }`}>
               <span className={`h-1.5 w-1.5 rounded-full ${apiStatus ? 'bg-[#a3ff12]' : 'bg-red-400'}`}/>
-              {apiStatus ? 'API CONNECTED' : 'API DISCONNECTED'}
+              {apiStatus ? 'API ПІДКЛЮЧЕНО' : 'API НЕДОСТУПНИЙ'}
             </div>
-            <button className="relative rounded-xl border border-white/[0.07] p-2.5 text-gray-400 hover:text-white">
+            <button aria-label="Сповіщення" className="relative rounded-xl border border-white/[0.07] p-2.5 text-gray-400 hover:text-white">
               <Bell size={17}/>
             </button>
             <div className="hidden h-8 w-8 items-center justify-center rounded-full bg-[#a3ff12]/15 text-xs font-bold text-[#a3ff12] sm:flex">G</div>
@@ -5419,13 +5439,13 @@ export default function App() {
         <main className="mx-auto max-w-[1600px] p-5 lg:p-8">
           <div className="mb-7 flex flex-wrap items-end justify-between gap-4">
             <div>
-              <div className="text-xs text-gray-500">Welcome to your workspace</div>
-              <h1 className="mt-2 text-2xl font-bold tracking-tight text-white lg:text-3xl">{active}</h1>
-              <p className="mt-2 text-xs text-gray-500">Manage your Telegram workspace from one place.</p>
+              <div className="text-xs text-gray-500">Ваш робочий простір</div>
+              <h1 className="mt-2 text-2xl font-bold tracking-tight text-white lg:text-3xl">{pageLabels[active] ?? active}</h1>
+              <p className="mt-2 text-xs text-gray-500">Керуйте робочим простором Telegram в одному місці.</p>
             </div>
             <div className="flex items-center gap-2 rounded-xl border border-white/[0.07] bg-[#111512] px-3 py-2 text-[11px] text-gray-400">
               <Activity size={14} className="text-[#a3ff12]"/>
-              {loading ? 'Connecting...' : apiStatus ? 'All systems operational' : 'API connection error'}
+              {loading ? 'Підключення…' : apiStatus ? 'Система працює' : 'Помилка з’єднання з API'}
             </div>
           </div>
 
@@ -5439,14 +5459,14 @@ export default function App() {
             <NeuroCommentingPage setActive={setActive} focusedSource={focusedNeuroSource}
               clearFocus={() => setFocusedNeuroSource(null)} />
           ) : active === 'Parser' ? (
-            <Suspense fallback={<p role="status" className="text-sm text-gray-400">Завантаження Parsers…</p>}>
+            <Suspense fallback={<p role="status" className="text-sm text-gray-400">Завантаження парсера…</p>}>
               <ParsersPage Section={Section} SourceImportPanel={SourceImportPanel} request={vacancyRequest}
                 apiUrl={API_URL} formatDate={localDate} availabilityLabels={availabilityLabels}
                 chatTypeLabels={chatTypeLabels} openCoordinator={() => setActive('Task Manager')}
                 openNeuro={source => { setFocusedNeuroSource(source); setActive('Neuro Commenting') }} />
             </Suspense>
           ) : active === 'Campaigns' ? (
-            <Suspense fallback={<p role="status" className="text-sm text-gray-400">Завантаження Chat Mailings…</p>}>
+            <Suspense fallback={<p role="status" className="text-sm text-gray-400">Завантаження розсилок…</p>}>
               <ChatMailingsPage Section={Section} SourceImportPanel={SourceImportPanel} apiUrl={API_URL} />
             </Suspense>
           ) : active === 'Task Manager' ? (
@@ -5459,12 +5479,12 @@ export default function App() {
             <AnalyticsPage Section={Section} request={vacancyRequest} apiUrl={API_URL} formatDate={localDate}
               availabilityLabels={availabilityLabels} chatTypeLabels={chatTypeLabels}/>
           ) : (
-            <Placeholder title={active}/>
+            <Placeholder title={pageLabels[active] ?? active}/>
           )}
         </main>
 
         <footer className="border-t border-white/[0.06] px-8 py-5 text-center text-[10px] text-gray-600">
-          GramGPT Personal Workspace · Local Development
+          GramGPT · Персональний локальний простір
         </footer>
       </div>
     </div>

@@ -148,7 +148,7 @@ export default function AnalyticsPage({ Section, request, apiUrl, formatDate, av
     </Section>
     <Section title="Статистика джерел">
       {sources && <MetricTable columns={sourceColumns} empty="Даних за джерелами поки немає." rows={
-        sources.map(row => ({ ...row, id: row.chat_id, type: chatTypeLabels[row.chat_type] ?? row.chat_type }))
+        sources.map(row => ({ ...row, id: row.chat_id, type: chatTypeLabels[row.chat_type] ?? 'Інший тип' }))
       } />}
     </Section>
     <Section title="Статистика Gemini">

@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react'
+import { uiError } from './uk'
 export { vacancyFormInput as input } from './VacancyWorkflows'
 
 export const button = 'rounded-lg border border-white/15 px-3 py-2 text-sm text-white hover:bg-white/10 disabled:opacity-40'
@@ -40,7 +41,7 @@ export function useData(request, path, revision = 0, poll = 0) {
         const data = await request(path, { signal: controller.signal })
         if (!controller.signal.aborted) setResult({ path, data })
       } catch (error) {
-        if (!controller.signal.aborted) setResult({ path, error: error.message })
+        if (!controller.signal.aborted) setResult({ path, error: uiError(error.message) })
       }
       if (poll && !controller.signal.aborted) setTimeout(load, poll)
     }

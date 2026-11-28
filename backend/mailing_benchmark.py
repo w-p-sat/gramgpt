@@ -82,14 +82,14 @@ async def measure(page, fixture, client, base):
                     await asyncio.sleep(0.05)
             queue = perf_counter() - tick
             tick = perf_counter()
-            await page.click("Campaigns")
+            await page.click("Розсилки в чати")
             await page.wait(f"[...document.querySelectorAll('strong')].some(e => e.textContent === {json.dumps(name)})")
             await page.evaluate(f"[...document.querySelectorAll('strong')].find(e => e.textContent === {json.dumps(name)}).closest('button').click()")
             await page.click("Telegram-акаунти")
             await page.contains(f"{count} / 100")
             await page.evaluate("new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve(true))))")
             ui = perf_counter() - tick
-            await page.click("Dashboard")
+            await page.click("Головна")
             exports = {}
             for kind in ("csv", "xlsx"):
                 tick = perf_counter()

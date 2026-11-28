@@ -248,8 +248,8 @@ function ProfileEditor({ initial, catalog, accounts, capabilities, Section, Sour
           searchLabel="Пошук джерел" filterLabel="Фільтр джерел"
           searchText={chat => [chat.title, chat.username && '@' + chat.username, chat.telegram_chat_id].join(' ')} allow={() => true}
           filters={{
-            allowed: ['З дозволом Parser', chat => chat.permissions.parser_read],
-            denied: ['Без дозволу Parser', chat => !chat.permissions.parser_read],
+            allowed: ['З дозволом парсера', chat => chat.permissions.parser_read],
+            denied: ['Без дозволу парсера', chat => !chat.permissions.parser_read],
             groups: ['Групи', chat => chat.chat_type !== 'channel'],
             channels: ['Канали', chat => chat.chat_type === 'channel'],
             selected: ['Вибрані', (chat, ids) => ids.has(chat.telegram_chat_id)],
@@ -264,7 +264,7 @@ function ProfileEditor({ initial, catalog, accounts, capabilities, Section, Sour
                 </label>
                 <label className="flex items-center gap-2 text-sm">
                   <input type="checkbox" checked={chat.permissions.parser_read}
-                    aria-label={'Дозвіл Parser для ' + chat.title}
+                    aria-label={'Дозвіл парсера для ' + chat.title}
                     onChange={event => onPermission(chat.telegram_chat_id, event.target.checked)} />
                   {chat.permissions.parser_read ? 'Збір дозволено' : 'Збір вимкнено'}
                 </label>
@@ -295,7 +295,7 @@ function RunProgress({ run, errors, Section, nameOf, formatDate }) {
     ['Пропущено', formatNumber(counts.skipped)],
   ]
   return <>
-    <Section title={'Запуск №' + run.id} badge={<span role="status">{statuses[run.status] ?? run.status}</span>}>
+    <Section title={'Запуск №' + run.id} badge={<span role="status">{statuses[run.status] ?? 'Невідомий стан'}</span>}>
       <dl className="grid grid-cols-2 gap-2 sm:grid-cols-3 xl:grid-cols-6">
         {metrics.map(([label, value]) => <div key={label} className="rounded-lg bg-white/5 p-2">
           <dt className="text-xs text-gray-400">{label}</dt><dd className="text-lg font-semibold">{value}</dd>
@@ -318,12 +318,12 @@ function RunProgress({ run, errors, Section, nameOf, formatDate }) {
         </tbody>
       </table></div>
     </Section>
-    <Section title="Журнал помилок Parsers">
+      <Section title="Журнал помилок парсера">
       <LoadState {...errors} />
       {errors.data?.length === 0 && <p className="text-sm text-gray-400">Помилок немає.</p>}
       {errors.data?.length > 0 && <ul className="space-y-2 text-sm">
         {errors.data.map((error, index) => <li key={index} className="rounded-lg border border-white/10 p-2">
-          {nameOf(error.chat_id)} · {errorLabels[error.category] ?? error.category}
+          {nameOf(error.chat_id)} · {errorLabels[error.category] ?? 'Помилка виконання'}
           {error.attempt != null && ' · спроба ' + error.attempt} · {formatDate(error.occurred_at)}
         </li>)}
       </ul>}
@@ -440,11 +440,11 @@ function ResultTable({ run, request, apiUrl, Section, nameOf, formatDate, openNe
         <td className="p-2"><p>{nameOf(row.chat_id)}</p>
           <button type="button" className="text-xs text-[#a3ff12] underline disabled:opacity-40" disabled={busy}
             onClick={() => action(() => request(root + '/sources/' + row.chat_id + '/neuro'), source => { openNeuro(source) })}>
-            Відкрити в Neuro Commenting
+              Відкрити в AI-коментуванні
           </button>
         </td>
         <td className="max-w-lg whitespace-pre-wrap break-words p-2">
-          <span className="text-xs text-gray-400">{kinds[row.kind] ?? row.kind} · #{row.message_id}</span>
+          <span className="text-xs text-gray-400">{kinds[row.kind] ?? 'Інший тип'} · #{row.message_id}</span>
           <p>{row.content || 'Без тексту'}</p>
         </td>
         <td className="p-2"><ClassificationCell row={row} /></td>
@@ -576,7 +576,7 @@ export default function ParsersPage({ Section, SourceImportPanel, request, apiUr
   }
 
   function emergency() {
-    if (!window.confirm('Аварійно зупинити автоматизацію GramGPT, включно з Neuro Commenting?')) return
+      if (!window.confirm('Аварійно зупинити автоматизацію GramGPT, включно з AI-коментуванням?')) return
     action(() => request('coordinator/emergency-stop', { method: 'POST' }), () => 'Автоматизацію аварійно зупинено.')
   }
 
@@ -588,7 +588,7 @@ export default function ParsersPage({ Section, SourceImportPanel, request, apiUr
         <p className="text-sm text-gray-400">{profile.data ? 'Активний профіль · ' + profile.data.name : 'Активний профіль не вибрано'}</p></div>
       <button type="button" className={button} onClick={openCoordinator}>Глобальний координатор</button>
     </header>
-    <nav aria-label="Розділи Parsers" className="flex flex-wrap gap-2">
+    <nav aria-label="Розділи парсера" className="flex flex-wrap gap-2">
       {Object.entries(tabs).map(([id, label]) => <button type="button" key={id} aria-pressed={tab === id}
         disabled={busy} className={tab === id ? primary : button}
         onClick={() => { setTab(id); setNotice(null) }}>{label}</button>)}
@@ -638,7 +638,7 @@ export default function ParsersPage({ Section, SourceImportPanel, request, apiUr
         <LoadState {...coordinator} />
         {coordinator.data && <p role="status" className="text-sm text-gray-300">
           {coordinator.data.automation.emergency_stopped ? 'Автоматизацію аварійно зупинено.' :
-            !coordinator.data.automation.enabled ? 'Загальну автоматизацію вимкнено. Її можна ввімкнути в Task Manager.' :
+          !coordinator.data.automation.enabled ? 'Загальну автоматизацію вимкнено. Її можна ввімкнути в менеджері завдань.' :
               coordinator.data.paused ? 'Координатор на паузі.' :
                 coordinator.data.running ? 'Координатор працює.' : 'Координатор зупинено.'}
         </p>}

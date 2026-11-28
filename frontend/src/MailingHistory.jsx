@@ -30,7 +30,7 @@ export function TaskTable({ rows, chats, accounts, request, perform }) {
         <td className="p-2">{chats.find(chat => chat.telegram_chat_id === row.chat_id)?.title ?? row.chat_id}</td>
         <td className="p-2">{accounts.find(account => account.id === row.account_id)?.name ?? row.account_id ?? '—'}</td>
         <td className="whitespace-nowrap p-2">{dateLabel(row.scheduled_at)}</td>
-        <td className="p-2">{statuses[row.status] ?? row.status}{row.dry_run && <small className="block text-gray-400">Тестовий режим</small>}</td>
+        <td className="p-2">{statuses[row.status] ?? 'Невідомий стан'}{row.dry_run && <small className="block text-gray-400">Тестовий режим</small>}</td>
         <td className="p-2">{row.status === 'review' ? <Reconcile row={row} request={request} perform={perform} />
           : row.telegram_message_id || dateLabel(row.finished_at)}</td>
       </tr>)}</tbody>
@@ -48,7 +48,7 @@ export function RunJournal({ request, revision, runId }) {
     {result.data && !result.data.length && <p className="text-sm text-gray-400">Записів немає.</p>}
     <ul className="space-y-1 text-sm text-gray-300">
       {result.data?.map(entry => <li key={`${entry.plan_id}:${entry.attempt}`}>
-        {dateLabel(entry.occurred_at)} · запуск #{entry.run_id} · план #{entry.plan_id} · {errors[entry.category] ?? entry.category}
+        {dateLabel(entry.occurred_at)} · запуск #{entry.run_id} · план #{entry.plan_id} · {errors[entry.category] ?? 'Помилка виконання'}
         {entry.attempt ? ` · спроба ${entry.attempt}` : ''}
       </li>)}
     </ul>

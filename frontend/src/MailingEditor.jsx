@@ -188,8 +188,13 @@ export function Media({ apiUrl, request, perform, revision, value, onChange }) {
         : <video className="max-h-56 rounded-lg" aria-label="Відео кампанії" controls preload="metadata" src={`${apiUrl}/api/${root}/media/${value}`} />}
     </div>}
     <div className="flex flex-wrap items-end gap-2">
-      <Field label="Фото PNG/JPEG або відео MP4"><input className={input} type="file" accept="image/png,image/jpeg,video/mp4"
-        onChange={e => setFile(e.target.files[0] ?? null)} /></Field>
+      <Field label="Фото PNG/JPEG або відео MP4">
+        <span className={button + ' cursor-pointer focus-within:ring-2 focus-within:ring-[#a3ff12]'}>
+          Вибрати файл
+          <input className="sr-only" type="file" accept="image/png,image/jpeg,video/mp4"
+            onChange={e => setFile(e.target.files[0] ?? null)} />
+        </span>
+      </Field>
       <button type="button" className={button} disabled={!file} onClick={upload}>Завантажити вкладення</button>
     </div>
     {file && <p className="text-sm text-gray-400">{file.name} · {file.size.toLocaleString('uk')} байт</p>}

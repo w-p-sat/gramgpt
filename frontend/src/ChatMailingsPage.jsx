@@ -1,4 +1,5 @@
 import { useCallback, useState } from 'react'
+import { uiError } from './uk'
 import { button, primary, grid, input, root, route, json, useData, statuses, errors, dateLabel } from './mailingData'
 import { CatalogPicker, Field, Check, Feedback, Hours, PanePages } from './MailingControls'
 import { Media, Recruiters, Sources } from './MailingEditor'
@@ -113,7 +114,7 @@ function Preview({ value, accounts }) {
       {value.sources?.map(source => <li key={source.chat_id} className="border-t border-white/10 pt-2 text-sm">
         <strong>{source.title ?? source.chat_id}</strong>
         {source.rules && <p className="whitespace-pre-wrap text-gray-400">{source.rules}</p>}
-        {source.errors.length ? <ul className="text-amber-300">{source.errors.map(error => <li key={error}>{errors[error] ?? error}</li>)}</ul>
+        {source.errors.length ? <ul className="text-amber-300">{source.errors.map(error => <li key={error}>{errors[error] ?? 'Помилка перевірки джерела'}</li>)}</ul>
           : <p className="text-[#a3ff12]">Джерело доступне для публікації</p>}
         {source.eligible_account_ids.length > 0 && <p className="text-gray-400">Придатні рекрутери {source.eligible_account_ids.map(id => accounts.find(a => a.id === id)?.name ?? id).join(', ')}</p>}
       </li>)}
@@ -216,8 +217,8 @@ export default function ChatMailingsPage({ Section, SourceImportPanel, apiUrl })
     const data = response.status === 204 ? null : await response.json().catch(() => null)
     if (!response.ok) {
       const detail = data?.detail
-      const reasons = detail?.sources?.flatMap(source => source.errors.map(key => `${source.title ?? source.chat_id} — ${errors[key] ?? key}`))
-      throw new Error(typeof detail === 'string' ? detail : reasons?.join(' · ') || 'Не вдалося виконати запит. Перевірте заповнені поля.')
+      const reasons = detail?.sources?.flatMap(source => source.errors.map(key => `${source.title ?? source.chat_id} — ${errors[key] ?? 'Помилка перевірки джерела'}`))
+      throw new Error(uiError(detail, reasons?.join(' · ') || undefined))
     }
     return data
   }, [apiUrl])
@@ -243,7 +244,7 @@ export default function ChatMailingsPage({ Section, SourceImportPanel, apiUrl })
       const message = await operation()
       if (message) setResult({ message })
     } catch (error) {
-      setResult({ error: error.message })
+      setResult({ error: uiError(error.message) })
     } finally {
       setBusy(false)
       setRevision(current => current + 1)
@@ -266,13 +267,13 @@ export default function ChatMailingsPage({ Section, SourceImportPanel, apiUrl })
   const status = coordinator.data
   const historyProps = { Section, apiUrl, request, revision, chats: catalog, accounts: recruiters, perform }
   return <div className="space-y-4">
-    <Section title="Chat Mailings" description="Кампанії погоджених публікацій перевірених вакансій">
+    <Section title="Розсилки в чати" description="Кампанії погоджених публікацій перевірених вакансій">
       <div className="space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <p className="text-sm text-gray-300">{profile ? profile.name : 'Новий профіль'}{dirty ? ' · Незбережені зміни' : ''}</p>
           <button type="button" className={primary} onClick={save} disabled={busy || !dirty}>Зберегти профіль</button>
         </div>
-        <div className="flex flex-wrap gap-2" aria-label="Вкладки Chat Mailings">
+        <div className="flex flex-wrap gap-2" aria-label="Вкладки розсилок у чати">
           {tabs.map(([id, label]) => <button key={id} type="button" aria-pressed={tab === id}
             className={tab === id ? primary : button} onClick={() => setTab(id)}>{label}</button>)}
         </div>
@@ -324,7 +325,7 @@ export default function ChatMailingsPage({ Section, SourceImportPanel, apiUrl })
       <Templates request={request} perform={perform} revision={revision} selected={form.template_id} onSelect={id => edit('template_id', id)} />
       <Media apiUrl={apiUrl} request={request} perform={perform} revision={revision} value={form.media_id} onChange={id => edit('media_id', id)} />
       <EditorPreview key={`${profile?.revision}:${revision}`} profile={profile} chats={catalog} request={request}
-        perform={operation => operation().catch(error => setResult({ error: error.message }))} dirty={dirty} accounts={recruiters} />
+        perform={operation => operation().catch(error => setResult({ error: uiError(error.message) }))} dirty={dirty} accounts={recruiters} />
     </Section>}
     {tab === 'calendar' && <>
       <Section title="Час і робочі години">

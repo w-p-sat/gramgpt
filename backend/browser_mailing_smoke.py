@@ -1,6 +1,7 @@
 """Run Chat Mailings in installed Chrome against isolated FastAPI fixtures."""
 
 import asyncio
+import gc
 import io
 import json
 import os
@@ -93,9 +94,9 @@ class ChromePage:
 
     async def fill(self, label, value):
         selector = (
-            f"[...document.querySelectorAll('label')].find(e => [...e.childNodes].filter(n => n.nodeType===3)"
-            f".map(n => n.textContent).join('').trim() === {json.dumps(label)})"
-            "?.querySelector('input,select,textarea')"
+            f"(() => {{const label = [...document.querySelectorAll('label')].find(e => [...e.childNodes].filter(n => n.nodeType===3)"
+            f".map(n => n.textContent).join('').trim() === {json.dumps(label)}); "
+            "return label?.control ?? label?.querySelector('input,select,textarea');})()"
         )
         await self.wait(f"(() => {{const e = {selector}; return Boolean(e && (e.tagName !== 'SELECT' || "
                         f"[...e.options].some(option => option.value === {json.dumps(value)})));}})()")
@@ -117,7 +118,7 @@ async def exercise(page, fixture, base_url, downloads, video):
     await page.call("Page.enable")
     await page.call("Browser.setDownloadBehavior", behavior="allow", downloadPath=str(downloads))
     await page.call("Page.navigate", url=base_url + "/index.html")
-    await page.click("Campaigns")
+    await page.click("Розсилки в чати")
     await page.contains("Профілі кампаній")
     await page.fill("Назва кампанії", "Браузерна кампанія")
     await page.click("Telegram-акаунти")
@@ -256,19 +257,50 @@ async def exercise(page, fixture, base_url, downloads, video):
     await page.click("Аварійна зупинка")
     await page.contains("Діє аварійна зупинка")
     await page.call("Page.reload")
-    await page.click("Campaigns")
+    await page.click("Розсилки в чати")
     await page.contains("Браузерна кампанія")
     print("Chrome: profiles, 100 accounts, access, 200+ records, media, simulation, controls, FloodWait/Slow Mode, review, reports, deduplication, reload.", flush=True)
 
 
 async def check_sections(page, url):
     await page.call("Page.navigate", url=url)
-    sections = ("Dashboard", "Analytics", "Accounts", "Channels & Chats", "Neuro Commenting",
-                "Parser", "Campaigns", "Вакансії", "Кандидати", "Task Manager")
+    sections = ("Головна", "Аналітика", "Акаунти", "Канали та чати", "AI-коментування",
+                "Парсер", "Розсилки в чати", "Вакансії", "Кандидати", "Менеджер завдань",
+                "AI-помічник", "Моніторинг активності", "AI-спілкування в чатах", "AI-діалоги",
+                "Особисті розсилки", "Масові реакції", "Масові перегляди", "Налаштування")
     for title in sections:
         await page.click(title)
         await page.wait(f"[...document.querySelectorAll('h1,h2')].some(e => e.textContent.trim() === {json.dumps(title)})")
+        assert await page.evaluate(r"""(() => {
+          const texts = [...document.querySelectorAll('main input[placeholder], main [title], main [aria-label]')]
+            .flatMap(e => ['placeholder', 'title', 'aria-label'].map(attr => e.getAttribute(attr) || ''));
+          texts.push(document.body.innerText);
+          return texts.every(t => !/\b(?:CONTROL CENTER|Local Workspace|This module will|Add account|Refresh|No accounts yet|Generate AI Comment|Save Coordinator Settings|By quantity|Working hours|API DISCONNECTED)\b/.test(t));
+        })()""")
     print(f"Chrome: {len(sections)} sections at {url}", flush=True)
+
+
+async def check_locale(page, url):
+    await page.call("Emulation.setDeviceMetricsOverride", width=1440, height=900, deviceScaleFactor=1, mobile=False)
+    await check_sections(page, url)
+    assert await page.evaluate("document.documentElement.lang === 'uk'")
+    await page.click("Акаунти")
+    await page.click("Додати акаунт")
+    await page.contains("Додати акаунт Telegram")
+    await page.fill("Назва акаунта", "Зразок")
+    await page.click("Скасувати")
+    await page.click("AI-коментування")
+    await page.contains("AI-коментування")
+    assert await page.evaluate("""[...document.querySelectorAll('aside button')].every(e => e.scrollWidth <= e.clientWidth + 1)""")
+    await page.call("Emulation.setDeviceMetricsOverride", width=390, height=844, deviceScaleFactor=1, mobile=True)
+    await page.call("Page.reload")
+    await page.click("Відкрити меню")
+    await page.click("AI-спілкування в чатах")
+    await page.contains("Розділ ще в розробці.")
+    assert await page.evaluate("document.documentElement.scrollWidth <= innerWidth + 1")
+    await page.click("Відкрити меню")
+    assert await page.evaluate("""[...document.querySelectorAll('aside button')].every(e => e.scrollWidth <= e.clientWidth + 1)""")
+    print(f"Chrome: Ukrainian interface at 1440 and 390 pixels at {url}", flush=True)
 
 
 async def run(dist, fixture):
@@ -312,7 +344,11 @@ async def run(dist, fixture):
                     page = ChromePage(socket)
                     try:
                         await page.call("Emulation.setTimezoneOverride", timezoneId="UTC")
-                        if "--benchmark" in sys.argv:
+                        if "--locale" in sys.argv:
+                            await check_locale(page, base + "/index.html")
+                            if "--working" in sys.argv:
+                                await check_locale(page, "http://127.0.0.1:5173/")
+                        elif "--benchmark" in sys.argv:
                             from mailing_benchmark import measure
                             await measure(page, fixture, client, base)
                         else:
@@ -329,6 +365,8 @@ async def run(dist, fixture):
                 await asyncio.to_thread(chrome.wait)
             server.should_exit = True
             await task
+            # Release discarded SQLite connection objects before Windows removes the fixture directory.
+            gc.collect()
 
 
 class MailingBrowser(MailingAPITests):
