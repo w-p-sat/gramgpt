@@ -1,0 +1,53 @@
+import { useEffect, useState } from 'react'
+export { vacancyFormInput as input } from './VacancyWorkflows'
+
+export const button = 'rounded-lg border border-white/15 px-3 py-2 text-sm text-white hover:bg-white/10 disabled:opacity-40'
+export const primary = button + ' bg-[#a3ff12]/15 border-[#a3ff12]/40'
+export const grid = 'grid gap-3 sm:grid-cols-2'
+export const root = 'chat-mailings'
+export const json = (method, value = {}) => ({
+  method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(value),
+})
+export function route(path, params = {}) {
+  const query = new URLSearchParams(Object.entries(params).filter(([, value]) => value !== '' && value != null))
+  return query.size ? path + '?' + query : path
+}
+export const statuses = {
+  running: 'Виконується', paused: 'На паузі', completed: 'Завершено', stopped: 'Зупинено',
+  planned: 'Заплановано', processing: 'В обробці', published: 'Опубліковано', simulated: 'Симуляцію виконано',
+  cancelled: 'Скасовано', failed: 'Помилка', review: 'Потребує звірки',
+}
+export const errors = {
+  vacancy_stale: 'Вакансія втратила чинність', content_invalid: 'Текст порожній або задовгий',
+  media_unavailable: 'Файл відсутній або пошкоджений', schedule_past: 'Запланований час минув',
+  outside_campaign_hours: 'Поза робочими годинами кампанії', source_not_approved: 'Немає чинного погодження',
+  media_not_allowed: 'Правила групи забороняють цей тип вкладення', outside_source_hours: 'Поза робочими годинами групи',
+  no_account: 'Жоден вибраний рекрутер не має доступу, потрібних прав або робочих годин',
+  daily_quota: 'Вичерпано денну квоту', minimum_interval: 'Конфлікт мінімального інтервалу', duplicate: 'Вакансія вже запланована або опублікована в цій групі',
+  publication_invalid: 'Слот прострочено або його умови більше не виконуються',
+  flood_wait: 'Telegram FloodWait', slow_mode: 'Повільний режим Telegram (Slow Mode)', rate_limit: 'Обмеження Telegram',
+  timeout: 'Вичерпано час очікування', permanent: 'Публікацію відхилено', unavailable: 'Сервіс недоступний',
+  unauthorized: 'Акаунт не авторизовано', interrupted: 'Виконання перервано', task_cancelled: 'Завдання скасовано',
+}
+export function useData(request, path, revision = 0, poll = 0) {
+  const [result, setResult] = useState({})
+  useEffect(() => {
+    if (!path) return
+    const controller = new AbortController()
+    async function load() {
+      if (controller.signal.aborted) return
+      try {
+        const data = await request(path, { signal: controller.signal })
+        if (!controller.signal.aborted) setResult({ path, data })
+      } catch (error) {
+        if (!controller.signal.aborted) setResult({ path, error: error.message })
+      }
+      if (poll && !controller.signal.aborted) setTimeout(load, poll)
+    }
+    load()
+    return () => controller.abort()
+  }, [path, poll, request, revision])
+  return path && result.path === path ? result : {}
+}
+
+export const dateLabel = value => value ? new Date(value).toLocaleString('uk-UA') : '—'

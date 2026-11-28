@@ -1,0 +1,275 @@
+"""Run Chat Mailings in installed Chrome against isolated FastAPI fixtures."""
+
+import asyncio
+import io
+import json
+import os
+import subprocess
+import sys
+import unittest
+from pathlib import Path
+from zipfile import ZipFile
+
+import uvicorn
+import websockets
+from starlette.staticfiles import StaticFiles
+
+from test_classification_queue_api import AsyncClient, main
+from test_mailing_api import CHAT, MailingAPITests, png_fixture
+
+
+class ChromePage:
+    def __init__(self, socket):
+        self.socket = socket
+        self.sequence = 0
+        self.pending = {}
+        self.reader = asyncio.create_task(self.read())
+
+    async def read(self):
+        async for packet in self.socket:
+            message = json.loads(packet)
+            if "id" in message:
+                self.pending.pop(message["id"]).set_result(message)
+            elif message.get("method") == "Page.javascriptDialogOpening":
+                asyncio.create_task(self.call("Page.handleJavaScriptDialog", accept=True))
+
+    async def call(self, method, **params):
+        self.sequence += 1
+        number = self.sequence
+        future = asyncio.get_running_loop().create_future()
+        self.pending[number] = future
+        await self.socket.send(json.dumps({"id": number, "method": method, "params": params}))
+        packet = await asyncio.wait_for(future, 10)
+        if "error" in packet:
+            raise AssertionError(packet["error"])
+        return packet["result"]
+
+    async def evaluate(self, source):
+        result = await self.call("Runtime.evaluate", expression=source, returnByValue=True, awaitPromise=True)
+        if "exceptionDetails" in result:
+            raise AssertionError(result["result"])
+        return result["result"].get("value")
+
+    async def wait(self, expression):
+        try:
+            async with asyncio.timeout(15):
+                while not (value := await self.evaluate(expression)):
+                    await asyncio.sleep(0.15)
+                return value
+        except TimeoutError:
+            raise AssertionError(f"Missing {expression}\n" + await self.evaluate("document.body.innerText.slice(-2200)")) from None
+
+    async def contains(self, text):
+        await self.wait(f"document.body.innerText.includes({json.dumps(text)})")
+
+    async def click(self, name):
+        selector = (f"[...document.querySelectorAll('button,a')].find(e => !e.disabled && "
+                    f"(e.innerText.trim() === {json.dumps(name)} || e.getAttribute('aria-label') === {json.dumps(name)}))")
+        await self.wait(f"Boolean({selector})")
+        await self.evaluate(f"void setTimeout(() => ({selector}).click(), 0)")
+
+    async def fill(self, label, value):
+        selector = (
+            f"[...document.querySelectorAll('label')].find(e => [...e.childNodes].filter(n => n.nodeType===3)"
+            f".map(n => n.textContent).join('').trim() === {json.dumps(label)})"
+            "?.querySelector('input,select,textarea')"
+        )
+        await self.wait(f"Boolean({selector})")
+        await self.evaluate(f"""(() => {{
+          const element = {selector};
+          if (element.type === 'checkbox') {{
+            if (element.checked !== {json.dumps(value)}) setTimeout(() => element.click(), 0);
+          }} else {{
+            Object.getOwnPropertyDescriptor(Object.getPrototypeOf(element), 'value').set.call(element, {json.dumps(value)});
+            element.dispatchEvent(new Event(element.tagName === 'SELECT' ? 'change' : 'input', {{ bubbles: true }}));
+          }}
+        }})()""")
+
+    async def request(self, path, method="GET"):
+        return await self.evaluate(f"fetch({json.dumps('/api/' + path)}, {{method: {json.dumps(method)}}}).then(r => r.json())")
+
+
+async def exercise(page, fixture, base_url, downloads):
+    await page.call("Page.enable")
+    await page.call("Browser.setDownloadBehavior", behavior="allow", downloadPath=str(downloads))
+    await page.call("Page.navigate", url=base_url + "/index.html")
+    await page.click("Campaigns")
+    await page.contains("Профілі кампаній")
+    await page.fill("Назва кампанії", "Браузерна кампанія")
+    await page.click("Telegram-акаунти")
+    await page.click("Вибрати знайдені до 100")
+    await page.contains("100 / 100 вибрано")
+    await page.fill("Акаунт для синхронізації членства", "2")
+    await page.click("Синхронізувати членство")
+    await page.contains("Членство та права оновлено.")
+    await page.click("Групи та канали")
+    await page.wait("Boolean(document.querySelector('#source-import'))")
+    await page.evaluate("""(() => {
+      const item = document.querySelector('#source-import');
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(item, '@fixture_group\n-10021');
+      item.dispatchEvent(new Event('input', { bubbles: true }));
+    })()""".replace("'@fixture_group\n-10021'", "'@fixture_group\\n-10021'"))
+    await page.wait("Boolean(document.querySelector('#source-import').form.querySelector('button[type=submit]:not(:disabled)'))")
+    await page.evaluate("document.querySelector('#source-import').form.requestSubmit()")
+    await page.fill(f"Fixture {CHAT}", True)
+    await page.click(f"Права та правила Fixture {CHAT}")
+    await page.fill("Правила конкретної групи", "Погоджено в синтетичній групі")
+    await page.fill("Дозволити рекрутингові публікації у спільному каталозі", True)
+    await page.fill("Підтверджую окреме погодження рекламних публікацій", True)
+    await page.fill("Правила дозволяють фото", True)
+    await page.click("Зберегти правила й погодження")
+    await page.contains("Рекламні публікації погоджено")
+    await page.click("Редактор")
+    await page.contains("Driver · Switzerland")
+    await page.fill("Перевірена вакансія", str(fixture.vacancy))
+    await page.fill("Текстовий шаблон", str(fixture.template))
+    await page.fill("Текст шаблону", "{title} — {country}")
+    await page.click("Оновити спільний шаблон")
+    await page.contains("Шаблон збережено.")
+    image = downloads.parent / "fixture.png"
+    image.write_bytes(png_fixture())
+    file_input = await page.call("Runtime.evaluate", expression="document.querySelector('input[type=file]')")
+    await page.call("DOM.setFileInputFiles", objectId=file_input["result"]["objectId"], files=[str(image)])
+    await page.click("Завантажити вкладення")
+    await page.contains("Розмір вкладення")
+    await page.click("Розклад")
+    value = await page.evaluate("new Date(Date.now() + 3600000).toISOString().slice(0,16)")
+    await page.fill("Погоджена дата й час (UTC)", value)
+    await page.click("Зберегти профіль")
+    await page.contains("Профіль кампанії збережено.")
+    await page.click("Редактор")
+    await page.fill("Джерело попереднього перегляду", str(CHAT))
+    await page.click("Переглянути матеріал і правила")
+    await page.contains("Driver — Switzerland")
+    await page.click("Профілі")
+    await page.fill("Пошук кампаній", "БРАУЗЕРНА")
+    await page.contains("Вимкнено · Тестовий режим")
+    await page.fill("Назва копії", "Копія кампанії")
+    await page.click("Копіювати профіль")
+    await page.contains("Вимкнену тестову копію створено.")
+    await page.click("Архівувати профіль")
+    await page.contains("Профіль архівовано.")
+    await page.wait("[...document.querySelectorAll('button')].some(e=>e.querySelector('strong')?.textContent==='Браузерна кампанія')")
+    await page.evaluate("[...document.querySelectorAll('button')].find(e=>e.querySelector('strong')?.textContent==='Браузерна кампанія').click()")
+    await page.fill("Кампанію увімкнено", True)
+    await page.click("Зберегти профіль")
+    await page.contains("Профіль кампанії збережено.")
+    await page.click("Управління")
+    await page.click("Симулювати кампанію")
+    await page.contains("Умови виконано")
+    await page.click("Запланувати тестовий запуск")
+    await page.contains("Запуск додано до спільного календаря.")
+    await page.click("Пауза кампанії")
+    await page.contains("На паузі")
+    await page.click("Відновити кампанію")
+    await page.contains("Виконується")
+    runs = await page.request("chat-mailings/runs")
+    await fixture.make_due(runs[0]["id"])
+    await page.click("Увімкнути спільну автоматизацію")
+    await page.click("Запустити координатор")
+    await page.contains("Симуляцію виконано")
+    fixture.sender.assert_not_awaited()
+    await page.click("Симулювати кампанію")
+    await page.contains("Умови виконано")
+    await page.click("Запланувати тестовий запуск")
+    await page.click("Зупинити кампанію")
+    await page.contains("Зупинено")
+    await page.click("Історія та аналітика")
+    await page.fill("Пошук у завданнях", "браузерна")
+    await page.click("Застосувати пошук і період")
+    await page.contains("Симуляцію виконано")
+    await page.click("Експорт CSV")
+    await page.click("Експорт XLSX")
+    async with asyncio.timeout(15):
+        while not all((downloads / f"chat-mailings.{ext}").is_file() for ext in ("csv", "xlsx")):
+            await asyncio.sleep(0.2)
+    assert "simulated" in (downloads / "chat-mailings.csv").read_text(encoding="utf-8-sig")
+    with ZipFile(io.BytesIO((downloads / "chat-mailings.xlsx").read_bytes())) as sheet:
+        assert b"simulated" in sheet.read("xl/worksheets/sheet1.xml")
+    await page.click("Профілі")
+    await page.fill("Тестовий режим без надсилання", False)
+    await page.click("Зберегти профіль")
+    await page.click("Управління")
+    fixture.sender.side_effect = TimeoutError("Synthetic Telegram outcome")
+    await page.click("Симулювати кампанію")
+    await page.contains("Умови виконано")
+    await page.fill("Підтверджую цей матеріал, групи й час публікації", True)
+    await page.fill("Підтверджую, що вибрані акаунти належать справжнім рекрутерам", True)
+    await page.click("Запланувати підтверджену публікацію")
+    await page.contains("Запуск додано до спільного календаря.")
+    runs = await page.request("chat-mailings/runs")
+    await fixture.make_due(runs[0]["id"])
+    await page.contains("Потребує звірки")
+    await page.contains("Вичерпано час очікування")
+    await page.fill("ID знайденого повідомлення", "42")
+    await page.click("Підтвердити публікацію")
+    await page.contains("Результат звірки збережено.")
+    fixture.sender.assert_awaited_once()
+    await page.click("Аварійна зупинка")
+    await page.contains("Діє аварійна зупинка")
+    await page.call("Page.reload")
+    await page.click("Campaigns")
+    await page.contains("Браузерна кампанія")
+    print("Chrome: profiles, 100 accounts, membership, approval, media, preview, simulation, pause/resume/stop, CSV/XLSX, review, emergency stop, reload.", flush=True)
+
+
+async def run(dist, fixture):
+    async with asyncio.timeout(180):
+        base = "http://127.0.0.1:18783"
+        main.app.mount("/", StaticFiles(directory=dist, html=True))
+        server = uvicorn.Server(uvicorn.Config(main.app, host="127.0.0.1", port=18783, log_level="warning"))
+        task = asyncio.create_task(server.serve())
+        chrome = None
+        try:
+            while not server.started and not task.done():
+                await asyncio.sleep(0.1)
+            if not server.started:
+                await task
+                raise RuntimeError("Isolated API unavailable")
+            async with AsyncClient(base_url=base) as client:
+                await fixture.seed(client, 101, approve=False)
+                from unittest.mock import AsyncMock, patch
+                from telegram_service import AccountDialog
+                dialogs = AsyncMock(return_value=[
+                    AccountDialog(CHAT, f"Fixture {CHAT}", "fixture_group", "supergroup",
+                                  {"can_read": True, "can_send_text": True, "can_send_photos": True}),
+                ])
+                fixture.enterContext(patch("chat_sync_service.list_account_dialogs", dialogs))
+                profile = fixture.db_path.parent / "chrome"
+                downloads = fixture.db_path.parent / "downloads"
+                downloads.mkdir()
+                executable = Path(os.environ["ProgramFiles"]) / "Google/Chrome/Application/chrome.exe"
+                chrome = subprocess.Popen([
+                    str(executable), "--headless=new", "--remote-debugging-port=0", f"--user-data-dir={profile}",
+                    "--disable-background-networking", "--no-first-run", "about:blank",
+                ], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                async with asyncio.timeout(15):
+                    while not (profile / "DevToolsActivePort").is_file():
+                        await asyncio.sleep(0.15)
+                port = (profile / "DevToolsActivePort").read_text().splitlines()[0]
+                pages = (await client.get(f"http://127.0.0.1:{port}/json/list")).json()
+                endpoint = next(page["webSocketDebuggerUrl"] for page in pages if page["type"] == "page")
+                async with websockets.connect(endpoint, ping_interval=None, close_timeout=2) as socket:
+                    page = ChromePage(socket)
+                    try:
+                        await page.call("Emulation.setTimezoneOverride", timezoneId="UTC")
+                        await exercise(page, fixture, base, downloads)
+                    finally:
+                        page.reader.cancel()
+                        await asyncio.gather(page.reader, return_exceptions=True)
+        finally:
+            if chrome is not None and chrome.poll() is None:
+                chrome.terminate()
+                await asyncio.to_thread(chrome.wait)
+            server.should_exit = True
+            await task
+
+
+class MailingBrowser(MailingAPITests):
+    async def test_browser(self):
+        await run(Path(sys.argv[1]).resolve(), self)
+
+
+if __name__ == "__main__":
+    result = unittest.TextTestRunner(verbosity=2).run(unittest.TestSuite([MailingBrowser("test_browser")]))
+    sys.exit(not result.wasSuccessful())

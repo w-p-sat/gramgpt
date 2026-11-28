@@ -29,6 +29,7 @@ engine = create_async_engine(
 
 @event.listens_for(engine.sync_engine, "connect")
 def enable_foreign_keys(connection, _):
+    connection.create_function("gramgpt_casefold", 1, lambda value: value.casefold() if value else "", deterministic=True)
     cursor = connection.cursor()
     try:
         cursor.execute("PRAGMA foreign_keys=ON")

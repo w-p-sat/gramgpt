@@ -20,7 +20,7 @@ from mailing_service import (
     prepare_material, utc_naive, validate_references,
 )
 from models import (
-    CoordinatorTask, CoordinatorTaskActivity, PublicationPlan, RecruitingSourcePolicy, TelegramChat,
+    CoordinatorTask, CoordinatorTaskActivity, PublicationPlan, RecruitingSourcePolicy, TelegramAccount, TelegramChat,
     TelegramSourcePermission,
 )
 from parser_api import stamp
@@ -57,6 +57,7 @@ class OutcomeRequest(BaseModel):
 
 
 class ReportFilters(BaseModel):
+    q: str | None = Field(None, max_length=120)
     run_id: Annotated[int, Field(gt=0, le=2**63 - 1)] | None = None
     profile_id: Annotated[int, Field(gt=0, le=2**63 - 1)] | None = None
     chat_id: Annotated[int, Field(ge=-(2**63), lt=0)] | None = None
@@ -75,11 +76,25 @@ class ReportFilters(BaseModel):
         fields = ((MailingSlot.run_id, self.run_id), (MailingRun.profile_id, self.profile_id),
                   (PublicationPlan.chat_id, self.chat_id), (PublicationPlan.account_id, self.account_id),
                   (PublicationPlan.status, self.status))
-        return [
+        conditions = [
             *(column == value for column, value in fields if value is not None),
             *([PublicationPlan.scheduled_at >= utc_naive(self.scheduled_from)] if self.scheduled_from else []),
             *([PublicationPlan.scheduled_at < utc_naive(self.scheduled_until)] if self.scheduled_until else []),
         ]
+        if self.q and (query := self.q.strip().casefold()):
+            conditions.append(or_(
+                func.gramgpt_casefold(MailingProfile.name).contains(query, autoescape=True),
+                func.gramgpt_casefold(MailingRun.snapshot["name"].as_string()).contains(query, autoescape=True),
+                select(TelegramChat.telegram_chat_id).where(
+                    TelegramChat.telegram_chat_id == PublicationPlan.chat_id,
+                    func.gramgpt_casefold(TelegramChat.title).contains(query, autoescape=True),
+                ).exists(),
+                select(TelegramAccount.id).where(
+                    TelegramAccount.id == PublicationPlan.account_id,
+                    func.gramgpt_casefold(TelegramAccount.name).contains(query, autoescape=True),
+                ).exists(),
+            ))
+        return conditions
 
 
 class PagedReportFilters(ReportFilters):
@@ -104,8 +119,9 @@ async def required(db, model, identity):
     return row
 
 
-def profile_data(row):
-    return {"id": row.id, "revision": row.revision, **get_options(row).model_dump(mode="json")}
+def profile_data(row, run_status=None):
+    return {"id": row.id, "revision": row.revision, "run_status": run_status,
+            **get_options(row).model_dump(mode="json")}
 
 
 def media_data(row):
@@ -155,7 +171,7 @@ def run_data(row, counts):
 
 def report_query():
     return (select(PublicationPlan, MailingSlot.run_id, MailingRun.profile_id)
-            .join(MailingSlot, MailingSlot.plan_id == PublicationPlan.id).join(MailingRun))
+            .join(MailingSlot, MailingSlot.plan_id == PublicationPlan.id).join(MailingRun).join(MailingProfile))
 
 
 def report_row(plan, run_id, profile_id):
@@ -231,10 +247,21 @@ def mailing_router(get_db):
         return approval_data(chat_id, row, policy, data.enabled)
 
     @router.get("/profiles")
-    async def profiles(db: DB, limit: Limit = 50, offset: Offset = 0):
-        rows = await db.scalars(select(MailingProfile).where(MailingProfile.archived_at.is_(None))
-                                .order_by(MailingProfile.id.desc()).limit(limit).offset(offset))
-        return [profile_data(row) for row in rows]
+    async def profiles(db: DB, limit: Limit = 50, offset: Offset = 0,
+                       q: Annotated[str, Query(max_length=120)] = "",
+                       state: Literal["enabled", "disabled", "running", "paused"] | None = None):
+        latest = select(MailingRun.status).where(MailingRun.profile_id == MailingProfile.id).order_by(
+            MailingRun.id.desc(),
+        ).limit(1).scalar_subquery()
+        stmt = select(MailingProfile, latest).where(MailingProfile.archived_at.is_(None))
+        if q.strip():
+            stmt = stmt.where(func.gramgpt_casefold(MailingProfile.name).contains(q.strip().casefold(), autoescape=True))
+        if state in ("enabled", "disabled"):
+            stmt = stmt.where(MailingProfile.options["enabled"].as_boolean().is_(state == "enabled"))
+        elif state:
+            stmt = stmt.where(latest == state)
+        rows = await db.execute(stmt.order_by(MailingProfile.id.desc()).limit(limit).offset(offset))
+        return [profile_data(row, status) for row, status in rows]
 
     @router.post("/profiles", status_code=201)
     async def create_profile(data: MailingOptions, db: DB):
@@ -437,11 +464,12 @@ def mailing_router(get_db):
         field = {"profile": MailingRun.profile_id, "account": PublicationPlan.account_id,
                  "source": PublicationPlan.chat_id}[filters.group]
         conditions = filters.conditions()
-        ids = (select(field.label("identity")).select_from(PublicationPlan).join(MailingSlot).join(MailingRun)
+        ids = (select(field.label("identity")).select_from(PublicationPlan).join(MailingSlot).join(MailingRun).join(MailingProfile)
                .where(*conditions)
                .group_by(field).order_by(field).limit(filters.limit).offset(filters.offset).subquery())
         rows = await db.execute(select(field, PublicationPlan.status, func.count()).select_from(PublicationPlan)
-                                .join(MailingSlot).join(MailingRun).join(ids, field.is_not_distinct_from(ids.c.identity))
+                                .join(MailingSlot).join(MailingRun).join(MailingProfile)
+                                .join(ids, field.is_not_distinct_from(ids.c.identity))
                                 .where(*conditions)
                                 .group_by(field, PublicationPlan.status).order_by(field, PublicationPlan.status))
         result = {}

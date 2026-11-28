@@ -146,6 +146,10 @@ class MailingAPITests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((imported["added"], imported["duplicates"]), (2, 1))
             pool = list(range(2, 102))
             profile = await self.profile(client, account_ids=pool)
+            named = await self.profile(client, name="Пошук Рекрутера")
+            matched = await self.request(client, "GET", "/profiles", params={"q": "рекрутера", "state": "disabled"})
+            self.assertEqual([row["id"] for row in matched], [named["id"]])
+            self.assertEqual(await self.request(client, "GET", "/profiles", params={"q": "%"}), [])
             self.assertEqual(profile["account_ids"], pool)
             self.assertFalse(profile["enabled"])
             self.assertTrue(profile["dry_run"])
@@ -193,9 +197,10 @@ class MailingAPITests(unittest.IsolatedAsyncioTestCase):
             rows = await self.request(client, "GET", path + "/tasks")
             self.assertEqual((rows[0]["status"], rows[0]["account_id"]), ("simulated", 2))
             self.assertEqual(await self.request(client, "GET", "/calendar", params={"status": "simulated"}), rows)
+            self.assertEqual(await self.request(client, "GET", "/calendar", params={"q": "FIXTURE"}), rows)
             self.assertEqual(await self.request(client, "GET", "/calendar", params={"account_id": 1}), [])
             for by, identity in (("profile", profile["id"]), ("account", 2), ("source", CHAT)):
-                self.assertEqual(await self.request(client, "GET", "/statistics", params={"group": by}),
+                self.assertEqual(await self.request(client, "GET", "/statistics", params={"group": by, "q": "FIXTURE"}),
                                  [{"id": identity, "counts": {"simulated": 1}}])
             result = await client.get(ROOT + "/reports", params={"format": "csv", "run_id": run["id"]})
             self.assertEqual(result.status_code, 200)
@@ -346,6 +351,7 @@ class MailingAPITests(unittest.IsolatedAsyncioTestCase):
                             self.assertGreater(control.paused_until, self.aware_now().replace(tzinfo=None))
                             task = await db.scalar(select(CoordinatorTask))
                             self.assertEqual((task.account_id, task.status), (1, "pending"))
+                            self.assertEqual(task.last_error, "slow_mode" if isinstance(error, SlowModeWaitError) else "flood_wait")
                             break
                     await asyncio.sleep(0.05)
             await self.request(client, "POST", "/coordinator/resume", 409, base="/api")

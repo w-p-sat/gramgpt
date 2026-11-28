@@ -65,7 +65,7 @@ function HoursForm({ path, initial, request, onSave }) {
   </form>
 }
 
-function HoursLoader({ path, request, onSave }) {
+export function HoursLoader({ path, request, onSave }) {
   const [result, setResult] = useState(null)
   useEffect(() => {
     const controller = new AbortController()

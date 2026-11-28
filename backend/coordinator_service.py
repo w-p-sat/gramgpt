@@ -424,13 +424,14 @@ class AccountCoordinator:
             .returning(CoordinatorTask)
         )
         if failed is not None:
-            self._record_task_activity(db, failed, now)
             if campaign_rate_limit and failed.publication_id is not None and await db.get(MailingSlot, failed.publication_id):
+                failed.last_error = "slow_mode" if isinstance(error, SlowModeWaitError) else "flood_wait"
                 retrying = failed.status == "pending"
                 await db.execute(update(PublicationPlan).where(
                     PublicationPlan.id == failed.publication_id, PublicationPlan.status == "processing",
                 ).values(status="planned" if retrying else "failed", finished_at=None if retrying else now))
                 await finish_mailing_runs(db, now, plan_id=failed.publication_id)
+            self._record_task_activity(db, failed, now)
         if failed is not None and category == "rate_limit":
             pause = insert(CoordinatorControl).values(id=1, pause_reason=category, paused_until=available_at)
             await db.execute(pause.on_conflict_do_update(

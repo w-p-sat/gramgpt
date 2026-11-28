@@ -17,8 +17,9 @@ import {
 
 const DashboardChart = lazy(() => import('./DashboardChart'))
 const ParsersPage = lazy(() => import('./ParsersPage'))
+const ChatMailingsPage = lazy(() => import('./ChatMailingsPage'))
 
-const API_URL = 'http://127.0.0.1:8000'
+const API_URL = import.meta.env.VITE_API_URL ?? 'http://127.0.0.1:8000'
 
 const navigation = [
   { title: 'OVERVIEW', items: [
@@ -5443,6 +5444,10 @@ export default function App() {
                 apiUrl={API_URL} formatDate={localDate} availabilityLabels={availabilityLabels}
                 chatTypeLabels={chatTypeLabels} openCoordinator={() => setActive('Task Manager')}
                 openNeuro={source => { setFocusedNeuroSource(source); setActive('Neuro Commenting') }} />
+            </Suspense>
+          ) : active === 'Campaigns' ? (
+            <Suspense fallback={<p role="status" className="text-sm text-gray-400">Завантаження Chat Mailings…</p>}>
+              <ChatMailingsPage Section={Section} SourceImportPanel={SourceImportPanel} apiUrl={API_URL} />
             </Suspense>
           ) : active === 'Task Manager' ? (
             <CoordinatorPage/>
