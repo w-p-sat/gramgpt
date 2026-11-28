@@ -91,6 +91,9 @@ class PublicationNotSent(ValueError):
     pass
 
 
+_publication_upload = asyncio.Lock()
+
+
 @dataclass(frozen=True)
 class InboundInquiryMessage:
     text: str
@@ -125,6 +128,16 @@ def account_dialog(entity) -> AccountDialog | None:
         creator or administrator is not None or
         not any(rights and (rights.send_messages or rights.send_plain) for rights in bans)
     )
+    media_rights = {}
+    if not broadcast:
+        for kind in ("photos", "videos"):
+            restriction = "send_" + kind
+            media_rights["can_" + restriction] = can_read and (
+                creator or administrator is not None or not any(
+                    rights and (rights.send_messages or rights.send_media or getattr(rights, restriction, False))
+                    for rights in bans
+                )
+            )
     return AccountDialog(get_peer_id(entity), entity.title, getattr(entity, "username", None), chat_type, {
         "can_read": can_read,
         "can_send_text": can_read and can_send_text,
@@ -132,6 +145,7 @@ def account_dialog(entity) -> AccountDialog | None:
         "is_admin": creator or administrator is not None,
         "is_creator": creator,
         "can_delete_messages": creator or bool(administrator and administrator.delete_messages),
+        **media_rights,
     })
 
 
@@ -351,7 +365,8 @@ async def read_parser_page(
         await client.disconnect()
 
 
-async def publish_recruiting_announcement(phone: str, chat_id: int, text: str, can_send) -> int:
+async def publish_recruiting_announcement(phone: str, chat_id: int, text: str, can_send, *,
+                                          attachment=None, media_kind=None) -> int:
     client = TelegramClient(
         str(get_session_path(phone)), TELEGRAM_API_ID, TELEGRAM_API_HASH,
         receive_updates=False, flood_sleep_threshold=0, request_retries=0,
@@ -369,7 +384,20 @@ async def publish_recruiting_announcement(phone: str, chat_id: int, text: str, c
             raise PublicationNotSent("Publication rights are unavailable")
         if not await can_send():
             raise PublicationNotSent("Publication approval was withdrawn")
-        message = await client.send_message(entity, text, parse_mode=None, link_preview=False)
+        if attachment is None:
+            message = await client.send_message(entity, text, parse_mode=None, link_preview=False)
+        else:
+            permission = {"photo": "can_send_photos", "video": "can_send_videos"}.get(media_kind)
+            if permission is None or dialog.rights.get(permission) is not True:
+                raise PublicationNotSent("Publication media rights are unavailable")
+            async with _publication_upload:
+                if not await can_send():
+                    raise PublicationNotSent("Publication approval was withdrawn")
+                uploaded = await client.upload_file(str(attachment))
+            if not await can_send():
+                raise PublicationNotSent("Publication approval was withdrawn")
+            message = await client.send_file(entity, uploaded, caption=text, parse_mode=None,
+                                             supports_streaming=media_kind == "video")
         if type(message.id) is not int or message.id <= 0:
             raise RuntimeError("Publication outcome is unavailable")
         return message.id

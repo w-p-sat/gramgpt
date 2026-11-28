@@ -3,7 +3,7 @@ import io
 import json
 import re
 from tempfile import TemporaryFile
-from xml.sax.saxutils import escape
+from xml.sax.saxutils import escape, quoteattr
 from zipfile import ZIP_DEFLATED, ZipFile
 
 from starlette.responses import StreamingResponse
@@ -40,7 +40,7 @@ def xlsx_row(values):
     return ("<row>" + "".join(cells) + "</row>").encode("utf-8")
 
 
-async def stream_xlsx(rows):
+async def stream_xlsx(rows, fields=FIELDS, *, sheet_name="Parsers"):
     with TemporaryFile() as output:
         with ZipFile(output, "w", compression=ZIP_DEFLATED) as archive:
             archive.writestr("[Content_Types].xml", """<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
@@ -51,17 +51,17 @@ async def stream_xlsx(rows):
             archive.writestr("_rels/.rels", """<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
 <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>
 </Relationships>""")
-            archive.writestr("xl/workbook.xml", """<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+            archive.writestr("xl/workbook.xml", f"""<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"
 xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets>
-<sheet name="Parsers" sheetId="1" r:id="rId1"/></sheets></workbook>""")
+<sheet name={quoteattr(sheet_name)} sheetId="1" r:id="rId1"/></sheets></workbook>""")
             archive.writestr("xl/_rels/workbook.xml.rels", """<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
 <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>
 </Relationships>""")
             with archive.open("xl/worksheets/sheet1.xml", "w") as sheet:
                 sheet.write(b'<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>')
-                sheet.write(xlsx_row(FIELDS))
+                sheet.write(xlsx_row(fields))
                 async for row in rows:
-                    sheet.write(xlsx_row(row[key] for key in FIELDS))
+                    sheet.write(xlsx_row(row[key] for key in fields))
                 sheet.write(b"</sheetData></worksheet>")
         output.seek(0)
         while chunk := output.read(64 * 1024):

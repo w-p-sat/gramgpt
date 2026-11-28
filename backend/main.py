@@ -28,6 +28,7 @@ from database import init_db, close_db, AsyncSessionLocal
 from classification_queue import ClassificationQueue
 from classification_queue_api import QueueControl, router as classification_queue_router
 from parser_api import parser_router
+from mailing_api import mailing_router
 from parser_service import ParserService
 from classification_service import classify_and_store, message_text_hash
 from chat_sync_service import (
@@ -203,6 +204,7 @@ async def get_db():
 
 app.include_router(vacancy_router(get_db))
 app.include_router(parser_router(get_db))
+app.include_router(mailing_router(get_db))
 app.include_router(publication_templates_router(get_db))
 app.include_router(publication_drafts_router(get_db))
 app.include_router(publication_sources_router(get_db))

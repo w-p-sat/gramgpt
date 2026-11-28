@@ -1,0 +1,83 @@
+from datetime import datetime
+
+from sqlalchemy import ForeignKey, Index, JSON, text
+from sqlalchemy.orm import Mapped, mapped_column
+
+from database import Base
+
+
+class MailingProfile(Base):
+    __tablename__ = "mailing_profiles"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    name: Mapped[str]
+    revision: Mapped[str]
+    options: Mapped[dict] = mapped_column(JSON)
+    archived_at: Mapped[datetime | None]
+
+
+class MailingSourceApproval(Base):
+    __tablename__ = "mailing_source_approvals"
+
+    chat_id: Mapped[int] = mapped_column(ForeignKey("telegram_chats.telegram_chat_id", ondelete="CASCADE"), primary_key=True)
+    revision: Mapped[str]
+    policy_updated_at: Mapped[datetime]
+    enabled: Mapped[bool]
+    allow_photo: Mapped[bool]
+    allow_video: Mapped[bool]
+    min_interval_minutes: Mapped[int]
+    hours: Mapped[dict | None] = mapped_column(JSON)
+
+
+class MailingMedia(Base):
+    __tablename__ = "mailing_media"
+
+    id: Mapped[str] = mapped_column(primary_key=True)
+    kind: Mapped[str]
+    suffix: Mapped[str]
+    sha256: Mapped[str]
+    size: Mapped[int]
+    uploaded_at: Mapped[datetime]
+
+
+class MailingStorage(Base):
+    __tablename__ = "mailing_storage"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    max_bytes: Mapped[int]
+
+
+class MailingRun(Base):
+    __tablename__ = "mailing_runs"
+    __table_args__ = (
+        Index("ix_mailing_run_active", "profile_id", unique=True,
+              sqlite_where=text("status IN ('running', 'paused')")),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    profile_id: Mapped[int] = mapped_column(ForeignKey("mailing_profiles.id"), index=True)
+    revision: Mapped[str]
+    snapshot: Mapped[dict] = mapped_column(JSON)
+    status: Mapped[str]
+    dry_run: Mapped[bool]
+    created_at: Mapped[datetime]
+    finished_at: Mapped[datetime | None]
+
+
+class MailingRunAccount(Base):
+    __tablename__ = "mailing_run_accounts"
+
+    run_id: Mapped[int] = mapped_column(ForeignKey("mailing_runs.id"), primary_key=True)
+    account_id: Mapped[int] = mapped_column(ForeignKey("telegram_accounts.id", ondelete="CASCADE"), primary_key=True)
+
+
+class MailingSlot(Base):
+    __tablename__ = "mailing_slots"
+
+    plan_id: Mapped[int] = mapped_column(ForeignKey("publication_plans.id"), primary_key=True)
+    run_id: Mapped[int] = mapped_column(ForeignKey("mailing_runs.id"), index=True)
+    source_revision: Mapped[str]
+    template_updated_at: Mapped[datetime]
+    media_id: Mapped[str | None] = mapped_column(ForeignKey("mailing_media.id"), index=True)
+    media_sha256: Mapped[str | None]
+    expires_at: Mapped[datetime]

@@ -16,7 +16,7 @@ from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm import aliased
 from pydantic import AwareDatetime, BaseModel, Field, StrictBool
-from telethon.errors import FloodWaitError, UnauthorizedError
+from telethon.errors import FloodWaitError, SlowModeWaitError, UnauthorizedError
 
 from automation_control import automation_allowed
 from models import (
@@ -26,6 +26,8 @@ from models import (
     TelegramAccountChat, TelegramChat, TelegramSourcePermission,
 )
 from publication_rules import current_publication
+from mailing_rules import finish_mailing_runs, mailing_account_allowed, mailing_dispatch_allowed, mailing_plan_current
+from mailing_models import MailingRun, MailingSlot
 from telegram_service import DialogSyncError
 from work_hours import working_revisions
 from parser_service import eligible_for_parser_task
@@ -109,7 +111,7 @@ class CoordinatorScheduleEntry(BaseModel):
 
 
 def classify_task_error(error: Exception) -> tuple[str, int | None]:
-    if isinstance(error, FloodWaitError):
+    if isinstance(error, (FloodWaitError, SlowModeWaitError)):
         return "rate_limit", max(1, error.seconds)
     if isinstance(error, DialogSyncError):
         if error.category == "rate_limit":
@@ -310,6 +312,7 @@ class AccountCoordinator:
                     source_access,
                 ),
                 or_(CoordinatorTask.task_type != "parser_read", eligible_for_parser_task(CoordinatorTask, TelegramAccount)),
+                or_(CoordinatorTask.task_type != "publication", mailing_account_allowed()),
             )
             .correlate(CoordinatorTask)
             .order_by(TelegramAccount.id)
@@ -348,7 +351,7 @@ class AccountCoordinator:
                 CoordinatorTask.task_type != "publication",
                 select(PublicationPlan.id).where(
                     PublicationPlan.id == CoordinatorTask.publication_id, PublicationPlan.status == "planned",
-                    current_publication(now),
+                    current_publication(now), mailing_plan_current(now), mailing_dispatch_allowed(),
                 ).exists(),
             ))
         next_task = (
@@ -394,10 +397,20 @@ class AccountCoordinator:
         category, retry_after = classify_task_error(error)
         settings = await asyncio.to_thread(self.get_settings)
         retry = category in ("timeout", "unavailable", "rate_limit") and attempt <= settings["task_max_retries"]
-        can_retry = and_(literal(retry), CoordinatorTask.task_type.in_(RESTARTABLE_TASK_TYPES))
         now = datetime.now(timezone.utc).replace(tzinfo=None)
         delay = retry_after if retry_after is not None else min(60, 2 ** min(attempt, 6))
         available_at = now + timedelta(seconds=delay)
+        campaign_rate_limit = isinstance(error, (FloodWaitError, SlowModeWaitError))
+        retry_campaign = select(MailingSlot.plan_id).join(PublicationPlan).join(
+            MailingRun, MailingRun.id == MailingSlot.run_id,
+        ).where(
+            MailingSlot.plan_id == CoordinatorTask.publication_id, PublicationPlan.status == "processing",
+            MailingSlot.expires_at >= available_at, MailingRun.status.in_(("running", "paused")),
+        ).correlate(CoordinatorTask).exists()
+        can_retry = and_(literal(retry), or_(
+            CoordinatorTask.task_type.in_(RESTARTABLE_TASK_TYPES),
+            and_(literal(campaign_rate_limit), retry_campaign),
+        ))
         failed = await db.scalar(
             update(CoordinatorTask)
             .where(
@@ -412,6 +425,12 @@ class AccountCoordinator:
         )
         if failed is not None:
             self._record_task_activity(db, failed, now)
+            if campaign_rate_limit and failed.publication_id is not None and await db.get(MailingSlot, failed.publication_id):
+                retrying = failed.status == "pending"
+                await db.execute(update(PublicationPlan).where(
+                    PublicationPlan.id == failed.publication_id, PublicationPlan.status == "processing",
+                ).values(status="planned" if retrying else "failed", finished_at=None if retrying else now))
+                await finish_mailing_runs(db, now, plan_id=failed.publication_id)
         if failed is not None and category == "rate_limit":
             pause = insert(CoordinatorControl).values(id=1, pause_reason=category, paused_until=available_at)
             await db.execute(pause.on_conflict_do_update(
@@ -491,6 +510,7 @@ class AccountCoordinator:
                     status=case((PublicationPlan.status == "processing", "review"), else_="failed"),
                     finished_at=now,
                 ))
+        await finish_mailing_runs(db, now)
         await db.commit()
 
     async def stop_dispatch(self) -> None:
@@ -712,7 +732,7 @@ class AccountCoordinator:
         )
         invalid_plans = (
             PublicationPlan.status == "planned", PublicationPlan.scheduled_at <= now,
-            ~current_publication(now), *assignment_enabled,
+            ~and_(current_publication(now), mailing_plan_current(now)), *assignment_enabled,
         )
         if await db.scalar(select(PublicationPlan.id).where(*invalid_plans).limit(1)) is not None:
             await db.execute(update(PublicationPlan).where(*invalid_plans).values(status="failed", finished_at=now))
@@ -730,7 +750,7 @@ class AccountCoordinator:
         existing_task = select(CoordinatorTask.id).where(CoordinatorTask.publication_id == PublicationPlan.id).exists()
         due = (await db.execute(select(PublicationPlan.id, PublicationPlan.chat_id).where(
             PublicationPlan.status == "planned", PublicationPlan.scheduled_at <= now,
-            current_publication(now), ~existing_task, *assignment_enabled,
+            current_publication(now), mailing_plan_current(now), mailing_dispatch_allowed(), ~existing_task, *assignment_enabled,
         ).order_by(PublicationPlan.scheduled_at, PublicationPlan.id).limit(1))).one_or_none()
         if due is not None:
             settings = await asyncio.to_thread(self.get_settings)
@@ -741,6 +761,7 @@ class AccountCoordinator:
                 )
             except CoordinatorQueueFull:
                 pass
+        await finish_mailing_runs(db, now)
         await db.commit()
 
     def init_db(self):
