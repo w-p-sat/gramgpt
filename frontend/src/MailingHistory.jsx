@@ -103,7 +103,7 @@ export function History({ Section, apiUrl, request, revision, chats, accounts, p
     <Section title={calendar ? 'Календар публікацій' : 'Історія завдань'}>
       <form className="space-y-3" onSubmit={apply}>
         <div className={grid}>
-          <Field label="Пошук у завданнях"><input className={input} maxLength={120} placeholder="Кампанія, група або акаунт" value={query} onChange={e => setQuery(e.target.value)} /></Field>
+          <Field label={calendar ? 'Пошук у календарі' : 'Пошук у завданнях'}><input className={input} maxLength={120} placeholder="Кампанія, група або акаунт" value={query} onChange={e => setQuery(e.target.value)} /></Field>
           <Field label="Стан завдання"><select className={input} value={filters.status ?? ''} onChange={e => filter('status', e.target.value)}>
             <option value="">Усі стани</option>{planStates.map(key => <option key={key} value={key}>{statuses[key]}</option>)}
           </select></Field>
@@ -116,7 +116,7 @@ export function History({ Section, apiUrl, request, revision, chats, accounts, p
           <Field label="Початок періоду"><input type="datetime-local" className={input} value={from} onChange={e => setFrom(e.target.value)} /></Field>
           <Field label="Кінець періоду, виключно"><input type="datetime-local" className={input} min={from || undefined} value={until} onChange={e => setUntil(e.target.value)} /></Field>
         </div>
-        <button className={button}>Застосувати пошук і період</button>
+        <button className={button}>{calendar ? 'Відфільтрувати календар' : 'Застосувати пошук і період'}</button>
       </form>
       <Feedback result={result} />
       {result.data && <TaskTable rows={result.data} chats={chats} accounts={accounts} request={request} perform={perform} />}

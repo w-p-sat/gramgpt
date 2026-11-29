@@ -1,6 +1,7 @@
 """Run Chat Mailings in installed Chrome against isolated FastAPI fixtures."""
 
 import asyncio
+import base64
 import gc
 import io
 import json
@@ -10,6 +11,7 @@ import sys
 import unittest
 from datetime import date, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 from zipfile import ZipFile
 
 import uvicorn
@@ -53,7 +55,9 @@ class ChromePage:
         async for packet in self.socket:
             message = json.loads(packet)
             if "id" in message:
-                self.pending.pop(message["id"]).set_result(message)
+                future = self.pending.pop(message["id"], None)
+                if future is not None and not future.done():
+                    future.set_result(message)
             elif message.get("method") == "Page.javascriptDialogOpening":
                 asyncio.create_task(self.call("Page.handleJavaScriptDialog", accept=True))
 
@@ -63,7 +67,10 @@ class ChromePage:
         future = asyncio.get_running_loop().create_future()
         self.pending[number] = future
         await self.socket.send(json.dumps({"id": number, "method": method, "params": params}))
-        packet = await asyncio.wait_for(future, 10)
+        try:
+            packet = await asyncio.wait_for(future, 20)
+        finally:
+            self.pending.pop(number, None)
         if "error" in packet:
             raise AssertionError(packet["error"])
         return packet["result"]
@@ -76,7 +83,7 @@ class ChromePage:
 
     async def wait(self, expression):
         try:
-            async with asyncio.timeout(15):
+            async with asyncio.timeout(25):
                 while not (value := await self.evaluate(expression)):
                     await asyncio.sleep(0.15)
                 return value
@@ -113,20 +120,33 @@ class ChromePage:
     async def request(self, path, method="GET"):
         return await self.evaluate(f"fetch({json.dumps('/api/' + path)}, {{method: {json.dumps(method)}}}).then(r => r.json())")
 
+    async def capture(self, name):
+        target = os.environ.get("MAILING_SCREENSHOTS")
+        if target:
+            await self.evaluate("new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve(true))))")
+            png = await self.call("Page.captureScreenshot", format="png")
+            directory = Path(target)
+            directory.mkdir(parents=True, exist_ok=True)
+            (directory / f"{name}.png").write_bytes(base64.b64decode(png["data"]))
+
 
 async def exercise(page, fixture, base_url, downloads, video):
     await page.call("Page.enable")
+    await page.call("Emulation.setDeviceMetricsOverride", width=1536, height=1000, deviceScaleFactor=1, mobile=False)
     await page.call("Browser.setDownloadBehavior", behavior="allow", downloadPath=str(downloads))
     await page.call("Page.navigate", url=base_url + "/index.html")
     await page.click("Розсилки в чати")
-    await page.contains("Профілі кампаній")
+    await page.contains("Заготовки запуску")
+    await page.capture("01-workspace")
     await page.fill("Назва кампанії", "Браузерна кампанія")
     await page.click("Telegram-акаунти")
-    await page.click("Вибрати знайдені до 100")
+    await page.click("Додати доступних рекрутерів")
     await page.contains("100 / 100 вибрано")
+    await page.capture("02-account-picker")
     await page.fill("Акаунт для синхронізації членства", "2")
     await page.click("Синхронізувати членство")
     await page.contains("Членство та права оновлено.")
+    await page.click("Готово")
     await page.click("Групи та канали")
     await page.wait("Boolean(document.querySelector('#source-import'))")
     await page.evaluate("""(() => {
@@ -152,6 +172,11 @@ async def exercise(page, fixture, base_url, downloads, video):
     await page.wait("Boolean(document.querySelector('video[aria-label]'))")
     await page.contains("Driver · Switzerland")
     await page.fill("Перевірена вакансія", str(fixture.vacancy))
+    await page.click("AI-підготовка тексту")
+    await page.click("Створити AI-чернетку")
+    await page.contains("Чернетку створено.")
+    await page.wait("[...document.querySelectorAll('textarea')].some(e => e.value.includes('Synthetic vacancy'))")
+    await page.click("Мій текст / шаблон")
     await page.fill("Текстовий шаблон", str(fixture.template))
     await page.fill("Текст шаблону", "{title} — {country}")
     await page.click("Оновити спільний шаблон")
@@ -162,9 +187,26 @@ async def exercise(page, fixture, base_url, downloads, video):
     await page.call("DOM.setFileInputFiles", objectId=file_input["result"]["objectId"], files=[str(image)])
     await page.click("Завантажити вкладення")
     await page.contains("Розмір вкладення")
+    await page.click("Додати повідомлення")
+    await page.contains("Додаткових матеріалів 1")
+    await page.evaluate("[...document.querySelectorAll('summary')].find(e=>e.textContent.includes('Матеріал 1')).parentElement.open=true")
+    await page.fill("Група матеріалу", str(CHAT))
+    await page.click("Копіювати")
+    await page.contains("Додаткових матеріалів 2")
+    await page.evaluate("document.querySelector('#mailing-editor').scrollIntoView()")
+    await page.capture("03-message-editor")
+    for _ in range(2):
+        await page.evaluate("""(() => {
+          const card = [...document.querySelectorAll('summary')].find(e=>e.textContent.includes('Матеріал 1')).parentElement;
+          [...card.querySelectorAll('button')].find(e=>e.textContent.trim()==='Видалити').click();
+        })()""")
+        await page.contains(f"Додаткових матеріалів {1 - _}")
     await page.click("Розклад")
     value = await page.evaluate("new Date(Date.now() + 3600000).toISOString().slice(0,16)")
     await page.fill("Погоджена дата й час (UTC)", value)
+    await page.capture("04-schedule")
+    await page.fill("Джерело попереднього перегляду", str(CHAT))
+    await page.contains("Driver — Switzerland")
     await page.click("Зберегти профіль")
     await page.contains("Профіль кампанії збережено.")
     await page.click("Редактор")
@@ -198,6 +240,10 @@ async def exercise(page, fixture, base_url, downloads, video):
     await page.click("Увімкнути спільну автоматизацію")
     await page.click("Запустити координатор")
     await page.contains("Симуляцію виконано")
+    async with asyncio.timeout(15):
+        while (await page.request(f"chat-mailings/runs/{runs[0]['id']}"))["status"] != "completed":
+            await asyncio.sleep(0.1)
+    await page.capture("06-statistics")
     fixture.sender.assert_not_awaited()
     await page.click("Симулювати кампанію")
     await page.contains("Умови виконано")
@@ -256,6 +302,13 @@ async def exercise(page, fixture, base_url, downloads, video):
     await page.contains("Вакансія вже запланована або опублікована в цій групі")
     await page.click("Аварійна зупинка")
     await page.contains("Діє аварійна зупинка")
+    await page.click("Виключені групи")
+    await page.fill("Групи для виключення", str(CHAT))
+    await page.click("До чорного списку")
+    await page.contains("Знайдено груп у каталозі: 1")
+    await page.capture("05-excluded-groups")
+    await page.click("Вилучити")
+    await page.contains("Групу вилучено.")
     await page.call("Page.reload")
     await page.click("Розсилки в чати")
     await page.contains("Браузерна кампанія")
@@ -326,13 +379,15 @@ async def run(dist, fixture):
                                   {"can_read": True, "can_send_text": True, "can_send_photos": True}),
                 ])
                 fixture.enterContext(patch("chat_sync_service.list_account_dialogs", dialogs))
+                fixture.enterContext(patch("publication_drafts_api.generate_vacancy_outline",
+                                           return_value=SimpleNamespace(heading="title", sections=["description"])))
                 profile = fixture.db_path.parent / "chrome"
                 downloads = fixture.db_path.parent / "downloads"
                 downloads.mkdir()
                 executable = Path(os.environ["ProgramFiles"]) / "Google/Chrome/Application/chrome.exe"
                 chrome = subprocess.Popen([
                     str(executable), "--headless=new", "--remote-debugging-port=0", f"--user-data-dir={profile}",
-                    "--disable-background-networking", "--no-first-run", "about:blank",
+                    "--disable-background-networking", "--disable-renderer-backgrounding", "--no-first-run", "about:blank",
                 ], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 async with asyncio.timeout(15):
                     while not (profile / "DevToolsActivePort").is_file():

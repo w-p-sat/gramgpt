@@ -89,6 +89,7 @@ async def measure(page, fixture, client, base):
             await page.contains(f"{count} / 100")
             await page.evaluate("new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve(true))))")
             ui = perf_counter() - tick
+            await page.click("Готово")
             await page.click("Головна")
             exports = {}
             for kind in ("csv", "xlsx"):

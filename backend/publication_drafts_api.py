@@ -1,9 +1,9 @@
 import asyncio
 from datetime import datetime, timezone
-from typing import Annotated
+from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 from sqlalchemy import literal, select
 from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -17,6 +17,15 @@ from vacancy_api import is_current_vacancy, require_vacancy, utc_now
 class DraftRequest(BaseModel):
     vacancy_id: int = Field(gt=0, lt=2**63)
     template_id: int | None = Field(default=None, gt=0, lt=2**63)
+    tone: Literal["neutral", "formal", "friendly"] = "neutral"
+    instruction: str = Field(default="", max_length=1000)
+    fallback_template_id: int | None = Field(default=None, gt=0, lt=2**63)
+
+    @model_validator(mode="after")
+    def ai_options_only(self):
+        if self.template_id is not None and (self.tone != "neutral" or self.instruction or self.fallback_template_id):
+            raise ValueError("Параметри AI доступні лише в режимі AI-підготовки")
+        return self
 
 
 class DraftView(BaseModel):
@@ -26,6 +35,7 @@ class DraftView(BaseModel):
     text: str
     created_at: datetime
     current: bool
+    fallback_used: bool = False
 
     @classmethod
     def from_record(cls, row: PublicationDraft, *, current: bool) -> "DraftView":
@@ -72,6 +82,9 @@ def publication_drafts_router(get_db) -> APIRouter:
         if not is_current_vacancy(vacancy):
             raise HTTPException(status_code=409, detail="Потрібна актуальна перевірена вакансія")
         version = vacancy.updated_at
+        template_id = data.template_id
+        fallback_used = False
+        fallback_version = None
         if data.template_id is not None:
             template = await db.get(PublicationTemplate, data.template_id)
             if template is None:
@@ -80,28 +93,47 @@ def publication_drafts_router(get_db) -> APIRouter:
         else:
             title = vacancy.title
             sections = announcement_sections(vacancy)
+            fallback = None
+            if data.fallback_template_id is not None:
+                fallback = await db.get(PublicationTemplate, data.fallback_template_id)
+                if fallback is None:
+                    raise HTTPException(status_code=404, detail="Запасний шаблон не знайдено")
+                fallback_version = fallback.updated_at
+                fallback = render_template(fallback.body, vacancy)
             await db.rollback()
+            options = {"tone": data.tone, "instruction": data.instruction.strip()} if (
+                data.tone != "neutral" or data.instruction.strip()
+            ) else {}
             try:
                 async with asyncio.timeout(20):
-                    outline = await asyncio.to_thread(generate_vacancy_outline, title, sections)
-            except GeminiError as error:
-                raise HTTPException(status_code=error.status_code, detail=str(error)) from None
-            except TimeoutError:
-                raise HTTPException(status_code=504, detail="Час очікування Gemini вичерпано") from None
-            heading = title if outline.heading == "title" else f"Вакансія — {title}"
-            text = "\n\n".join([heading, *(sections[key] for key in outline.sections)])
+                    outline = await asyncio.to_thread(generate_vacancy_outline, title, sections, **options)
+            except (GeminiError, TimeoutError) as error:
+                if fallback is None:
+                    if isinstance(error, GeminiError):
+                        raise HTTPException(status_code=error.status_code, detail=str(error)) from None
+                    raise HTTPException(status_code=504, detail="Час очікування Gemini вичерпано") from None
+                text, template_id, fallback_used = fallback, data.fallback_template_id, True
+            else:
+                heading = title if outline.heading == "title" else f"Вакансія — {title}"
+                text = "\n\n".join([heading, *(sections[key] for key in outline.sections)])
         now = utc_now()
+        eligible = select(Vacancy.id, Vacancy.updated_at, literal(template_id), literal(text), literal(now)).where(
+            Vacancy.id == data.vacancy_id, Vacancy.updated_at == version, Vacancy.status == "verified",
+            Vacancy.verified_at.is_not(None), Vacancy.valid_until >= now.date(),
+        )
+        if fallback_used:
+            eligible = eligible.where(select(PublicationTemplate.id).where(
+                PublicationTemplate.id == template_id, PublicationTemplate.updated_at == fallback_version,
+            ).exists())
         statement = insert(PublicationDraft).from_select(
             ["vacancy_id", "vacancy_updated_at", "template_id", "text", "created_at"],
-            select(Vacancy.id, Vacancy.updated_at, literal(data.template_id), literal(text), literal(now)).where(
-                Vacancy.id == data.vacancy_id, Vacancy.updated_at == version, Vacancy.status == "verified",
-                Vacancy.verified_at.is_not(None), Vacancy.valid_until >= now.date(),
-            ),
+            eligible,
         )
         draft = await db.scalar(statement.returning(PublicationDraft))
         if draft is None:
-            raise HTTPException(status_code=409, detail="Вакансію змінено. Перевірте її та створіть нову чернетку")
+            message = "Вакансію або запасний шаблон змінено" if fallback_used else "Вакансію змінено"
+            raise HTTPException(status_code=409, detail=f"{message}. Перевірте дані та створіть нову чернетку")
         await db.commit()
-        return DraftView.from_record(draft, current=True)
+        return DraftView.from_record(draft, current=True).model_copy(update={"fallback_used": fallback_used})
 
     return router

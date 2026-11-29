@@ -5467,7 +5467,8 @@ export default function App() {
             </Suspense>
           ) : active === 'Campaigns' ? (
             <Suspense fallback={<p role="status" className="text-sm text-gray-400">Завантаження розсилок…</p>}>
-              <ChatMailingsPage Section={Section} SourceImportPanel={SourceImportPanel} apiUrl={API_URL} />
+              <ChatMailingsPage Section={Section} SourceImportPanel={SourceImportPanel} apiUrl={API_URL}
+                openCandidates={() => setActive('Кандидати')} />
             </Suspense>
           ) : active === 'Task Manager' ? (
             <CoordinatorPage/>

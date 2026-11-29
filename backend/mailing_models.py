@@ -14,6 +14,8 @@ class MailingProfile(Base):
     revision: Mapped[str]
     options: Mapped[dict] = mapped_column(JSON)
     archived_at: Mapped[datetime | None]
+    created_at: Mapped[datetime | None]
+    updated_at: Mapped[datetime | None]
 
 
 class MailingSourceApproval(Base):
@@ -27,6 +29,14 @@ class MailingSourceApproval(Base):
     allow_video: Mapped[bool]
     min_interval_minutes: Mapped[int]
     hours: Mapped[dict | None] = mapped_column(JSON)
+
+
+class MailingExcludedGroup(Base):
+    __tablename__ = "mailing_excluded_groups"
+
+    chat_id: Mapped[int] = mapped_column(ForeignKey("telegram_chats.telegram_chat_id", ondelete="CASCADE"), primary_key=True)
+    reason: Mapped[str]
+    created_at: Mapped[datetime]
 
 
 class MailingMedia(Base):

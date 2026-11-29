@@ -80,6 +80,12 @@ async def init_db():
             columns = await connection.exec_driver_sql(f"PRAGMA table_info({table})")
             if "telegram_chat_id" not in {row[1] for row in columns}:
                 await connection.exec_driver_sql(f"ALTER TABLE {table} ADD COLUMN telegram_chat_id INTEGER")
+        mailing_columns = await connection.exec_driver_sql("PRAGMA table_info(mailing_profiles)")
+        mailing_fields = {row[1] for row in mailing_columns}
+        if mailing_fields:
+            for name in ("created_at", "updated_at"):
+                if name not in mailing_fields:
+                    await connection.exec_driver_sql(f"ALTER TABLE mailing_profiles ADD COLUMN {name} DATETIME")
         columns = await connection.exec_driver_sql("PRAGMA table_info(telegram_accounts)")
         account_columns = {row[1] for row in columns}
         if "role" not in account_columns:

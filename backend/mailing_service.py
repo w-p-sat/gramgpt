@@ -1,7 +1,7 @@
 import asyncio
 import hashlib
 import json
-from datetime import timedelta, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Annotated
 
 from fastapi import HTTPException
@@ -10,7 +10,7 @@ from sqlalchemy import func, or_, select
 from sqlalchemy.dialects.sqlite import insert
 
 from mailing_media import available_media
-from mailing_models import MailingMedia, MailingRun, MailingRunAccount, MailingSlot, MailingSourceApproval
+from mailing_models import MailingExcludedGroup, MailingMedia, MailingRun, MailingRunAccount, MailingSlot, MailingSourceApproval
 from mailing_rules import fits_hours, respects_interval
 from models import (
     CoordinatorRoleWorkHours, PublicationDraft, PublicationPlan, PublicationTemplate,
@@ -26,6 +26,33 @@ GROUPS = ("group", "supergroup")
 PositiveID = Annotated[int, Field(strict=True, gt=0, le=2**63 - 1)]
 ChatID = Annotated[int, Field(strict=True, ge=-(2**63), lt=0)]
 
+
+class ChatTemplate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    chat_id: ChatID
+    template_id: PositiveID
+    vacancy_id: PositiveID | None = None
+    use_shared_media: StrictBool = True
+    media_id: str | None = Field(None, pattern=r"^[0-9a-f]{32}$")
+
+    @model_validator(mode="after")
+    def separate_attachment(self):
+        if self.use_shared_media and self.media_id:
+            raise ValueError("Виберіть загальне або індивідуальне вкладення")
+        return self
+
+
+class ExtraMaterial(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    chat_id: ChatID
+    vacancy_id: PositiveID
+    template_id: PositiveID
+    media_id: str | None = Field(None, pattern=r"^[0-9a-f]{32}$")
+    scheduled_at: AwareDatetime
+
+
 class MailingOptions(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
 
@@ -34,10 +61,16 @@ class MailingOptions(BaseModel):
     chat_ids: list[ChatID] = Field(min_length=1, max_length=100)
     vacancy_id: PositiveID
     template_id: PositiveID
+    chat_templates: list[ChatTemplate] = Field(default_factory=list, max_length=100)
+    extra_materials: list[ExtraMaterial] = Field(default_factory=list, max_length=99)
     media_id: str | None = Field(None, pattern=r"^[0-9a-f]{32}$")
     scheduled_at: AwareDatetime
     hours: WorkHours | None = None
     grace_minutes: int = Field(30, ge=1, le=120, strict=True)
+    min_interval_minutes: int = Field(1, ge=1, le=10080, strict=True)
+    max_publications: int = Field(100, ge=1, le=100, strict=True)
+    task_concurrency: int = Field(8, ge=1, le=8, strict=True)
+    skip_noncritical_errors: StrictBool = False
     enabled: StrictBool = False
     dry_run: StrictBool = True
 
@@ -45,6 +78,20 @@ class MailingOptions(BaseModel):
     def unique_scope(self):
         if len(set(self.account_ids)) != len(self.account_ids) or len(set(self.chat_ids)) != len(self.chat_ids):
             raise ValueError("Акаунти та групи мають бути унікальними")
+        overrides = {item.chat_id for item in self.chat_templates}
+        if len(overrides) != len(self.chat_templates) or not overrides.issubset(self.chat_ids):
+            raise ValueError("Індивідуальний шаблон має відповідати унікальній групі профілю")
+        if len(self.chat_ids) + len(self.extra_materials) > 100:
+            raise ValueError("Профіль підтримує до 100 матеріалів включно з основними")
+        if any(item.chat_id not in self.chat_ids for item in self.extra_materials):
+            raise ValueError("Матеріал має належати до вибраної групи")
+        custom_vacancies = {item.chat_id: item.vacancy_id for item in self.chat_templates}
+        keys = {(chat_id, custom_vacancies.get(chat_id) or self.vacancy_id) for chat_id in self.chat_ids}
+        for item in self.extra_materials:
+            key = (item.chat_id, item.vacancy_id)
+            if key in keys:
+                raise ValueError("Одна вакансія може мати лише один матеріал для конкретної групи")
+            keys.add(key)
         return self
 
 
@@ -75,7 +122,19 @@ async def validate_references(db, options):
         raise HTTPException(422, "Потрібні відомі акаунти з роллю рекрутингу та групи зі спільного каталогу")
     if vacancy is None or not is_current_vacancy(vacancy) or await db.get(PublicationTemplate, options.template_id) is None:
         raise HTTPException(422, "Потрібна чинна перевірена вакансія і збережений шаблон")
-    if options.media_id is not None and await db.get(MailingMedia, options.media_id) is None:
+    variants = [*options.chat_templates, *options.extra_materials]
+    vacancy_ids = {item.vacancy_id for item in variants if item.vacancy_id is not None}
+    if vacancy_ids:
+        vacancies = await db.scalars(select(Vacancy).where(Vacancy.id.in_(vacancy_ids)))
+        if {item.id for item in vacancies if is_current_vacancy(item)} != vacancy_ids:
+            raise HTTPException(422, "Індивідуальна вакансія має бути чинною та перевіреною")
+    overrides = {item.template_id for item in variants}
+    if overrides and set(await db.scalars(
+        select(PublicationTemplate.id).where(PublicationTemplate.id.in_(overrides)),
+    )) != overrides:
+        raise HTTPException(422, "Індивідуальний шаблон не знайдено")
+    media_ids = {identity for identity in [options.media_id, *(item.media_id for item in variants)] if identity}
+    if media_ids and set(await db.scalars(select(MailingMedia.id).where(MailingMedia.id.in_(media_ids)))) != media_ids:
         raise HTTPException(422, "Вкладення не знайдено")
 
 
@@ -114,32 +173,61 @@ async def prepare_material(db, profile, coordinator, chat_ids):
     options = get_options(profile)
     vacancy = await db.get(Vacancy, options.vacancy_id)
     template = await db.get(PublicationTemplate, options.template_id)
-    media = await db.get(MailingMedia, options.media_id) if options.media_id is not None else None
+    media_cache = {None: (None, True)}
+
+    async def resolve_media(identity):
+        if identity not in media_cache:
+            item = await db.get(MailingMedia, identity)
+            verified = bool(item and await asyncio.to_thread(available_media, item))
+            media_cache[identity] = (item, verified)
+        return media_cache[identity]
+
+    def media_details(item):
+        return {"id": item.id, "kind": item.kind, "sha256": item.sha256} if item else None
     at = utc_naive(options.scheduled_at)
-    try:
-        text = render_template(template.body, vacancy) if template and vacancy else ""
-    except (KeyError, ValueError):
-        text = ""
+    def render(record, selected_vacancy):
+        try:
+            return render_template(record.body, selected_vacancy) if record and selected_vacancy else ""
+        except (HTTPException, KeyError, ValueError):
+            return ""
+
+    text = render(template, vacancy)
+    overrides = {item.chat_id: item for item in options.chat_templates}
+    targets = [(chat_id, at, overrides.get(chat_id)) for chat_id in chat_ids]
+    targets.extend((item.chat_id, utc_naive(item.scheduled_at), item)
+                   for item in options.extra_materials if item.chat_id in chat_ids)
+    shared_media, _ = await resolve_media(options.media_id)
     settings = await asyncio.to_thread(coordinator.get_settings)
     material_errors = []
-    if vacancy is None or not is_current_vacancy(vacancy) or vacancy.valid_until < at.date():
-        material_errors.append("vacancy_stale")
-    if not text.strip() or len(text.encode("utf-16-le")) // 2 > (1024 if options.media_id else 4096):
-        material_errors.append("content_invalid")
-    if options.media_id and (media is None or not await asyncio.to_thread(available_media, media)):
-        material_errors.append("media_unavailable")
-    if at <= utc_now():
-        material_errors.append("schedule_past")
-    if not fits_hours(options.hours.model_dump() if options.hours else None, at):
-        material_errors.append("outside_campaign_hours")
+    if len(options.chat_ids) + len(options.extra_materials) > options.max_publications:
+        material_errors.append("campaign_publication_limit")
     previews = []
     revisions = []
-    for chat_id in chat_ids:
+    for index, (chat_id, scheduled, override) in enumerate(targets):
         policy = await db.get(RecruitingSourcePolicy, chat_id)
         approval = await db.get(MailingSourceApproval, chat_id)
         chat = await db.get(TelegramChat, chat_id)
         permission = await db.get(TelegramSourcePermission, (chat_id, "recruiting_publication"))
         errors = list(material_errors)
+        if scheduled <= utc_now():
+            errors.append("schedule_past")
+        if not fits_hours(options.hours.model_dump() if options.hours else None, scheduled):
+            errors.append("outside_campaign_hours")
+        selected_template = await db.get(PublicationTemplate, override.template_id) if override else template
+        vacancy_id = override.vacancy_id if override and override.vacancy_id else options.vacancy_id
+        selected_vacancy = await db.get(Vacancy, vacancy_id) if vacancy_id != options.vacancy_id else vacancy
+        if selected_vacancy is None or not is_current_vacancy(selected_vacancy) or selected_vacancy.valid_until < scheduled.date():
+            errors.append("vacancy_stale")
+        selected_text = render(selected_template, selected_vacancy) if override else text
+        use_shared_media = override is None or isinstance(override, ChatTemplate) and override.use_shared_media
+        media_id = options.media_id if use_shared_media else override.media_id
+        media, media_verified = await resolve_media(media_id)
+        if not media_verified:
+            errors.append("media_unavailable")
+        if not selected_text.strip() or len(selected_text.encode("utf-16-le")) // 2 > (1024 if media_id else 4096):
+            errors.append("content_invalid")
+        if await db.get(MailingExcludedGroup, chat_id):
+            errors.append("source_excluded")
         allowed = (
             chat and chat.chat_type in GROUPS and policy and approval and approval.enabled
             and approval.policy_updated_at == policy.updated_at and permission and permission.allowed
@@ -150,36 +238,49 @@ async def prepare_material(db, profile, coordinator, chat_ids):
         else:
             if media and not (approval.allow_photo if media.kind == "photo" else approval.allow_video):
                 errors.append("media_not_allowed")
-            if not fits_hours(approval.hours, at):
+            if not fits_hours(approval.hours, scheduled):
                 errors.append("outside_source_hours")
-            choices = await account_choices(db, chat_id, options.account_ids, at, media.kind if media else None)
+            choices = await account_choices(db, chat_id, options.account_ids, scheduled, media.kind if media else None)
             if not choices:
                 errors.append("no_account")
-            start, end = publication_day_bounds(at, policy.timezone)
+            start, end = publication_day_bounds(scheduled, policy.timezone)
             count = await db.scalar(select(func.count()).select_from(PublicationPlan).where(
                 PublicationPlan.chat_id == chat_id, PublicationPlan.status.in_(RESERVED_PLAN_STATES),
                 PublicationPlan.scheduled_at >= start, PublicationPlan.scheduled_at < end,
             ))
-            if count >= min(policy.max_posts_per_day, settings["maxPostsPerGroupPerDay"]):
+            peers = [time for offset, (target_id, time, _) in enumerate(targets) if target_id == chat_id and offset != index]
+            if count + sum(start <= time < end for time in peers) >= min(policy.max_posts_per_day, settings["maxPostsPerGroupPerDay"]):
                 errors.append("daily_quota")
-            if not await respects_interval(db, chat_id, at, approval.min_interval_minutes):
+            interval = max(approval.min_interval_minutes, options.min_interval_minutes)
+            if (any(abs(time - scheduled) < timedelta(minutes=interval) for time in peers)
+                    or not await respects_interval(db, chat_id, scheduled, interval)):
                 errors.append("minimum_interval")
         if await db.scalar(select(PublicationPlan.id).where(
-            PublicationPlan.chat_id == chat_id, PublicationPlan.vacancy_id == options.vacancy_id,
+            PublicationPlan.chat_id == chat_id, PublicationPlan.vacancy_id == vacancy_id,
             PublicationPlan.status.in_(("planned", "processing", "published", "review")),
         ).limit(1)):
             errors.append("duplicate")
         previews.append({"chat_id": chat_id, "title": chat.title if chat else None,
+                         "text": selected_text, "template_id": selected_template.id if selected_template else None,
+                         "vacancy_id": vacancy_id,
+                         "scheduled_at": scheduled.replace(tzinfo=timezone.utc).isoformat(),
+                         "media": media_details(media),
                          "rules": policy.rules if policy else None, "eligible_account_ids": choices,
                          "errors": errors})
-        revisions.append((chat_id, approval.revision if approval else None))
+        revisions.append((chat_id, scheduled.isoformat(), approval.revision if approval else None, selected_text,
+                          (vacancy_id, str(selected_vacancy.updated_at) if selected_vacancy else None),
+                          None if selected_template is None else (selected_template.id, str(selected_template.updated_at)),
+                          media_details(media)))
     proof = {"profile": profile.revision, "vacancy": str(vacancy.updated_at) if vacancy else None,
              "template": str(template.updated_at) if template else None, "text": text,
-             "sources": revisions, "media": media.sha256 if media else None}
+             "sources": revisions, "media": media_details(shared_media)}
     token = hashlib.sha256(json.dumps(proof, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+    for source, revision in zip(previews, revisions, strict=True):
+        source["material_token"] = hashlib.sha256(json.dumps([profile.revision, revision]).encode()).hexdigest()
     return {
-        "text": text, "scheduled_at": at.replace(tzinfo=timezone.utc).isoformat(),
-        "media": {"id": media.id, "kind": media.kind, "sha256": media.sha256} if media else None,
+        "text": previews[0]["text"] if len(previews) == 1 else text,
+        "scheduled_at": at.replace(tzinfo=timezone.utc).isoformat(),
+        "media": previews[0]["media"] if len(previews) == 1 else media_details(shared_media),
         "sources": previews, "approval_token": token, "eligible": all(not item["errors"] for item in previews),
     }
 
@@ -187,29 +288,37 @@ async def prepare_material(db, profile, coordinator, chat_ids):
 async def create_mailing_run(db, profile, preview, confirm_recruiters):
     options = get_options(profile)
     now = utc_now()
-    at = utc_naive(options.scheduled_at)
-    vacancy = await db.get(Vacancy, options.vacancy_id)
-    template = await db.get(PublicationTemplate, options.template_id)
     snapshot = {**options.model_dump(mode="json"), "confirmed_recruiters": confirm_recruiters}
     run = MailingRun(profile_id=profile.id, revision=profile.revision, snapshot=snapshot,
                      status="running", dry_run=options.dry_run, created_at=now)
-    draft = PublicationDraft(vacancy_id=vacancy.id, vacancy_updated_at=vacancy.updated_at,
-                             template_id=template.id, text=preview["text"], created_at=now)
-    db.add_all([run, draft])
+    db.add(run)
     await db.flush()
     db.add_all(MailingRunAccount(run_id=run.id, account_id=account) for account in options.account_ids)
-    for chat_id in options.chat_ids:
+    drafts = {}
+    for material in preview["sources"]:
+        chat_id = material["chat_id"]
+        at = utc_naive(datetime.fromisoformat(material["scheduled_at"]))
+        vacancy = await db.get(Vacancy, material["vacancy_id"])
+        template = await db.get(PublicationTemplate, material["template_id"])
+        draft_key = (vacancy.id, template.id)
+        if draft_key not in drafts:
+            draft = PublicationDraft(vacancy_id=vacancy.id, vacancy_updated_at=vacancy.updated_at,
+                                     template_id=template.id, text=material["text"], created_at=now)
+            db.add(draft)
+            await db.flush()
+            drafts[draft_key] = draft.id
         policy = await db.get(RecruitingSourcePolicy, chat_id)
         approval = await db.get(MailingSourceApproval, chat_id)
         plan_id = await db.scalar(insert(PublicationPlan).values(
-            draft_id=draft.id, vacancy_id=vacancy.id, chat_id=chat_id, scheduled_at=at,
+            draft_id=drafts[draft_key], vacancy_id=vacancy.id, chat_id=chat_id, scheduled_at=at,
             policy_updated_at=policy.updated_at, reviewed_at=now, status="planned", dry_run=options.dry_run,
         ).on_conflict_do_nothing().returning(PublicationPlan.id))
         if plan_id is None:
             raise HTTPException(409, "Вакансія вже запланована або опублікована в групі")
+        attachment = material["media"]
         db.add(MailingSlot(plan_id=plan_id, run_id=run.id, source_revision=approval.revision,
-                           template_updated_at=template.updated_at, media_id=options.media_id,
-                           media_sha256=preview["media"]["sha256"] if preview["media"] else None,
+                           template_updated_at=template.updated_at, media_id=attachment["id"] if attachment else None,
+                           media_sha256=attachment["sha256"] if attachment else None,
                            expires_at=at + timedelta(minutes=options.grace_minutes)))
     await db.commit()
     return run

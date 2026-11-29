@@ -5,41 +5,63 @@ from uuid import uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, StrictBool, model_validator
-from sqlalchemy import func, or_, select, text, union_all, update
+from sqlalchemy import String, cast, delete, func, or_, select, text, union_all, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.responses import FileResponse, StreamingResponse
 
 from automation_control import automation_allowed, emergency_latched
-from chat_sync_service import SourceImportRequest, get_chat_catalog, import_source_references
+from chat_sync_service import SourceImportRequest, get_chat_catalog, import_source_references, normalize_source_reference
 from coordinator_service import account_coordinator
 from mailing_media import available_media, media_path, media_usage, upload_media
-from mailing_models import MailingMedia, MailingProfile, MailingRun, MailingSlot, MailingSourceApproval, MailingStorage
-from mailing_rules import finish_mailing_runs
+from mailing_models import MailingExcludedGroup, MailingMedia, MailingProfile, MailingRun, MailingSlot, MailingSourceApproval, MailingStorage
+from mailing_rules import exclude_mailing_sources, finish_mailing_runs
 from mailing_service import (
     GROUPS, MailingOptions, PositiveID, SourceApprovalInput, create_mailing_run, get_options,
     prepare_material, utc_naive, validate_references,
 )
 from models import (
     CoordinatorTask, CoordinatorTaskActivity, PublicationPlan, RecruitingSourcePolicy, TelegramAccount, TelegramChat,
-    TelegramSourcePermission,
+    TelegramSourcePermission, Vacancy,
 )
 from parser_api import stamp
 from parser_exports import MEDIA_TYPES, csv_line, stream_xlsx
 from parser_service import write_transaction
 from publication_sources_api import require_approved_publication_source
 from publication_plans_api import PlanStatus
-from vacancy_api import utc_now
+from vacancy_api import is_current_vacancy, utc_now
 
 
 REPORT_COLUMNS = ("plan_id", "run_id", "profile_id", "chat_id", "account_id", "vacancy_id",
                   "dry_run", "status", "scheduled_at", "finished_at", "telegram_message_id")
 ACTIVE = ("running", "paused")
+ExclusionReason = Literal["ads_forbidden", "consent_revoked", "access_lost", "removed", "blocked", "manual"]
+
+
+class ExclusionInput(SourceImportRequest):
+    reason: ExclusionReason = "manual"
+
+
+def exclusion_query(q, reason):
+    statement = select(MailingExcludedGroup, TelegramChat).join(
+        TelegramChat, TelegramChat.telegram_chat_id == MailingExcludedGroup.chat_id,
+    )
+    if q.strip():
+        needle = q.strip().casefold().removeprefix("@")
+        statement = statement.where(or_(
+            func.gramgpt_casefold(TelegramChat.title).contains(needle, autoescape=True),
+            func.gramgpt_casefold(TelegramChat.username).contains(needle, autoescape=True),
+            cast(TelegramChat.telegram_chat_id, String).contains(needle, autoescape=True),
+        ))
+    if reason:
+        statement = statement.where(MailingExcludedGroup.reason == reason)
+    return statement.order_by(MailingExcludedGroup.created_at.desc(), MailingExcludedGroup.chat_id)
 
 
 class StartRequest(BaseModel):
     confirm_publish: StrictBool = False
     confirm_recruiters: StrictBool = False
     approval_token: str | None = Field(None, pattern=r"^[0-9a-f]{64}$")
+    approved_materials: list[Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]] = Field(default_factory=list, max_length=100)
 
 
 class CopyRequest(BaseModel):
@@ -121,6 +143,7 @@ async def required(db, model, identity):
 
 def profile_data(row, run_status=None):
     return {"id": row.id, "revision": row.revision, "run_status": run_status,
+            "created_at": stamp(row.created_at), "updated_at": stamp(row.updated_at),
             **get_options(row).model_dump(mode="json")}
 
 
@@ -145,6 +168,9 @@ async def save_profile(db, row, options):
     row.name = options.name
     row.options = options.model_dump(mode="json", exclude={"name"})
     row.revision = uuid4().hex
+    row.updated_at = utc_now()
+    if row.id is None:
+        row.created_at = row.updated_at
     db.add(row)
     await db.commit()
     return profile_data(row)
@@ -215,9 +241,114 @@ def mailing_router(get_db):
     async def sources(db: DB):
         return [chat for chat in await get_chat_catalog(db) if chat.chat_type in GROUPS]
 
+    @router.get("/sources/history")
+    async def source_history(
+        db: DB, state: Literal["delivered", "failed"], q: Annotated[str, Query(max_length=120)] = "",
+        limit: Limit = 50, offset: Offset = 0,
+    ):
+        states = ("published",) if state == "delivered" else ("failed", "review")
+        has_history = select(PublicationPlan.id).join(MailingSlot).where(
+            PublicationPlan.chat_id == TelegramChat.telegram_chat_id,
+            PublicationPlan.status.in_(states), PublicationPlan.dry_run.is_(False),
+        ).exists()
+        stmt = select(TelegramChat).where(TelegramChat.chat_type.in_(GROUPS), has_history)
+        if term := q.strip().casefold().removeprefix("@"):
+            stmt = stmt.where(or_(
+                func.gramgpt_casefold(TelegramChat.title).contains(term, autoescape=True),
+                func.gramgpt_casefold(TelegramChat.username).contains(term, autoescape=True),
+                cast(TelegramChat.telegram_chat_id, String).contains(term, autoescape=True),
+            ))
+        rows = await db.scalars(stmt.order_by(TelegramChat.title, TelegramChat.telegram_chat_id).limit(limit).offset(offset))
+        return [{"telegram_chat_id": row.telegram_chat_id, "title": row.title,
+                 "username": row.username, "chat_type": row.chat_type} for row in rows]
+
+    @router.get("/sources/unpublished")
+    async def unpublished_groups(
+        db: DB, vacancy_id: Annotated[int, Query(gt=0, lt=2**63)],
+        chat_ids: Annotated[list[Annotated[int, Field(ge=-(2**63), lt=0)]], Query(min_length=1, max_length=100)],
+    ):
+        vacancy = await db.get(Vacancy, vacancy_id)
+        if vacancy is None or not is_current_vacancy(vacancy):
+            raise HTTPException(409, "Потрібна чинна перевірена вакансія")
+        published = select(PublicationPlan.id).where(
+            PublicationPlan.chat_id == TelegramChat.telegram_chat_id, PublicationPlan.vacancy_id == vacancy_id,
+            PublicationPlan.status == "published", PublicationPlan.dry_run.is_(False),
+        ).exists()
+        count = await db.scalar(
+            select(func.count()).select_from(TelegramChat)
+            .join(MailingSourceApproval, MailingSourceApproval.chat_id == TelegramChat.telegram_chat_id)
+            .join(RecruitingSourcePolicy, RecruitingSourcePolicy.telegram_chat_id == TelegramChat.telegram_chat_id)
+            .join(TelegramSourcePermission, TelegramSourcePermission.telegram_chat_id == TelegramChat.telegram_chat_id)
+            .outerjoin(MailingExcludedGroup, MailingExcludedGroup.chat_id == TelegramChat.telegram_chat_id)
+            .where(
+                TelegramChat.telegram_chat_id.in_(chat_ids), TelegramChat.chat_type.in_(GROUPS),
+                MailingSourceApproval.enabled.is_(True),
+                MailingSourceApproval.policy_updated_at == RecruitingSourcePolicy.updated_at,
+                TelegramSourcePermission.operation == "recruiting_publication",
+                TelegramSourcePermission.allowed.is_(True), MailingExcludedGroup.chat_id.is_(None), ~published,
+            )
+        )
+        return {"count": count}
+
     @router.post("/sources/import")
     async def import_sources(data: SourceImportRequest, db: DB):
-        return await import_source_references(db, data.entries)
+        entries = [entry for line in data.entries for entry in line.split()]
+        if not entries or len(entries) > 500:
+            raise HTTPException(422, "Введіть від 1 до 500 джерел")
+        return await import_source_references(db, entries)
+
+    @router.get("/exclusions")
+    async def exclusions(db: DB, q: Annotated[str, Query(max_length=120)] = "",
+                         reason: ExclusionReason | None = None, limit: Limit = 50, offset: Offset = 0):
+        rows = await db.execute(exclusion_query(q, reason).limit(limit).offset(offset))
+        return [{"chat_id": row.chat_id, "title": chat.title, "username": chat.username,
+                 "reason": row.reason, "created_at": stamp(row.created_at)} for row, chat in rows]
+
+    @router.post("/exclusions")
+    async def exclude(data: ExclusionInput, db: DB):
+        entries = [entry for line in data.entries for entry in line.split()]
+        if not entries or len(entries) > 500:
+            raise HTTPException(422, "Введіть від 1 до 500 груп")
+        await write_transaction(db)
+        references = {entry: normalize_source_reference(entry) for entry in entries}
+        ids = [int(ref) for ref in references.values() if ref and not ref.startswith("@")]
+        names = [ref[1:] for ref in references.values() if ref and ref.startswith("@")]
+        chats = list(await db.scalars(select(TelegramChat).where(
+            TelegramChat.chat_type.in_(GROUPS),
+            or_(TelegramChat.telegram_chat_id.in_(ids), func.lower(TelegramChat.username).in_(names)),
+        )))
+        known = {str(chat.telegram_chat_id) for chat in chats} | {
+            "@" + chat.username.lower() for chat in chats if chat.username
+        }
+        await exclude_mailing_sources(db, [chat.telegram_chat_id for chat in chats], data.reason, utc_now())
+        await db.commit()
+        return {"matched": len(chats), "unresolved": [entry for entry, ref in references.items() if ref not in known]}
+
+    @router.get("/exclusions/export")
+    async def export_exclusions(db: DB, format: Literal["txt", "csv"],
+                                q: Annotated[str, Query(max_length=120)] = "", reason: ExclusionReason | None = None):
+        async def chunks():
+            if format == "csv":
+                yield "\ufeff" + csv_line(("Група", "Ім’я користувача", "ID", "Причина", "Додано"))
+            rows = await db.stream(exclusion_query(q, reason).execution_options(yield_per=200))
+            async for row, chat in rows:
+                yield f"{row.chat_id}\n" if format == "txt" else csv_line((
+                    chat.title, chat.username, row.chat_id, row.reason, stamp(row.created_at),
+                ))
+        return StreamingResponse(chunks(), media_type="text/plain" if format == "txt" else MEDIA_TYPES["csv"],
+                                 headers={"Content-Disposition": f"attachment; filename=excluded-groups.{format}"})
+
+    @router.delete("/exclusions", status_code=204)
+    async def clear_exclusions(db: DB):
+        await db.execute(delete(MailingExcludedGroup))
+        await db.commit()
+        return Response(status_code=204)
+
+    @router.delete("/exclusions/{chat_id}", status_code=204)
+    async def remove_exclusion(chat_id: int, db: DB):
+        await db.delete(await required(db, MailingExcludedGroup, chat_id))
+        await db.commit()
+        return Response(status_code=204)
 
     @router.get("/sources/{chat_id}/approval")
     async def source_approval(chat_id: int, db: DB):
@@ -232,6 +363,8 @@ def mailing_router(get_db):
         chat = await required(db, TelegramChat, chat_id)
         if chat.chat_type not in GROUPS:
             raise HTTPException(422, "Кампанії підтримують групи й супергрупи")
+        if data.enabled and await db.get(MailingExcludedGroup, chat_id):
+            raise HTTPException(409, "Група в чорному списку розсилок")
         policy = (await require_approved_publication_source(db, chat_id) if data.enabled
                   else await db.get(RecruitingSourcePolicy, chat_id))
         if data.enabled and (data.rules_reviewed_at is None or utc_naive(data.rules_reviewed_at) != policy.updated_at):
@@ -305,11 +438,30 @@ def mailing_router(get_db):
         return Response(status_code=204)
 
     @router.get("/profiles/{profile_id}/preview")
-    async def preview(profile_id: int, chat_id: int, db: DB):
+    async def preview(profile_id: int, chat_id: int, db: DB, vacancy_id: Annotated[int | None, Query(gt=0)] = None):
         row = await required(db, MailingProfile, profile_id)
         if chat_id not in row.options["chat_ids"]:
             raise HTTPException(404, "Група поза профілем")
-        return await prepare_material(db, row, account_coordinator, [chat_id])
+        result = await prepare_material(db, row, account_coordinator, [chat_id])
+        if vacancy_id is None:
+            return result
+        source = next((item for item in result["sources"] if item["vacancy_id"] == vacancy_id), None)
+        if source is None:
+            raise HTTPException(404, "Матеріал поза профілем")
+        return {**result, "sources": [source], "text": source["text"], "media": source["media"],
+                "scheduled_at": source["scheduled_at"], "eligible": not source["errors"]}
+
+    @router.post("/preview")
+    async def preview_unsaved(data: MailingOptions, chat_id: int, db: DB):
+        if chat_id not in data.chat_ids:
+            raise HTTPException(404, "Група поза профілем")
+        await validate_references(db, data)
+        draft = MailingProfile(name=data.name, revision=uuid4().hex, options=data.model_dump(mode="json", exclude={"name"}))
+        result = await prepare_material(db, draft, account_coordinator, [chat_id])
+        result.pop("approval_token")
+        for source in result["sources"]:
+            source.pop("material_token")
+        return result
 
     @router.post("/profiles/{profile_id}/simulate")
     async def simulate(profile_id: int, db: DB):
@@ -334,10 +486,13 @@ def mailing_router(get_db):
             not data.confirm_publish or not data.confirm_recruiters or not data.approval_token
             or not compare_digest(data.approval_token, material["approval_token"])
             or not await db.scalar(select(automation_allowed()))
+            or (options.extra_materials and set(data.approved_materials) != {
+                source["material_token"] for source in material["sources"]
+            })
         ):
             raise HTTPException(409, "Потрібні актуальний перегляд, підтвердження та ввімкнена автоматизація")
         run = await create_mailing_run(db, row, material, data.confirm_recruiters)
-        return run_data(run, {"planned": len(options.chat_ids)})
+        return run_data(run, {"planned": len(material["sources"])})
 
     @router.get("/media")
     async def list_media(db: DB, limit: Limit = 50, offset: Offset = 0):
@@ -364,8 +519,15 @@ def mailing_router(get_db):
     async def delete_media(media_id: str, db: DB):
         await write_transaction(db)
         row = await required(db, MailingMedia, media_id)
+        references = []
+        for field in ("chat_templates", "extra_materials"):
+            materials = func.json_each(MailingProfile.options, "$." + field).table_valued("value", joins_implicitly=True)
+            references.append(select(materials.c.value).where(
+                func.json_extract(materials.c.value, "$.media_id") == media_id,
+            ).correlate(MailingProfile).exists())
         if await db.scalar(select(MailingProfile.id).where(
-            MailingProfile.archived_at.is_(None), MailingProfile.options["media_id"].as_string() == media_id,
+            MailingProfile.archived_at.is_(None),
+            or_(MailingProfile.options["media_id"].as_string() == media_id, *references),
         ).limit(1)) or await db.scalar(select(MailingSlot.plan_id).where(
             MailingSlot.media_id == media_id,
         ).join(PublicationPlan).where(PublicationPlan.status.in_(("planned", "processing"))).limit(1)):

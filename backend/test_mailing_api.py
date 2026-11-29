@@ -18,9 +18,14 @@ from telethon.errors import FloodWaitError, SlowModeWaitError
 import database
 import test_classification_queue_api as fixtures
 from backup_sqlite import restore
-from mailing_models import MailingRun, MailingSlot
-from models import CoordinatorControl, CoordinatorTask, PublicationPlan, TelegramAccount, TelegramAccountChat, TelegramChat
+from mailing_models import MailingProfile, MailingRun, MailingSlot
+from mailing_rules import MailingMaterialError, mailing_task_capacity
+from models import (
+    CoordinatorControl, CoordinatorTask, PublicationDraft, PublicationPlan,
+    TelegramAccount, TelegramAccountChat, TelegramChat,
+)
 from publication_plans_api import publication_day_bounds
+from publication_service import run_publication_task
 from telegram_service import PublicationNotSent
 
 
@@ -136,6 +141,178 @@ class MailingAPITests(unittest.IsolatedAsyncioTestCase):
         await self.make_due(run["id"])
         return profile, run
 
+    async def test_per_chat_vacancy_controls_preview_approval_and_saved_plan(self):
+        async with self.backend() as (client, _):
+            await self.seed(client)
+            alternative = await self.request(client, "POST", "/vacancies", 201, base="/api", json={
+                "title": "Electrician", "country": "Austria", "description": "Synthetic alternative",
+                "source": "urn:test:chat-mailings-v2", "valid_until": "2099-12-31",
+            })
+            override = [{"chat_id": CHAT, "template_id": self.template, "vacancy_id": alternative["id"]}]
+            await self.request(client, "POST", "/profiles", 422, json=self.profile_body(chat_templates=override))
+            await self.request(client, "POST", f"/vacancies/{alternative['id']}/verify", base="/api")
+            profile = await self.profile(client, enabled=True, chat_templates=override)
+            preview = await self.request(client, "POST", f"/profiles/{profile['id']}/simulate")
+            self.assertTrue(preview["eligible"], preview)
+            self.assertEqual(preview["sources"][0]["text"], "Electrician in Austria")
+            self.assertEqual(preview["sources"][0]["vacancy_id"], alternative["id"])
+            await self.start(client, profile)
+            async with self.sessions() as db:
+                plan = await db.scalar(select(PublicationPlan))
+                self.assertEqual((plan.vacancy_id, plan.dry_run), (alternative["id"], True))
+            self.sender.assert_not_awaited()
+
+    async def test_group_history_filters_results_without_granting_access(self):
+        async with self.backend() as (client, _):
+            await self.seed(client)
+            query = {"vacancy_id": self.vacancy, "chat_ids": [CHAT, CHAT, -22]}
+            self.assertEqual(await self.request(client, "GET", "/sources/unpublished", params=query), {"count": 1})
+            _, run = await self.live(client)
+            async with self.sessions() as db:
+                plans = select(MailingSlot.plan_id).where(MailingSlot.run_id == run["id"])
+                await db.execute(update(PublicationPlan).where(PublicationPlan.id.in_(plans)).values(status="published"))
+                await db.commit()
+            route = "/sources/history"
+            results = await self.request(client, "GET", route, params={"state": "delivered", "q": "@FIXTURE_GROUP"})
+            self.assertEqual([item["telegram_chat_id"] for item in results], [CHAT])
+            self.assertEqual(await self.request(client, "GET", "/sources/unpublished", params=query), {"count": 0})
+            self.assertEqual(await self.request(client, "GET", route, params={"state": "failed"}), [])
+            self.assertEqual(await self.request(client, "GET", route, params={"state": "delivered", "offset": 1}), [])
+            async with self.sessions() as db:
+                await db.execute(update(PublicationPlan).where(PublicationPlan.id.in_(plans)).values(status="review"))
+                await db.commit()
+            results = await self.request(client, "GET", route, params={"state": "failed"})
+            self.assertEqual([item["telegram_chat_id"] for item in results], [CHAT])
+            self.sender.assert_not_awaited()
+
+    async def test_ai_draft_uses_operator_options_and_verified_template_fallback(self):
+        from ai_service import GeminiError
+
+        async with self.backend() as (client, _):
+            await self.seed(client)
+            options = {"tone": "formal", "instruction": "Location first", "fallback_template_id": self.template}
+            with patch("publication_drafts_api.generate_vacancy_outline",
+                       side_effect=GeminiError("unavailable", 503, "Offline")) as generate:
+                result = await self.request(client, "POST", "/publication-drafts", 201, base="/api",
+                                            json={"vacancy_id": self.vacancy, **options})
+                self.assertEqual(generate.call_args.kwargs, {"tone": "formal", "instruction": "Location first"})
+            self.assertTrue(result["fallback_used"])
+            self.assertEqual(result["text"], "Driver in Switzerland")
+            self.assertEqual(result["template_id"], self.template)
+            self.sender.assert_not_awaited()
+
+    async def test_ordered_materials_keep_separate_schedule_and_approval(self):
+        async with self.backend() as (client, _):
+            await self.seed(client)
+            another = await self.request(client, "POST", "/vacancies", 201, base="/api", json={
+                "title": "Translator", "country": "Poland", "description": "Synthetic alternative",
+                "source": "urn:test:material-order", "valid_until": "2099-12-31",
+            })
+            await self.request(client, "POST", f"/vacancies/{another['id']}/verify", base="/api")
+            first = self.aware_now() + timedelta(minutes=10)
+            second = first + timedelta(days=1)
+            material = {"chat_id": CHAT, "vacancy_id": another["id"], "template_id": self.template,
+                        "scheduled_at": second.isoformat()}
+            common = {"enabled": True, "dry_run": False, "scheduled_at": first.isoformat()}
+            await self.request(client, "POST", "/profiles", 422, json=self.profile_body(
+                **common, extra_materials=[{**material, "vacancy_id": self.vacancy}],
+            ))
+            conflicting = await self.profile(client, **common, extra_materials=[
+                {**material, "scheduled_at": (first + timedelta(minutes=1)).isoformat()},
+            ])
+            preview = await self.request(client, "POST", f"/profiles/{conflicting['id']}/simulate")
+            self.assertIn("minimum_interval", preview["sources"][1]["errors"])
+            profile = await self.profile(client, **common, extra_materials=[material])
+            draft_preview = await self.request(client, "POST", "/preview", params={"chat_id": CHAT},
+                                               json=self.profile_body(**common, extra_materials=[material]))
+            self.assertTrue(draft_preview["eligible"])
+            self.assertNotIn("approval_token", draft_preview)
+            self.assertNotIn("material_token", draft_preview["sources"][0])
+            individual = await self.request(client, "GET", f"/profiles/{profile['id']}/preview",
+                                            params={"chat_id": CHAT, "vacancy_id": another["id"]})
+            self.assertEqual(individual["text"], "Translator in Poland")
+            preview = await self.request(client, "POST", f"/profiles/{profile['id']}/simulate")
+            self.assertTrue(preview["eligible"], preview)
+            self.assertEqual([item["text"] for item in preview["sources"]], ["Driver in Switzerland", "Translator in Poland"])
+            approved = [item["material_token"] for item in preview["sources"]]
+            args = {"confirm_publish": True, "confirm_recruiters": True, "approval_token": preview["approval_token"]}
+            await self.start(client, profile, 409, **args, approved_materials=approved[:1])
+            run = await self.start(client, profile, **args, approved_materials=approved)
+            self.assertEqual(run["counts"], {"planned": 2})
+            async with self.sessions() as db:
+                rows = (await db.scalars(select(PublicationPlan).order_by(PublicationPlan.scheduled_at))).all()
+                self.assertEqual([(row.vacancy_id, row.scheduled_at) for row in rows],
+                                 [(self.vacancy, first.replace(tzinfo=None)), (another["id"], second.replace(tzinfo=None))])
+            self.sender.assert_not_awaited()
+
+    async def test_profile_limits_cannot_be_relaxed_by_source_settings(self):
+        async with self.backend() as (client, _):
+            await self.seed(client)
+            second_group = -9999
+            async with self.sessions() as db:
+                db.add(TelegramChat(telegram_chat_id=second_group, title="Second fixture", chat_type="group",
+                                    observed_at=self.aware_now().replace(tzinfo=None)))
+                await db.commit()
+            profile = await self.profile(client, enabled=True, chat_ids=[CHAT, second_group], max_publications=1)
+            self.assertEqual(profile["max_publications"], 1)
+            preview = await self.request(client, "POST", f"/profiles/{profile['id']}/simulate")
+            self.assertIn("campaign_publication_limit", preview["sources"][0]["errors"])
+            await self.start(client, profile, 409)
+
+            _, run = await self.live(client, task_concurrency=1)
+            at = self.aware_now() + timedelta(minutes=120)
+            profile = await self.profile(client, scheduled_at=at.isoformat(), min_interval_minutes=180)
+            preview = await self.request(client, "POST", f"/profiles/{profile['id']}/simulate")
+            self.assertIn("minimum_interval", preview["sources"][0]["errors"])
+            async with self.sessions() as db:
+                plan_id = await db.scalar(select(MailingSlot.plan_id).where(MailingSlot.run_id == run["id"]))
+                now = self.aware_now().replace(tzinfo=None)
+                running = CoordinatorTask(task_type="publication", status="running", priority=10,
+                                          publication_id=plan_id, created_at=now)
+                pending = CoordinatorTask(task_type="publication", status="pending", priority=10,
+                                          publication_id=plan_id, created_at=now)
+                db.add_all([running, pending])
+                await db.flush()
+                capacity = select(mailing_task_capacity()).select_from(CoordinatorTask).where(CoordinatorTask.id == pending.id)
+                self.assertFalse(await db.scalar(capacity))
+                running.status = "completed"
+                self.assertTrue(await db.scalar(capacity))
+            self.sender.assert_not_awaited()
+
+    async def test_local_material_failure_respects_campaign_error_policy(self):
+        async with self.backend() as (client, _):
+            await self.seed(client)
+            second = -9988
+            async with self.sessions() as db:
+                now = self.aware_now().replace(tzinfo=None)
+                db.add(TelegramChat(telegram_chat_id=second, title="Second fixture", chat_type="group", observed_at=now))
+                await db.flush()
+                db.add(TelegramAccountChat(account_id=2, telegram_chat_id=second, active=True,
+                                          rights={"can_read": True, "can_send_text": True}, last_seen_at=now))
+                await db.commit()
+            policy = await self.request(client, "PUT", f"/publication-sources/{second}", base="/api", json=self.policy_data)
+            await self.request(client, "PUT", f"/sources/{second}/approval", json={
+                "enabled": True, "rules_reviewed_at": policy["updated_at"],
+            })
+            for skip, expected in ((False, "paused"), (True, "running")):
+                profile = await self.profile(client, enabled=True, chat_ids=[CHAT, second], skip_noncritical_errors=skip)
+                run = await self.start(client, profile)
+                async with self.sessions() as db:
+                    plan = await db.scalar(select(PublicationPlan).join(MailingSlot).where(
+                        MailingSlot.run_id == run["id"], PublicationPlan.chat_id == CHAT,
+                    ))
+                    draft = await db.get(PublicationDraft, plan.draft_id)
+                    draft.text = ""
+                    await db.commit()
+                    task = CoordinatorTask(publication_id=plan.id, chat_id=CHAT, account_id=2)
+                    with self.assertRaisesRegex(MailingMaterialError, "content_invalid"):
+                        await run_publication_task(db, task)
+                current = await self.request(client, "GET", f"/runs/{run['id']}")
+                self.assertEqual(current["status"], expected)
+                self.assertEqual(current["counts"]["failed"], 1)
+                await self.request(client, "POST", f"/runs/{run['id']}/stop")
+            self.sender.assert_not_awaited()
+
     async def test_profiles_scope_import_rules_and_review_token(self):
         async with self.backend() as (client, _):
             await self.seed(client, 101, approve=False)
@@ -146,6 +323,8 @@ class MailingAPITests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((imported["added"], imported["duplicates"]), (2, 1))
             pool = list(range(2, 102))
             profile = await self.profile(client, account_ids=pool)
+            self.assertIsNotNone(profile["created_at"])
+            self.assertEqual(profile["created_at"], profile["updated_at"])
             named = await self.profile(client, name="Пошук Рекрутера")
             matched = await self.request(client, "GET", "/profiles", params={"q": "рекрутера", "state": "disabled"})
             self.assertEqual([row["id"] for row in matched], [named["id"]])
@@ -164,6 +343,8 @@ class MailingAPITests(unittest.IsolatedAsyncioTestCase):
             await self.approve(client)
             self.assertTrue((await self.request(client, "GET", f"/sources/{CHAT}/approval"))["enabled"])
             first = await self.request(client, "PUT", path, json=self.profile_body(enabled=True, dry_run=False))
+            self.assertEqual(first["created_at"], profile["created_at"])
+            self.assertGreaterEqual(first["updated_at"], first["created_at"])
             proof = (await self.request(client, "POST", path + "/simulate"))["approval_token"]
             await self.request(client, "PUT", path, json=self.profile_body(enabled=True, dry_run=False, name="Changed"))
             await self.start(client, first, 409, confirm_publish=True, confirm_recruiters=True, approval_token=proof)
@@ -248,6 +429,56 @@ class MailingAPITests(unittest.IsolatedAsyncioTestCase):
             video = await self.request(client, "POST", "/media", 201, content=mp4_fixture())
             self.assertEqual(video["kind"], "video")
             self.sender.assert_awaited_once()
+
+    async def test_exclusions_revoke_approval_and_do_not_restore_it_on_removal(self):
+        async with self.backend() as (client, _):
+            await self.seed(client)
+            profile = await self.profile(client, enabled=True)
+            path = f"/profiles/{profile['id']}/simulate"
+            result = await self.request(client, "POST", "/exclusions", json={
+                "entries": [f"{CHAT} @fixture_group https://t.me/fixture_group", "@unknown_group"],
+                "reason": "consent_revoked",
+            })
+            self.assertEqual(result, {"matched": 1, "unresolved": ["@unknown_group"]})
+            records = await self.request(client, "GET", "/exclusions", params={"q": "@fixture", "reason": "consent_revoked"})
+            self.assertEqual([record["chat_id"] for record in records], [CHAT])
+            self.assertEqual((await client.get(ROOT + "/exclusions/export?format=txt")).text, f"{CHAT}\n")
+            preview = await self.request(client, "POST", path)
+            self.assertIn("source_excluded", preview["sources"][0]["errors"])
+            await self.request(client, "DELETE", f"/exclusions/{CHAT}", 204)
+            preview = await self.request(client, "POST", path)
+            self.assertIn("source_not_approved", preview["sources"][0]["errors"])
+            self.sender.assert_not_awaited()
+
+    async def test_confirmed_loss_of_group_access_excludes_source(self):
+        async with self.backend() as (client, _):
+            await self.seed(client)
+            _, run = await self.live(client)
+            self.sender.side_effect = PublicationNotSent("Synthetic group access loss", source_reason="removed")
+            await self.request(client, "POST", "/coordinator/start", base="/api")
+            await self.await_state(client, run, "failed")
+            rows = await self.request(client, "GET", "/exclusions")
+            self.assertEqual([(row["chat_id"], row["reason"]) for row in rows], [(CHAT, "removed")])
+            self.sender.assert_awaited_once()
+
+    async def test_chat_template_is_previewed_and_frozen_in_shared_plan(self):
+        async with self.backend() as (client, _):
+            await self.seed(client)
+            template = await self.request(client, "POST", "/publication-templates", 201, base="/api",
+                                          json={"name": "Окремий шаблон", "body": "Умови для групи. {title}"})
+            media = await self.request(client, "POST", "/media", 201, content=png_fixture())
+            profile = await self.profile(client, enabled=True,
+                                         chat_templates=[{"chat_id": CHAT, "template_id": template["id"],
+                                                          "use_shared_media": False, "media_id": media["id"]}])
+            preview = await self.request(client, "POST", f"/profiles/{profile['id']}/simulate")
+            self.assertEqual(preview["text"], "Умови для групи. Driver")
+            self.assertEqual(preview["media"]["id"], media["id"])
+            await self.request(client, "DELETE", f"/media/{media['id']}", 409)
+            await self.start(client, profile)
+            drafts = await self.request(client, "GET", "/publication-drafts", base="/api")
+            self.assertEqual(drafts[0]["text"], preview["text"])
+            self.assertEqual(drafts[0]["template_id"], template["id"])
+            self.sender.assert_not_awaited()
 
     async def test_calendar_hours_and_concurrent_shared_deduplication(self):
         at = datetime(2026, 3, 29, 12)
@@ -395,6 +626,13 @@ class MailingAPITests(unittest.IsolatedAsyncioTestCase):
             await db.run_sync(lambda conn: database.Base.metadata.drop_all(
                 conn, tables=[table for table in database.Base.metadata.sorted_tables if table.name.startswith("mailing_")],
             ))
+            await db.exec_driver_sql(
+                "CREATE TABLE mailing_profiles (id INTEGER PRIMARY KEY, name VARCHAR NOT NULL, "
+                "revision VARCHAR NOT NULL, options JSON NOT NULL, archived_at DATETIME)"
+            )
+            await db.exec_driver_sql(
+                "INSERT INTO mailing_profiles(id, name, revision, options) VALUES (7, 'Legacy fixture', 'old', '{}')"
+            )
         with patch.object(database, "engine", self.engine):
             await database.init_db()
             await database.init_db()
@@ -411,3 +649,5 @@ class MailingAPITests(unittest.IsolatedAsyncioTestCase):
         async with self.sessions() as db:
             self.assertEqual(len(list(await db.scalars(select(TelegramAccount)))), 2)
             self.assertEqual(list(await db.scalars(select(MailingRun))), [])
+            legacy = await db.get(MailingProfile, 7)
+            self.assertEqual((legacy.name, legacy.created_at, legacy.updated_at), ("Legacy fixture", None, None))

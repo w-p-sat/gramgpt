@@ -26,7 +26,10 @@ from models import (
     TelegramAccountChat, TelegramChat, TelegramSourcePermission,
 )
 from publication_rules import current_publication
-from mailing_rules import finish_mailing_runs, mailing_account_allowed, mailing_dispatch_allowed, mailing_plan_current
+from mailing_rules import (
+    MailingMaterialError, finish_mailing_runs, mailing_account_allowed, mailing_dispatch_allowed,
+    mailing_plan_current, mailing_task_capacity,
+)
 from mailing_models import MailingRun, MailingSlot
 from telegram_service import DialogSyncError
 from work_hours import working_revisions
@@ -111,6 +114,8 @@ class CoordinatorScheduleEntry(BaseModel):
 
 
 def classify_task_error(error: Exception) -> tuple[str, int | None]:
+    if isinstance(error, MailingMaterialError):
+        return error.category, None
     if isinstance(error, (FloodWaitError, SlowModeWaitError)):
         return "rate_limit", max(1, error.seconds)
     if isinstance(error, DialogSyncError):
@@ -339,6 +344,7 @@ class AccountCoordinator:
                 or_(and_(CoordinatorTask.schedule_id.is_(None), CoordinatorTask.targeted.is_(False)), active_schedule),
                 or_(CoordinatorTask.task_type.not_in(("monitoring", "publication", "parser_read")), ~exclusive_source_busy),
                 running_count < settings["task_concurrency"],
+                or_(CoordinatorTask.task_type != "publication", mailing_task_capacity()),
                 candidate_account.is_not(None),
             )
         )

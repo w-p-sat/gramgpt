@@ -1,24 +1,42 @@
-import { useCallback, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { uiError } from './uk'
 import { button, primary, grid, input, root, route, json, useData, statuses, errors, dateLabel } from './mailingData'
 import { CatalogPicker, Field, Check, Feedback, Hours, PanePages } from './MailingControls'
 import { Media, Recruiters, Sources } from './MailingEditor'
 import { Counts, History, RunJournal, TaskTable } from './MailingHistory'
+import MailingExclusions from './MailingExclusions'
 
 const size = 20
 const active = ['running', 'paused']
 const defaultProfile = {
-  name: '', account_ids: [], chat_ids: [], vacancy_id: '', template_id: '', media_id: null,
+  name: '', account_ids: [], chat_ids: [], vacancy_id: '', template_id: '', chat_templates: [], media_id: null,
+  extra_materials: [],
   scheduled_at: '', hours: null, grace_minutes: 30, enabled: false, dry_run: true,
+  min_interval_minutes: 1, max_publications: 100, task_concurrency: 8,
+  skip_noncritical_errors: false,
 }
 const empty = []
 const tabs = [['profiles', 'Профілі'], ['accounts', 'Telegram-акаунти'], ['sources', 'Групи та канали'],
-  ['editor', 'Редактор'], ['calendar', 'Розклад'], ['control', 'Управління'], ['history', 'Історія та аналітика']]
+  ['editor', 'Редактор'], ['calendar', 'Розклад'], ['control', 'Управління'], ['history', 'Історія та аналітика'],
+  ['blacklist', 'Виключені групи']]
 const localTime = value => {
   if (!value) return ''
   const date = new Date(value)
   // datetime-local displays wall time in the browser's current timezone.
   return new Date(date.getTime() - date.getTimezoneOffset() * 60_000).toISOString().slice(0, 16)
+}
+
+function profilePayload(form) {
+  if (!form.name.trim() || !form.account_ids.length || !form.chat_ids.length || !form.vacancy_id || !form.template_id || !form.scheduled_at) return null
+  if (form.extra_materials.some(item => !item.chat_id || !item.template_id || !item.vacancy_id || !item.scheduled_at)) return null
+  if ([form.scheduled_at, ...form.extra_materials.map(item => item.scheduled_at)]
+    .some(value => !Number.isFinite(Date.parse(value)))) return null
+  return {
+    ...form, scheduled_at: new Date(form.scheduled_at).toISOString(), grace_minutes: Number(form.grace_minutes),
+    min_interval_minutes: Number(form.min_interval_minutes), max_publications: Number(form.max_publications),
+    task_concurrency: Number(form.task_concurrency),
+    extra_materials: form.extra_materials.map(item => ({ ...item, scheduled_at: new Date(item.scheduled_at).toISOString() })),
+  }
 }
 
 function Profiles({ Section, request, revision, profile, onSelect, perform, dirty }) {
@@ -30,7 +48,7 @@ function Profiles({ Section, request, revision, profile, onSelect, perform, dirt
   function choose(row) {
     if (!dirty || window.confirm('Відкинути незбережені зміни кампанії?')) onSelect(row)
   }
-  return <Section title="Профілі кампаній">
+  return <Section title="Заготовки запуску">
     <div className={grid}>
       <Field label="Пошук кампаній"><input className={input} value={search} maxLength={120} onChange={e => { setSearch(e.target.value); setPage(0) }} /></Field>
       <Field label="Стан кампанії"><select className={input} value={state} onChange={e => { setState(e.target.value); setPage(0) }}>
@@ -45,6 +63,9 @@ function Profiles({ Section, request, revision, profile, onSelect, perform, dirt
         <strong className="block">{row.name}</strong>
         <small className="text-gray-300">{row.enabled ? 'Увімкнено' : 'Вимкнено'} · {row.dry_run ? 'Тестовий режим' : 'Реальний режим'}
           {row.run_status ? ` · ${statuses[row.run_status]}` : ''}</small>
+        <small className="block text-gray-400">
+          Створено {dateLabel(row.created_at)} · Змінено {dateLabel(row.updated_at)}
+        </small>
       </button>)}
     </div>
     {!list.data?.length && <p className="text-sm text-gray-400">Кампаній за цими умовами немає.</p>}
@@ -74,21 +95,59 @@ function Profiles({ Section, request, revision, profile, onSelect, perform, dirt
   </Section>
 }
 
-function Templates({ request, perform, revision, selected, onSelect }) {
+function Templates({ request, perform, revision, selected, onSelect, vacancyId, busy }) {
   const result = useData(request, selected ? `publication-templates/${selected}` : null, revision)
   const current = result.data
+  const [mode, setMode] = useState('template')
+  const [generated, setGenerated] = useState(null)
+  const [tone, setTone] = useState('neutral')
+  const [instruction, setInstruction] = useState('')
+  const [fallback, setFallback] = useState(false)
   return <div className="space-y-3">
+    <div className="flex flex-wrap gap-2" aria-label="Підготовка повідомлення">
+      <button type="button" className={mode === 'template' ? primary : button} aria-pressed={mode === 'template'}
+        onClick={() => setMode('template')}>Мій текст / шаблон</button>
+      <button type="button" className={mode === 'ai' ? primary : button} aria-pressed={mode === 'ai'}
+        onClick={() => setMode('ai')}>AI-підготовка тексту</button>
+    </div>
+    {mode === 'ai' && <div className="space-y-2 rounded-xl border border-white/10 p-3">
+      <p className="text-sm text-gray-300">Gemini підбирає структуру з перевірених полів вакансії. Перегляньте текст і збережіть як шаблон після редагування.</p>
+      <Field label="Тон оголошення"><select className={input} value={tone} onChange={e => setTone(e.target.value)}>
+        <option value="neutral">Нейтральний</option><option value="formal">Офіційний</option>
+        <option value="friendly">Доброзичливий</option>
+      </select></Field>
+      <Field label="Інструкція для AI та вимоги групи">
+        <textarea className={input} maxLength={1000} value={instruction} onChange={e => setInstruction(e.target.value)}
+          placeholder="Вимоги до структури без персональних даних" />
+      </Field>
+      <Check label="У разі помилки використати вибраний шаблон" checked={fallback && Boolean(selected)}
+        disabled={!selected} onChange={setFallback} />
+      <button type="button" className={button} disabled={!vacancyId || busy} onClick={() => {
+        if (!window.confirm('Передати перевірені поля вакансії та введені вимоги до Gemini для створення чернетки?')) return
+        perform(async () => {
+          const draft = await request('publication-drafts', json('POST', {
+            vacancy_id: vacancyId, tone, instruction, fallback_template_id: fallback && selected ? selected : null,
+          }))
+          setGenerated(draft)
+          return draft.fallback_used ? 'Gemini недоступний. Чернетку створено із запасного шаблону.'
+            : 'Чернетку створено. Перевірте її перед збереженням шаблону.'
+        })
+      }}>Створити AI-чернетку</button>
+      {generated?.vacancy_id === vacancyId && <TemplateForm key={generated.id} initialBody={generated.text}
+        request={request} perform={perform} onSelect={id => { onSelect(id); setMode('template') }} />}
+    </div>}
     <CatalogPicker request={request} revision={revision} path="publication-templates" label="Текстовий шаблон"
       placeholder="Вибрати шаблон" value={selected} selected={current} onChange={id => onSelect(Number(id) || '')}
       describe={item => item.name} />
     <Feedback result={result} />
-    {(!selected || current) && <TemplateForm key={`${current?.id}:${current?.updated_at}`} item={current} request={request} perform={perform} onSelect={onSelect} />}
+    {mode === 'template' && (!selected || current) && <TemplateForm
+      key={`${current?.id}:${current?.updated_at}`} item={current} request={request} perform={perform} onSelect={onSelect} />}
   </div>
 }
 
-function TemplateForm({ item, request, perform, onSelect }) {
+function TemplateForm({ item, initialBody, request, perform, onSelect }) {
   const [name, setName] = useState(item?.name ?? '')
-  const [body, setBody] = useState(item?.body ?? '')
+  const [body, setBody] = useState(item?.body ?? initialBody?.replaceAll('{', '{{').replaceAll('}', '}}') ?? '')
   function save(method) {
     perform(async () => {
       const saved = await request(method === 'PUT' ? `publication-templates/${item.id}` : 'publication-templates', json(method, { name, body }))
@@ -104,15 +163,19 @@ function TemplateForm({ item, request, perform, onSelect }) {
   </form>
 }
 
-function Preview({ value, accounts }) {
+function Preview({ value, accounts, apiUrl }) {
   if (!value) return null
   return <div className="space-y-3 rounded-xl border border-white/10 bg-black/20 p-3">
     <p className="font-semibold">{value.eligible ? 'Умови виконано' : 'Публікацію заблоковано'}</p>
     <p className="text-sm text-gray-400">{dateLabel(value.scheduled_at)}{value.media ? ' · З вкладенням' : ''}</p>
     <p className="whitespace-pre-wrap break-words text-sm text-gray-200">{value.text || 'Текст ще недоступний'}</p>
+    {value.sources?.length === 1 && <AttachmentPreview media={value.media} apiUrl={apiUrl} />}
     <ul className="max-h-64 space-y-2 overflow-auto">
-      {value.sources?.map(source => <li key={source.chat_id} className="border-t border-white/10 pt-2 text-sm">
+      {value.sources?.map(source => <li key={source.material_token ?? `${source.chat_id}:${source.vacancy_id}`} className="border-t border-white/10 pt-2 text-sm">
         <strong>{source.title ?? source.chat_id}</strong>
+        {source.scheduled_at && <small className="ml-2 text-gray-400">{dateLabel(source.scheduled_at)}</small>}
+        {source.text && source.text !== value.text && <p className="whitespace-pre-wrap text-gray-200">{source.text}</p>}
+        {value.sources.length > 1 && <AttachmentPreview media={source.media} apiUrl={apiUrl} />}
         {source.rules && <p className="whitespace-pre-wrap text-gray-400">{source.rules}</p>}
         {source.errors.length ? <ul className="text-amber-300">{source.errors.map(error => <li key={error}>{errors[error] ?? 'Помилка перевірки джерела'}</li>)}</ul>
           : <p className="text-[#a3ff12]">Джерело доступне для публікації</p>}
@@ -122,33 +185,176 @@ function Preview({ value, accounts }) {
   </div>
 }
 
-function EditorPreview({ profile, chats, request, perform, dirty, accounts }) {
-  const [chat, setChat] = useState('')
-  const [result, setResult] = useState(null)
-  return <div className="space-y-2">
-    <Field label="Джерело попереднього перегляду"><select className={input} value={chat} onChange={e => { setChat(e.target.value); setResult(null) }}>
-      <option value="">Вибрати групу</option>{profile?.chat_ids.map(id => <option key={id} value={id}>{chats.find(item => item.telegram_chat_id === id)?.title ?? id}</option>)}
+function AttachmentPreview({ media, apiUrl }) {
+  if (!media) return null
+  const src = `${apiUrl}/api/${root}/media/${media.id}`
+  return media.kind === 'photo'
+    ? <img className="my-2 max-h-36 rounded-lg" src={src} alt="Фото у попередньому перегляді" />
+    : <video className="my-2 max-h-36 rounded-lg" src={src} aria-label="Відео у попередньому перегляді" controls preload="metadata" />
+}
+
+function ChatTemplates({ chats, selected, values, onChange, request, revision }) {
+  const [id, setId] = useState('')
+  const chat = selected.includes(Number(id)) ? Number(id) : null
+  const material = values.find(item => item.chat_id === chat)
+  const templateId = material?.template_id
+  const template = useData(request, templateId ? `publication-templates/${templateId}` : null, revision)
+  const vacancy = useData(request, material?.vacancy_id ? `vacancies/${material.vacancy_id}` : null, revision)
+  const media = useData(request, material?.media_id ? `${root}/media/${material.media_id}/metadata` : null, revision)
+  const replace = value => onChange([...values.filter(item => item.chat_id !== chat), ...(value ? [value] : [])])
+  return <div className="space-y-3">
+    <Field label="Чат для індивідуального тексту"><select className={input} value={chat ?? ''}
+      onChange={event => setId(event.target.value)}>
+      <option value="">Вибрати групу профілю</option>
+      {selected.map(id => <option key={id} value={id}>{chats.find(item => item.telegram_chat_id === id)?.title ?? id}</option>)}
     </select></Field>
-    <button type="button" className={button} disabled={dirty || !profile || !chat} onClick={() => perform(async () => {
-      setResult(await request(route(`${root}/profiles/${profile.id}/preview`, { chat_id: chat })))
-    })}>Переглянути матеріал і правила</button>
-    {!dirty && <Preview value={result} accounts={accounts} />}
+    {chat && <CatalogPicker key={chat} request={request} revision={revision} path="publication-templates"
+      label="Індивідуальний шаблон" placeholder="Загальний шаблон кампанії" value={templateId}
+      selected={template.data} describe={item => item.name} onChange={id => replace(
+        id ? { ...material, chat_id: chat, template_id: Number(id) } : null,
+      )} />}
+    {material && <Check label="Використовувати загальне вкладення" checked={material.use_shared_media !== false}
+      onChange={checked => replace({ ...material, use_shared_media: checked, media_id: null })} />}
+    {material && <CatalogPicker request={request} revision={revision} path="vacancies" params={{ status: 'verified' }}
+      label="Індивідуальна вакансія" placeholder="Загальна вакансія кампанії" value={material.vacancy_id}
+      selected={vacancy.data} describe={item => item.title} accept={item => item.current}
+      onChange={id => replace({ ...material, vacancy_id: id ? Number(id) : null })} />}
+    {material?.use_shared_media === false && <CatalogPicker request={request} revision={revision} path={root + '/media'}
+      label="Індивідуальне вкладення" placeholder="Без вкладення" value={material.media_id} selected={media.data}
+      describe={item => `${item.kind === 'photo' ? 'Фото' : 'Відео'} · ${item.size} байт · ${item.id.slice(0, 8)}`}
+      onChange={id => replace({ ...material, media_id: id || null })} />}
   </div>
 }
 
-function Control({ Section, profile, dirty, request, revision, perform, chats, accounts, busy, coordinator }) {
+function MaterialFields({ material, groups, request, revision, change }) {
+  const vacancy = useData(request, material.vacancy_id ? `vacancies/${material.vacancy_id}` : null, revision)
+  const template = useData(request, material.template_id ? `publication-templates/${material.template_id}` : null, revision)
+  const media = useData(request, material.media_id ? `${root}/media/${material.media_id}/metadata` : null, revision)
+  return <>
+    <div className={grid}>
+      <Field label="Група матеріалу"><select className={input} value={material.chat_id}
+        onChange={e => change('chat_id', Number(e.target.value) || '')}>
+        <option value="">Вибрати групу</option>
+        {groups.map(group => <option key={group.id} value={group.id}>{group.title}</option>)}
+      </select></Field>
+      <Field label="Дата й час публікації матеріалу"><input className={input} type="datetime-local"
+        value={material.scheduled_at} onChange={e => change('scheduled_at', e.target.value)} /></Field>
+    </div>
+    <CatalogPicker request={request} revision={revision} path="vacancies" params={{ status: 'verified' }}
+      label="Вакансія матеріалу" value={material.vacancy_id} selected={vacancy.data} describe={item => item.title}
+      accept={item => item.current} onChange={id => change('vacancy_id', Number(id) || '')} />
+    <CatalogPicker request={request} revision={revision} path="publication-templates"
+      label="Шаблон матеріалу" value={material.template_id} selected={template.data} describe={item => item.name}
+      onChange={id => change('template_id', Number(id) || '')} />
+    <CatalogPicker request={request} revision={revision} path={root + '/media'}
+      label="Вкладення матеріалу" placeholder="Без вкладення" value={material.media_id} selected={media.data}
+      describe={item => `${item.kind === 'photo' ? 'Фото' : 'Відео'} · ${item.id.slice(0, 8)}`}
+      onChange={id => change('media_id', id || null)} />
+  </>
+}
+
+function ExtraMaterials({ form, chats, request, revision, onChange, profile, dirty, accounts, apiUrl }) {
+  const [preview, setPreview] = useState(null)
+  const values = form.extra_materials
+  const room = values.length + form.chat_ids.length < 100
+  const groups = form.chat_ids.map(id => ({ id, title: chats.find(item => item.telegram_chat_id === id)?.title ?? String(id) }))
+  const replace = (index, value) => onChange(values.map((item, offset) => offset === index ? value : item))
+  function move(index, direction) {
+    const next = [...values]
+    const destination = index + direction
+    next[index] = values[destination]
+    next[destination] = values[index]
+    onChange(next)
+  }
+  return <div className="space-y-3">
+    <p className="text-sm text-gray-300">Додаткових матеріалів {values.length}</p>
+    <button type="button" className={button} disabled={!room || !groups.length}
+      onClick={() => onChange([...values, { chat_id: '', vacancy_id: '', template_id: '', scheduled_at: '', media_id: null }])}>
+      Додати повідомлення
+    </button>
+    {values.map((material, index) => <details key={index} className="space-y-3 rounded-xl border border-white/10 p-3">
+      <summary className="cursor-pointer font-medium">Матеріал {index + 1} · {groups.find(group => group.id === material.chat_id)?.title ?? 'Виберіть групу'}</summary>
+      <div className="flex flex-wrap gap-2">
+        <button type="button" className={button} disabled={index === 0} onClick={() => move(index, -1)}>Вище</button>
+        <button type="button" className={button} disabled={index === values.length - 1} onClick={() => move(index, 1)}>Нижче</button>
+        <button type="button" className={button} disabled={!room}
+          onClick={() => onChange([...values, { ...material, vacancy_id: '' }])}>Копіювати</button>
+        <button type="button" className={button} onClick={() => onChange(values.filter((_, offset) => offset !== index))}>Видалити</button>
+        <button type="button" className={button} disabled={!profile || dirty} onClick={async () => {
+          const key = `${profile.revision}:${material.chat_id}:${material.vacancy_id}`
+          try {
+            const result = await request(route(`${root}/profiles/${profile.id}/preview`, {
+              chat_id: material.chat_id, vacancy_id: material.vacancy_id,
+            }))
+            setPreview({ key, result })
+          } catch (error) {
+            setPreview({ key, error: uiError(error.message) })
+          }
+        }}>Переглянути матеріал</button>
+      </div>
+      <MaterialFields material={material} groups={groups} request={request} revision={revision}
+        change={(field, value) => replace(index, { ...material, [field]: value })} />
+      {!dirty && preview?.key === `${profile?.revision}:${material.chat_id}:${material.vacancy_id}` && <>
+        <Feedback result={preview} />
+        <Preview value={preview.result} accounts={accounts} apiUrl={apiUrl} />
+      </>}
+    </details>)}
+  </div>
+}
+
+function EditorPreview({ profile, form, chats, request, dirty, accounts, apiUrl, revision }) {
+  const [chat, setChat] = useState('')
+  const [result, setResult] = useState(null)
+  const [refresh, setRefresh] = useState(0)
+  const chosen = form.chat_ids.includes(Number(chat)) ? chat : ''
+  const payload = dirty || !profile ? JSON.stringify(profilePayload(form)) : null
+  const endpoint = chosen && (payload && payload !== 'null' ? route(root + '/preview', { chat_id: chosen })
+    : (!dirty && profile ? route(`${root}/profiles/${profile.id}/preview`, { chat_id: chosen }) : null))
+  const key = `${endpoint}:${payload}:${refresh}:${revision}`
+  useEffect(() => {
+    if (!endpoint) return
+    const controller = new AbortController()
+    const timer = setTimeout(async () => {
+      try {
+        const options = payload ? { ...json('POST', JSON.parse(payload)), signal: controller.signal }
+          : { signal: controller.signal }
+        const data = await request(endpoint, options)
+        if (!controller.signal.aborted) setResult({ key, data })
+      } catch (error) {
+        if (!controller.signal.aborted) setResult({ key, error: uiError(error.message) })
+      }
+    }, 450)
+    return () => { controller.abort(); clearTimeout(timer) }
+  }, [endpoint, key, payload, request])
+  const current = result?.key === key ? result : null
+  return <div className="space-y-2">
+    <Field label="Джерело попереднього перегляду"><select className={input} value={chosen} onChange={e => setChat(e.target.value)}>
+      <option value="">Вибрати групу</option>{form.chat_ids.map(id => <option key={id} value={id}>{chats.find(item => item.telegram_chat_id === id)?.title ?? id}</option>)}
+    </select></Field>
+    <button type="button" className={button} disabled={!endpoint} onClick={() => setRefresh(value => value + 1)}>
+      Переглянути матеріал і правила
+    </button>
+    {current?.error && <p role="alert" className="text-sm text-red-300">{current.error}</p>}
+    <Preview value={current?.data} accounts={accounts} apiUrl={apiUrl} />
+  </div>
+}
+
+function Control({ Section, profile, dirty, request, revision, perform, chats, accounts, busy, coordinator, apiUrl }) {
   const [simulation, setSimulation] = useState(null)
   const [confirmed, setConfirmed] = useState(false)
   const [recruiters, setRecruiters] = useState(false)
+  const [approvedMaterials, setApprovedMaterials] = useState([])
   const history = useData(request, profile && route(root + '/runs', { profile_id: profile.id, limit: 10 }), revision, 3000)
   const current = history.data?.find(run => active.includes(run.status)) ?? history.data?.[0]
   const tasks = useData(request, current ? `${root}/runs/${current.id}/tasks?limit=100` : null, revision, 3000)
   const canRun = profile?.enabled && !dirty && !active.includes(current?.status) && !coordinator?.automation?.emergency_stopped
   const live = profile && !profile.dry_run
+  const separateApprovals = Boolean(profile?.extra_materials?.length)
   function simulate() {
     setSimulation(null)
     setConfirmed(false)
     setRecruiters(false)
+    setApprovedMaterials([])
     perform(async () => {
       setSimulation(await request(`${root}/profiles/${profile.id}/simulate`, { method: 'POST' }))
       return 'Симуляцію завершено.'
@@ -159,6 +365,7 @@ function Control({ Section, profile, dirty, request, revision, perform, chats, a
     perform(async () => {
       await request(`${root}/profiles/${profile.id}/start`, json('POST', live ? {
         confirm_publish: confirmed, confirm_recruiters: recruiters, approval_token: simulation.approval_token,
+        approved_materials: approvedMaterials,
       } : {}))
       setSimulation(null)
       return 'Запуск додано до спільного календаря.'
@@ -175,23 +382,39 @@ function Control({ Section, profile, dirty, request, revision, perform, chats, a
         <div className="flex flex-wrap gap-2">
           <button type="button" className={button} disabled={dirty || busy} onClick={simulate}>Симулювати кампанію</button>
           <button type="button" className={primary} disabled={busy || !canRun || !simulation?.eligible
-            || (live && (!confirmed || !recruiters || !coordinator?.automation?.enabled || coordinator?.paused))} onClick={start}>
+            || (live && (!confirmed || !recruiters || !coordinator?.automation?.enabled || coordinator?.paused ||
+              (separateApprovals && approvedMaterials.length !== simulation.sources.length)))} onClick={start}>
             {live ? 'Запланувати підтверджену публікацію' : 'Запланувати тестовий запуск'}
           </button>
         </div>
-        {!dirty && <Preview value={simulation} accounts={accounts} />}
+        {!dirty && <Preview value={simulation} accounts={accounts} apiUrl={apiUrl} />}
         {!dirty && live && simulation?.eligible && <div className="space-y-2">
           <Check label="Підтверджую цей матеріал, групи й час публікації" checked={confirmed} onChange={setConfirmed} />
           <Check label="Підтверджую, що вибрані акаунти належать справжнім рекрутерам" checked={recruiters} onChange={setRecruiters} />
+          {separateApprovals && simulation.sources.map((source, index) => <Check key={source.material_token}
+            label={`Погоджую матеріал ${index + 1} · ${source.title ?? source.chat_id} · ${dateLabel(source.scheduled_at)}`}
+            checked={approvedMaterials.includes(source.material_token)}
+            onChange={checked => setApprovedMaterials(current => checked ? [...current, source.material_token]
+              : current.filter(token => token !== source.material_token))} />)}
         </div>}
       </>}
     </Section>
-    <Section title="Виконання кампанії">
+    <Section title="Запуск і журнали">
       <Feedback result={history} /><Feedback result={tasks} />
       {current ? <div className="space-y-3">
         <p>{statuses[current.status]} · запуск #{current.id} · оброблено {current.processed} із {current.total}</p>
         <progress aria-label="Прогрес кампанії" className="w-full accent-[#a3ff12]" value={current.processed} max={Math.max(current.total, 1)} />
         <Counts counts={current.counts} />
+        <dl className="grid gap-2 sm:grid-cols-2 xl:grid-cols-4">
+          {[
+            ['Цілі', current.total],
+            ['Доставлено', current.counts.published ?? 0],
+            ['Видалено після публікації', '—'],
+            ['Помилки', current.counts.failed ?? 0],
+          ].map(([label, value]) => <div key={label} className="rounded-xl border border-white/10 bg-white/[0.03] p-3">
+            <dt className="text-xs text-gray-400">{label}</dt><dd className="text-xl font-semibold">{value}</dd>
+          </div>)}
+        </dl>
         {active.includes(current.status) && <div className="flex flex-wrap gap-2">
           {current.status === 'running' ? <button type="button" className={button} disabled={busy} onClick={() => control('pause')}>Пауза кампанії</button>
             : <button type="button" className={button} disabled={busy} onClick={() => control('resume')}>Відновити кампанію</button>}
@@ -204,8 +427,34 @@ function Control({ Section, profile, dirty, request, revision, perform, chats, a
   </div>
 }
 
-export default function ChatMailingsPage({ Section, SourceImportPanel, apiUrl }) {
-  const [tab, setTab] = useState('profiles')
+function AccountDialog({ onClose, onConfirm, initial, children }) {
+  const ref = useRef(null)
+  const [selection, setSelection] = useState(initial)
+  useEffect(() => { ref.current.showModal() }, [])
+  return <dialog ref={ref} onClose={onClose} className="m-auto max-h-[90vh] w-[min(94vw,64rem)] overflow-y-auto rounded-2xl border border-white/15 bg-[#0d100e] p-4 text-white backdrop:bg-black/70">
+    <div className="mb-3 flex items-center justify-between gap-3">
+      <h2 className="font-semibold">Вибір акаунтів</h2>
+      <div className="flex gap-2">
+        <button className={button} type="button" onClick={() => ref.current.close()}>Скасувати</button>
+        <button className={primary} type="button" onClick={() => { onConfirm(selection); ref.current.close() }}>Готово</button>
+      </div>
+    </div>
+    {children(selection, setSelection)}
+  </dialog>
+}
+
+function Fold({ Section, id, title, open, toggle, children }) {
+  return <div id={id} className="scroll-mt-24">
+    <Section title={title} badge={<button type="button" className={button} aria-expanded={open}
+      onClick={toggle}>{open ? 'Згорнути' : 'Розгорнути'}</button>}>
+      {open && children}
+    </Section>
+  </div>
+}
+
+export default function ChatMailingsPage({ Section, SourceImportPanel, apiUrl, openCandidates }) {
+  const [accountPicker, setAccountPicker] = useState(false)
+  const [panels, setPanels] = useState({})
   const [profile, setProfile] = useState(null)
   const [form, setForm] = useState(defaultProfile)
   const [dirty, setDirty] = useState(false)
@@ -225,17 +474,27 @@ export default function ChatMailingsPage({ Section, SourceImportPanel, apiUrl })
   const accounts = useData(request, 'accounts', revision)
   const chats = useData(request, 'chats', revision)
   const policies = useData(request, 'publication-sources?limit=200', revision)
-  const vacancy = useData(request, tab === 'editor' && form.vacancy_id ? `vacancies/${form.vacancy_id}` : null, revision)
-  const media = useData(request, tab === 'sources' && form.media_id ? `${root}/media/${form.media_id}/metadata` : null, revision)
+  const vacancy = useData(request, form.vacancy_id ? `vacancies/${form.vacancy_id}` : null, revision)
+  const media = useData(request, form.media_id ? `${root}/media/${form.media_id}/metadata` : null, revision)
   const coordinator = useData(request, 'coordinator/status', revision, 3000)
   const recruiters = accounts.data?.filter(a => a.role === 'recruiting') ?? empty
   const catalog = chats.data?.filter(chat => ['group', 'supergroup', 'channel'].includes(chat.chat_type)) ?? empty
   function select(row) {
     setProfile(row)
-    setForm(row ? { ...Object.fromEntries(Object.keys(defaultProfile).map(key => [key, row[key]])), scheduled_at: localTime(row.scheduled_at) } : defaultProfile)
+    setForm(row ? { ...Object.fromEntries(Object.keys(defaultProfile).map(key => [key, row[key] ?? defaultProfile[key]])),
+      scheduled_at: localTime(row.scheduled_at),
+      extra_materials: (row.extra_materials ?? []).map(item => ({ ...item, scheduled_at: localTime(item.scheduled_at) })),
+    } : defaultProfile)
     setDirty(false)
   }
-  function edit(key, value) { setForm(current => ({ ...current, [key]: value })); setDirty(true) }
+  function edit(key, value) {
+    setForm(current => ({
+      ...current, [key]: value,
+      ...(key === 'chat_ids' && { chat_templates: current.chat_templates.filter(item => value.includes(item.chat_id)) }),
+      ...(key === 'chat_ids' && { extra_materials: current.extra_materials.filter(item => !item.chat_id || value.includes(item.chat_id)) }),
+    }))
+    setDirty(true)
+  }
   async function perform(operation) {
     if (busy) return
     setBusy(true)
@@ -252,10 +511,8 @@ export default function ChatMailingsPage({ Section, SourceImportPanel, apiUrl })
   }
   async function save() {
     await perform(async () => {
-      if (!form.name.trim() || !form.account_ids.length || !form.chat_ids.length || !form.vacancy_id || !form.template_id || !form.scheduled_at) {
-        throw new Error('Вкажіть назву, рекрутерів, групи, вакансію, шаблон і час у відповідних вкладках.')
-      }
-      const payload = { ...form, scheduled_at: new Date(form.scheduled_at).toISOString(), grace_minutes: Number(form.grace_minutes) }
+      const payload = profilePayload(form)
+      if (!payload) throw new Error('Заповніть назву, акаунти, групи, матеріали та коректний час публікацій.')
       select(await request(profile ? `${root}/profiles/${profile.id}` : root + '/profiles', json(profile ? 'PUT' : 'POST', payload)))
       return 'Профіль кампанії збережено.'
     })
@@ -264,7 +521,21 @@ export default function ChatMailingsPage({ Section, SourceImportPanel, apiUrl })
     if (confirm && !window.confirm(confirm)) return
     perform(async () => { await request(`coordinator/${path}`, { method: 'POST' }); return message })
   }
+  function show(id) {
+    if (id === 'accounts') {
+      setAccountPicker(true)
+      return
+    }
+    setPanels(current => ({ ...current, [id]: true }))
+    document.getElementById('mailing-' + id)?.scrollIntoView({ block: 'start' })
+  }
+  const toggle = id => () => setPanels(current => ({ ...current, [id]: !current[id] }))
   const status = coordinator.data
+  const missing = [
+    ['account_ids', 'Виберіть акаунти'], ['chat_ids', 'Виберіть групи'],
+    ['vacancy_id', 'Виберіть перевірену вакансію'], ['template_id', 'Додайте шаблон'],
+    ['scheduled_at', 'Вкажіть майбутній час публікації'],
+  ].filter(([field]) => !form[field] || form[field].length === 0)
   const historyProps = { Section, apiUrl, request, revision, chats: catalog, accounts: recruiters, perform }
   return <div className="space-y-4">
     <Section title="Розсилки в чати" description="Кампанії погоджених публікацій перевірених вакансій">
@@ -274,14 +545,16 @@ export default function ChatMailingsPage({ Section, SourceImportPanel, apiUrl })
           <button type="button" className={primary} onClick={save} disabled={busy || !dirty}>Зберегти профіль</button>
         </div>
         <div className="flex flex-wrap gap-2" aria-label="Вкладки розсилок у чати">
-          {tabs.map(([id, label]) => <button key={id} type="button" aria-pressed={tab === id}
-            className={tab === id ? primary : button} onClick={() => setTab(id)}>{label}</button>)}
+          {tabs.map(([id, label]) => <button key={id} type="button"
+            className={button} onClick={() => show(id)}>{label}</button>)}
         </div>
         <Feedback result={result} />
       </div>
     </Section>
-    <Section title="Спільний координатор">
+    <Section title="Стан акаунтів і спільної черги">
       <Feedback result={coordinator} />
+      <p className="text-sm text-gray-300">Підключені рекрутери {recruiters.filter(account => account.status === 'connected').length}
+        {' · '}У черзі {status?.tasks?.pending ?? '—'} · У роботі {status?.tasks?.running ?? '—'}</p>
       {status && <>
         <p className="text-sm text-gray-300">{status.automation.emergency_stopped ? 'Діє аварійна зупинка'
           : status.paused ? (status.pause_reason === 'rate_limit' ? `Обмеження Telegram до ${dateLabel(status.paused_until)}` : 'Координатор на паузі')
@@ -298,7 +571,18 @@ export default function ChatMailingsPage({ Section, SourceImportPanel, apiUrl })
         </div>
       </>}
     </Section>
-    {tab === 'profiles' && <>
+    <Section title="Акаунти" badge={<strong>{form.account_ids.length} / 100</strong>}>
+      <button className={button} type="button" onClick={() => setAccountPicker(true)}>Вибрати акаунти</button>
+    </Section>
+    {accountPicker && <AccountDialog initial={form.account_ids} onClose={() => setAccountPicker(false)}
+      onConfirm={ids => { if (ids !== form.account_ids) edit('account_ids', ids) }}>
+      {(ids, setIds) => <Section title="Пул рекрутерів">
+        <Feedback result={accounts} />
+        <Recruiters accounts={accounts.data ?? empty} selected={ids} setSelected={setIds} request={request}
+          perform={perform} revision={revision} onHoursSaved={() => setRevision(value => value + 1)} />
+      </Section>}
+    </AccountDialog>}
+    <div id="mailing-profiles" className="space-y-3 scroll-mt-24">
       <Profiles Section={Section} request={request} revision={revision} profile={profile} onSelect={select} perform={perform} dirty={dirty} />
       <Section title="Налаштування профілю">
         <div className="space-y-3">
@@ -309,36 +593,86 @@ export default function ChatMailingsPage({ Section, SourceImportPanel, apiUrl })
           }} />
         </div>
       </Section>
-    </>}
-    {tab === 'accounts' && <Section title="Пул рекрутерів"><Feedback result={accounts} /><Recruiters accounts={recruiters} selected={form.account_ids}
-      setSelected={ids => edit('account_ids', ids)} request={request} perform={perform} onHoursSaved={() => setRevision(value => value + 1)} /></Section>}
-    {tab === 'sources' && <Section title="Спільний каталог і правила"><Feedback result={chats} /><Feedback result={policies} /><Sources
+    </div>
+    <div className="grid items-start gap-4 xl:grid-cols-[minmax(0,1fr)_minmax(0,1.15fr)]">
+      <div className="min-w-0 space-y-4">
+    <div id="mailing-sources" className="scroll-mt-24"><Section title="Спільний каталог і правила"><Feedback result={chats} /><Feedback result={policies} /><Sources
       chats={catalog} policies={policies.data ?? empty} accountIds={form.account_ids} selected={form.chat_ids}
       setSelected={ids => edit('chat_ids', ids)} request={request} perform={perform} revision={revision} SourceImportPanel={SourceImportPanel}
-      mediaKind={media.data?.kind} /></Section>}
-    {tab === 'editor' && <Section title="Редактор публікацій">
+      mediaKind={media.data?.kind} vacancyId={form.vacancy_id} /></Section></div>
+        <Section title="Обробка помилок">
+          <Check label="Пропускати некритичні помилки" checked={form.skip_noncritical_errors}
+            onChange={value => edit('skip_noncritical_errors', value)} />
+          <p className="mt-2 text-xs text-gray-400">Пошкоджений матеріал позначається в журналі. Коли перемикач вимкнено, такий збій ставить кампанію на паузу. Дозволи й обмеження Telegram діють окремо.</p>
+        </Section>
+        <Section title="Попередній перегляд">
+      <EditorPreview key={profile?.id} profile={profile} form={form} chats={catalog} request={request}
+        dirty={dirty} accounts={recruiters} apiUrl={apiUrl} revision={revision} />
+        </Section>
+        <Section title="До запуску залишилося">
+          {missing.length
+            ? <ul className="list-inside list-disc space-y-1 text-sm text-amber-300">
+                {missing.map(([field, label]) => <li key={field}>{label}</li>)}
+              </ul>
+            : <p className="text-sm text-gray-300">Збережіть зміни й перевірте погодження та ліміти в симуляції.</p>}
+        </Section>
+      </div>
+      <div className="min-w-0 space-y-4">
+    <div id="mailing-editor" className="scroll-mt-24"><Section title="Редактор публікацій">
       <Feedback result={vacancy} />
       <CatalogPicker request={request} revision={revision} path="vacancies" params={{ status: 'verified' }}
         label="Перевірена вакансія" placeholder="Вибрати вакансію" value={form.vacancy_id} selected={vacancy.data}
         onChange={id => edit('vacancy_id', Number(id) || '')} accept={item => item.current}
         describe={item => `${item.title} · ${item.country}${item.current ? '' : ' · втратила чинність'}`} />
-      <Templates request={request} perform={perform} revision={revision} selected={form.template_id} onSelect={id => edit('template_id', id)} />
+      <Templates request={request} perform={perform} revision={revision} selected={form.template_id}
+        onSelect={id => edit('template_id', id)} vacancyId={form.vacancy_id} busy={busy} />
       <Media apiUrl={apiUrl} request={request} perform={perform} revision={revision} value={form.media_id} onChange={id => edit('media_id', id)} />
-      <EditorPreview key={`${profile?.revision}:${revision}`} profile={profile} chats={catalog} request={request}
-        perform={operation => operation().catch(error => setResult({ error: uiError(error.message) }))} dirty={dirty} accounts={recruiters} />
-    </Section>}
-    {tab === 'calendar' && <>
+        </Section></div>
+        <Section title="Редактор матеріалів">
+          <ExtraMaterials form={form} chats={catalog} request={request} revision={revision} profile={profile}
+            dirty={dirty} accounts={recruiters} apiUrl={apiUrl}
+            onChange={items => edit('extra_materials', items)} />
+        </Section>
+        <Section title="Індивідуальні тексти для чатів">
+          <ChatTemplates chats={catalog} selected={form.chat_ids} values={form.chat_templates}
+            onChange={value => edit('chat_templates', value)} request={request} revision={revision} />
+        </Section>
+        <Section title="Вхідні звернення">
+          <p className="text-sm text-gray-300">Підготуйте локальну чернетку відповіді на добровільне звернення кандидата.</p>
+          <button type="button" className={button + ' mt-2'} onClick={() => {
+            if (!dirty || window.confirm('Відкинути незбережені зміни й відкрити кандидатів?')) openCandidates()
+          }}>Відкрити кандидатів</button>
+        </Section>
+      </div>
+    </div>
+    <Fold Section={Section} id="mailing-calendar" title="Темп і режим роботи" open={Boolean(panels.calendar)} toggle={toggle('calendar')}>
       <Section title="Час і робочі години">
         <div className={grid}>
           <Field label={`Погоджена дата й час (${Intl.DateTimeFormat().resolvedOptions().timeZone})`}><input className={input} type="datetime-local" value={form.scheduled_at} onChange={e => edit('scheduled_at', e.target.value)} /></Field>
           <Field label="Допустиме запізнення у хвилинах"><input className={input} type="number" min="1" max="120" value={form.grace_minutes} onChange={e => edit('grace_minutes', e.target.value)} /></Field>
         </div>
         <Hours title="Робочий графік кампанії" value={form.hours} onChange={value => edit('hours', value)} />
+        <details className="space-y-3 rounded-xl border border-white/10 p-3">
+          <summary className="cursor-pointer text-sm font-medium">Особливі налаштування</summary>
+          <div className={grid}>
+            <Field label="Мінімальний інтервал профілю у хвилинах"><input className={input} type="number" min="1" max="10080"
+              value={form.min_interval_minutes} onChange={e => edit('min_interval_minutes', e.target.value)} /></Field>
+            <Field label="Максимум погоджених публікацій"><input className={input} type="number" min="1" max="100"
+              value={form.max_publications} onChange={e => edit('max_publications', e.target.value)} /></Field>
+            <Field label="Максимум одночасних завдань профілю"><input className={input} type="number" min="1" max="8"
+              value={form.task_concurrency} onChange={e => edit('task_concurrency', e.target.value)} /></Field>
+          </div>
+        </details>
         <p className="text-sm text-gray-400">Частоту налаштовують у правилах групи. Конфлікти робочих годин, квоти й мінімального інтервалу показує симуляція.</p>
       </Section>
       <History {...historyProps} calendar />
-    </>}
-    {tab === 'control' && <Control key={profile?.revision} {...historyProps} profile={profile} dirty={dirty} busy={busy} coordinator={status} />}
-    {tab === 'history' && <History {...historyProps} />}
+    </Fold>
+    <div id="mailing-control" className="scroll-mt-24"><Control key={profile?.revision} {...historyProps} profile={profile} dirty={dirty} busy={busy} coordinator={status} /></div>
+    <Fold Section={Section} id="mailing-history" title="Статистика та історія" open={Boolean(panels.history)} toggle={toggle('history')}>
+      <History {...historyProps} />
+    </Fold>
+    <Fold Section={Section} id="mailing-blacklist" title="Чорний список груп" open={Boolean(panels.blacklist)} toggle={toggle('blacklist')}>
+      <MailingExclusions apiUrl={apiUrl} request={request} perform={perform} revision={revision} busy={busy} />
+    </Fold>
   </div>
 }

@@ -8,7 +8,10 @@ from automation_control import automation_allowed
 from coordinator_service import account_coordinator
 from mailing_media import available_media, media_path
 from mailing_models import MailingMedia, MailingRun, MailingRunAccount, MailingSlot, MailingSourceApproval
-from mailing_rules import finish_mailing_runs, fits_hours, mailing_dispatch_allowed, mailing_plan_current, respects_interval
+from mailing_rules import (
+    MailingMaterialError, exclude_mailing_sources, finish_mailing_runs, fits_hours, mailing_dispatch_allowed,
+    mailing_plan_current, respects_interval,
+)
 from models import (
     CoordinatorRoleWorkHours, CoordinatorTask, PublicationDraft, PublicationPlan, RecruitingSourcePolicy,
     TelegramAccount, TelegramAccountAvailability, TelegramAccountChat, TelegramAccountWorkHours, TelegramChat,
@@ -42,11 +45,17 @@ def publishing_account(task: CoordinatorTask):
 
 async def update_publication_outcome(
     db: AsyncSession, plan_id: int, expected_status: str, status: str, message_id: int | None = None,
+    *, pause_for_local_error: int | None = None,
 ) -> None:
     now = utc_now()
-    await db.execute(update(PublicationPlan).where(
+    updated = await db.scalar(update(PublicationPlan).where(
         PublicationPlan.id == plan_id, PublicationPlan.status == expected_status,
-    ).values(status=status, telegram_message_id=message_id, finished_at=now))
+    ).values(status=status, telegram_message_id=message_id, finished_at=now).returning(PublicationPlan.id))
+    if updated is not None and pause_for_local_error is not None:
+        await db.execute(update(MailingRun).where(
+            MailingRun.id == pause_for_local_error, MailingRun.status == "running",
+            MailingRun.snapshot["skip_noncritical_errors"].as_boolean().is_(False),
+        ).values(status="paused"))
     await finish_mailing_runs(db, now, plan_id=plan_id)
     await db.commit()
 
@@ -97,7 +106,8 @@ async def run_publication_task(db: AsyncSession, task: CoordinatorTask) -> None:
                  or await db.get(CoordinatorRoleWorkHours, "recruiting", populate_existing=True))
         if hours and not fits_hours({"timezone": hours.timezone, "windows": hours.windows}, now):
             return False
-        if not await respects_interval(db, task.chat_id, now, approval.min_interval_minutes, plan_id=plan_id):
+        interval = max(approval.min_interval_minutes, run.snapshot.get("min_interval_minutes", 1))
+        if not await respects_interval(db, task.chat_id, now, interval, plan_id=plan_id):
             return False
         if media_id:
             current_media = await db.get(MailingMedia, media_id, populate_existing=True)
@@ -109,9 +119,16 @@ async def run_publication_task(db: AsyncSession, task: CoordinatorTask) -> None:
 
     if plan.status == "planned" and await requeue_paused():
         return
-    if plan.status != "planned" or not text.strip() or len(text) > 4096:
-        await update_publication_outcome(db, plan_id, "planned", "failed")
+    if plan.status != "planned":
         raise ValueError("Publication content is unavailable")
+    if not text.strip() or len(text.encode("utf-16-le")) // 2 > (1024 if media_id else 4096):
+        await update_publication_outcome(db, plan_id, "planned", "failed", pause_for_local_error=run_id)
+        if run_id is not None:
+            raise MailingMaterialError("content_invalid")
+        raise ValueError("Publication content is unavailable")
+    if media_id and (media is None or not await asyncio.to_thread(available_media, media)):
+        await update_publication_outcome(db, plan_id, "planned", "failed", pause_for_local_error=run_id)
+        raise MailingMaterialError("media_unavailable")
     settings = await asyncio.to_thread(account_coordinator.get_settings)
     now = utc_now()
     if not await campaign_ready(now):
@@ -165,7 +182,9 @@ async def run_publication_task(db: AsyncSession, task: CoordinatorTask) -> None:
         if phone is None:
             raise PublicationNotSent("Recruiting account is unavailable")
         message_id = await publish_recruiting_announcement(phone, task.chat_id, text, can_send, **attachment)
-    except PublicationNotSent:
+    except PublicationNotSent as error:
+        if run_id is not None and error.source_reason:
+            await exclude_mailing_sources(db, [task.chat_id], error.source_reason, utc_now())
         await update_publication_outcome(db, plan_id, "processing", "failed")
         raise
     except (FloodWaitError, SlowModeWaitError):

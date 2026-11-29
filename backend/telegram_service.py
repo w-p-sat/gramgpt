@@ -88,7 +88,9 @@ def guarded_telegram_read(operation):
 
 
 class PublicationNotSent(ValueError):
-    pass
+    def __init__(self, message, *, source_reason=None):
+        super().__init__(message)
+        self.source_reason = source_reason
 
 
 _publication_upload = asyncio.Lock()
@@ -378,10 +380,12 @@ async def publish_recruiting_announcement(phone: str, chat_id: int, text: str, c
         entity = await client.get_entity(chat_id)
         dialog = account_dialog(entity)
         if dialog is None or dialog.chat_id != chat_id:
-            raise PublicationNotSent("Publication source is unavailable")
+            left_chat = isinstance(entity, (Chat, Channel)) and entity.left and get_peer_id(entity) == chat_id
+            source_reason = "removed" if left_chat else None
+            raise PublicationNotSent("Publication source is unavailable", source_reason=source_reason)
         permission = "can_post" if dialog.chat_type == "channel" else "can_send_text"
         if dialog.chat_type not in ("channel", "group", "supergroup") or dialog.rights.get(permission) is not True:
-            raise PublicationNotSent("Publication rights are unavailable")
+            raise PublicationNotSent("Publication rights are unavailable", source_reason="access_lost")
         if not await can_send():
             raise PublicationNotSent("Publication approval was withdrawn")
         if attachment is None:
