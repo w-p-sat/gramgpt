@@ -488,7 +488,7 @@ function AccountChatsPanel({ account, onClose }) {
   )
 }
 
-function SourceImportPanel({ chats, importPath = '/api/chat-sources/import', paginated = false }) {
+function SourceImportPanel({ chats, importPath = '/api/chat-sources/import', paginated = false, compact = false }) {
   const [input, setInput] = useState('')
   const [references, setReferences] = useState(null)
   const [result, setResult] = useState(null)
@@ -550,17 +550,17 @@ function SourceImportPanel({ chats, importPath = '/api/chat-sources/import', pag
     }
   }
 
-  return (
-    <Section title="Імпорт джерел">
-      <form onSubmit={submit} className="space-y-3">
-        <label htmlFor="source-import" className="block text-sm text-gray-300">
+  const content = <>
+      <form onSubmit={submit} className={compact ? 'mailing-import' : 'space-y-3'}>
+        <label htmlFor="source-import" className={compact ? 'sr-only' : 'block text-sm text-gray-300'}>
           Ім’я користувача, публічне посилання t.me або Telegram ID. По одному джерелу на рядок.
         </label>
         <textarea id="source-import" value={input} onChange={event => setInput(event.target.value)}
-          rows={4} className="w-full rounded-xl border border-white/10 bg-black/20 p-3 text-sm text-white" />
+          rows={compact ? 2 : 4} placeholder={compact ? '@username, t.me/посилання або ID · по одному на рядок' : undefined}
+          className="w-full rounded-xl border border-white/10 bg-black/20 p-3 text-sm text-white" />
         <button type="submit" disabled={saving || (!references && !error) || !input.trim()}
           className="rounded-xl bg-[#a3ff12] px-3 py-2 text-sm font-semibold text-black disabled:opacity-40">
-          {saving ? 'Імпорт…' : 'Імпортувати'}
+          {saving ? 'Імпорт…' : compact ? 'Додати' : 'Імпортувати'}
         </button>
       </form>
       {result && <p role="status" className="text-sm text-gray-300">
@@ -580,8 +580,8 @@ function SourceImportPanel({ chats, importPath = '/api/chat-sources/import', pag
           Наступна
         </button>
       </div>}
-    </Section>
-  )
+  </>
+  return compact ? content : <Section title="Імпорт джерел">{content}</Section>
 }
 
 const sourceOperations = [
@@ -5451,11 +5451,13 @@ export default function App() {
         </header>
 
         <main className="mx-auto max-w-[1600px] p-5 lg:p-8">
-          <div className="mb-7 flex flex-wrap items-end justify-between gap-4">
+          <div className={`flex flex-wrap items-end justify-between gap-4 ${active === 'Campaigns' ? 'mx-auto mb-4 max-w-[76rem]' : 'mb-7'}`}>
             <div>
-              <div className="text-xs text-gray-500">Ваш робочий простір</div>
-              <h1 className="mt-2 text-2xl font-bold tracking-tight text-white lg:text-3xl">{pageLabels[active] ?? active}</h1>
-              <p className="mt-2 text-xs text-gray-500">Керуйте робочим простором Telegram в одному місці.</p>
+              {active !== 'Campaigns' && <div className="text-xs text-gray-500">Ваш робочий простір</div>}
+              <h1 className={active === 'Campaigns' ? 'text-xl font-bold tracking-tight text-sky-200' : 'mt-2 text-2xl font-bold tracking-tight text-white lg:text-3xl'}>{pageLabels[active] ?? active}</h1>
+              <p className="mt-2 text-xs text-gray-400">{active === 'Campaigns'
+                ? 'Плануйте публікації вакансій у погоджених групах.'
+                : 'Керуйте робочим простором Telegram в одному місці.'}</p>
             </div>
             <div className="flex items-center gap-2 rounded-xl border border-white/[0.07] bg-[#111512] px-3 py-2 text-[11px] text-gray-400">
               <Activity size={14} className="text-[#a3ff12]"/>
@@ -5481,7 +5483,7 @@ export default function App() {
             </Suspense>
           ) : active === 'Campaigns' ? (
             <Suspense fallback={<p role="status" className="text-sm text-gray-400">Завантаження розсилок…</p>}>
-              <ChatMailingsPage Section={Section} SourceImportPanel={SourceImportPanel} apiUrl={API_URL}
+              <ChatMailingsPage SourceImportPanel={SourceImportPanel} apiUrl={API_URL}
                 openCandidates={context => { setMailingDialogue(context); setActive('Кандидати') }} />
             </Suspense>
           ) : active === 'Task Manager' ? (

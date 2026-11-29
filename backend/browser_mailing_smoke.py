@@ -45,6 +45,10 @@ async def seed_catalog(fixture, client):
 
 
 class ChromePage:
+    visible = """e.getClientRects().length &&
+        [...document.querySelectorAll('details:not([open])')].every(
+            panel => !panel.contains(e) || panel.firstElementChild.contains(e))"""
+
     def __init__(self, socket):
         self.socket = socket
         self.sequence = 0
@@ -88,20 +92,26 @@ class ChromePage:
                     await asyncio.sleep(0.15)
                 return value
         except TimeoutError:
-            raise AssertionError(f"Missing {expression}\n" + await self.evaluate("document.body.innerText.slice(-2200)")) from None
+            context = await self.evaluate("""JSON.stringify({
+                feedback: [...document.querySelectorAll('[role=alert], [role=status]')].map(node => node.textContent),
+                view: document.body.innerText.slice(-2200)
+            })""")
+            raise AssertionError(f"Missing {expression}\n{context}") from None
 
     async def contains(self, text):
         await self.wait(f"document.body.innerText.includes({json.dumps(text)})")
 
     async def click(self, name):
-        selector = (f"[...document.querySelectorAll('button,a')].find(e => !e.disabled && "
+        selector = (f"[...(document.querySelector('dialog[open]') ?? document).querySelectorAll('button,a,summary')]"
+                    f".find(e => !e.disabled && {self.visible} && "
                     f"(e.innerText.trim() === {json.dumps(name)} || e.getAttribute('aria-label') === {json.dumps(name)}))")
         await self.wait(f"Boolean({selector})")
         await self.evaluate(f"void setTimeout(() => ({selector}).click(), 0)")
 
     async def fill(self, label, value):
         selector = (
-            f"(() => {{const label = [...document.querySelectorAll('label')].find(e => [...e.childNodes].filter(n => n.nodeType===3)"
+            f"(() => {{const label = [...(document.querySelector('dialog[open]') ?? document).querySelectorAll('label')]"
+            f".find(e => {self.visible} && [...e.childNodes].filter(n => n.nodeType===3)"
             f".map(n => n.textContent).join('').trim() === {json.dumps(label)}); "
             "return label?.control ?? label?.querySelector('input,select,textarea');})()"
         )
@@ -137,9 +147,15 @@ async def exercise(page, fixture, base_url, downloads, video):
     await page.call("Page.navigate", url=base_url + "/index.html")
     await page.click("Розсилки в чати")
     await page.contains("Заготовки запуску")
+    await page.wait("""(() => {
+      const groups = document.querySelector('#mailing-sources').getBoundingClientRect();
+      const editor = document.querySelector('#mailing-editor').getBoundingClientRect();
+      return Math.abs(groups.top - editor.top) < 2 && editor.left > groups.left;
+    })()""")
     await page.capture("01-workspace")
+    await page.click("Заготовки запуску")
     await page.fill("Назва кампанії", "Браузерна кампанія")
-    await page.click("Telegram-акаунти")
+    await page.click("Вибрати акаунти")
     await page.click("Додати доступних рекрутерів")
     await page.contains("100 / 100 вибрано")
     await page.capture("02-account-picker")
@@ -153,7 +169,7 @@ async def exercise(page, fixture, base_url, downloads, video):
     await page.click("Синхронізувати членство")
     await page.contains("Членство та права оновлено.")
     await page.click("Готово")
-    await page.click("Групи та канали")
+    await page.click("З каталогу")
     await page.wait("Boolean(document.querySelector('#source-import'))")
     await page.evaluate("""(() => {
       const item = document.querySelector('#source-import');
@@ -170,7 +186,7 @@ async def exercise(page, fixture, base_url, downloads, video):
     await page.fill("Правила дозволяють фото", True)
     await page.click("Зберегти правила й погодження")
     await page.contains("Рекламні публікації погоджено")
-    await page.click("Редактор")
+    await page.click("Вакансія, шаблон і вкладення")
     for label in ("Перевірена вакансія", "Текстовий шаблон", "Збережене вкладення"):
         for _ in range(8):
             await page.click(f"Наступна сторінка — {label}")
@@ -179,6 +195,7 @@ async def exercise(page, fixture, base_url, downloads, video):
     await page.contains("Driver · Switzerland")
     await page.fill("Перевірена вакансія", str(fixture.vacancy))
     await page.click("AI-підготовка тексту")
+    await page.capture("07-ai-message")
     await page.click("Створити AI-чернетку")
     await page.contains("Чернетку створено.")
     await page.wait("[...document.querySelectorAll('textarea')].some(e => e.value.includes('Synthetic vacancy'))")
@@ -201,19 +218,30 @@ async def exercise(page, fixture, base_url, downloads, video):
     await page.contains("Додаткових матеріалів 2")
     await page.evaluate("document.querySelector('#mailing-editor').scrollIntoView()")
     await page.capture("03-message-editor")
-    for _ in range(2):
+    for remaining in (1, 0):
         await page.evaluate("""(() => {
           const card = [...document.querySelectorAll('summary')].find(e=>e.textContent.includes('Матеріал 1')).parentElement;
           [...card.querySelectorAll('button')].find(e=>e.textContent.trim()==='Видалити').click();
         })()""")
-        await page.contains(f"Додаткових матеріалів {1 - _}")
-    await page.click("Розклад")
+        if remaining:
+            await page.contains(f"Додаткових матеріалів {remaining}")
+        else:
+            await page.wait("!document.body.innerText.includes('Додаткових матеріалів')")
+    await page.click("Темп і режим роботи")
     value = await page.evaluate("new Date(Date.now() + 3600000).toISOString().slice(0,16)")
     await page.fill("Погоджена дата й час (UTC)", value)
+    await page.evaluate("document.querySelector('#mailing-calendar').scrollIntoView({block: 'start'})")
     await page.capture("04-schedule")
     await page.fill("Джерело попереднього перегляду", str(CHAT))
     await page.contains("Driver — Switzerland")
-    await page.fill("Режим нейродіалогів", "ai")
+    await page.click("Текст")
+    await page.fill("Текст стандартної відповіді", "Синтетична відповідь")
+    await page.contains("Синтетична відповідь")
+    await page.evaluate("document.querySelector('#mailing-dialogues').scrollIntoView({block: 'center'})")
+    await page.capture("08-text-dialogues")
+    await page.click("Режим AI-діалогів")
+    await page.capture("09-ai-dialogues")
+    await page.click("Власні пресети й інструкція")
     await page.click("Новий власний пресет")
     await page.fill("Назва власного пресету", "Офлайн-пресет")
     await page.fill("Власний промпт", "Стислий український вступ")
@@ -221,14 +249,12 @@ async def exercise(page, fixture, base_url, downloads, video):
     await page.contains("AI-пресет збережено.")
     await page.click("Архівувати AI-пресет")
     await page.contains("AI-пресет архівовано.")
-    await page.fill("Режим нейродіалогів", "off")
+    await page.click("Вимкнено")
     await page.click("Зберегти профіль")
     await page.contains("Профіль кампанії збережено.")
-    await page.click("Редактор")
     await page.fill("Джерело попереднього перегляду", str(CHAT))
     await page.click("Переглянути матеріал і правила")
     await page.contains("Driver — Switzerland")
-    await page.click("Профілі")
     await page.fill("Пошук кампаній", "БРАУЗЕРНА")
     await page.contains("Вимкнено · Тестовий режим")
     await page.fill("Назва копії", "Копія кампанії")
@@ -241,7 +267,7 @@ async def exercise(page, fixture, base_url, downloads, video):
     await page.fill("Кампанію увімкнено", True)
     await page.click("Зберегти профіль")
     await page.contains("Профіль кампанії збережено.")
-    await page.click("Управління")
+    await page.click("Новий запуск")
     await page.click("Симулювати кампанію")
     await page.contains("Умови виконано")
     await page.click("Запланувати тестовий запуск")
@@ -252,12 +278,15 @@ async def exercise(page, fixture, base_url, downloads, video):
     await page.contains("Виконується")
     runs = await page.request("chat-mailings/runs")
     await fixture.make_due(runs[0]["id"])
+    await page.click("Діагностика акаунтів і черги")
     await page.click("Увімкнути спільну автоматизацію")
     await page.click("Запустити координатор")
     await page.contains("Симуляцію виконано")
     async with asyncio.timeout(15):
         while (await page.request(f"chat-mailings/runs/{runs[0]['id']}"))["status"] != "completed":
             await asyncio.sleep(0.1)
+    await page.click("Статистика")
+    await page.evaluate("document.querySelector('#mailing-history').scrollIntoView({block: 'center'})")
     await page.capture("06-statistics")
     fixture.sender.assert_not_awaited()
     await page.click("Симулювати кампанію")
@@ -265,7 +294,7 @@ async def exercise(page, fixture, base_url, downloads, video):
     await page.click("Запланувати тестовий запуск")
     await page.click("Зупинити кампанію")
     await page.contains("Зупинено")
-    await page.click("Історія та аналітика")
+    await page.click("Історія розсилок")
     await page.fill("Пошук у завданнях", "браузерна")
     await page.click("Застосувати пошук і період")
     await page.contains("Симуляцію виконано")
@@ -277,14 +306,15 @@ async def exercise(page, fixture, base_url, downloads, video):
     assert "simulated" in (downloads / "chat-mailings.csv").read_text(encoding="utf-8-sig")
     with ZipFile(io.BytesIO((downloads / "chat-mailings.xlsx").read_bytes())) as sheet:
         assert b"simulated" in sheet.read("xl/worksheets/sheet1.xml")
-    await page.click("Профілі")
+    await page.click("Закрити історію розсилок")
     await page.fill("Тестовий режим без надсилання", False)
     await page.click("Зберегти профіль")
-    await page.click("Управління")
+    await page.contains("Профіль кампанії збережено.")
     fixture.sender.side_effect = [
         FloodWaitError(request=None, capture=60), SlowModeWaitError(request=None, capture=60),
         TimeoutError("Synthetic Telegram outcome"),
     ]
+    await page.click("Новий запуск")
     await page.click("Симулювати кампанію")
     await page.contains("Умови виконано")
     await page.fill("Підтверджую цей матеріал, групи й час публікації", True)
@@ -317,16 +347,26 @@ async def exercise(page, fixture, base_url, downloads, video):
     await page.contains("Вакансія вже запланована або опублікована в цій групі")
     await page.click("Аварійна зупинка")
     await page.contains("Діє аварійна зупинка")
-    await page.click("Виключені групи")
+    await page.click("Чорний список груп")
     await page.fill("Групи для виключення", str(CHAT))
     await page.click("До чорного списку")
     await page.contains("Знайдено груп у каталозі: 1")
+    await page.evaluate("document.querySelector('#mailing-blacklist').scrollIntoView({block: 'start'})")
     await page.capture("05-excluded-groups")
     await page.click("Вилучити")
     await page.contains("Групу вилучено.")
     await page.call("Page.reload")
     await page.click("Розсилки в чати")
+    await page.click("Заготовки запуску")
     await page.contains("Браузерна кампанія")
+    await page.call("Emulation.setDeviceMetricsOverride", width=390, height=844, deviceScaleFactor=1, mobile=True)
+    await page.wait("""(() => {
+      const groups = document.querySelector('#mailing-sources').getBoundingClientRect();
+      const editor = document.querySelector('#mailing-editor').getBoundingClientRect();
+      return Math.abs(groups.left - editor.left) < 2 && editor.top > groups.top
+        && document.documentElement.scrollWidth <= innerWidth + 1;
+    })()""")
+    await page.call("Emulation.setDeviceMetricsOverride", width=1536, height=1000, deviceScaleFactor=1, mobile=False)
     print("Chrome: profiles, 100 accounts, access, 200+ records, media, simulation, controls, FloodWait/Slow Mode, review, reports, deduplication, reload.", flush=True)
 
 
@@ -374,6 +414,8 @@ async def check_locale(page, url):
 async def run(dist, fixture):
     async with asyncio.timeout(240):
         base = "http://127.0.0.1:18783"
+        if not any(base in asset.read_text(encoding="utf-8") for asset in (dist / "assets").glob("index-*.js")):
+            raise RuntimeError(f"Build frontend with VITE_API_URL={base} for the isolated browser test")
         main.app.mount("/", StaticFiles(directory=dist, html=True))
         server = uvicorn.Server(uvicorn.Config(main.app, host="127.0.0.1", port=18783, log_level="warning"))
         task = asyncio.create_task(server.serve())

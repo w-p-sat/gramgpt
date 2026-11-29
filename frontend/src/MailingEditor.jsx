@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useRef, useState } from 'react'
 import { button, primary, grid, input, root, route, json, useData, dateLabel, mediaNames, errors } from './mailingData'
 import { CatalogPicker, Field, Check, Feedback, Hours, PanePages } from './MailingControls'
 import { HoursLoader } from './NeuroControls'
@@ -235,6 +235,7 @@ function SourceDetails({ chat, request, revision, perform, accountIds, mediaKind
 }
 
 export function Sources({ chats, accountIds, selected, setSelected, request, perform, revision, SourceImportPanel, mediaKind, vacancyId }) {
+  const groupPicker = useRef(null)
   const [query, setQuery] = useState('')
   const [scope, setScope] = useState('')
   const [page, setPage] = useState(0)
@@ -253,11 +254,27 @@ export function Sources({ chats, accountIds, selected, setSelected, request, per
   const current = (historical ? history.data : catalog.data) ?? []
   const detail = useData(request, focus ? route(root + '/sources/page', { chat_ids: [focus] }) : null, revision)
   const details = detail.data?.[0]
+  function changeScope(value) {
+    setScope(value)
+    setPage(0)
+    groupPicker.current.open = true
+  }
   return <div className="space-y-3">
-    <SourceImportPanel chats={[...chats, ...current]} paginated importPath="/api/chat-mailings/sources/import" />
+    <div className="mailing-options mailing-group-options">
+      <Check label="За чатами вибраних акаунтів" checked={scope === 'memberships'} disabled={!accountIds.length}
+        onChange={checked => changeScope(checked ? 'memberships' : '')} />
+    </div>
+    <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label="Джерело списку груп">
+      {[['delivered', 'Доставлені чати'], ['failed', 'Помилки й звірка'], ['', 'З каталогу']].map(([value, label]) =>
+        <button key={label} className={button} type="button" aria-pressed={scope === value}
+          onClick={() => changeScope(value)}>{label}</button>)}
+    </div>
+    <SourceImportPanel chats={[...chats, ...current]} paginated compact importPath="/api/chat-mailings/sources/import" />
+    <details className="mailing-subpanel" ref={groupPicker}>
+    <summary>Вибір груп, пошук і правила</summary>
     <div className={grid}>
       <Field label="Пошук джерел"><input className={input} maxLength={120} value={query} onChange={e => { setQuery(e.target.value); setPage(0) }} /></Field>
-      <Field label="Тип джерела"><select className={input} value={scope} onChange={e => { setScope(e.target.value); setPage(0) }}>
+      <Field label="Тип джерела"><select className={input} value={scope} onChange={e => changeScope(e.target.value)}>
         <option value="">Усі групи й канали</option><option value="groups">Групи</option><option value="selected">Вибрані</option>
         <option value="memberships">Спільні чати вибраних акаунтів</option>
         <option value="delivered">Історія доставлених</option><option value="failed">Історія помилок і звірки</option>
@@ -284,6 +301,7 @@ export function Sources({ chats, accountIds, selected, setSelected, request, per
     <PanePages page={page} size={size} length={current.length} onPage={setPage} />
     {details && <SourceDetails key={focus} chat={details} request={request} revision={revision} perform={perform}
       accountIds={accountIds} mediaKind={mediaKind} />}
+    </details>
   </div>
 }
 

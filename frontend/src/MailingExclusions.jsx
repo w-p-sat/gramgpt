@@ -27,13 +27,24 @@ export default function MailingExclusions({ apiUrl, request, revision, perform, 
     await request(`${path}/${row.chat_id}`, { method: 'DELETE' })
     return 'Групу вилучено. Для публікації потрібне нове погодження.'
   })
-  return <div className="space-y-4">
+  return <div className="space-y-3">
     <div className="flex flex-wrap items-end gap-2">
       <Field label="Пошук у чорному списку"><input className={input} maxLength={120} value={query}
         onChange={e => { setQuery(e.target.value); setPage(0) }} placeholder="Назва, username або ID" /></Field>
       <Field label="Причина виключення"><select className={input} value={reason} onChange={e => { setReason(e.target.value); setPage(0) }}>
         <option value="">Усі причини</option>{Object.entries(reasons).map(([key, label]) => <option key={key} value={key}>{label}</option>)}
       </select></Field>
+      <label className={button + ' cursor-pointer focus-within:ring-2'}>
+        Імпорт TXT
+        <input className="sr-only" type="file" accept=".txt,text/plain" disabled={busy} onChange={e => {
+          const file = e.target.files[0]
+          e.target.value = ''
+          if (file) perform(async () => {
+            if (file.size > 32000) throw new Error('Файл має містити до 32 000 байт.')
+            return add(await file.text())
+          })
+        }} />
+      </label>
       {['txt', 'csv'].map(format => <a key={format} className={button}
         href={`${apiUrl}/api/${route(path + '/export', { ...filters, format })}`}>Експорт {format.toUpperCase()}</a>)}
       <button className={button} type="button" disabled={busy} onClick={() => {
@@ -49,28 +60,20 @@ export default function MailingExclusions({ apiUrl, request, revision, perform, 
         {Object.entries(reasons).map(([key, label]) => <option key={key} value={key}>{label}</option>)}
       </select></Field>
       <button className={button} disabled={busy || !entries.trim()}>До чорного списку</button>
-      <label className={button + ' cursor-pointer focus-within:ring-2'}>
-        Імпорт TXT
-        <input className="sr-only" type="file" accept=".txt,text/plain" disabled={busy} onChange={e => {
-          const file = e.target.files[0]
-          e.target.value = ''
-          if (file) perform(async () => {
-            if (file.size > 32000) throw new Error('Файл має містити до 32 000 байт.')
-            return add(await file.text())
-          })
-        }} />
-      </label>
     </form>
     <Feedback result={result} />
-    {result.data?.length ? <div className="overflow-x-auto"><table className="w-full text-left text-sm">
-      <thead className="text-gray-400"><tr>{['Група', 'Причина', 'Додано', 'Дії'].map(title => <th key={title} className="p-2">{title}</th>)}</tr></thead>
+    {result.data && <div className="mailing-exclusions-table overflow-x-auto"><table className="w-full text-left text-sm">
+      <thead className="text-gray-400"><tr>{['Група', 'Причина', 'Додано', 'Дії'].map(title => <th key={title} scope="col" className="p-2">{title}</th>)}</tr></thead>
       <tbody>{result.data.slice(0, size).map(row => <tr key={row.chat_id} className="border-t border-white/10">
         <td className="p-2">{row.title}<small className="block text-gray-400">{row.username && `@${row.username} · `}{row.chat_id}</small></td>
         <td className="p-2">{reasons[row.reason]}</td>
         <td className="p-2">{dateLabel(row.created_at)}</td>
         <td className="p-2"><button className={button} type="button" disabled={busy} onClick={() => remove(row)}>Вилучити</button></td>
-      </tr>)}</tbody>
-    </table></div> : result.data && <p className="text-sm text-gray-400">Груп за цими умовами немає.</p>}
+      </tr>)}
+      {!result.data.length && <tr><td colSpan={4} className="mailing-preview-placeholder">
+        {query || reason ? 'Груп за цими умовами немає.' : 'Чорний список порожній.'}
+      </td></tr>}</tbody>
+    </table></div>}
     <PanePages page={page} size={size} length={Math.max(0, (result.data?.length ?? 0) - 1)} onPage={setPage} />
   </div>
 }
