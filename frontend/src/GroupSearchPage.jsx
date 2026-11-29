@@ -111,9 +111,24 @@ export default function GroupSearchPage({ apiUrl }) {
   const [catalogFilters, setCatalogFilters] = useState({ q: '', topic: '' })
   const [catalogOffset, setCatalogOffset] = useState(0)
   const rawRequest = useCallback(async (path, options) => {
-    const response = await fetch(`${apiUrl}/api/${path}`, options)
+    const sourceRequest = path.startsWith(root + '/sources/')
+    let response
+    try {
+      response = await fetch(`${apiUrl}/api/${path}`, options)
+    } catch (error) {
+      if (sourceRequest && error.name !== 'AbortError') {
+        throw new Error('Не вдалося підключитися до сервера GramGPT для пошуку джерел.')
+      }
+      throw error
+    }
     if (!response.ok) {
       const data = await response.json().catch(() => null)
+      if (sourceRequest && response.status === 404 && data?.detail === 'Not Found') {
+        throw new Error('Запущений сервер GramGPT не обслуговує API пошуку джерел. Перезапустіть GramGPT.')
+      }
+      if (sourceRequest && response.status >= 500) {
+        throw new Error(`Сервер GramGPT повернув помилку пошуку джерел (HTTP ${response.status}).`)
+      }
       throw new Error(typeof data?.detail === 'string' ? data.detail : 'Сервер відхилив операцію. Перевірте поля й стан пошуку.')
     }
     return response
@@ -135,6 +150,8 @@ export default function GroupSearchPage({ apiUrl }) {
     max_members: filters.max_members, offset: catalogOffset, limit: pageSize,
   }), datasetRevision)
   const catalogStats = useData(request, root + '/catalog/stats', revision)
+  const catalogUnfiltered = ![catalogFilters.q, catalogFilters.topic, filters.language, filters.geography,
+    filters.min_members, filters.max_members].some(value => value != null && String(value).trim())
   const groups = useData(request, route(root + '/groups', { view, q: search, sort, offset }), datasetRevision)
   const history = useData(request, route(root + '/runs', { offset: historyOffset, limit: pageSize }), datasetRevision)
   const events = useData(request, run ? `${root}/runs/${run.id}/events` : null, revision, active ? 1800 : 0)
@@ -282,6 +299,10 @@ export default function GroupSearchPage({ apiUrl }) {
       </table></div>
       <div className="group-search-row">
         <button type="button" disabled={!catalogOffset} onClick={() => setCatalogOffset(value => value - pageSize)}>Назад</button>
+        {catalog.data?.items.length > 0 && <span aria-live="polite">
+          {catalogOffset + 1}–{catalogOffset + catalog.data.items.length}
+          {catalogUnfiltered && catalogStats.data ? ' із ' + catalogStats.data.unique.toLocaleString('uk-UA') : ''}
+        </span>}
         <button type="button" disabled={catalog.data?.items.length !== pageSize}
           onClick={() => setCatalogOffset(value => value + pageSize)}>Далі</button>
       </div>

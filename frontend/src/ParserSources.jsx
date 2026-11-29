@@ -83,7 +83,8 @@ export default function ParserSources({ request, accounts, onVerify, canVerify }
     {config && <div className="group-search-row">
       <strong>{labels[config.state]}</strong>
       {Object.entries({ start: 'Запустити', pause: 'Пауза', stop: 'Зупинити' }).map(([action, label]) =>
-        <button type="button" key={action} disabled={busy || config.state === { start: 'running', pause: 'paused', stop: 'stopped' }[action]}
+        <button type="button" key={action} disabled={busy || (action === 'pause' ? config.state !== 'running'
+          : config.state === { start: 'running', stop: 'stopped' }[action])}
           onClick={() => send('/control/' + action, 'POST', {})}>{label}</button>)}
       {config.platforms.filter(platform => config.providers.includes(platform.id)).map(platform => <span key={platform.id}>
         <a href={config.terms[platform.id]} target="_blank" rel="noreferrer">{titles[platform.id]}</a>
