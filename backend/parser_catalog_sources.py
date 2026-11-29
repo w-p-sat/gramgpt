@@ -31,7 +31,7 @@ def teragram_rows(chats, languages, scratch):
             yield {**row, "lang": label[0] if label and label[0] != "no_str" else None}
 
 
-def refresh_tgsonar(path=CATALOG):
+def refresh_tgsonar(path=CATALOG, *, may_continue=None):
     from ijson import items
 
     with TemporaryDirectory(dir=path.parent) as directory:
@@ -42,6 +42,8 @@ def refresh_tgsonar(path=CATALOG):
                 raise ValueError("Адреса експорту TGSonar змінилася")
             total = 0
             while block := response.read(1024 * 1024):
+                if may_continue and not may_continue():
+                    raise InterruptedError("Завантаження призупинено")
                 total += len(block)
                 if total > 512 * 1024 * 1024:
                     raise ValueError("Експорт TGSonar перевищив ліміт розміру")
@@ -49,7 +51,7 @@ def refresh_tgsonar(path=CATALOG):
         with file.open("rb") as stream:
             if next(items(stream, "license"), None) != "CC BY 4.0":
                 raise ValueError("TGSonar не підтвердив ліцензію CC BY 4.0 у знімку")
-        return import_rows(path, file_rows(file), source_details("tgsonar"))
+        return import_rows(path, file_rows(file), source_details("tgsonar"), may_continue=may_continue)
 
 
 def probe_teragram():

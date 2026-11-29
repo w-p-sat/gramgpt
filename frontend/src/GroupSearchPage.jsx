@@ -1,6 +1,7 @@
 import { useCallback, useState } from 'react'
 import { dateLabel, json, route, useData } from './mailingData'
 import './groupSearch.css'
+import ParserSources from './ParserSources'
 
 const root = 'group-search'
 const pageSize = 25
@@ -241,6 +242,12 @@ export default function GroupSearchPage({ apiUrl }) {
     </Card>
     {showAccounts && <AccountPicker accounts={accounts.data ?? []} request={request} selected={account}
       choose={chooseAccount} reload={reload} onClose={() => setShowAccounts(false)} />}
+    <ParserSources request={request} accounts={accounts.data ?? []} canVerify={!busy && !active && canStart}
+      onVerify={username => perform(async () => {
+        await send('runs', { account_id: account, queries: ['@' + username],
+          filters: { open_only: false, available_only: false, check_rights: true } })
+        return 'Перевірку групи додано до черги.'
+      })} />
     <details>
       <summary>Локальний каталог груп</summary>
       {catalogStats.data && <p>Унікальні групи: {catalogStats.data.unique} · Російськомовні: {catalogStats.data.russian}

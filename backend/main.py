@@ -31,6 +31,7 @@ from parser_api import parser_router
 from group_discovery_api import group_discovery_router
 from group_discovery_service import GroupDiscovery
 from parser_catalog_sources import auto_refresh
+from parser_source_api import router as parser_source_router, worker as parser_source_worker
 from mailing_api import mailing_router
 from parser_service import ParserService
 from classification_service import classify_and_store, message_text_hash
@@ -155,7 +156,7 @@ async def lifespan(app: FastAPI):
         load_monitor_settings()
         await control.load()
         channel_monitor.enqueue_classification = control.enqueue_monitored_post
-        async with auto_refresh(), account_coordinator.manage_background_workers(
+        async with auto_refresh(), parser_source_worker(AsyncSessionLocal), account_coordinator.manage_background_workers(
             monitoring=BackgroundWorker(start_monitor_worker, stop_monitor_worker),
             classification=BackgroundWorker(control.start, control.stop),
             coordinator=BackgroundWorker(start_dispatch_worker, stop_dispatch_worker),
@@ -214,6 +215,7 @@ async def get_db():
 app.include_router(vacancy_router(get_db))
 app.include_router(parser_router(get_db))
 app.include_router(group_discovery_router(get_db))
+app.include_router(parser_source_router(sessions=lambda: AsyncSessionLocal()))
 app.include_router(mailing_router(get_db))
 app.include_router(publication_templates_router(get_db))
 app.include_router(publication_drafts_router(get_db))

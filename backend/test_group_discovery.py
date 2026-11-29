@@ -18,6 +18,8 @@ from database import enable_foreign_keys
 from group_discovery_models import DiscoveredGroup, GroupSearchPreset, GroupSearchRun
 from group_discovery_service import normalized, now
 from parser_catalog import import_rows, source_details
+from parser_source_api import control_verification, queue_checks
+from parser_source_registry import configure, control, init, state
 from models import TelegramAccount, TelegramAccountChat, TelegramSourcePermission
 from sqlalchemy import event, func, insert, select, update
 from telegram_service import DialogSyncError
@@ -131,6 +133,25 @@ class GroupDiscoveryTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("tgsonar.com", response.text)
             self.assertIn("group_101", response.text)
             self.assertNotIn("group_102", response.text)
+
+    async def test_source_scheduler_persists_and_pauses_its_own_verification(self):
+        registry = self.catalog.with_name("registry.db")
+        init(registry)
+        configure("Telegram groups", [], 60, 1, registry)
+        control("start", registry)
+        import_rows(self.catalog, [{"type": "group", "username": "scheduled_fixture"}], source_details("tgsonar"))
+        async with self.backend() as (client, _):
+            await self.seed()
+            await queue_checks(self.sessions, registry, self.catalog)
+            stored = state(registry)
+            self.assertEqual(stored["verification_offset"], 1)
+            run, = (await self.api(client, "GET", "/runs")).json()
+            self.assertEqual(run["queries"], ["@scheduled_fixture"])
+            await control_verification(self.sessions, stored["verification_run"], "pause")
+            self.assertEqual((await self.api(client, "GET", "/runs")).json()[0]["status"], "paused")
+            await control_verification(self.sessions, stored["verification_run"], "stop")
+            self.assertEqual((await self.api(client, "GET", "/runs")).json()[0]["status"], "stopped")
+            self.search.assert_not_awaited()
 
     async def test_restart_quarantines_incomplete_runs_until_explicit_resume(self):
         async with self.backend(automation_on=False) as (client, _):

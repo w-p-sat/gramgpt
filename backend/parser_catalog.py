@@ -45,6 +45,9 @@ CREATE TABLE IF NOT EXISTS origin (
 );
 CREATE INDEX IF NOT EXISTS origin_source ON origin(source, candidate_id);
 CREATE VIRTUAL TABLE IF NOT EXISTS candidate_fts USING fts5(words, tokenize='unicode61');
+CREATE TABLE IF NOT EXISTS catalog_growth (
+    day TEXT PRIMARY KEY, added INTEGER NOT NULL
+);
 """
 
 
@@ -174,14 +177,16 @@ def candidate(row):
     }
 
 
-def import_rows(path, rows, details):
+def import_rows(path, rows, details, *, may_continue=None):
     imported = datetime.now(timezone.utc).isoformat()
     counts = dict(new=0, updated=0, skipped=0, conflicts=0)
     with closing(connect(path)) as db:
         db.executescript(SCHEMA)
         with db:
             db.execute("BEGIN IMMEDIATE")
-            for raw in rows:
+            for index, raw in enumerate(rows):
+                if may_continue and index % 256 == 0 and not may_continue():
+                    raise InterruptedError("Імпорт призупинено")
                 value = candidate(raw)
                 if value is None:
                     counts["skipped"] += 1
@@ -192,6 +197,7 @@ def import_rows(path, rows, details):
                     counts["conflicts"] += 1
                     continue
                 if by_name and by_id and by_name["id"] != by_id["id"]:
+                    counts["merged"] = counts.get("merged", 0) + 1
                     db.execute("""
                         INSERT OR IGNORE INTO origin SELECT ?, source, url, license, attribution, observed_at, imported_at
                         FROM origin WHERE candidate_id=?
@@ -225,6 +231,11 @@ def import_rows(path, rows, details):
                     ON CONFLICT DO UPDATE SET observed_at=coalesce(max(origin.observed_at, excluded.observed_at),
                         origin.observed_at, excluded.observed_at), imported_at=excluded.imported_at
                 """, (key, *details, clean(raw.get("measured_at") or raw.get("observed_at"), 40), imported))
+            if may_continue and not may_continue():
+                raise InterruptedError("Імпорт призупинено")
+            db.execute("""INSERT INTO catalog_growth VALUES (?, ?)
+                       ON CONFLICT(day) DO UPDATE SET added=added+excluded.added""",
+                       (imported[:10], counts["new"] - counts.get("merged", 0)))
     return counts
 
 

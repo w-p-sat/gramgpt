@@ -69,6 +69,7 @@ from telegram_service import (
 
 
 PREFIX = "/api/classification-queue"
+parser_source_worker = main.parser_source_worker
 
 
 class ClassificationQueueAPITests(unittest.IsolatedAsyncioTestCase):
@@ -92,6 +93,9 @@ class ClassificationQueueAPITests(unittest.IsolatedAsyncioTestCase):
             main, init_db=init_db, close_db=engine.dispose,
             AsyncSessionLocal=self.sessions, load_monitor_settings=lambda: None,
             ClassificationQueue=self.make_queue,
+            parser_source_worker=lambda sessions: parser_source_worker(
+                sessions, Path(directory) / "source_registry.db", Path(directory) / "source_catalog.db",
+            ),
         ))
         self.result = JobRequestClassification(
             is_job_seeker=True, occupation=None, country=None,

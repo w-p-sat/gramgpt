@@ -1,0 +1,148 @@
+import { useState } from 'react'
+import { dateLabel, json, route, useData } from './mailingData'
+
+const root = 'group-search/sources'
+const labels = {
+  running: 'Працює', paused: 'На паузі', stopped: 'Зупинено', review: 'На погодженні', approved: 'Підключено',
+  rejected: 'Відхилено', unavailable: 'Недоступно для автоматичної інтеграції', rate_limited: 'Ліміт запитів',
+  error: 'Помилка', ok: 'Доступно', pending: 'Очікує сканування', configured: 'Налаштування збережено',
+  found: 'Джерело знайдено', approve: 'Джерело погоджено', reject: 'Джерело відхилено',
+  imported: 'Імпорт виконано', license_changed: 'Ліцензія змінилася', verification_queued: 'Перевірку груп поставлено в чергу',
+}
+const titles = { github: 'GitHub', huggingface: 'Hugging Face', zenodo: 'Zenodo', kaggle: 'Kaggle',
+  wikimedia: 'Wikimedia', tgsonar: 'TGSonar' }
+
+export default function ParserSources({ request, accounts, onVerify, canVerify }) {
+  const [open, setOpen] = useState(false)
+  const [revision, setRevision] = useState(0)
+  const [edit, setEdit] = useState(null)
+  const [busy, setBusy] = useState(false)
+  const [message, setMessage] = useState(null)
+  const [status, setStatus] = useState('review')
+  const [offset, setOffset] = useState(0)
+  const [logOffset, setLogOffset] = useState(0)
+  const [approval, setApproval] = useState(null)
+  const settings = useData(request, open ? root + '/settings' : null, revision, 5000)
+  const registry = useData(request, open ? route(root + '/registry', { status, offset }) : null, revision, 5000)
+  const stats = useData(request, open ? root + '/stats' : null, revision, 5000)
+  const events = useData(request, open ? route(root + '/events', { offset: logOffset }) : null, revision, 5000)
+  const config = settings.data
+  const form = edit ?? config
+
+  async function send(path, method, data, after) {
+    setBusy(true)
+    setMessage(null)
+    try {
+      await request(root + path, json(method, data))
+      setRevision(value => value + 1)
+      after?.()
+    } catch (error) {
+      setMessage(error.message)
+    } finally {
+      setBusy(false)
+    }
+  }
+  const update = (key, value) => setEdit(current => ({ ...(current ?? config), [key]: value }))
+  const field = (label, child) => <label className="group-search-field">{label}{child}</label>
+  function pager(page, change, total) {
+    return <div className="group-search-row">
+      <button type="button" disabled={!page} onClick={() => change(page - 25)}>Назад</button>
+      <button type="button" disabled={page + 25 >= (total ?? 0)} onClick={() => change(page + 25)}>Далі</button>
+    </div>
+  }
+
+  return <details onToggle={event => setOpen(event.currentTarget.open)}>
+    <summary>Автоматичний пошук джерел</summary>
+    {(message || settings.error || registry.error || events.error || stats.error) && <p role="alert">
+      {message || settings.error || registry.error || events.error || stats.error}</p>}
+    {form && config && <form onSubmit={event => {
+      event.preventDefault()
+      const { query, providers, minutes, verification_account, auto_licensed } = form
+      send('/settings', 'PUT', { query, providers, minutes: Number(minutes),
+        verification_account: Number(verification_account) || null, auto_licensed: Boolean(auto_licensed) }, () => setEdit(null))
+    }}>
+      <div className="group-search-filters">
+        {field('Запит пошуку наборів', <input minLength={2} maxLength={160} required value={form.query}
+          onChange={event => update('query', event.target.value)} />)}
+        {field('Інтервал сканування у хвилинах', <input type="number" min={60} max={43200} required value={form.minutes}
+          onChange={event => update('minutes', event.target.value)} />)}
+        {field('Акаунт для планової перевірки прав', <select value={form.verification_account ?? ''}
+          onChange={event => update('verification_account', event.target.value)}>
+          <option value="">Перевірка вимкнена</option>
+          {accounts.filter(account => account.enabled).map(account => <option key={account.id} value={account.id}>
+            {account.name || '#' + account.id}</option>)}
+        </select>)}
+      </div>
+      <div className="group-search-row">{config.available_providers.map(name => <label key={name}>
+        <input type="checkbox" checked={form.providers.includes(name)} onChange={event => update('providers',
+          event.target.checked ? [...form.providers, name] : form.providers.filter(value => value !== name))} /> {titles[name]}
+      </label>)}<label><input type="checkbox" checked={Boolean(form.auto_licensed)}
+        onChange={event => update('auto_licensed', event.target.checked)} /> Автоматично підключати каталоги Zenodo з підтвердженою ліцензією</label>
+      <button disabled={busy || !edit}>Зберегти налаштування</button></div>
+    </form>}
+    {config && <div className="group-search-row">
+      <strong>{labels[config.state]}</strong>
+      {Object.entries({ start: 'Запустити', pause: 'Пауза', stop: 'Зупинити' }).map(([action, label]) =>
+        <button type="button" key={action} disabled={busy || config.state === { start: 'running', pause: 'paused', stop: 'stopped' }[action]}
+          onClick={() => send('/control/' + action, 'POST', {})}>{label}</button>)}
+      {config.platforms.filter(platform => config.providers.includes(platform.id)).map(platform => <span key={platform.id}>
+        <a href={config.terms[platform.id]} target="_blank" rel="noreferrer">{titles[platform.id]}</a>
+        {' · '}{labels[platform.status]}{platform.blocked_until && ' до ' + dateLabel(platform.blocked_until)}
+      </span>)}
+    </div>}
+    {stats.data && <p>Приріст за день: {stats.data.growth.day} · за 7 днів: {stats.data.growth.week}
+      {' · '}за 30 днів: {stats.data.growth.month}</p>}
+    {field('Стан джерела', <select value={status} onChange={event => {
+      setStatus(event.target.value); setOffset(0); setApproval(null)
+    }}>
+      <option value="">Усі джерела</option>
+      {['review', 'approved', 'unavailable', 'rejected'].map(value =>
+        <option value={value} key={value}>{labels[value]} ({stats.data?.registry[value] ?? 0})</option>)}
+    </select>)}
+    <div className="group-search-table"><table>
+      <thead><tr><th>Джерело</th><th>Ліцензія і стан</th><th>Результат оновлень</th><th>Дії</th></tr></thead>
+      <tbody>{registry.data?.items.map(item => <tr key={item.id}>
+        <td><a href={item.page} target="_blank" rel="noreferrer">{item.title}</a> · {titles[item.provider]}
+          <div>{item.username ? '@' + item.username :
+            <a href={item.file} target="_blank" rel="noreferrer">{item.format.toUpperCase().slice(1)}</a>}</div></td>
+        <td>{labels[item.state]} · {item.license || item.declared_license || 'Ліцензія невідома'}
+          {item.evidence && <div><a href={item.evidence} target="_blank" rel="noreferrer">Підстава дозволу</a></div>}</td>
+        <td>Унікальні для джерела: {stats.data?.catalog.sources.find(source =>
+          source.source === (item.provider === 'tgsonar' ? 'tgsonar' : 'source-' + item.id))?.groups ?? 0}
+          {' · '}Приріст: {item.new_groups} · Записи: {item.scanned_rows} · Сканування: {item.scans}
+          {item.scanned_at && <div>{dateLabel(item.scanned_at)}</div>}</td>
+        <td>{item.file && item.state !== 'approved' && <button type="button" disabled={busy}
+          onClick={() => setApproval({ id: item.id, license: item.license || '', attribution: item.attribution || '',
+            evidence: item.evidence || '' })}>Погодити</button>}
+        {item.username && <button type="button" disabled={!canVerify} onClick={() => onVerify(item.username)}>Перевірити права</button>}
+        {item.state !== 'rejected' && <button type="button" disabled={busy}
+          onClick={() => send('/registry/' + item.id + '/reject', 'POST', {})}>Відхилити</button>}
+        {item.state !== 'review' && <button type="button" disabled={busy}
+          onClick={() => send('/registry/' + item.id + '/review', 'POST', {})}>На погодження</button>}</td>
+      </tr>)}</tbody>
+    </table></div>
+    {approval && <form className="group-search-filters" onSubmit={event => {
+      event.preventDefault()
+      const { id, ...data } = approval
+      send('/registry/' + id + '/approve', 'POST', data, () => setApproval(null))
+    }}>
+      <p>Підтвердьте дозвіл на автоматичне завантаження й комерційне використання метаданих джерела #{approval.id}.</p>
+      {field('Ліцензія метаданих файлу', <select required value={approval.license}
+        onChange={event => setApproval({ ...approval, license: event.target.value })}>
+        <option value="">Оберіть ліцензію</option>
+        {['CC0-1.0', 'CC-BY-4.0', 'ODC-BY-1.0'].map(value => <option key={value}>{value}</option>)}
+      </select>)}
+      {field('Атрибуція', <input required maxLength={250} value={approval.attribution}
+        onChange={event => setApproval({ ...approval, attribution: event.target.value })} />)}
+      {field('Посилання на дозвіл та умови файлу', <input type="url" required maxLength={800} value={approval.evidence}
+        onChange={event => setApproval({ ...approval, evidence: event.target.value })} />)}
+      <button disabled={busy}>Погодити та підключити</button>
+      <button type="button" onClick={() => setApproval(null)}>Скасувати</button>
+    </form>}
+    {pager(offset, setOffset, registry.data?.total)}
+    <h3>Журнал джерел</h3>
+    <ul>{events.data?.items.map(event => <li key={event.id}>{dateLabel(event.at)} · {labels[event.action] || event.action}
+      {event.provider && ' · ' + titles[event.provider]}{event.source_id && ' · #' + event.source_id}</li>)}</ul>
+    {pager(logOffset, setLogOffset, events.data?.total)}
+  </details>
+}
