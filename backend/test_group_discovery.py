@@ -1,0 +1,251 @@
+import asyncio
+import unittest
+from time import perf_counter
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
+from zipfile import ZipFile
+from io import BytesIO
+
+from telethon.tl.functions.channels import GetFullChannelRequest
+from telethon.tl.functions.contacts import SearchRequest
+from telethon.tl.types import Channel, ChatBannedRights
+
+import test_classification_queue_api as fixtures
+from group_discovery_telegram import GroupSearchInterrupted, channel_snapshot, discover_public_groups
+from database import enable_foreign_keys
+from group_discovery_models import DiscoveredGroup, GroupSearchPreset, GroupSearchRun
+from group_discovery_service import normalized, now
+from models import TelegramAccount, TelegramAccountChat, TelegramSourcePermission
+from sqlalchemy import event, func, insert, select, update
+from telegram_service import DialogSyncError
+
+
+ROOT = "/api/group-search"
+
+
+def snapshot(group_id, name, rights):
+    return {
+        "id": group_id, "title": name, "username": f"group_{abs(group_id)}",
+        "link": f"https://t.me/group_{abs(group_id)}", "description": "Вакансії у Швейцарії",
+        "kind": "supergroup", "members": 50, "rights": dict.fromkeys(
+            ("text", "photo", "video", "document", "link_previews"), rights,
+        ), "account_rights": dict.fromkeys(("text", "photo", "video", "document", "link_previews")),
+        "status": "open" if rights else "review" if rights is None else "closed", "slow_mode": 0,
+        "membership_required": True, "admins_only": None, "advertising_allowed": None,
+    }
+
+
+class GroupDiscoveryTests(unittest.IsolatedAsyncioTestCase):
+    backend = fixtures.ClassificationQueueAPITests.backend
+    make_queue = fixtures.ClassificationQueueAPITests.make_queue
+
+    async def asyncSetUp(self):
+        await fixtures.ClassificationQueueAPITests.asyncSetUp(self)
+        event.listen(self.engine.sync_engine, "connect", enable_foreign_keys)
+        self.search = self.enterContext(patch("group_discovery_service.discover_public_groups", new_callable=AsyncMock))
+
+    async def seed(self):
+        async with self.sessions() as db:
+            db.add(TelegramAccount(id=1, name="Test", phone="000001", status="connected", role=None))
+            await db.commit()
+
+    async def api(self, client, method, endpoint, status=200, **kwargs):
+        response = await client.request(method, ROOT + endpoint, **kwargs)
+        self.assertEqual(response.status_code, status, response.text)
+        return response
+
+    async def wait(self, client, status):
+        async with asyncio.timeout(18):
+            while True:
+                rows = (await self.api(client, "GET", "/runs")).json()
+                if rows and rows[0]["status"] == status:
+                    return rows[0]
+                await asyncio.sleep(.1)
+
+    async def test_public_search_dedup_permissions_and_exports(self):
+        async with self.backend() as (client, _):
+            await self.seed()
+            self.search.side_effect = [
+                [snapshot(-101, "Відкрита група", True), snapshot(-102, "Закрита група", False)],
+                [snapshot(-101, "Актуальна назва", True), snapshot(-103, "Невідомі права", None)],
+            ]
+            run = (await self.api(client, "POST", "/runs", 201, json={
+                "account_id": 1, "queries": ["пошук один", "ПОШУК ОДИН", "пошук два"],
+                "filters": {"min_members": 40, "geography": "Швейцарія"},
+            })).json()
+            self.assertEqual(len(run["queries"]), 2)
+            self.assertTrue((await client.post("/api/coordinator/start")).json()["running"])
+            done = await self.wait(client, "completed")
+            self.assertEqual(done["position"], 2)
+            self.assertEqual(done["counters"]["duplicates"], 1)
+            groups = (await self.api(client, "GET", "/groups")).json()
+            self.assertEqual([(row["id"], row["title"]) for row in groups["items"]], [(-101, "Актуальна назва")])
+            self.assertEqual((await self.api(client, "GET", "/groups?view=all")).json()["total"], 3)
+            self.assertEqual((await self.api(client, "GET", "/groups/-101")).json()["queries"], ["пошук два", "пошук один"])
+            for kind in ("txt", "csv", "xlsx"):
+                response = await self.api(client, "POST", f"/export/{kind}", json={"all_filtered": True})
+                content = response.content
+                if kind == "xlsx":
+                    with ZipFile(BytesIO(content)) as archive:
+                        content = archive.read("xl/worksheets/sheet1.xml")
+                self.assertIn(b"https://t.me/group_101", content)
+                self.assertNotIn(b"https://t.me/group_102", content)
+                self.assertNotIn(b"https://t.me/group_103", content)
+            result = await self.api(client, "POST", "/batch/catalog", json={"ids": [-101]})
+            self.assertEqual(result.json()["count"], 1)
+            result = await self.api(client, "POST", "/batch/catalog", json={"ids": [-101]})
+            self.assertEqual(result.json()["count"], 0)
+            async with self.sessions() as db:
+                self.assertEqual(await db.scalar(select(func.count()).select_from(TelegramSourcePermission)), 0)
+                self.assertEqual(await db.scalar(select(func.count()).select_from(TelegramAccountChat)), 0)
+            self.search.side_effect = [[snapshot(-101, "Права змінено", False)]]
+            await self.api(client, "POST", "/batch/recheck", json={"ids": [-101], "account_id": 1})
+            await self.wait(client, "completed")
+            self.assertEqual((await self.api(client, "GET", "/groups")).json()["total"], 0)
+            self.assertEqual((await self.api(client, "GET", "/groups?view=closed&q=ПРАВА ЗМІНЕНО")).json()["total"], 1)
+
+    async def test_restart_quarantines_incomplete_runs_until_explicit_resume(self):
+        async with self.backend(automation_on=False) as (client, _):
+            await self.seed()
+            async with self.sessions() as db:
+                db.add(GroupSearchRun(account_id=1, queries=["перший", "другий"], filters={},
+                                     status="running", position=1, started_at=now().isoformat(), counters={}))
+                await db.commit()
+        async with self.backend(automation_on=False) as (client, _):
+            self.search.assert_not_awaited()
+            rows = (await self.api(client, "GET", "/runs")).json()
+            self.assertEqual((rows[0]["position"], rows[0]["status"]), (1, "paused"))
+            run_id = rows[0]["id"]
+            await self.api(client, "POST", f"/runs/{run_id}/resume")
+            await self.api(client, "POST", f"/runs/{run_id}/pause")
+            await self.api(client, "POST", f"/runs/{run_id}/stop")
+            self.assertEqual((await self.api(client, "GET", "/runs")).json()[0]["status"], "stopped")
+            self.search.assert_not_awaited()
+
+    async def test_floodwait_holds_the_same_account_and_persists_event(self):
+        async with self.backend() as (client, _):
+            await self.seed()
+            self.search.side_effect = DialogSyncError("rate_limit", 60)
+            run = (await self.api(client, "POST", "/runs", 201, json={"account_id": 1, "queries": ["пошук"]})).json()
+            await client.post("/api/coordinator/start")
+            async with asyncio.timeout(10):
+                while True:
+                    events = (await self.api(client, "GET", f"/runs/{run['id']}/events")).json()
+                    if any(event["category"] == "rate_limit" for event in events):
+                        break
+                    await asyncio.sleep(.1)
+                while not (await client.get("/api/coordinator/status")).json()["paused"]:
+                    await asyncio.sleep(.1)
+            self.search.assert_awaited_once()
+            self.assertEqual(self.search.await_args.args[0], "000001")
+            self.assertEqual((await self.api(client, "GET", "/runs")).json()[0]["position"], 0)
+            await self.api(client, "POST", f"/runs/{run['id']}/stop")
+
+    async def test_presets_and_explicit_schedule(self):
+        async with self.backend() as (client, _):
+            await self.seed()
+            body = {"name": "Синтетичний пошук", "account_id": 1, "queries": ["пошук"]}
+            preset = (await self.api(client, "POST", "/presets", 201, json=body)).json()
+            self.assertIsNone(preset["next_at"])
+            copy = (await self.api(client, "POST", "/presets", 201, json={**body, "name": "Копія"})).json()
+            await self.api(client, "DELETE", f"/presets/{copy['id']}", 204)
+            await self.api(client, "PUT", f"/presets/{preset['id']}", json={**body, "interval_minutes": 60})
+            async with self.sessions() as db:
+                await db.execute(update(GroupSearchPreset).values(next_at=now().isoformat()))
+                await db.commit()
+            self.search.return_value = []
+            await client.post("/api/coordinator/start")
+            await self.wait(client, "completed")
+            self.assertEqual((await self.api(client, "GET", "/runs")).json()[0]["queries"], ["пошук"])
+
+    async def test_pause_interrupts_active_query_without_committing_partial_results(self):
+        async with self.backend() as (client, _):
+            await self.seed()
+            entered = asyncio.Event()
+            release = asyncio.Event()
+            interrupted = asyncio.Event()
+
+            async def interruptible(*args, can_continue, **kwargs):
+                entered.set()
+                await release.wait()
+                if not await can_continue():
+                    interrupted.set()
+                    raise GroupSearchInterrupted
+                return [snapshot(-101, "Відкрита група", True)]
+
+            self.search.side_effect = interruptible
+            run = (await self.api(client, "POST", "/runs", 201, json={"account_id": 1, "queries": ["пошук"]})).json()
+            await client.post("/api/coordinator/start")
+            try:
+                await asyncio.wait_for(entered.wait(), 10)
+                await self.api(client, "POST", f"/runs/{run['id']}/pause")
+            finally:
+                release.set()
+            await asyncio.wait_for(interrupted.wait(), 5)
+            state = await self.wait(client, "paused")
+            self.assertEqual(state["position"], 0)
+            self.assertEqual((await self.api(client, "GET", "/groups")).json()["total"], 0)
+            await self.api(client, "POST", f"/runs/{run['id']}/resume")
+            state = await self.wait(client, "completed")
+            self.assertEqual(state["position"], 1)
+
+    async def test_database_page_at_1000_to_50000_groups(self):
+        async with self.backend(automation_on=False) as (client, _):
+            previous = 0
+            for size in (1000, 5000, 10000, 50000):
+                start = perf_counter()
+                instant = now().isoformat()
+                async with self.sessions() as db:
+                    for first in range(previous + 1, size + 1, 500):
+                        rows = []
+                        for index in range(first, min(first + 500, size + 1)):
+                            item = snapshot(-index, f"Синтетична група {index}", True)
+                            rows.append(dict(id=-index, title=item["title"], search_title=normalized(item["title"]),
+                                             username=item["username"], description=item["description"], kind=item["kind"],
+                                             status="open", members=50, metadata_json=item, first_seen_at=instant, checked_at=instant))
+                        await db.execute(insert(DiscoveredGroup), rows)
+                    await db.commit()
+                insert_ms = (perf_counter() - start) * 1000
+                start = perf_counter()
+                page = (await self.api(client, "GET", f"/groups?offset={size - 25}&limit=25")).json()
+                page_ms = (perf_counter() - start) * 1000
+                self.assertEqual((page["total"], len(page["items"])), (size, 25))
+                print(f"Groups {size}: inserted {size - previous} in {insert_ms:.1f} ms; last page in {page_ms:.1f} ms", flush=True)
+                previous = size
+
+
+class MetadataTests(unittest.TestCase):
+    def test_ordinary_members_and_admin_rights_are_independent(self):
+        entity = Channel(id=123, title="Synthetic", photo=None, date=now(), megagroup=True, creator=True,
+                         username="synthetic", default_banned_rights=ChatBannedRights(until_date=None, send_plain=True))
+        result = channel_snapshot(entity, SimpleNamespace(about="Public description", participants_count=50, slowmode_seconds=15))
+        self.assertEqual(result["status"], "closed")
+        self.assertFalse(result["rights"]["text"])
+        self.assertTrue(result["account_rights"]["text"])
+        self.assertIsNone(result["advertising_allowed"])
+        entity.default_banned_rights = None
+        self.assertEqual(channel_snapshot(entity)["status"], "review")
+
+
+class TelegramAdapterTests(unittest.IsolatedAsyncioTestCase):
+    async def test_search_uses_public_metadata_only(self):
+        entity = Channel(123, "Synthetic", None, now(), megagroup=True, left=True, access_hash=42, username="synthetic",
+                         default_banned_rights=ChatBannedRights(until_date=None, send_docs=True))
+        private = Channel(124, "Private fixture", None, now(), megagroup=True, access_hash=43)
+        client = AsyncMock()
+        client.is_user_authorized.return_value = True
+        client.side_effect = [
+            SimpleNamespace(chats=[entity, private, entity]),
+            SimpleNamespace(chats=[entity], full_chat=SimpleNamespace(about="Public description", participants_count=52)),
+        ]
+        with patch("group_discovery_telegram.TelegramClient", return_value=client):
+            result = await discover_public_groups("000001", query="Робота", limit=10)
+        self.assertEqual(len(result), 1)
+        self.assertEqual(result[0]["status"], "limited")
+        self.assertTrue(result[0]["rights"]["text"])
+        self.assertFalse(result[0]["rights"]["document"])
+        self.assertIsNone(result[0]["account_rights"]["text"])
+        self.assertIsInstance(client.await_args_list[0].args[0], SearchRequest)
+        self.assertIsInstance(client.await_args_list[1].args[0], GetFullChannelRequest)
+        self.assertEqual(client.await_count, 2)
+        client.disconnect.assert_awaited_once()

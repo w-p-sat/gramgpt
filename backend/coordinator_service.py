@@ -34,16 +34,17 @@ from mailing_models import MailingRun, MailingSlot
 from telegram_service import DialogSyncError
 from work_hours import working_revisions
 from parser_service import eligible_for_parser_task
+from group_discovery_models import GroupSearchRun
 
 
-TaskType = Literal["monitoring", "inbound", "sync", "publication", "ai_analysis", "parser_read"]
+TaskType = Literal["monitoring", "inbound", "sync", "publication", "ai_analysis", "parser_read", "group_search"]
 TaskStatus = Literal["pending", "running", "completed", "failed"]
 TaskHandler = Callable[[AsyncSession, CoordinatorTask], Awaitable[None]]
 logger = logging.getLogger(__name__)
 DEFAULT_TASK_PRIORITIES = {
     "monitoring": 0, "inbound": 0, "sync": 0, "publication": 0, "ai_analysis": 0,
 }
-RESTARTABLE_TASK_TYPES = frozenset(("sync", "monitoring", "ai_analysis", "parser_read"))
+RESTARTABLE_TASK_TYPES = frozenset(("sync", "monitoring", "ai_analysis", "parser_read", "group_search"))
 DISPATCH_HEARTBEAT_SECONDS = 5
 DISPATCH_LEASE_SECONDS = 120
 
@@ -314,6 +315,10 @@ class AccountCoordinator:
                 ),
                 or_(
                     and_(CoordinatorTask.task_type == "sync", TelegramAccount.role.in_(("monitoring", "recruiting"))),
+                    and_(CoordinatorTask.task_type == "group_search", select(GroupSearchRun.id).where(
+                        GroupSearchRun.task_id == CoordinatorTask.id, GroupSearchRun.status == "running",
+                        GroupSearchRun.account_id == TelegramAccount.id, CoordinatorTask.targeted.is_(True),
+                    ).correlate(CoordinatorTask, TelegramAccount).exists()),
                     source_access,
                 ),
                 or_(CoordinatorTask.task_type != "parser_read", eligible_for_parser_task(CoordinatorTask, TelegramAccount)),
@@ -341,7 +346,8 @@ class AccountCoordinator:
                 CoordinatorTask.status == "pending",
                 or_(CoordinatorTask.available_at.is_(None), CoordinatorTask.available_at <= now),
                 automation_allowed(),
-                or_(and_(CoordinatorTask.schedule_id.is_(None), CoordinatorTask.targeted.is_(False)), active_schedule),
+                or_(and_(CoordinatorTask.schedule_id.is_(None), CoordinatorTask.targeted.is_(False)),
+                    active_schedule, CoordinatorTask.task_type == "group_search"),
                 or_(CoordinatorTask.task_type.not_in(("monitoring", "publication", "parser_read")), ~exclusive_source_busy),
                 running_count < settings["task_concurrency"],
                 or_(CoordinatorTask.task_type != "publication", mailing_task_capacity()),
@@ -534,7 +540,7 @@ class AccountCoordinator:
     async def _dispatch(self, sessions, handlers, stop, owner: str, prepare=None) -> None:
         active = set()
         loop = asyncio.get_running_loop()
-        scheduled_types = tuple(kind for kind in handlers if kind not in ("publication", "parser_read"))
+        scheduled_types = tuple(kind for kind in handlers if kind not in ("publication", "parser_read", "group_search"))
         heartbeat = loop.time()
         last_cleanup = heartbeat - 3600
         try:

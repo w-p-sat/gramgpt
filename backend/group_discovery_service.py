@@ -1,0 +1,284 @@
+import asyncio
+import re
+import unicodedata
+from datetime import datetime, timedelta, timezone
+
+from pydantic import BaseModel, Field, field_validator, model_validator
+from sqlalchemy import func, select, update
+from sqlalchemy.dialects.sqlite import insert
+
+from automation_control import automation_allowed
+from group_discovery_models import DiscoveredGroup, GroupSearchEvent, GroupSearchMatch, GroupSearchPreset, GroupSearchRun
+from group_discovery_telegram import GroupSearchInterrupted, discover_public_groups
+from models import CoordinatorTask, TelegramAccount, TelegramAccountAvailability
+from parser_service import write_transaction
+from telegram_service import DialogSyncError
+
+ACTIVE = ("running", "paused")
+COUNTERS = ("found", "new", "open", "closed", "review", "unavailable", "duplicates", "errors")
+COUNTRIES = {
+    "Україна": ("україна", "україні", "ukraine"), "Польща": ("польща", "польщі", "польше", "poland"),
+    "Німеччина": ("німеччина", "німеччині", "германии", "germany", "deutschland"),
+    "Швейцарія": ("швейцарія", "швейцарії", "швейцарии", "switzerland"),
+    "Норвегія": ("норвегія", "норвегії", "норвегии", "norway"),
+    "Нідерланди": ("нідерланди", "нідерландах", "нидерландах", "netherlands"),
+    "Європа": ("європа", "європі", "европе", "europe"),
+}
+
+
+def now():
+    return datetime.now(timezone.utc)
+
+
+def normalized(value):
+    return " ".join(unicodedata.normalize("NFKC", value).split()).casefold()
+
+
+class SearchFilters(BaseModel):
+    kinds: list[str] = Field(default_factory=lambda: ["group", "supergroup"], min_length=1, max_length=3)
+    language: str | None = Field(None, max_length=16)
+    geography: str | None = Field(None, max_length=80)
+    min_members: int | None = Field(None, ge=0)
+    max_members: int | None = Field(None, ge=0)
+    title: str = Field("", max_length=120)
+    description: str = Field("", max_length=120)
+    stop_words: str = Field("", max_length=500)
+    limit: int = Field(20, ge=1, le=50)
+    open_only: bool = True
+    available_only: bool = True
+    check_rights: bool = True
+    max_slow_mode: int | None = Field(None, ge=0, le=21600)
+    min_online: int | None = Field(None, ge=0)
+
+    @model_validator(mode="after")
+    def validate_ranges(self):
+        if set(self.kinds) - {"group", "supergroup", "channel"}:
+            raise ValueError("Невідомий тип джерела")
+        if self.min_members is not None and self.max_members is not None and self.min_members > self.max_members:
+            raise ValueError("Некоректний діапазон учасників")
+        if self.open_only and not self.check_rights:
+            raise ValueError("Для відкритих чатів потрібна перевірка прав")
+        return self
+
+
+class SearchOptions(BaseModel):
+    account_id: int = Field(gt=0)
+    queries: list[str] = Field(min_length=1, max_length=100)
+    filters: SearchFilters = Field(default_factory=SearchFilters)
+
+    @field_validator("queries")
+    @classmethod
+    def clean_queries(cls, queries):
+        unique = {}
+        for query in queries:
+            text = " ".join(query.split())
+            if text:
+                if not 2 <= len(text) <= 160:
+                    raise ValueError("Запит має містити від 2 до 160 символів")
+                unique.setdefault(normalized(text), text)
+        if not unique:
+            raise ValueError("Додайте пошукові запити")
+        return list(unique.values())
+
+
+def thematic_fields(title, description):
+    material = normalized(f"{title} {description or ''}")
+    tokens = set(re.findall(r"\w+", material))
+    topics = [name for name, aliases in COUNTRIES.items() if tokens.intersection(aliases)]
+    ukrainian = bool(set(material) & set("іїєґ"))
+    russian = bool(set(material) & set("ыэъё"))
+    language = "uk" if ukrainian and not russian else "ru" if russian and not ukrainian else None
+    return language, topics[0] if len(topics) == 1 else None
+
+
+def matches_filters(row, language, geography, filters):
+    members = row["members"]
+    title, description = normalized(row["title"]), normalized(row["description"] or "")
+    return (
+        (not filters.language or language == filters.language)
+        and (not filters.geography or normalized(geography or "") == normalized(filters.geography))
+        and (filters.min_members is None or members is not None and members >= filters.min_members)
+        and (filters.max_members is None or members is not None and members <= filters.max_members)
+        and normalized(filters.title) in title
+        and normalized(filters.description) in description
+        and not any(word in f"{title} {description}" for value in filters.stop_words.split(",") if (word := normalized(value)))
+        and (not filters.available_only or row["status"] != "unavailable")
+        and (filters.max_slow_mode is None or row["slow_mode"] is not None and row["slow_mode"] <= filters.max_slow_mode)
+        and (filters.min_online is None or row.get("online_count") is not None and row["online_count"] >= filters.min_online)
+    )
+
+
+async def eligible_account(db, account_id):
+    account = await db.get(TelegramAccount, account_id)
+    availability = await db.get(TelegramAccountAvailability, account_id)
+    return account if account and account.enabled and account.status == "connected" and (
+        availability is None or availability.state == "available"
+    ) else None
+
+
+def add_event(db, run, category):
+    db.add(GroupSearchEvent(run_id=run.id, position=run.position, category=category, at=now().isoformat()))
+
+
+async def new_run(db, options, *, recheck_ids=None):
+    run = GroupSearchRun(
+        account_id=options.account_id, queries=options.queries, filters=options.filters.model_dump(),
+        status="running", started_at=now().isoformat(), counters=dict.fromkeys(COUNTERS, 0),
+        recheck=recheck_ids is not None, recheck_ids=recheck_ids,
+    )
+    db.add(run)
+    await db.flush()
+    add_event(db, run, "started")
+    return run
+
+
+class GroupDiscovery:
+    def __init__(self, coordinator):
+        self.coordinator = coordinator
+
+    async def recover(self, db):
+        recovered = await db.scalars(update(GroupSearchRun).where(GroupSearchRun.status == "running")
+                                     .values(status="paused").returning(GroupSearchRun))
+        for run in recovered:
+            add_event(db, run, "paused")
+        await db.commit()
+
+    async def prepare(self, db, settings, slots):
+        from coordinator_service import CoordinatorQueueFull
+
+        if not slots:
+            return
+        ready = await db.scalar(select(GroupSearchRun.id).where(GroupSearchRun.status == "running").limit(1))
+        timestamp = now()
+        due = await db.scalar(select(GroupSearchPreset.id).where(GroupSearchPreset.next_at <= timestamp.isoformat()).limit(1))
+        if ready is None and due is None:
+            return
+        await db.rollback()
+        await write_transaction(db)
+        if not await db.scalar(select(automation_allowed())):
+            await db.rollback()
+            return
+        existing = await db.scalar(select(GroupSearchRun.id).where(GroupSearchRun.status.in_(ACTIVE)).limit(1))
+        if existing is None and due is not None:
+            preset = await db.get(GroupSearchPreset, due)
+            if preset and preset.interval_minutes and preset.next_at and preset.next_at <= timestamp.isoformat():
+                preset.next_at = (timestamp + timedelta(minutes=preset.interval_minutes)).isoformat()
+                options = SearchOptions.model_validate(preset.options)
+                if await eligible_account(db, options.account_id):
+                    await new_run(db, options)
+        run = await db.scalar(select(GroupSearchRun).where(GroupSearchRun.status == "running").order_by(GroupSearchRun.id).limit(1))
+        if run is not None:
+            task = await db.get(CoordinatorTask, run.task_id) if run.task_id is not None else None
+            if not await eligible_account(db, run.account_id):
+                run.status = "paused"
+                add_event(db, run, "account_unavailable")
+            elif task and task.status in ("failed", "completed"):
+                if task.status == "failed":
+                    add_event(db, run, task.last_error or "failed")
+                    run.status = "paused"
+                run.task_id = None
+            elif task is None:
+                try:
+                    task = await self.coordinator._insert_task(
+                        db, "group_search", None, chat_id=None, dedupe_key=None, settings=settings,
+                        target_account_id=run.account_id,
+                    )
+                    run.task_id = task.id
+                except CoordinatorQueueFull:
+                    pass
+        await db.commit()
+
+    async def search_task(self, db, task):
+        run = await db.scalar(select(GroupSearchRun).where(GroupSearchRun.task_id == task.id))
+        if not run or run.status != "running" or run.account_id != task.account_id:
+            return
+        account = await eligible_account(db, task.account_id)
+        if not account:
+            return
+        filters = SearchFilters.model_validate(run.filters)
+        run_id, position, keyword, phone = run.id, run.position, run.queries[run.position], account.phone
+        expected = run.recheck_ids[position] if run.recheck_ids else None
+        await db.rollback()
+
+        async def can_continue():
+            found = await db.scalar(select(GroupSearchRun.id).where(
+                GroupSearchRun.id == run_id, GroupSearchRun.task_id == task.id, GroupSearchRun.status == "running",
+                automation_allowed(),
+            ))
+            await db.rollback()
+            return found is not None
+
+        try:
+            async with asyncio.timeout(55):
+                results = await discover_public_groups(
+                    phone, query=None if expected else keyword, username=keyword if expected else None,
+                    limit=filters.limit, kinds=filters.kinds, check_rights=filters.check_rights, can_continue=can_continue,
+                )
+        except GroupSearchInterrupted:
+            return
+        except Exception as error:
+            await write_transaction(db)
+            current = await db.get(GroupSearchRun, run_id)
+            if current and current.position == position and current.status in ACTIVE:
+                category = error.category if isinstance(error, DialogSyncError) else "timeout" if isinstance(error, TimeoutError) else "failed"
+                if category not in ("rate_limit", "unauthorized", "timeout", "unavailable"):
+                    category = "failed"
+                add_event(db, current, category)
+                current.counters = {**current.counters, "errors": current.counters.get("errors", 0) + 1}
+            await db.commit()
+            raise
+        await write_transaction(db)
+        run = await db.get(GroupSearchRun, run_id)
+        if (run.status != "running" or run.position != position or run.task_id != task.id
+                or not await db.scalar(select(automation_allowed()))):
+            await db.rollback()
+            return
+        if expected:
+            results = [snapshot for snapshot in results if snapshot["id"] == expected]
+            saved = await db.get(DiscoveredGroup, expected)
+            if not results and saved:
+                unknown = dict.fromkeys(saved.metadata_json["rights"])
+                results = [{**saved.metadata_json, "username": None, "link": None, "status": "unavailable",
+                            "rights": unknown, "account_rights": unknown}]
+        counts = dict(run.counters)
+        for snapshot in results:
+            language, geography = thematic_fields(snapshot["title"], snapshot["description"])
+            if not expected and not matches_filters(snapshot, language, geography, filters):
+                continue
+            group = await db.get(DiscoveredGroup, snapshot["id"])
+            if expected and group is None:
+                continue
+            if snapshot["username"]:
+                aliases = await db.scalars(select(DiscoveredGroup).where(
+                    func.lower(DiscoveredGroup.username) == snapshot["username"].lower(),
+                    DiscoveredGroup.id != snapshot["id"],
+                ))
+                for previous in aliases:
+                    previous.username = None
+                    previous.metadata_json = {**previous.metadata_json, "username": None, "link": None}
+            counts["found"] += 1
+            counts["duplicates" if group else "new"] += 1
+            counts["open" if snapshot["status"] == "limited" else snapshot["status"]] += 1
+            instant = now().isoformat()
+            values = dict(
+                title=snapshot["title"], username=snapshot["username"], description=snapshot["description"],
+                kind=snapshot["kind"], status=snapshot["status"], members=snapshot["members"], language=language,
+                geography=geography, search_title=normalized(snapshot["title"]),
+                metadata_json={**snapshot, "checked_account_id": task.account_id}, checked_at=instant,
+            )
+            if group:
+                for key, value in values.items():
+                    setattr(group, key, value)
+            else:
+                db.add(DiscoveredGroup(id=snapshot["id"], first_seen_at=instant, **values))
+                await db.flush()
+            if not expected:
+                await db.execute(insert(GroupSearchMatch).values(
+                    group_id=snapshot["id"], query=normalized(keyword),
+                ).on_conflict_do_nothing())
+        add_event(db, run, "query_completed")
+        run.counters, run.position = counts, position + 1
+        run.task_id = None
+        if run.position == len(run.queries):
+            run.status, run.finished_at = "completed", now().isoformat()
+        await db.commit()

@@ -28,6 +28,8 @@ from database import init_db, close_db, AsyncSessionLocal
 from classification_queue import ClassificationQueue
 from classification_queue_api import QueueControl, router as classification_queue_router
 from parser_api import parser_router
+from group_discovery_api import group_discovery_router
+from group_discovery_service import GroupDiscovery
 from mailing_api import mailing_router
 from parser_service import ParserService
 from classification_service import classify_and_store, message_text_hash
@@ -82,8 +84,10 @@ from telegram_service import (
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     await init_db()
+    discovery = GroupDiscovery(account_coordinator)
     async with AsyncSessionLocal() as db:
         await initialize_candidates(db)
+        await discovery.recover(db)
     control = QueueControl(ClassificationQueue(allowed_chat_ids=(), sessions=AsyncSessionLocal))
     parsers = ParserService(account_coordinator)
     app.state.classification_queue = control
@@ -112,13 +116,17 @@ async def lifespan(app: FastAPI):
         await sync_account_chats(db, account)
 
     async def start_dispatch_worker():
+        async def prepare(db, settings, slots):
+            await parsers.prepare(db, settings, slots)
+            await discovery.prepare(db, settings, slots)
+
         started = await account_coordinator.start_dispatch(
             AsyncSessionLocal, {
                 "sync": synchronize_task, "monitoring": monitor_source_task,
                 "ai_analysis": analyze_source_task, "publication": run_publication_task,
-                "parser_read": parsers.read_task,
+                "parser_read": parsers.read_task, "group_search": discovery.search_task,
             },
-            prepare=parsers.prepare,
+            prepare=prepare,
         )
         try:
             await control.enable_coordinator_analysis()
@@ -204,6 +212,7 @@ async def get_db():
 
 app.include_router(vacancy_router(get_db))
 app.include_router(parser_router(get_db))
+app.include_router(group_discovery_router(get_db))
 app.include_router(mailing_router(get_db))
 app.include_router(publication_templates_router(get_db))
 app.include_router(publication_drafts_router(get_db))

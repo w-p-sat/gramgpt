@@ -378,7 +378,8 @@ async def check_sections(page, url):
                 "Особисті розсилки", "Масові реакції", "Масові перегляди", "Налаштування")
     for title in sections:
         await page.click(title)
-        await page.wait(f"[...document.querySelectorAll('h1,h2')].some(e => e.textContent.trim() === {json.dumps(title)})")
+        heading = "Парсер Telegram-груп" if title == "Парсер" else title
+        await page.wait(f"[...document.querySelectorAll('h1,h2')].some(e => e.textContent.trim() === {json.dumps(heading)})")
         assert await page.evaluate(r"""(() => {
           const texts = [...document.querySelectorAll('main input[placeholder], main [title], main [aria-label]')]
             .flatMap(e => ['placeholder', 'title', 'aria-label'].map(attr => e.getAttribute(attr) || ''));
@@ -409,6 +410,41 @@ async def check_locale(page, url):
     await page.click("Відкрити меню")
     assert await page.evaluate("""[...document.querySelectorAll('aside button')].every(e => e.scrollWidth <= e.clientWidth + 1)""")
     print(f"Chrome: Ukrainian interface at 1440 and 390 pixels at {url}", flush=True)
+
+
+async def exercise_group_search(page, base):
+    await page.call("Page.enable")
+    await page.call("Emulation.setDeviceMetricsOverride", width=1500, height=1320, deviceScaleFactor=1, mobile=False)
+    await page.call("Page.navigate", url=base + "/index.html")
+    await page.click("Парсер")
+    await page.contains("Парсер Telegram-груп")
+    await page.click("Вибрати акаунти")
+    await page.fill("Номер телефону, ID або username", "Recruiter 2")
+    await page.fill("Recruiter 2 · #2", True)
+    await page.click("Закрити")
+    await page.fill("Один запит на рядок", "Вакансії\nРобота")
+    if not (await page.request("coordinator/status"))["running"]:
+        await page.click("Увімкнути координатор")
+    await page.click("Почати пошук")
+    await page.contains("Відкрита синтетична група")
+    await page.wait("document.querySelector('progress')?.value === 2")
+    assert not await page.evaluate("document.body.innerText.includes('Закрита синтетична група')")
+    await page.fill("Показати", "all")
+    await page.contains("Закрита синтетична група")
+    await page.fill("Показати", "open")
+    await page.wait("!document.body.innerText.includes('Закрита синтетична група')")
+    await page.capture("group-discovery")
+    await page.click("Деталі")
+    await page.contains("Загальні права учасників")
+    await page.contains("Пишуть лише адміністратори")
+    await page.click("Закрити")
+    await page.click("Історія запусків")
+    await page.wait("Boolean([...document.querySelectorAll('.group-search summary')].find(el => el.textContent.startsWith('№')))")
+    await page.evaluate("[...document.querySelectorAll('.group-search summary')].find(el => el.textContent.startsWith('№')).click()")
+    await page.contains("Результатів на запит: 20")
+    await page.call("Emulation.setDeviceMetricsOverride", width=390, height=844, deviceScaleFactor=1, mobile=True)
+    await page.wait("document.documentElement.scrollWidth <= innerWidth + 1")
+    await page.call("Emulation.setDeviceMetricsOverride", width=1500, height=1100, deviceScaleFactor=1, mobile=False)
 
 
 async def run(dist, fixture):
@@ -460,6 +496,19 @@ async def run(dist, fixture):
                             await check_locale(page, base + "/index.html")
                             if "--working" in sys.argv:
                                 await check_locale(page, "http://127.0.0.1:5173/")
+                        elif "--group-search" in sys.argv:
+                            from test_group_discovery import snapshot
+                            mock_search = fixture.enterContext(patch("group_discovery_service.discover_public_groups", new_callable=AsyncMock))
+                            mock_search.side_effect = [
+                                [snapshot(-100000009001, "Відкрита синтетична група", True)],
+                                [snapshot(-100000009002, "Закрита синтетична група", False)],
+                            ]
+                            await exercise_group_search(page, base)
+                            assert mock_search.await_count == 2
+                            fixture.sender.assert_not_awaited()
+                            await check_sections(page, base + "/index.html")
+                            if "--working" in sys.argv:
+                                await check_sections(page, "http://127.0.0.1:5173/")
                         elif "--benchmark" in sys.argv:
                             from mailing_benchmark import measure
                             await measure(page, fixture, client, base)

@@ -1,0 +1,141 @@
+import re
+
+from telethon.errors import ChannelInvalidError, ChannelPrivateError, UsernameInvalidError, UsernameNotOccupiedError
+from telethon.tl.functions.channels import GetFullChannelRequest
+from telethon.tl.functions.contacts import SearchRequest
+from telethon.tl.types import Channel
+from telethon.utils import get_peer_id
+
+from telegram_service import (
+    DialogSyncError, TelegramClient, TELEGRAM_API_HASH, TELEGRAM_API_ID,
+    get_session_path, guarded_telegram_read,
+)
+
+USERNAME = re.compile(r"[a-zA-Z0-9_]{1,32}\Z")
+
+
+class GroupSearchInterrupted(Exception):
+    pass
+
+
+def active_username(entity):
+    candidates = [entity.username]
+    candidates.extend(item.username for item in entity.usernames or () if item.active)
+    return next((name for name in candidates if name and USERNAME.fullmatch(name)), None)
+
+
+def sending_rights(bans):
+    if bans is None:
+        return {name: None for name in ("text", "photo", "video", "document", "link_previews")}
+    all_messages = bool(bans.send_messages or bans.view_messages)
+    return {
+        "text": not (all_messages or bans.send_plain),
+        "photo": not (all_messages or bans.send_media or bans.send_photos),
+        "video": not (all_messages or bans.send_media or bans.send_videos),
+        "document": not (all_messages or bans.send_media or bans.send_docs),
+        "link_previews": not (all_messages or bans.embed_links),
+    }
+
+
+def channel_snapshot(entity, full=None, *, unavailable=False, check_rights=True):
+    username = active_username(entity)
+    channel = bool(entity.broadcast and not entity.megagroup)
+    restricted = unavailable or bool(entity.restricted)
+    public_rules = entity.default_banned_rights if check_rights and not entity.min and not restricted else None
+    rights = sending_rights(public_rules)
+    if channel:
+        rights = dict.fromkeys(rights, False)
+    account_rights = sending_rights(None)
+    if check_rights and not restricted and not entity.left and not entity.min:
+        if entity.creator or entity.admin_rights:
+            # Administrative privileges apply to this account only.
+            if not channel:
+                account_rights = dict.fromkeys(rights, True)
+            else:
+                account_rights["text"] = bool(entity.creator or entity.admin_rights.post_messages)
+        elif not channel:
+            individual = sending_rights(entity.banned_rights)
+            account_rights = {
+                key: False if False in (allowed, individual[key]) else allowed
+                for key, allowed in rights.items()
+            }
+    slow_mode = getattr(full, "slowmode_seconds", None)
+    if slow_mode is None and not entity.slowmode_enabled and not entity.min and not restricted:
+        slow_mode = 0
+    if restricted:
+        status = "unavailable"
+    elif rights["text"] is False:
+        status = "closed"
+    elif rights["text"] is None:
+        status = "review"
+    elif slow_mode or False in rights.values():
+        status = "limited"
+    else:
+        status = "open"
+    members = getattr(full, "participants_count", None)
+    return {
+        "id": get_peer_id(entity), "title": entity.title, "username": username,
+        "link": f"https://t.me/{username}" if username else None,
+        "kind": "channel" if channel else "supergroup",
+        "description": getattr(full, "about", None),
+        "members": members if members is not None else entity.participants_count,
+        "status": status, "rights": rights, "account_rights": account_rights,
+        "membership_required": bool(entity.left), "online_count": getattr(full, "online_count", None),
+        "slow_mode": slow_mode, "admins_only": True if channel else None if public_rules is None else bool(public_rules.send_messages),
+        "advertising_allowed": None,
+    }
+
+
+async def inspect_channel(client, entity, check_rights):
+    if not check_rights or entity.restricted or entity.min or entity.access_hash is None:
+        return channel_snapshot(entity, check_rights=check_rights)
+    try:
+        result = await client(GetFullChannelRequest(entity))
+    except (ChannelPrivateError, ChannelInvalidError):
+        return channel_snapshot(entity, unavailable=True)
+    updated = next((chat for chat in result.chats if isinstance(chat, Channel) and chat.id == entity.id), entity)
+    return channel_snapshot(updated, result.full_chat)
+
+
+@guarded_telegram_read
+async def discover_public_groups(
+    phone, *, query=None, username=None, limit=20, kinds=("supergroup",), check_rights=True, can_continue=None,
+):
+    client = TelegramClient(
+        str(get_session_path(phone)), TELEGRAM_API_ID, TELEGRAM_API_HASH,
+        receive_updates=False, flood_sleep_threshold=0, request_retries=0,
+    )
+    try:
+        await client.connect()
+        if not await client.is_user_authorized():
+            raise DialogSyncError("unauthorized")
+        if can_continue and not await can_continue():
+            raise GroupSearchInterrupted
+        if username is not None:
+            if not USERNAME.fullmatch(username):
+                raise ValueError("Invalid public username")
+            try:
+                entity = await client.get_entity("@" + username)
+            except (UsernameInvalidError, UsernameNotOccupiedError, ValueError):
+                return []
+            entities = [entity]
+        else:
+            result = await client(SearchRequest(q=query, limit=limit))
+            entities = result.chats
+        public = {}
+        for entity in entities:
+            if not isinstance(entity, Channel) or not active_username(entity):
+                continue
+            if not entity.megagroup and not entity.broadcast:
+                continue
+            kind = "supergroup" if entity.megagroup else "channel"
+            if username is not None or kind in kinds:
+                public[get_peer_id(entity)] = entity
+        snapshots = []
+        for entity in list(public.values())[:limit]:
+            if can_continue and not await can_continue():
+                raise GroupSearchInterrupted
+            snapshots.append(await inspect_channel(client, entity, check_rights))
+        return snapshots
+    finally:
+        await client.disconnect()

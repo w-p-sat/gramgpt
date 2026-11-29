@@ -1,0 +1,66 @@
+from sqlalchemy import Boolean, ForeignKey, Integer, JSON, String, Text
+from sqlalchemy.orm import Mapped, mapped_column
+
+from database import Base
+
+
+class GroupSearchRun(Base):
+    __tablename__ = "group_search_runs"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    account_id: Mapped[int | None] = mapped_column(ForeignKey("telegram_accounts.id", ondelete="SET NULL"))
+    queries: Mapped[list] = mapped_column(JSON)
+    filters: Mapped[dict] = mapped_column(JSON)
+    status: Mapped[str] = mapped_column(String(16), index=True)
+    position: Mapped[int] = mapped_column(default=0)
+    task_id: Mapped[int | None] = mapped_column(ForeignKey("coordinator_tasks.id", ondelete="SET NULL"), index=True)
+    started_at: Mapped[str] = mapped_column(String(32))
+    finished_at: Mapped[str | None] = mapped_column(String(32))
+    counters: Mapped[dict] = mapped_column(JSON, default=dict)
+    recheck: Mapped[bool] = mapped_column(Boolean, default=False)
+    recheck_ids: Mapped[list | None] = mapped_column(JSON)
+
+
+class GroupSearchEvent(Base):
+    __tablename__ = "group_search_events"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    run_id: Mapped[int] = mapped_column(ForeignKey("group_search_runs.id", ondelete="CASCADE"), index=True)
+    position: Mapped[int]
+    category: Mapped[str] = mapped_column(String(32))
+    at: Mapped[str] = mapped_column(String(32))
+
+
+class DiscoveredGroup(Base):
+    __tablename__ = "discovered_groups"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=False)
+    title: Mapped[str] = mapped_column(String(255), index=True)
+    search_title: Mapped[str] = mapped_column(String(255))
+    username: Mapped[str | None] = mapped_column(String(32), index=True)
+    description: Mapped[str | None] = mapped_column(Text)
+    kind: Mapped[str] = mapped_column(String(20), index=True)
+    status: Mapped[str] = mapped_column(String(16), index=True)
+    members: Mapped[int | None] = mapped_column(Integer, index=True)
+    language: Mapped[str | None] = mapped_column(String(16))
+    geography: Mapped[str | None] = mapped_column(String(80))
+    metadata_json: Mapped[dict] = mapped_column(JSON)
+    first_seen_at: Mapped[str] = mapped_column(String(32))
+    checked_at: Mapped[str] = mapped_column(String(32), index=True)
+
+
+class GroupSearchMatch(Base):
+    __tablename__ = "group_search_matches"
+
+    group_id: Mapped[int] = mapped_column(ForeignKey("discovered_groups.id", ondelete="CASCADE"), primary_key=True)
+    query: Mapped[str] = mapped_column(String(160), primary_key=True)
+
+
+class GroupSearchPreset(Base):
+    __tablename__ = "group_search_presets"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    name: Mapped[str] = mapped_column(String(120), unique=True)
+    options: Mapped[dict] = mapped_column(JSON)
+    interval_minutes: Mapped[int | None]
+    next_at: Mapped[str | None] = mapped_column(String(32), index=True)

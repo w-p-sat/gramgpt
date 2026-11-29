@@ -17,7 +17,7 @@ import {
 } from 'lucide-react'
 
 const DashboardChart = lazy(() => import('./DashboardChart'))
-const ParsersPage = lazy(() => import('./ParsersPage'))
+const GroupSearchPage = lazy(() => import('./GroupSearchPage'))
 const ChatMailingsPage = lazy(() => import('./ChatMailingsPage'))
 
 const API_URL = import.meta.env.VITE_API_URL ?? 'http://127.0.0.1:8000'
@@ -4897,6 +4897,7 @@ setGeneratedComments(previous => ({
 const coordinatorTaskTypes = {
   sync: 'Синхронізація чатів', monitoring: 'Моніторинг', inbound: 'Вхідне звернення',
   publication: 'Погоджена публікація', ai_analysis: 'AI-аналіз',
+  parser_read: 'Читання історії (попередній парсер)', group_search: 'Пошук публічних груп',
 }
 const coordinatorTaskStates = {
   pending: 'У черзі', running: 'Виконується', completed: 'Завершено', failed: 'Помилка', retry: 'Очікує повтору',
@@ -5453,11 +5454,12 @@ export default function App() {
         <main className="mx-auto max-w-[1600px] p-5 lg:p-8">
           <div className={`flex flex-wrap items-end justify-between gap-4 ${active === 'Campaigns' ? 'mx-auto mb-4 max-w-[76rem]' : 'mb-7'}`}>
             <div>
-              {active !== 'Campaigns' && <div className="text-xs text-gray-500">Ваш робочий простір</div>}
-              <h1 className={active === 'Campaigns' ? 'text-xl font-bold tracking-tight text-sky-200' : 'mt-2 text-2xl font-bold tracking-tight text-white lg:text-3xl'}>{pageLabels[active] ?? active}</h1>
+              {active !== 'Campaigns' && active !== 'Parser' && <div className="text-xs text-gray-500">Ваш робочий простір</div>}
+              <h1 className={active === 'Campaigns' ? 'text-xl font-bold tracking-tight text-sky-200' : 'mt-2 text-2xl font-bold tracking-tight text-white lg:text-3xl'}>{active === 'Parser' ? 'Парсер Telegram-груп' : pageLabels[active] ?? active}</h1>
               <p className="mt-2 text-xs text-gray-400">{active === 'Campaigns'
                 ? 'Плануйте публікації вакансій у погоджених групах.'
-                : 'Керуйте робочим простором Telegram в одному місці.'}</p>
+                : active === 'Parser' ? 'Пошук публічних груп і перевірка прав звичайних учасників.'
+                  : 'Керуйте робочим простором Telegram в одному місці.'}</p>
             </div>
             <div className="flex items-center gap-2 rounded-xl border border-white/[0.07] bg-[#111512] px-3 py-2 text-[11px] text-gray-400">
               <Activity size={14} className="text-[#a3ff12]"/>
@@ -5476,10 +5478,7 @@ export default function App() {
               clearFocus={() => setFocusedNeuroSource(null)} />
           ) : active === 'Parser' ? (
             <Suspense fallback={<p role="status" className="text-sm text-gray-400">Завантаження парсера…</p>}>
-              <ParsersPage Section={Section} SourceImportPanel={SourceImportPanel} request={vacancyRequest}
-                apiUrl={API_URL} formatDate={localDate} availabilityLabels={availabilityLabels}
-                chatTypeLabels={chatTypeLabels} openCoordinator={() => setActive('Task Manager')}
-                openNeuro={source => { setFocusedNeuroSource(source); setActive('Neuro Commenting') }} />
+              <GroupSearchPage apiUrl={API_URL} />
             </Suspense>
           ) : active === 'Campaigns' ? (
             <Suspense fallback={<p role="status" className="text-sm text-gray-400">Завантаження розсилок…</p>}>

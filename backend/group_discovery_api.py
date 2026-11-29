@@ -1,0 +1,268 @@
+from datetime import datetime, timedelta
+from typing import Annotated, Literal
+
+from fastapi import APIRouter, Depends, HTTPException, Query
+from pydantic import BaseModel, Field
+from sqlalchemy import delete, func, or_, select
+from sqlalchemy.dialects.sqlite import insert
+from starlette.responses import StreamingResponse
+
+from group_discovery_models import DiscoveredGroup, GroupSearchEvent, GroupSearchMatch, GroupSearchPreset, GroupSearchRun
+from group_discovery_service import ACTIVE, SearchFilters, SearchOptions, add_event, eligible_account, new_run, normalized, now
+from models import CoordinatorTask, TelegramChat
+from parser_exports import MEDIA_TYPES, csv_line, stream_xlsx
+from parser_service import write_transaction
+
+GroupView = Literal["open", "all", "closed", "review", "unavailable"]
+Sort = Literal["recent", "title", "members"]
+
+
+class Selection(BaseModel):
+    ids: list[int] = Field(default_factory=list, max_length=500)
+    all_filtered: bool = False
+    view: GroupView = "open"
+    q: str = Field("", max_length=120)
+
+
+class Batch(Selection):
+    account_id: int | None = Field(None, gt=0)
+    confirmed: bool = False
+
+
+class ExportSelection(Selection):
+    all_filtered: bool | None = None
+
+
+class PresetData(SearchOptions):
+    name: str = Field(min_length=1, max_length=120, pattern=r"\S")
+    interval_minutes: int | None = Field(None, ge=60, le=43200)
+
+
+def criteria(view, q):
+    filters = []
+    if view == "open":
+        filters.extend((DiscoveredGroup.status.in_(("open", "limited")), DiscoveredGroup.kind != "channel"))
+    elif view != "all":
+        filters.append(DiscoveredGroup.status == view)
+    if q.strip():
+        key = normalized(q).removeprefix("https://t.me/").removeprefix("http://t.me/").removeprefix("t.me/").removeprefix("@").rstrip("/")
+        filters.append(or_(DiscoveredGroup.search_title.contains(normalized(q), autoescape=True),
+                           DiscoveredGroup.username.icontains(key, autoescape=True), DiscoveredGroup.id == int(key)
+                           if key.lstrip("-").isascii() and key.lstrip("-").isdigit() and len(key) < 19 else False))
+    return filters
+
+
+def chosen(selection):
+    filters = criteria(selection.view, selection.q)
+    if selection.all_filtered or (selection.all_filtered is None and not selection.ids):
+        return filters
+    return [*filters, DiscoveredGroup.id.in_(selection.ids)]
+
+
+def group_data(row):
+    return {
+        "online_count": None, **row.metadata_json, "language": row.language, "geography": row.geography,
+        "first_seen_at": row.first_seen_at, "checked_at": row.checked_at,
+    }
+
+
+def run_data(row):
+    return {
+        "id": row.id, "account_id": row.account_id, "queries": row.queries, "filters": row.filters, "status": row.status,
+        "position": row.position, "started_at": row.started_at, "finished_at": row.finished_at, "counters": row.counters,
+        "recheck": row.recheck,
+        "elapsed_seconds": max(0, int(((datetime.fromisoformat(row.finished_at) if row.finished_at else now())
+                                      - datetime.fromisoformat(row.started_at)).total_seconds())),
+    }
+
+
+def preset_data(row):
+    return {"id": row.id, "name": row.name, **row.options, "interval_minutes": row.interval_minutes, "next_at": row.next_at}
+
+
+async def require_account(db, account_id):
+    if not account_id or not await eligible_account(db, account_id):
+        raise HTTPException(409, "Потрібен доступний підключений Telegram-акаунт")
+
+
+async def require_idle(db):
+    if await db.scalar(select(GroupSearchRun.id).where(GroupSearchRun.status.in_(ACTIVE)).limit(1)):
+        raise HTTPException(409, "Спочатку заверште або зупиніть поточний пошук")
+
+
+async def lookup(db, model, key):
+    row = await db.get(model, key)
+    if row is None:
+        raise HTTPException(404, "Запис не знайдено")
+    return row
+
+
+EXPORT_FIELDS = (
+    "id", "title", "username", "link", "kind", "members", "description", "language", "geography", "status",
+    "text", "photo", "video", "document", "link_previews", "account_text", "account_photo", "account_video",
+    "account_document", "account_link_previews", "checked_account_id", "online_count", "slow_mode", "membership_required",
+    "admins_only", "advertising_allowed", "first_seen_at", "checked_at",
+)
+
+
+def group_discovery_router(get_db):
+    router = APIRouter(prefix="/api/group-search", tags=["Group Search"])
+    DB = Annotated[object, Depends(get_db)]
+
+    @router.get("/runs")
+    async def runs(db: DB, offset: Annotated[int, Query(ge=0)] = 0, limit: Annotated[int, Query(ge=1, le=50)] = 15):
+        rows = await db.scalars(select(GroupSearchRun).order_by(GroupSearchRun.id.desc()).offset(offset).limit(limit))
+        return [run_data(row) for row in rows]
+
+    @router.get("/runs/{run_id}/events")
+    async def events(run_id: int, db: DB, offset: Annotated[int, Query(ge=0)] = 0):
+        rows = await db.scalars(select(GroupSearchEvent).where(GroupSearchEvent.run_id == run_id)
+                                .order_by(GroupSearchEvent.id.desc()).offset(offset).limit(50))
+        return [{"position": row.position, "category": row.category, "at": row.at} for row in rows]
+
+    @router.post("/runs", status_code=201)
+    async def start(data: SearchOptions, db: DB):
+        await write_transaction(db)
+        await require_idle(db)
+        await require_account(db, data.account_id)
+        row = await new_run(db, data)
+        await db.commit()
+        return run_data(row)
+
+    @router.post("/runs/{run_id}/{action}")
+    async def control(run_id: int, action: Literal["pause", "resume", "stop", "repeat"], db: DB):
+        await write_transaction(db)
+        row = await lookup(db, GroupSearchRun, run_id)
+        if action == "repeat":
+            await require_idle(db)
+            await require_account(db, row.account_id)
+            options = SearchOptions(account_id=row.account_id, queries=row.queries, filters=row.filters)
+            row = await new_run(db, options, recheck_ids=row.recheck_ids)
+        else:
+            expected = {"pause": ("running",), "resume": ("paused",), "stop": ACTIVE}
+            if row.status not in expected[action]:
+                raise HTTPException(409, "Дія недоступна для поточного стану")
+            if action == "resume":
+                await require_account(db, row.account_id)
+            row.status = {"pause": "paused", "resume": "running", "stop": "stopped"}[action]
+            if action == "stop":
+                row.finished_at = now().isoformat()
+            if row.task_id and action in ("pause", "stop"):
+                task = await db.get(CoordinatorTask, row.task_id)
+                if task and task.status == "pending":
+                    task.status, task.finished_at = "failed", now().replace(tzinfo=None)
+                    row.task_id = None
+            add_event(db, row, row.status)
+        await db.commit()
+        return run_data(row)
+
+    @router.get("/groups")
+    async def groups(db: DB, view: GroupView = "open", q: Annotated[str, Query(max_length=120)] = "",
+                     sort: Sort = "recent", offset: Annotated[int, Query(ge=0)] = 0,
+                     limit: Annotated[int, Query(ge=1, le=100)] = 25):
+        filters = criteria(view, q)
+        order = {"recent": DiscoveredGroup.checked_at.desc(), "title": DiscoveredGroup.title,
+                 "members": DiscoveredGroup.members.desc()}[sort]
+        total = await db.scalar(select(func.count()).select_from(DiscoveredGroup).where(*filters))
+        rows = await db.scalars(select(DiscoveredGroup).where(*filters).order_by(order, DiscoveredGroup.id).offset(offset).limit(limit))
+        return {"total": total, "items": [group_data(row) for row in rows]}
+
+    @router.get("/groups/{group_id}")
+    async def detail(group_id: int, db: DB):
+        row = await lookup(db, DiscoveredGroup, group_id)
+        queries = await db.scalars(select(GroupSearchMatch.query).where(GroupSearchMatch.group_id == group_id)
+                                   .order_by(GroupSearchMatch.query).limit(500))
+        return {**group_data(row), "queries": list(queries)}
+
+    @router.post("/batch/{action}")
+    async def batch(action: Literal["delete", "clear", "catalog", "recheck"], data: Batch, db: DB):
+        await write_transaction(db)
+        filters = chosen(data)
+        if action in ("delete", "clear"):
+            if not data.confirmed:
+                raise HTTPException(409, "Підтвердьте видалення")
+            await require_idle(db)
+            result = await db.execute(delete(DiscoveredGroup).where(*(filters if action == "delete" else [])))
+            await db.commit()
+            return {"count": result.rowcount}
+        if action == "catalog":
+            statement = insert(TelegramChat).from_select(
+                ["telegram_chat_id", "title", "username", "chat_type", "observed_at"],
+                select(DiscoveredGroup.id, DiscoveredGroup.title, DiscoveredGroup.username, DiscoveredGroup.kind, func.current_timestamp())
+                .where(*filters, DiscoveredGroup.id.is_not(None)),
+            ).on_conflict_do_nothing(index_elements=[TelegramChat.telegram_chat_id])
+            result = await db.execute(statement)
+            await db.commit()
+            return {"count": result.rowcount}
+        await require_idle(db)
+        await require_account(db, data.account_id)
+        targets = (await db.execute(select(DiscoveredGroup.id, DiscoveredGroup.username)
+                   .where(*filters, DiscoveredGroup.username.is_not(None)).order_by(DiscoveredGroup.id).limit(101))).all()
+        if not targets or len(targets) > 100:
+            raise HTTPException(422, "Виберіть від 1 до 100 груп із публічним іменем")
+        row = await new_run(db, SearchOptions(account_id=data.account_id, queries=[name for _, name in targets],
+                            filters=SearchFilters(open_only=False, available_only=False)), recheck_ids=[key for key, _ in targets])
+        await db.commit()
+        return run_data(row)
+
+    @router.post("/export/{format}")
+    async def export(format: Literal["txt", "csv", "xlsx"], data: ExportSelection, db: DB):
+        async def rows():
+            result = await db.stream_scalars(select(DiscoveredGroup).where(*chosen(data)).order_by(DiscoveredGroup.id)
+                                             .execution_options(yield_per=250))
+            async for row in result:
+                value = group_data(row)
+                yield {**value, **value["rights"], **{f"account_{key}": right for key, right in value["account_rights"].items()}}
+
+        async def text_rows():
+            if format == "csv":
+                yield "\ufeff" + csv_line(EXPORT_FIELDS)
+            async for row in rows():
+                if format == "csv":
+                    yield csv_line(row.get(key) for key in EXPORT_FIELDS)
+                elif row["link"]:
+                    yield row["link"] + "\n"
+
+        stream = stream_xlsx(rows(), EXPORT_FIELDS, sheet_name="Групи") if format == "xlsx" else text_rows()
+        return StreamingResponse(stream, media_type=MEDIA_TYPES.get(format, "text/plain; charset=utf-8"),
+                                 headers={"Content-Disposition": f'attachment; filename="telegram-groups.{format}"'})
+
+    @router.get("/presets")
+    async def presets(db: DB):
+        rows = await db.scalars(select(GroupSearchPreset).order_by(GroupSearchPreset.name).limit(100))
+        return [preset_data(row) for row in rows]
+
+    async def save_preset(db, data, preset_id=None):
+        await write_transaction(db)
+        row = await lookup(db, GroupSearchPreset, preset_id) if preset_id else None
+        duplicate = await db.scalar(select(GroupSearchPreset.id).where(GroupSearchPreset.name == data.name.strip()))
+        if duplicate is not None and (row is None or duplicate != row.id):
+            raise HTTPException(409, "Заготовка з такою назвою вже існує")
+        if row is None and await db.scalar(select(func.count()).select_from(GroupSearchPreset)) >= 100:
+            raise HTTPException(409, "Досягнуто ліміт заготовок")
+        if row is None:
+            row = GroupSearchPreset()
+            db.add(row)
+        row.name = data.name.strip()
+        row.options = data.model_dump(exclude={"name", "interval_minutes"})
+        row.interval_minutes = data.interval_minutes
+        row.next_at = (now() + timedelta(minutes=data.interval_minutes)).isoformat() if data.interval_minutes else None
+        await db.commit()
+        return preset_data(row)
+
+    @router.post("/presets", status_code=201)
+    async def add_preset(data: PresetData, db: DB):
+        return await save_preset(db, data)
+
+    @router.put("/presets/{preset_id}")
+    async def update_preset(preset_id: int, data: PresetData, db: DB):
+        return await save_preset(db, data, preset_id)
+
+    @router.delete("/presets/{preset_id}", status_code=204)
+    async def remove_preset(preset_id: int, db: DB):
+        await write_transaction(db)
+        row = await lookup(db, GroupSearchPreset, preset_id)
+        await db.delete(row)
+        await db.commit()
+
+    return router

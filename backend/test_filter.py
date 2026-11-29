@@ -7,7 +7,7 @@ from models import MonitoredPost
 from post_filter import matches_keywords
 
 
-async def test_filter():
+async def preview_matching_posts():
     keywords = ["работа", "работе", "Vollzeit", "Jobcenter"]
 
     async with AsyncSessionLocal() as db:
@@ -28,4 +28,5 @@ async def test_filter():
             print(f"Текст: {(post.text or '')[:150]}")
 
 
-asyncio.run(test_filter())
+if __name__ == "__main__":
+    asyncio.run(preview_matching_posts())
