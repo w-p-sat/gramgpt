@@ -100,6 +100,7 @@ async def inspect_channel(client, entity, check_rights):
 @guarded_telegram_read
 async def discover_public_groups(
     phone, *, query=None, username=None, limit=20, kinds=("supergroup",), check_rights=True, can_continue=None,
+    catalog_usernames=(),
 ):
     client = TelegramClient(
         str(get_session_path(phone)), TELEGRAM_API_ID, TELEGRAM_API_HASH,
@@ -121,7 +122,18 @@ async def discover_public_groups(
             entities = [entity]
         else:
             result = await client(SearchRequest(q=query, limit=limit))
-            entities = result.chats
+            candidates = []
+            for name in catalog_usernames:
+                if can_continue and not await can_continue():
+                    raise GroupSearchInterrupted
+                try:
+                    entity = await client.get_entity("@" + name)
+                except (UsernameInvalidError, UsernameNotOccupiedError, ChannelPrivateError, ValueError):
+                    continue
+                if isinstance(entity, Channel) and entity.megagroup:
+                    candidates.append(entity)
+            # Keep the Telegram discovery results and the selected catalog matches in one deduplicated batch.
+            entities = [*candidates, *result.chats]
         public = {}
         for entity in entities:
             if not isinstance(entity, Channel) or not active_username(entity):

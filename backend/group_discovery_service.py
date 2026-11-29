@@ -11,6 +11,7 @@ from automation_control import automation_allowed
 from group_discovery_models import DiscoveredGroup, GroupSearchEvent, GroupSearchMatch, GroupSearchPreset, GroupSearchRun
 from group_discovery_telegram import GroupSearchInterrupted, discover_public_groups
 from models import CoordinatorTask, TelegramAccount, TelegramAccountAvailability
+from parser_catalog import CATALOG, lookup_usernames, search as search_catalog
 from parser_service import write_transaction
 from telegram_service import DialogSyncError
 
@@ -210,10 +211,18 @@ class GroupDiscovery:
 
         try:
             async with asyncio.timeout(55):
-                results = await discover_public_groups(
-                    phone, query=None if expected else keyword, username=keyword if expected else None,
-                    limit=filters.limit, kinds=filters.kinds, check_rights=filters.check_rights, can_continue=can_continue,
+                direct = not expected and re.fullmatch(r"@[a-zA-Z0-9_]{1,32}", keyword)
+                candidates = [] if expected or direct or filters.limit < 2 or "supergroup" not in filters.kinds else await asyncio.to_thread(
+                    search_catalog, CATALOG, keyword, language=filters.language, country=filters.geography,
+                    min_members=filters.min_members, max_members=filters.max_members, limit=min(5, filters.limit // 2),
                 )
+                results = await discover_public_groups(
+                    phone, query=None if expected or direct else keyword,
+                    username=keyword.removeprefix("@") if expected or direct else None,
+                    limit=filters.limit, kinds=filters.kinds, check_rights=filters.check_rights, can_continue=can_continue,
+                    **({"catalog_usernames": [row["username"] for row in candidates]} if candidates and not direct else {}),
+                )
+                catalog_matches = await asyncio.to_thread(lookup_usernames, CATALOG, [row["username"] for row in results])
         except GroupSearchInterrupted:
             return
         except Exception as error:
@@ -241,11 +250,23 @@ class GroupDiscovery:
                 results = [{**saved.metadata_json, "username": None, "link": None, "status": "unavailable",
                             "rights": unknown, "account_rights": unknown}]
         counts = dict(run.counters)
+        if direct and not results:
+            add_event(db, run, "catalog_not_found")
         for snapshot in results:
+            group = await db.get(DiscoveredGroup, snapshot["id"])
             language, geography = thematic_fields(snapshot["title"], snapshot["description"])
+            catalog_row = catalog_matches.get((snapshot["username"] or "").lower())
+            if catalog_row and catalog_row["telegram_id"] not in (None, snapshot["id"]):
+                catalog_row = None
+            if catalog_row:
+                language = catalog_row["language"] or language
+                geography = catalog_row["country"] or geography
+            elif group and group.metadata_json.get("origins"):
+                language, geography = group.language or language, group.geography or geography
+            if not expected and snapshot["kind"] not in filters.kinds:
+                continue
             if not expected and not matches_filters(snapshot, language, geography, filters):
                 continue
-            group = await db.get(DiscoveredGroup, snapshot["id"])
             if expected and group is None:
                 continue
             if snapshot["username"]:
@@ -260,11 +281,21 @@ class GroupDiscovery:
             counts["duplicates" if group else "new"] += 1
             counts["open" if snapshot["status"] == "limited" else snapshot["status"]] += 1
             instant = now().isoformat()
+            source_metadata = {"origins": catalog_row["origins"], "topic": catalog_row["topic"]} if catalog_row else {}
+            if group:
+                known_origins = group.metadata_json.get("origins", [])
+                origins = source_metadata.get("origins", [])
+                merged = {tuple(origin[key] for key in ("source", "url", "license", "attribution")): origin
+                          for origin in [*known_origins, *origins]}
+                if merged:
+                    source_metadata = {"origins": list(merged.values()),
+                                       "topic": source_metadata.get("topic") or group.metadata_json.get("topic")}
             values = dict(
                 title=snapshot["title"], username=snapshot["username"], description=snapshot["description"],
                 kind=snapshot["kind"], status=snapshot["status"], members=snapshot["members"], language=language,
                 geography=geography, search_title=normalized(snapshot["title"]),
-                metadata_json={**snapshot, "checked_account_id": task.account_id}, checked_at=instant,
+                metadata_json={**snapshot, "checked_account_id": task.account_id, **source_metadata},
+                checked_at=instant,
             )
             if group:
                 for key, value in values.items():

@@ -1,3 +1,5 @@
+import asyncio
+import json
 from datetime import datetime, timedelta
 from typing import Annotated, Literal
 
@@ -10,6 +12,7 @@ from starlette.responses import StreamingResponse
 from group_discovery_models import DiscoveredGroup, GroupSearchEvent, GroupSearchMatch, GroupSearchPreset, GroupSearchRun
 from group_discovery_service import ACTIVE, SearchFilters, SearchOptions, add_event, eligible_account, new_run, normalized, now
 from models import CoordinatorTask, TelegramChat
+from parser_catalog import CATALOG, search as search_catalog, statistics as catalog_statistics
 from parser_exports import MEDIA_TYPES, csv_line, stream_xlsx
 from parser_service import write_transaction
 
@@ -31,6 +34,7 @@ class Batch(Selection):
 
 class ExportSelection(Selection):
     all_filtered: bool | None = None
+    confirmed_only: bool = False
 
 
 class PresetData(SearchOptions):
@@ -101,13 +105,48 @@ EXPORT_FIELDS = (
     "id", "title", "username", "link", "kind", "members", "description", "language", "geography", "status",
     "text", "photo", "video", "document", "link_previews", "account_text", "account_photo", "account_video",
     "account_document", "account_link_previews", "checked_account_id", "online_count", "slow_mode", "membership_required",
-    "admins_only", "advertising_allowed", "first_seen_at", "checked_at",
+    "admins_only", "advertising_allowed", "first_seen_at", "checked_at", "topic", "origins",
 )
 
 
 def group_discovery_router(get_db):
     router = APIRouter(prefix="/api/group-search", tags=["Group Search"])
     DB = Annotated[object, Depends(get_db)]
+
+    @router.get("/catalog")
+    async def catalog(db: DB, q: Annotated[str, Query(max_length=160)] = "",
+                      language: Annotated[str | None, Query(max_length=16)] = None,
+                      country: Annotated[str | None, Query(max_length=80)] = None,
+                      topic: Annotated[str | None, Query(max_length=120)] = None,
+                      min_members: Annotated[int | None, Query(ge=0)] = None,
+                      max_members: Annotated[int | None, Query(ge=0)] = None,
+                      offset: Annotated[int, Query(ge=0)] = 0,
+                      limit: Annotated[int, Query(ge=1, le=100)] = 25):
+        if min_members is not None and max_members is not None and min_members > max_members:
+            raise HTTPException(422, "Некоректний діапазон учасників")
+        items = await asyncio.to_thread(search_catalog, CATALOG, q, language=language, country=country,
+                                        topic=topic, min_members=min_members, max_members=max_members,
+                                        limit=limit, offset=offset)
+        if items:
+            usernames = [item["username"] for item in items]
+            checked = await db.scalars(select(DiscoveredGroup).where(
+                func.lower(DiscoveredGroup.username).in_(usernames),
+            ).order_by(DiscoveredGroup.checked_at, DiscoveredGroup.id))
+            by_name = {row.username.lower(): row for row in checked}
+            for item in items:
+                row = by_name.get(item["username"])
+                if row and item["telegram_id"] in (None, row.id):
+                    item["verification"] = {
+                        "checked_at": row.checked_at, "status": row.status,
+                        "text": row.metadata_json.get("rights", {}).get("text"),
+                        "account_text": row.metadata_json.get("account_rights", {}).get("text"),
+                        "account_id": row.metadata_json.get("checked_account_id"),
+                    }
+        return {"items": items}
+
+    @router.get("/catalog/stats")
+    async def catalog_stats():
+        return await asyncio.to_thread(catalog_statistics, CATALOG)
 
     @router.get("/runs")
     async def runs(db: DB, offset: Annotated[int, Query(ge=0)] = 0, limit: Annotated[int, Query(ge=1, le=50)] = 15):
@@ -208,11 +247,20 @@ def group_discovery_router(get_db):
     @router.post("/export/{format}")
     async def export(format: Literal["txt", "csv", "xlsx"], data: ExportSelection, db: DB):
         async def rows():
-            result = await db.stream_scalars(select(DiscoveredGroup).where(*chosen(data)).order_by(DiscoveredGroup.id)
+            filters = chosen(data)
+            if data.confirmed_only:
+                filters.extend((
+                    DiscoveredGroup.status.in_(("open", "limited")), DiscoveredGroup.kind.in_(("group", "supergroup")),
+                    DiscoveredGroup.username.is_not(None),
+                    func.json_extract(DiscoveredGroup.metadata_json, "$.rights.text") == 1,
+                    func.json_extract(DiscoveredGroup.metadata_json, "$.account_rights.text") == 1,
+                ))
+            result = await db.stream_scalars(select(DiscoveredGroup).where(*filters).order_by(DiscoveredGroup.id)
                                              .execution_options(yield_per=250))
             async for row in result:
                 value = group_data(row)
-                yield {**value, **value["rights"], **{f"account_{key}": right for key, right in value["account_rights"].items()}}
+                yield {**value, "topic": value.get("topic"), "origins": json.dumps(value.get("origins", []), ensure_ascii=False),
+                       **value["rights"], **{f"account_{key}": right for key, right in value["account_rights"].items()}}
 
         async def text_rows():
             if format == "csv":
@@ -221,6 +269,8 @@ def group_discovery_router(get_db):
                 if format == "csv":
                     yield csv_line(row.get(key) for key in EXPORT_FIELDS)
                 elif row["link"]:
+                    if row["origins"] != "[]":
+                        yield "# " + row["origins"] + "\n"
                     yield row["link"] + "\n"
 
         stream = stream_xlsx(rows(), EXPORT_FIELDS, sheet_name="Групи") if format == "xlsx" else text_rows()

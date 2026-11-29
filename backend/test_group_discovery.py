@@ -5,6 +5,8 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 from zipfile import ZipFile
 from io import BytesIO
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
 from telethon.tl.functions.channels import GetFullChannelRequest
 from telethon.tl.functions.contacts import SearchRequest
@@ -15,6 +17,7 @@ from group_discovery_telegram import GroupSearchInterrupted, channel_snapshot, d
 from database import enable_foreign_keys
 from group_discovery_models import DiscoveredGroup, GroupSearchPreset, GroupSearchRun
 from group_discovery_service import normalized, now
+from parser_catalog import import_rows, source_details
 from models import TelegramAccount, TelegramAccountChat, TelegramSourcePermission
 from sqlalchemy import event, func, insert, select, update
 from telegram_service import DialogSyncError
@@ -43,6 +46,9 @@ class GroupDiscoveryTests(unittest.IsolatedAsyncioTestCase):
         await fixtures.ClassificationQueueAPITests.asyncSetUp(self)
         event.listen(self.engine.sync_engine, "connect", enable_foreign_keys)
         self.search = self.enterContext(patch("group_discovery_service.discover_public_groups", new_callable=AsyncMock))
+        self.catalog = Path(self.enterContext(TemporaryDirectory())) / "catalog.db"
+        self.enterContext(patch("group_discovery_service.CATALOG", self.catalog))
+        self.enterContext(patch("group_discovery_api.CATALOG", self.catalog))
 
     async def seed(self):
         async with self.sessions() as db:
@@ -103,6 +109,28 @@ class GroupDiscoveryTests(unittest.IsolatedAsyncioTestCase):
             await self.wait(client, "completed")
             self.assertEqual((await self.api(client, "GET", "/groups")).json()["total"], 0)
             self.assertEqual((await self.api(client, "GET", "/groups?view=closed&q=ПРАВА ЗМІНЕНО")).json()["total"], 1)
+
+    async def test_catalog_matches_join_search_and_export_requires_account_right(self):
+        import_rows(self.catalog, [{"type": "chat", "username": "group_101", "title": "Вакансії",
+                                   "language": "ru", "measured_at": "2026-11-29T00:00:00Z"}], source_details("tgsonar"))
+        async with self.backend() as (client, _):
+            await self.seed()
+            result = (await self.api(client, "GET", "/catalog?q=робота&language=ru")).json()
+            self.assertEqual(result["items"][0]["username"], "group_101")
+            row = snapshot(-101, "Вакансії", True)
+            row["account_rights"]["text"] = True
+            other = snapshot(-102, "Інші вакансії", True)
+            self.search.return_value = [row, other]
+            await self.api(client, "POST", "/runs", 201, json={"account_id": 1, "queries": ["робота"]})
+            await client.post("/api/coordinator/start")
+            await self.wait(client, "completed")
+            self.assertEqual(self.search.await_args.kwargs["catalog_usernames"], ["group_101"])
+            confirmed = (await self.api(client, "GET", "/catalog")).json()["items"][0]["verification"]
+            self.assertEqual((confirmed["status"], confirmed["text"], confirmed["account_text"]), ("open", True, True))
+            response = await self.api(client, "POST", "/export/txt", json={"confirmed_only": True, "all_filtered": True})
+            self.assertIn("tgsonar.com", response.text)
+            self.assertIn("group_101", response.text)
+            self.assertNotIn("group_102", response.text)
 
     async def test_restart_quarantines_incomplete_runs_until_explicit_resume(self):
         async with self.backend(automation_on=False) as (client, _):

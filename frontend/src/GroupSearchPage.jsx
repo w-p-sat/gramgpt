@@ -13,6 +13,7 @@ const labels = {
   closed: 'Закритий чат', review: 'Потребує перевірки', unavailable: 'Недоступний', running: 'Виконується',
   paused: 'На паузі', stopped: 'Зупинено', completed: 'Завершено', started: 'Пошук створено',
   query_completed: 'Запит завершено', account_unavailable: 'Акаунт недоступний', rate_limit: 'Telegram обмежив запити',
+  catalog_not_found: 'Публічне ім’я групи не знайдено',
   failed: 'Помилка', timeout: 'Час очікування вичерпано', unauthorized: 'Потрібна авторизація',
   available: 'Доступний', connected: 'Підключено', uk: 'Українська', ru: 'Російська',
   found: 'Знайдено', new: 'Нові', duplicates: 'Дублікати', errors: 'Помилки',
@@ -106,6 +107,8 @@ export default function GroupSearchPage({ apiUrl }) {
   const [preset, setPreset] = useState(0)
   const [presetName, setPresetName] = useState('')
   const [interval, setInterval] = useState('')
+  const [catalogFilters, setCatalogFilters] = useState({ q: '', topic: '' })
+  const [catalogOffset, setCatalogOffset] = useState(0)
   const rawRequest = useCallback(async (path, options) => {
     const response = await fetch(`${apiUrl}/api/${path}`, options)
     if (!response.ok) {
@@ -126,6 +129,11 @@ export default function GroupSearchPage({ apiUrl }) {
   const running = run?.status === 'running'
   const active = running || run?.status === 'paused'
   const datasetRevision = `${revision}:${run?.id}:${run?.position}:${run?.status}`
+  const catalog = useData(request, route(root + '/catalog', {
+    ...catalogFilters, language: filters.language, country: filters.geography, min_members: filters.min_members,
+    max_members: filters.max_members, offset: catalogOffset, limit: pageSize,
+  }), datasetRevision)
+  const catalogStats = useData(request, root + '/catalog/stats', revision)
   const groups = useData(request, route(root + '/groups', { view, q: search, sort, offset }), datasetRevision)
   const history = useData(request, route(root + '/runs', { offset: historyOffset, limit: pageSize }), datasetRevision)
   const events = useData(request, run ? `${root}/runs/${run.id}/events` : null, revision, active ? 1800 : 0)
@@ -137,7 +145,10 @@ export default function GroupSearchPage({ apiUrl }) {
   const canStart = canUseAccount(accountInfo)
   const chosen = { ids, all_filtered: all, q: search, view }
   const selected = all ? groups.data?.total ?? 0 : ids.length
-  const updateFilter = (key, value) => setFilters(current => ({ ...current, [key]: value }))
+  const updateFilter = (key, value) => {
+    setFilters(current => ({ ...current, [key]: value }))
+    setCatalogOffset(0)
+  }
   const resetSelection = () => { setIds([]); setAll(false); setOffset(0) }
   const chooseAccount = id => { setAccount(id); localStorage.setItem('gramgpt.groupSearch.account', String(id)) }
 
@@ -181,6 +192,7 @@ export default function GroupSearchPage({ apiUrl }) {
       const selection = scope === 'chosen' ? chosen : {
         ...chosen, all_filtered: true, view: scope === 'filtered' ? view : scope, q: scope === 'filtered' ? search : '',
       }
+      if (selection.view === 'open') selection.confirmed_only = true
       const response = await rawRequest(`${root}/export/${format === 'copy' ? 'txt' : format}`, json('POST', selection))
       if (format === 'copy') {
         await navigator.clipboard.writeText(await response.text())
@@ -229,6 +241,44 @@ export default function GroupSearchPage({ apiUrl }) {
     </Card>
     {showAccounts && <AccountPicker accounts={accounts.data ?? []} request={request} selected={account}
       choose={chooseAccount} reload={reload} onClose={() => setShowAccounts(false)} />}
+    <details>
+      <summary>Локальний каталог груп</summary>
+      {catalogStats.data && <p>Унікальні групи: {catalogStats.data.unique} · Російськомовні: {catalogStats.data.russian}
+        {catalogStats.data.sources.map(item => <span key={item.source}> · {item.source}: {item.groups}</span>)}</p>}
+      <div className="group-search-row">
+        {[['q', 'Назва, опис або username'], ['topic', 'Тема']].map(([key, label]) => <Field key={key} label={label}>
+          <input value={catalogFilters[key]} maxLength={key === 'q' ? 160 : 120} onChange={event => {
+            setCatalogFilters(current => ({ ...current, [key]: event.target.value })); setCatalogOffset(0)
+          }} />
+        </Field>)}
+      </div>
+      {catalog.error && <p role="alert">{catalog.error}</p>}
+      {catalog.data && catalog.data.items.length === 0 && <p>Груп за цими параметрами не знайдено.</p>}
+      <div className="group-search-table"><table>
+        <thead><tr><th>Група</th><th>Тема</th><th>Походження</th><th>Перевірка</th></tr></thead>
+        <tbody>{catalog.data?.items.map(item => <tr key={item.id}>
+          <td>{item.title} · @{item.username}</td><td>{known(item.topic)}</td>
+          <td>{item.origins.map(origin => <div key={JSON.stringify(origin)}>
+            <a href={origin.url} target="_blank" rel="noreferrer">{origin.attribution}</a>
+            {' · '}{origin.license}{' · '}{origin.observed_at ? dateLabel(origin.observed_at) : 'дата знімка невідома'}
+          </div>)}</td>
+          <td>{item.verification && <div>
+            {displayStatus(item.verification.status)} · {dateLabel(item.verification.checked_at)}
+            {' · '}Текст: {right(item.verification.text)}
+            {item.verification.account_id === account && <> · Для акаунта: {right(item.verification.account_text)}</>}
+          </div>}<button type="button" disabled={busy || active || !canStart} onClick={() => perform(async () => {
+            await send('runs', { account_id: account, queries: ['@' + item.username],
+              filters: { open_only: false, available_only: false, check_rights: true } })
+            return 'Перевірку групи додано до черги.'
+          })}>Перевірити права</button></td>
+        </tr>)}</tbody>
+      </table></div>
+      <div className="group-search-row">
+        <button type="button" disabled={!catalogOffset} onClick={() => setCatalogOffset(value => value - pageSize)}>Назад</button>
+        <button type="button" disabled={catalog.data?.items.length !== pageSize}
+          onClick={() => setCatalogOffset(value => value + pageSize)}>Далі</button>
+      </div>
+    </details>
     <details><summary>Заготовки пошуку</summary><div className="group-search-row">
       <Field label="Завантажити заготовку"><select value={preset} onChange={event => selectPreset(Number(event.target.value))}>
         <option value={0}>Нова заготовка</option>

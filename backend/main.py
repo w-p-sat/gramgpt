@@ -30,6 +30,7 @@ from classification_queue_api import QueueControl, router as classification_queu
 from parser_api import parser_router
 from group_discovery_api import group_discovery_router
 from group_discovery_service import GroupDiscovery
+from parser_catalog_sources import auto_refresh
 from mailing_api import mailing_router
 from parser_service import ParserService
 from classification_service import classify_and_store, message_text_hash
@@ -154,7 +155,7 @@ async def lifespan(app: FastAPI):
         load_monitor_settings()
         await control.load()
         channel_monitor.enqueue_classification = control.enqueue_monitored_post
-        async with account_coordinator.manage_background_workers(
+        async with auto_refresh(), account_coordinator.manage_background_workers(
             monitoring=BackgroundWorker(start_monitor_worker, stop_monitor_worker),
             classification=BackgroundWorker(control.start, control.stop),
             coordinator=BackgroundWorker(start_dispatch_worker, stop_dispatch_worker),
