@@ -73,8 +73,12 @@ def publication_sources_router(get_db) -> APIRouter:
     @router.get("")
     async def list_publication_sources(
         db: DB, limit: int = Query(default=100, ge=1, le=200), offset: int = Query(default=0, ge=0),
+        chat_id: int | None = Query(default=None, ge=-(2**63), lt=2**63),
     ) -> list[SourcePolicyView]:
-        rows = await db.execute(source_policy_query().order_by(
+        query = source_policy_query()
+        if chat_id is not None:
+            query = query.where(TelegramChat.telegram_chat_id == chat_id)
+        rows = await db.execute(query.order_by(
             TelegramChat.title, TelegramChat.telegram_chat_id,
         ).limit(limit).offset(offset))
         return [SourcePolicyView.from_record(policy, chat, bool(allowed)) for policy, chat, allowed in rows]

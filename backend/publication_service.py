@@ -6,6 +6,7 @@ from telethon.errors import FloodWaitError, SlowModeWaitError
 
 from automation_control import automation_allowed
 from coordinator_service import account_coordinator
+from mailing_formats import MEDIA_RIGHTS, format_mailing_text
 from mailing_media import available_media, media_path
 from mailing_models import MailingMedia, MailingRun, MailingRunAccount, MailingSlot, MailingSourceApproval
 from mailing_rules import (
@@ -72,6 +73,7 @@ async def run_publication_task(db: AsyncSession, task: CoordinatorTask) -> None:
         raise ValueError("Publication has no matching approved plan")
     plan, text, policy = row
     slot = await db.get(MailingSlot, plan_id)
+    text_format = slot.text_format if slot else "plain"
     run_id, media_id = (slot.run_id, slot.media_id) if slot else (None, None)
     media = await db.get(MailingMedia, media_id) if media_id else None
     attachment = {"attachment": media_path(media), "media_kind": media.kind} if media else {}
@@ -112,7 +114,7 @@ async def run_publication_task(db: AsyncSession, task: CoordinatorTask) -> None:
         if media_id:
             current_media = await db.get(MailingMedia, media_id, populate_existing=True)
             membership = await db.get(TelegramAccountChat, (task.account_id, task.chat_id), populate_existing=True)
-            permission = "can_send_photos" if attachment.get("media_kind") == "photo" else "can_send_videos"
+            permission = MEDIA_RIGHTS.get(attachment.get("media_kind"))
             return bool(current_media and membership and membership.rights.get(permission) is True
                         and await asyncio.to_thread(available_media, current_media))
         return True
@@ -121,7 +123,8 @@ async def run_publication_task(db: AsyncSession, task: CoordinatorTask) -> None:
         return
     if plan.status != "planned":
         raise ValueError("Publication content is unavailable")
-    if not text.strip() or len(text.encode("utf-16-le")) // 2 > (1024 if media_id else 4096):
+    displayed, _ = format_mailing_text(text, text_format)
+    if not displayed.strip() or len(displayed.encode("utf-16-le")) // 2 > (1024 if media_id else 4096):
         await update_publication_outcome(db, plan_id, "planned", "failed", pause_for_local_error=run_id)
         if run_id is not None:
             raise MailingMaterialError("content_invalid")
@@ -181,7 +184,8 @@ async def run_publication_task(db: AsyncSession, task: CoordinatorTask) -> None:
         await db.rollback()
         if phone is None:
             raise PublicationNotSent("Recruiting account is unavailable")
-        message_id = await publish_recruiting_announcement(phone, task.chat_id, text, can_send, **attachment)
+        formatting = {"text_format": text_format} if text_format != "plain" else {}
+        message_id = await publish_recruiting_announcement(phone, task.chat_id, text, can_send, **attachment, **formatting)
     except PublicationNotSent as error:
         if run_id is not None and error.source_reason:
             await exclude_mailing_sources(db, [task.chat_id], error.source_reason, utc_now())

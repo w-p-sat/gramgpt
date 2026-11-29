@@ -32,7 +32,17 @@ export function TaskTable({ rows, chats, accounts, request, perform }) {
         <td className="whitespace-nowrap p-2">{dateLabel(row.scheduled_at)}</td>
         <td className="p-2">{statuses[row.status] ?? 'Невідомий стан'}{row.dry_run && <small className="block text-gray-400">Тестовий режим</small>}</td>
         <td className="p-2">{row.status === 'review' ? <Reconcile row={row} request={request} perform={perform} />
-          : row.telegram_message_id || dateLabel(row.finished_at)}</td>
+          : row.telegram_message_id || dateLabel(row.finished_at)}
+          {!!row.deleted_confirmed_at && <small className="block text-amber-200">Видалення підтверджено {dateLabel(row.deleted_confirmed_at)}</small>}
+          {row.status === 'published' && !row.dry_run && row.account_id && row.telegram_message_id && !row.deleted_confirmed_at &&
+            <button type="button" className={button + ' block mt-1'} onClick={() => {
+              if (!window.confirm('Перевірити наявність цього повідомлення в Telegram?')) return
+              perform(async () => {
+                const result = await request(`${root}/plans/${row.plan_id}/verify-deletion`, json('POST', { confirm: true }))
+                return result.deleted_confirmed_at ? 'Видалення підтверджено.' : 'Публікація все ще доступна.'
+              })
+            }}>Перевірити видалення</button>}
+        </td>
       </tr>)}</tbody>
     </table>
     {!rows.length && <p className="py-3 text-sm text-gray-400">Завдань за цими умовами немає.</p>}
@@ -78,9 +88,14 @@ function Statistics({ request, revision, filters, chats, accounts }) {
 }
 
 export function Counts({ counts }) {
+  const attempts = (counts.published ?? 0) + (counts.failed ?? 0) + (counts.review ?? 0)
+  const success = attempts ? new Intl.NumberFormat('uk-UA', { style: 'percent', maximumFractionDigits: 1 })
+    .format((counts.published ?? 0) / attempts) : '—'
   return <p className="text-sm text-gray-300">Опубліковано {counts.published ?? 0} · симуляцій {counts.simulated ?? 0}
     {' · '}скасовано {counts.cancelled ?? 0} · заблоковано для звірки {counts.review ?? 0} · невдалих {counts.failed ?? 0}
-    {' · '}у черзі {(counts.planned ?? 0) + (counts.processing ?? 0)}</p>
+    {' · '}у черзі {(counts.planned ?? 0) + (counts.processing ?? 0)}
+    {' · '}частка успішних серед завершених спроб {success}
+    {!!counts.confirmed_deleted && ` · підтверджено видалених ${counts.confirmed_deleted}`}</p>
 }
 
 export function History({ Section, apiUrl, request, revision, chats, accounts, perform, calendar = false }) {
@@ -90,14 +105,19 @@ export function History({ Section, apiUrl, request, revision, chats, accounts, p
   const [filters, setFilters] = useState({})
   const [page, setPage] = useState(0)
   const [runsPage, setRunsPage] = useState(0)
+  const [runState, setRunState] = useState('')
   const result = useData(request, route(root + '/calendar', { ...filters, limit: size, offset: page * size }), revision, 5000)
-  const runs = useData(request, calendar ? null : route(root + '/runs', { limit: size, offset: runsPage * size }), revision, 5000)
+  const runs = useData(request, calendar ? null : route(root + '/runs', {
+    limit: size, offset: runsPage * size, q: filters.q, state: runState,
+    started_from: filters.scheduled_from, started_until: filters.scheduled_until,
+  }), revision, 5000)
   function filter(name, value) { setFilters(current => ({ ...current, [name]: value })); setPage(0) }
   function apply(event) {
     event.preventDefault()
     setFilters(current => ({ ...current, q: query, scheduled_from: from ? new Date(from).toISOString() : '',
       scheduled_until: until ? new Date(until).toISOString() : '' }))
     setPage(0)
+    setRunsPage(0)
   }
   return <div className="space-y-4">
     <Section title={calendar ? 'Календар публікацій' : 'Історія завдань'}>
@@ -119,6 +139,9 @@ export function History({ Section, apiUrl, request, revision, chats, accounts, p
         <button className={button}>{calendar ? 'Відфільтрувати календар' : 'Застосувати пошук і період'}</button>
       </form>
       <Feedback result={result} />
+      {filters.run_id && <button type="button" className={button} onClick={() => filter('run_id', '')}>
+        Скинути фільтр запуску №{filters.run_id}
+      </button>}
       {result.data && <TaskTable rows={result.data} chats={chats} accounts={accounts} request={request} perform={perform} />}
       <PanePages page={page} size={size} length={result.data?.length ?? 0} onPage={setPage} />
       {!calendar && <div className="mt-3 flex gap-2">{['csv', 'xlsx'].map(format => <a key={format} className={button}
@@ -126,11 +149,19 @@ export function History({ Section, apiUrl, request, revision, chats, accounts, p
     </Section>
     {!calendar && <>
       <Section title="Історія запусків">
+        <Field label="Стан запуску"><select className={input} value={runState} onChange={e => { setRunState(e.target.value); setRunsPage(0) }}>
+          <option value="">Усі стани</option>
+          {['running', 'paused', 'stopped', 'completed'].map(state => <option key={state} value={state}>{statuses[state]}</option>)}
+        </select></Field>
         <Feedback result={runs} />
         {runs.data?.map(run => <div key={run.id} className="space-y-1 border-b border-white/10 py-2 text-sm">
           <strong>#{run.id} · {run.options.name} · {statuses[run.status]}</strong>
           <small className="block text-gray-400">{dateLabel(run.created_at)} · {run.dry_run ? 'Тестовий запуск' : 'Реальний запуск'}</small>
+          {run.finished_at && <small className="block text-gray-400">Завершено {dateLabel(run.finished_at)}</small>}
+          <small className="block text-gray-400">Акаунтів {run.options.account_ids?.length ?? 0} · груп {run.options.chat_ids?.length ?? 0}
+            {' · '}матеріалів {run.total}</small>
           <Counts counts={run.counts} />
+          <button type="button" className={button} onClick={() => filter('run_id', run.id)}>Показати завдання запуску №{run.id}</button>
         </div>)}
         <PanePages page={runsPage} size={size} length={runs.data?.length ?? 0} onPage={setRunsPage} />
       </Section>

@@ -75,8 +75,9 @@ def normalize_source_reference(entry: str) -> str | None:
     return f"@{username.lower()}" if USERNAME_REFERENCE.fullmatch(username) else None
 
 
-async def get_source_references(db: AsyncSession) -> list[str]:
-    return list(await db.scalars(select(TelegramSourceReference.reference).order_by(TelegramSourceReference.reference)))
+async def get_source_references(db: AsyncSession, limit: int | None = None, offset: int = 0) -> list[str]:
+    statement = select(TelegramSourceReference.reference).order_by(TelegramSourceReference.reference)
+    return list(await db.scalars(statement.limit(limit).offset(offset)))
 
 
 async def import_source_references(db: AsyncSession, entries: list[str]) -> SourceImportResult:
@@ -139,12 +140,15 @@ class CatalogChat(BaseModel):
     permissions: SourcePermissions = Field(default_factory=SourcePermissions)
 
 
-async def get_chat_catalog(db: AsyncSession) -> list[CatalogChat]:
+async def get_chat_catalog(db: AsyncSession, chat_ids: list[int] | None = None) -> list[CatalogChat]:
+    permission_query = select(TelegramSourcePermission)
+    if chat_ids is not None:
+        permission_query = permission_query.where(TelegramSourcePermission.telegram_chat_id.in_(chat_ids))
     permissions: dict[int, dict[str, bool]] = {}
-    for permission in await db.scalars(select(TelegramSourcePermission)):
+    for permission in await db.scalars(permission_query):
         permissions.setdefault(permission.telegram_chat_id, {})[permission.operation] = permission.allowed
 
-    rows = await db.execute(
+    statement = (
         select(
             TelegramChat, TelegramAccount, TelegramAccountChat,
             TelegramChatSyncState.last_synced_at, TelegramAccountAvailability.state,
@@ -155,6 +159,9 @@ async def get_chat_catalog(db: AsyncSession) -> list[CatalogChat]:
         .outerjoin(TelegramAccountAvailability, TelegramAccountAvailability.account_id == TelegramAccount.id)
         .order_by(TelegramChat.title, TelegramChat.telegram_chat_id, TelegramAccount.name, TelegramAccount.id)
     )
+    if chat_ids is not None:
+        statement = statement.where(TelegramChat.telegram_chat_id.in_(chat_ids))
+    rows = await db.execute(statement)
     catalog: dict[int, CatalogChat] = {}
     for chat, account, membership, last_synced_at, health in rows:
         entry = catalog.get(chat.telegram_chat_id)

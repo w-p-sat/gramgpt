@@ -7,7 +7,10 @@ export function CatalogPicker({ request, revision, path, params, label, placehol
   const result = useData(request, route(path, { ...params, limit: size + 1, offset: page * size }), revision)
   const rows = (result.data ?? []).slice(0, size).filter(row => !accept || accept(row))
   return <div className="space-y-2">
-    <Field label={label}><select className={input} value={value || ''} onChange={event => onChange(event.target.value)}>
+    <Field label={label}><select className={input} value={value || ''} onChange={event => {
+      const id = event.target.value
+      onChange(id, rows.find(row => String(row.id) === id) ?? (String(selected?.id) === id ? selected : undefined))
+    }}>
       <option value="">{placeholder}</option>
       {value && !rows.some(row => row.id === value) && <option value={value}>{selected ? describe(selected) : value}</option>}
       {rows.map(row => <option key={row.id} value={row.id}>{describe(row)}</option>)}

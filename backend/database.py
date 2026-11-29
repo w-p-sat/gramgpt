@@ -86,6 +86,22 @@ async def init_db():
             for name in ("created_at", "updated_at"):
                 if name not in mailing_fields:
                     await connection.exec_driver_sql(f"ALTER TABLE mailing_profiles ADD COLUMN {name} DATETIME")
+        approvals = await connection.exec_driver_sql("PRAGMA table_info(mailing_source_approvals)")
+        approval_fields = {row[1] for row in approvals}
+        if approval_fields:
+            for name in ("allow_document", "allow_sticker"):
+                if name not in approval_fields:
+                    await connection.exec_driver_sql(
+                        f"ALTER TABLE mailing_source_approvals ADD COLUMN {name} BOOLEAN NOT NULL DEFAULT 0"
+                    )
+        slots = await connection.exec_driver_sql("PRAGMA table_info(mailing_slots)")
+        slot_fields = {row[1] for row in slots}
+        if slot_fields and "text_format" not in slot_fields:
+            await connection.exec_driver_sql(
+                "ALTER TABLE mailing_slots ADD COLUMN text_format VARCHAR NOT NULL DEFAULT 'plain'"
+            )
+        if slot_fields and "deleted_confirmed_at" not in slot_fields:
+            await connection.exec_driver_sql("ALTER TABLE mailing_slots ADD COLUMN deleted_confirmed_at DATETIME")
         columns = await connection.exec_driver_sql("PRAGMA table_info(telegram_accounts)")
         account_columns = {row[1] for row in columns}
         if "role" not in account_columns:
@@ -97,6 +113,8 @@ async def init_db():
             await connection.exec_driver_sql(
                 "ALTER TABLE telegram_accounts ADD COLUMN enabled BOOLEAN NOT NULL DEFAULT 1"
             )
+        if "mailing_country" not in account_columns:
+            await connection.exec_driver_sql("ALTER TABLE telegram_accounts ADD COLUMN mailing_country VARCHAR(100)")
         columns = await connection.exec_driver_sql("PRAGMA table_info(coordinator_tasks)")
         task_columns = {row[1] for row in columns}
         if "chat_id" not in task_columns:

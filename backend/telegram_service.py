@@ -11,10 +11,11 @@ from weakref import WeakValueDictionary
 from telethon import TelegramClient
 from telethon.utils import get_display_name, get_peer_id
 from telethon.errors import FloodWaitError, SessionPasswordNeededError, UnauthorizedError
-from telethon.tl.types import Channel, Chat, User
+from telethon.tl.types import Channel, Chat, DocumentAttributeSticker, InputStickerSetEmpty, MessageEmpty, User
 from telethon.tl.functions.messages import GetDiscussionMessageRequest
 
 from config import TELEGRAM_API_ID, TELEGRAM_API_HASH
+from mailing_formats import MEDIA_RIGHTS, format_mailing_text
 
 
 SESSIONS_DIR = Path(__file__).resolve().parent / "sessions"
@@ -87,6 +88,12 @@ def guarded_telegram_read(operation):
     return run
 
 
+def telegram_read_retry_after(phone: str) -> int:
+    if _read_gate is None:
+        return 0
+    return max(0, ceil(_read_gate.cooldowns.get(normalize_phone(phone), 0) - monotonic()))
+
+
 class PublicationNotSent(ValueError):
     def __init__(self, message, *, source_reason=None):
         super().__init__(message)
@@ -132,9 +139,9 @@ def account_dialog(entity) -> AccountDialog | None:
     )
     media_rights = {}
     if not broadcast:
-        for kind in ("photos", "videos"):
-            restriction = "send_" + kind
-            media_rights["can_" + restriction] = can_read and (
+        for right in MEDIA_RIGHTS.values():
+            restriction = right.removeprefix("can_")
+            media_rights[right] = can_read and (
                 creator or administrator is not None or not any(
                     rights and (rights.send_messages or rights.send_media or getattr(rights, restriction, False))
                     for rights in bans
@@ -368,7 +375,7 @@ async def read_parser_page(
 
 
 async def publish_recruiting_announcement(phone: str, chat_id: int, text: str, can_send, *,
-                                          attachment=None, media_kind=None) -> int:
+                                          attachment=None, media_kind=None, text_format="plain") -> int:
     client = TelegramClient(
         str(get_session_path(phone)), TELEGRAM_API_ID, TELEGRAM_API_HASH,
         receive_updates=False, flood_sleep_threshold=0, request_retries=0,
@@ -388,10 +395,11 @@ async def publish_recruiting_announcement(phone: str, chat_id: int, text: str, c
             raise PublicationNotSent("Publication rights are unavailable", source_reason="access_lost")
         if not await can_send():
             raise PublicationNotSent("Publication approval was withdrawn")
+        parse_mode = "md" if text_format == "markdown" else None
         if attachment is None:
-            message = await client.send_message(entity, text, parse_mode=None, link_preview=False)
+            message = await client.send_message(entity, text, parse_mode=parse_mode, link_preview=False)
         else:
-            permission = {"photo": "can_send_photos", "video": "can_send_videos"}.get(media_kind)
+            permission = MEDIA_RIGHTS.get(media_kind)
             if permission is None or dialog.rights.get(permission) is not True:
                 raise PublicationNotSent("Publication media rights are unavailable")
             async with _publication_upload:
@@ -400,11 +408,40 @@ async def publish_recruiting_announcement(phone: str, chat_id: int, text: str, c
                 uploaded = await client.upload_file(str(attachment))
             if not await can_send():
                 raise PublicationNotSent("Publication approval was withdrawn")
-            message = await client.send_file(entity, uploaded, caption=text, parse_mode=None,
-                                             supports_streaming=media_kind == "video")
+            media_options = {"force_document": True} if media_kind in ("document", "sticker") else {}
+            if media_kind == "sticker":
+                media_options.update(mime_type="image/webp", attributes=[
+                    DocumentAttributeSticker(alt="🙂", stickerset=InputStickerSetEmpty()),
+                ])
+            message = await client.send_file(entity, uploaded, caption=text, parse_mode=parse_mode,
+                                             supports_streaming=media_kind == "video", **media_options)
+            if media_kind == "sticker" and getattr(message, "message", None) != format_mailing_text(text, text_format)[0]:
+                raise RuntimeError("Sticker caption outcome requires verification")
         if type(message.id) is not int or message.id <= 0:
             raise RuntimeError("Publication outcome is unavailable")
         return message.id
+    finally:
+        await client.disconnect()
+
+
+@guarded_telegram_read
+async def recruiting_publication_is_missing(phone: str, chat_id: int, message_id: int) -> bool:
+    client = TelegramClient(
+        str(get_session_path(phone)), TELEGRAM_API_ID, TELEGRAM_API_HASH,
+        receive_updates=False, flood_sleep_threshold=0, request_retries=0,
+    )
+    try:
+        await client.connect()
+        if not await client.is_user_authorized():
+            raise DialogSyncError("unauthorized")
+        entity = await client.get_entity(chat_id)
+        chat = account_dialog(entity)
+        if chat is None or chat.chat_id != chat_id or chat.chat_type not in ("group", "supergroup") or not chat.rights["can_read"]:
+            raise DialogSyncError("unavailable")
+        message = await client.get_messages(entity, ids=message_id)
+        if message is not None and message.id != message_id:
+            raise DialogSyncError("unavailable")
+        return message is None or isinstance(message, MessageEmpty)
     finally:
         await client.disconnect()
 

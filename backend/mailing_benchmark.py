@@ -40,7 +40,6 @@ async def measure(page, fixture, client, base):
                       "windows_build": os.sys.getwindowsversion().build}), flush=True)
     await page.call("Page.navigate", url=base + "/index.html")
     await fixture.request(client, "PUT", "/coordinator/automation", base="/api", json={"enabled": True})
-    await fixture.request(client, "POST", "/coordinator/start", base="/api")
     for count in (25, 50, 75, 100):
         peak = working_set()
 
@@ -77,10 +76,12 @@ async def measure(page, fixture, client, base):
             planning = perf_counter() - tick
             tick = perf_counter()
             await fixture.make_due(run["id"])
+            await fixture.request(client, "POST", "/coordinator/start", base="/api")
             async with asyncio.timeout(40):
                 while (await fixture.request(client, "GET", f"/runs/{run['id']}"))["processed"] < len(groups):
                     await asyncio.sleep(0.05)
             queue = perf_counter() - tick
+            await fixture.request(client, "POST", "/coordinator/stop", base="/api")
             tick = perf_counter()
             await page.click("Розсилки в чати")
             await page.wait(f"[...document.querySelectorAll('strong')].some(e => e.textContent === {json.dumps(name)})")

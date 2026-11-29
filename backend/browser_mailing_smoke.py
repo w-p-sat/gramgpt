@@ -144,6 +144,12 @@ async def exercise(page, fixture, base_url, downloads, video):
     await page.contains("100 / 100 вибрано")
     await page.capture("02-account-picker")
     await page.fill("Акаунт для синхронізації членства", "2")
+    await page.fill("Країна вибраного акаунта", "Польща")
+    await page.click("Зберегти країну")
+    await page.contains("Країну акаунта збережено.")
+    await page.fill("Країна акаунта", "country:польща")
+    await page.contains("Знайдено 1 із 101")
+    await page.fill("Країна акаунта", "")
     await page.click("Синхронізувати членство")
     await page.contains("Членство та права оновлено.")
     await page.click("Готово")
@@ -207,6 +213,15 @@ async def exercise(page, fixture, base_url, downloads, video):
     await page.capture("04-schedule")
     await page.fill("Джерело попереднього перегляду", str(CHAT))
     await page.contains("Driver — Switzerland")
+    await page.fill("Режим нейродіалогів", "ai")
+    await page.click("Новий власний пресет")
+    await page.fill("Назва власного пресету", "Офлайн-пресет")
+    await page.fill("Власний промпт", "Стислий український вступ")
+    await page.click("Створити AI-пресет")
+    await page.contains("AI-пресет збережено.")
+    await page.click("Архівувати AI-пресет")
+    await page.contains("AI-пресет архівовано.")
+    await page.fill("Режим нейродіалогів", "off")
     await page.click("Зберегти профіль")
     await page.contains("Профіль кампанії збережено.")
     await page.click("Редактор")
@@ -369,7 +384,7 @@ async def run(dist, fixture):
             if not server.started:
                 await task
                 raise RuntimeError("Isolated API unavailable")
-            async with AsyncClient(base_url=base) as client:
+            async with AsyncClient(base_url=base, timeout=20 if "--benchmark" in sys.argv else 5) as client:
                 await fixture.seed(client, 101, approve=False)
                 video = await seed_catalog(fixture, client)
                 from unittest.mock import AsyncMock, patch

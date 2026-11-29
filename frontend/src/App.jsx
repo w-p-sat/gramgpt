@@ -488,13 +488,15 @@ function AccountChatsPanel({ account, onClose }) {
   )
 }
 
-function SourceImportPanel({ chats, importPath = '/api/chat-sources/import' }) {
+function SourceImportPanel({ chats, importPath = '/api/chat-sources/import', paginated = false }) {
   const [input, setInput] = useState('')
   const [references, setReferences] = useState(null)
   const [result, setResult] = useState(null)
   const [error, setError] = useState('')
   const [saving, setSaving] = useState(false)
-  const route = `${API_URL}/api/chat-sources`
+  const [page, setPage] = useState(0)
+  const pageSize = 24
+  const route = `${API_URL}/api/chat-sources${paginated ? `?limit=${pageSize + 1}&offset=${page * pageSize}` : ''}`
   const synchronized = new Set((chats ?? []).flatMap(chat => [
     String(chat.telegram_chat_id), chat.username && `@${chat.username.toLowerCase()}`,
   ]))
@@ -534,6 +536,10 @@ function SourceImportPanel({ chats, importPath = '/api/chat-sources/import' }) {
       })
       if (!response.ok) throw new Error('Не вдалося імпортувати джерела.')
       setResult(await response.json())
+      if (paginated && page > 0) {
+        setPage(0)
+        return
+      }
       const refreshed = await fetch(route)
       if (!refreshed.ok) throw new Error('Не вдалося оновити список імпортованих джерел.')
       setReferences(await refreshed.json())
@@ -563,10 +569,17 @@ function SourceImportPanel({ chats, importPath = '/api/chat-sources/import' }) {
       </p>}
       {error && <p role="alert" className="text-sm text-red-300">{error}</p>}
       {references?.length > 0 && <ul className="flex flex-wrap gap-2 text-sm text-gray-300">
-        {references.map(reference => <li key={reference} className="rounded-lg bg-white/5 px-2 py-1">
-          {reference} · {synchronized.has(reference) ? 'Є в каталозі' : 'Очікує синхронізації акаунта'}
+        {(paginated ? references.slice(0, pageSize) : references).map(reference => <li key={reference} className="rounded-lg bg-white/5 px-2 py-1">
+          {reference} · {synchronized.has(reference) ? 'Є в каталозі' : paginated ? 'Перевірте в каталозі' : 'Очікує синхронізації акаунта'}
         </li>)}
       </ul>}
+      {paginated && (page > 0 || (references?.length ?? 0) > pageSize) && <div className="flex gap-3 text-sm">
+        <button type="button" disabled={!page} onClick={() => setPage(value => value - 1)}>Попередня</button>
+        <span>Сторінка {page + 1}</span>
+        <button type="button" disabled={(references?.length ?? 0) <= pageSize} onClick={() => setPage(value => value + 1)}>
+          Наступна
+        </button>
+      </div>}
     </Section>
   )
 }
@@ -5366,6 +5379,7 @@ function Placeholder({ title }) {
 }
 
 export default function App() {
+  const [mailingDialogue, setMailingDialogue] = useState(null)
   const [active, setActive] = useState(() => {
   return localStorage.getItem('gramgpt_active_page') || 'Dashboard'
   })
@@ -5468,14 +5482,14 @@ export default function App() {
           ) : active === 'Campaigns' ? (
             <Suspense fallback={<p role="status" className="text-sm text-gray-400">Завантаження розсилок…</p>}>
               <ChatMailingsPage Section={Section} SourceImportPanel={SourceImportPanel} apiUrl={API_URL}
-                openCandidates={() => setActive('Кандидати')} />
+                openCandidates={context => { setMailingDialogue(context); setActive('Кандидати') }} />
             </Suspense>
           ) : active === 'Task Manager' ? (
             <CoordinatorPage/>
           ) : active === 'Вакансії' ? (
             <VacancyAdminPage/>
           ) : active === 'Кандидати' ? (
-            <CandidatesPage Section={Section} request={vacancyRequest} formatDate={localDate}/>
+            <CandidatesPage Section={Section} request={vacancyRequest} formatDate={localDate} mailingDialogue={mailingDialogue}/>
           ) : active === 'Analytics' ? (
             <AnalyticsPage Section={Section} request={vacancyRequest} apiUrl={API_URL} formatDate={localDate}
               availabilityLabels={availabilityLabels} chatTypeLabels={chatTypeLabels}/>

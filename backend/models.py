@@ -181,6 +181,7 @@ class TelegramAccount(Base):
 
     role: Mapped[str | None] = mapped_column(String(10))
     enabled: Mapped[bool] = mapped_column(Boolean, server_default=true())
+    mailing_country: Mapped[str | None] = mapped_column(String(100))
 
     id: Mapped[int] = mapped_column(
         Integer,

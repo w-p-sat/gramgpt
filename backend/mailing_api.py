@@ -1,4 +1,5 @@
 import asyncio
+from datetime import timedelta
 from hmac import compare_digest
 from typing import Annotated, Literal
 from uuid import uuid4
@@ -13,14 +14,17 @@ from automation_control import automation_allowed, emergency_latched
 from chat_sync_service import SourceImportRequest, get_chat_catalog, import_source_references, normalize_source_reference
 from coordinator_service import account_coordinator
 from mailing_media import available_media, media_path, media_usage, upload_media
-from mailing_models import MailingExcludedGroup, MailingMedia, MailingProfile, MailingRun, MailingSlot, MailingSourceApproval, MailingStorage
+from mailing_models import (
+    MailingDialoguePreset, MailingExcludedGroup, MailingMedia, MailingProfile,
+    MailingRun, MailingSlot, MailingSourceApproval, MailingStorage,
+)
 from mailing_rules import exclude_mailing_sources, finish_mailing_runs
 from mailing_service import (
-    GROUPS, MailingOptions, PositiveID, SourceApprovalInput, create_mailing_run, get_options,
+    DIALOGUE_PRESETS, GROUPS, MailingOptions, PositiveID, SourceApprovalInput, create_mailing_run, get_options,
     prepare_material, utc_naive, validate_references,
 )
 from models import (
-    CoordinatorTask, CoordinatorTaskActivity, PublicationPlan, RecruitingSourcePolicy, TelegramAccount, TelegramChat,
+    CoordinatorTask, CoordinatorTaskActivity, PublicationPlan, RecruitingSourcePolicy, TelegramAccount, TelegramAccountChat, TelegramChat,
     TelegramSourcePermission, Vacancy,
 )
 from parser_api import stamp
@@ -28,11 +32,12 @@ from parser_exports import MEDIA_TYPES, csv_line, stream_xlsx
 from parser_service import write_transaction
 from publication_sources_api import require_approved_publication_source
 from publication_plans_api import PlanStatus
+from telegram_service import DialogSyncError, recruiting_publication_is_missing, telegram_read_retry_after
 from vacancy_api import is_current_vacancy, utc_now
 
 
 REPORT_COLUMNS = ("plan_id", "run_id", "profile_id", "chat_id", "account_id", "vacancy_id",
-                  "dry_run", "status", "scheduled_at", "finished_at", "telegram_message_id")
+                  "dry_run", "status", "scheduled_at", "finished_at", "telegram_message_id", "deleted_confirmed_at")
 ACTIVE = ("running", "paused")
 ExclusionReason = Literal["ads_forbidden", "consent_revoked", "access_lost", "removed", "blocked", "manual"]
 
@@ -70,12 +75,35 @@ class CopyRequest(BaseModel):
     name: str = Field(min_length=1, max_length=120)
 
 
+class DialoguePresetInput(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+    name: str = Field(min_length=1, max_length=100)
+    base_preset: Literal["recruiter", "brief", "friendly", "advisor", "consented_intake"]
+    instruction: str = Field(min_length=1, max_length=1000)
+
+
+def dialogue_preset_data(row):
+    return {"id": row.id, "name": row.name, "base_preset": row.base_preset,
+            "instruction": row.instruction, "updated_at": stamp(row.updated_at)}
+
+
 class StorageRequest(BaseModel):
     max_bytes: int = Field(ge=1, le=2 * 1024**3, strict=True)
 
 
 class OutcomeRequest(BaseModel):
     telegram_message_id: PositiveID
+
+
+class DeletionVerification(BaseModel):
+    confirm: StrictBool = False
+
+
+class MailingCountryInput(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+    country: str | None = Field(max_length=100)
 
 
 class ReportFilters(BaseModel):
@@ -159,6 +187,8 @@ def approval_data(chat_id, row, policy, permission):
         "current_rules_at": stamp(policy.updated_at) if policy else None,
         "current": bool(row and row.enabled and permission and policy and row.policy_updated_at == policy.updated_at),
         "allow_photo": bool(row and row.allow_photo), "allow_video": bool(row and row.allow_video),
+        "allow_document": bool(row and row.allow_document),
+        "allow_sticker": bool(row and row.allow_sticker),
         "min_interval_minutes": row.min_interval_minutes if row else 60, "hours": row.hours if row else None,
     }
 
@@ -179,16 +209,20 @@ async def save_profile(db, row, options):
 async def run_counts(db, run_ids):
     if not run_ids:
         return {}
-    rows = await db.execute(select(MailingSlot.run_id, PublicationPlan.status, func.count()).join(MailingSlot)
+    rows = await db.execute(select(MailingSlot.run_id, PublicationPlan.status, func.count(),
+                                   func.count(MailingSlot.deleted_confirmed_at)).join(MailingSlot)
                             .where(MailingSlot.run_id.in_(run_ids)).group_by(MailingSlot.run_id, PublicationPlan.status))
     counts = {}
-    for run_id, status, count in rows:
-        counts.setdefault(run_id, {})[status] = count
+    for run_id, status, count, deleted in rows:
+        values = counts.setdefault(run_id, {})
+        values[status] = count
+        if deleted:
+            values["confirmed_deleted"] = values.get("confirmed_deleted", 0) + deleted
     return counts
 
 
 def run_data(row, counts):
-    total = sum(counts.values())
+    total = sum(counts.values()) - counts.get("confirmed_deleted", 0)
     return {"id": row.id, "profile_id": row.profile_id, "status": row.status, "dry_run": row.dry_run,
             "created_at": stamp(row.created_at), "finished_at": stamp(row.finished_at),
             "options": row.snapshot, "counts": counts, "total": total,
@@ -196,16 +230,17 @@ def run_data(row, counts):
 
 
 def report_query():
-    return (select(PublicationPlan, MailingSlot.run_id, MailingRun.profile_id)
+    return (select(PublicationPlan, MailingSlot.run_id, MailingRun.profile_id, MailingSlot.deleted_confirmed_at)
             .join(MailingSlot, MailingSlot.plan_id == PublicationPlan.id).join(MailingRun).join(MailingProfile))
 
 
-def report_row(plan, run_id, profile_id):
+def report_row(plan, run_id, profile_id, deleted_confirmed_at):
     return {
         "plan_id": plan.id, "run_id": run_id, "profile_id": profile_id, "chat_id": plan.chat_id,
         "account_id": plan.account_id, "vacancy_id": plan.vacancy_id, "dry_run": plan.dry_run,
         "status": plan.status, "scheduled_at": stamp(plan.scheduled_at), "finished_at": stamp(plan.finished_at),
         "telegram_message_id": plan.telegram_message_id,
+        "deleted_confirmed_at": stamp(deleted_confirmed_at),
     }
 
 
@@ -237,9 +272,117 @@ def mailing_router(get_db):
     Limit = Annotated[int, Query(ge=1, le=200)]
     Offset = Annotated[int, Query(ge=0, le=2**31 - 1)]
 
+    @router.get("/dialogue-presets")
+    async def dialogue_presets():
+        return [{"id": key, "label": label} for key, label in DIALOGUE_PRESETS.items()]
+
+    @router.patch("/accounts/{account_id}/country")
+    async def label_account_country(account_id: int, data: MailingCountryInput, db: DB):
+        country = data.country or None
+        found = await db.scalar(update(TelegramAccount).where(TelegramAccount.id == account_id)
+                                .values(mailing_country=country).returning(TelegramAccount.id))
+        if found is None:
+            raise HTTPException(404, "Акаунт не знайдено")
+        await db.commit()
+        return {"account_id": found, "country": country}
+
+    @router.get("/accounts/diagnostics")
+    async def account_diagnostics(
+        db: DB, account_ids: Annotated[list[Annotated[int, Field(gt=0, lt=2**63)]], Query(min_length=1, max_length=100)],
+    ):
+        accounts = (await db.execute(select(TelegramAccount.id, TelegramAccount.phone)
+                                    .where(TelegramAccount.id.in_(account_ids)))).all()
+        running = set(await db.scalars(select(CoordinatorTask.account_id).where(
+            CoordinatorTask.account_id.in_(account_ids), CoordinatorTask.status == "running",
+        )))
+        ordered = select(
+            CoordinatorTask.account_id, CoordinatorTask.last_error, CoordinatorTask.finished_at,
+            func.row_number().over(
+                partition_by=CoordinatorTask.account_id, order_by=CoordinatorTask.id.desc(),
+            ).label("position"),
+        ).where(CoordinatorTask.account_id.in_(account_ids), CoordinatorTask.last_error.is_not(None)).subquery()
+        failures = {row.account_id: row for row in await db.execute(select(ordered).where(ordered.c.position == 1))}
+        now = utc_now()
+        blocked = dict((await db.execute(select(CoordinatorTask.account_id, func.max(CoordinatorTask.available_at))
+            .where(CoordinatorTask.account_id.in_(account_ids), CoordinatorTask.status == "pending",
+                   CoordinatorTask.available_at > now, CoordinatorTask.last_error.in_(("rate_limit", "flood_wait", "slow_mode")))
+            .group_by(CoordinatorTask.account_id))).all())
+        result = []
+        for identity, phone in accounts:
+            limits = [item for item in (blocked.get(identity),) if item is not None]
+            seconds = telegram_read_retry_after(phone)
+            if seconds:
+                limits.append(now + timedelta(seconds=seconds))
+            failure = failures.get(identity)
+            result.append({"account_id": identity, "busy": identity in running,
+                           "blocked_until": stamp(max(limits)) if limits else None,
+                           "last_error": failure.last_error if failure else None,
+                           "last_error_at": stamp(failure.finished_at) if failure else None})
+        return result
+
+    @router.get("/dialogue-presets/custom")
+    async def custom_presets(db: DB, limit: Limit = 50, offset: Offset = 0):
+        rows = await db.scalars(select(MailingDialoguePreset).where(MailingDialoguePreset.archived_at.is_(None))
+                                .order_by(MailingDialoguePreset.id.desc()).limit(limit).offset(offset))
+        return [dialogue_preset_data(row) for row in rows]
+
+    @router.post("/dialogue-presets/custom", status_code=201)
+    async def create_dialogue_preset(data: DialoguePresetInput, db: DB):
+        row = MailingDialoguePreset(**data.model_dump(), updated_at=utc_now())
+        db.add(row)
+        await db.commit()
+        return dialogue_preset_data(row)
+
+    @router.put("/dialogue-presets/custom/{preset_id}")
+    async def edit_dialogue_preset(preset_id: int, data: DialoguePresetInput, db: DB):
+        result = await db.scalar(update(MailingDialoguePreset).where(
+            MailingDialoguePreset.id == preset_id, MailingDialoguePreset.archived_at.is_(None),
+        ).values(**data.model_dump(), updated_at=utc_now()).returning(MailingDialoguePreset))
+        if result is None:
+            raise HTTPException(404, "AI-пресет не знайдено")
+        await db.commit()
+        return dialogue_preset_data(result)
+
+    @router.delete("/dialogue-presets/custom/{preset_id}", status_code=204)
+    async def archive_dialogue_preset(preset_id: int, db: DB):
+        archived = await db.scalar(update(MailingDialoguePreset).where(
+            MailingDialoguePreset.id == preset_id, MailingDialoguePreset.archived_at.is_(None),
+        ).values(archived_at=utc_now()).returning(MailingDialoguePreset.id))
+        if archived is None:
+            raise HTTPException(404, "AI-пресет не знайдено")
+        await db.commit()
+        return Response(status_code=204)
+
     @router.get("/sources")
-    async def sources(db: DB):
-        return [chat for chat in await get_chat_catalog(db) if chat.chat_type in GROUPS]
+    async def sources(db: DB, limit: Limit = 200, offset: Offset = 0):
+        ids = await db.scalars(select(TelegramChat.telegram_chat_id).where(TelegramChat.chat_type.in_(GROUPS))
+                               .order_by(TelegramChat.title, TelegramChat.telegram_chat_id).limit(limit).offset(offset))
+        return await get_chat_catalog(db, list(ids))
+
+    @router.get("/sources/page")
+    async def source_page(
+        db: DB, scope: Literal["all", "groups", "memberships"] = "all",
+        q: Annotated[str, Query(max_length=120)] = "", limit: Limit = 50, offset: Offset = 0,
+        chat_ids: Annotated[list[Annotated[int, Field(ge=-(2**63), lt=0)]] | None, Query(max_length=100)] = None,
+        account_ids: Annotated[list[Annotated[int, Field(gt=0, lt=2**63)]] | None, Query(max_length=100)] = None,
+    ):
+        types = (*GROUPS, "channel") if scope == "all" else GROUPS
+        stmt = select(TelegramChat.telegram_chat_id).where(TelegramChat.chat_type.in_(types))
+        if scope == "memberships":
+            stmt = stmt.where(select(TelegramAccountChat.account_id).where(
+                TelegramAccountChat.telegram_chat_id == TelegramChat.telegram_chat_id,
+                TelegramAccountChat.account_id.in_(account_ids or []), TelegramAccountChat.active.is_(True),
+            ).exists())
+        if chat_ids is not None:
+            stmt = stmt.where(TelegramChat.telegram_chat_id.in_(chat_ids))
+        if term := q.strip().casefold().removeprefix("@"):
+            stmt = stmt.where(or_(
+                func.gramgpt_casefold(TelegramChat.title).contains(term, autoescape=True),
+                func.gramgpt_casefold(TelegramChat.username).contains(term, autoescape=True),
+                cast(TelegramChat.telegram_chat_id, String).contains(term, autoescape=True),
+            ))
+        ids = await db.scalars(stmt.order_by(TelegramChat.title, TelegramChat.telegram_chat_id).limit(limit).offset(offset))
+        return await get_chat_catalog(db, list(ids))
 
     @router.get("/sources/history")
     async def source_history(
@@ -373,6 +516,8 @@ def mailing_router(get_db):
         row.revision = uuid4().hex
         row.policy_updated_at = policy.updated_at if policy else utc_now()
         row.enabled, row.allow_photo, row.allow_video = data.enabled, data.allow_photo, data.allow_video
+        row.allow_document = data.allow_document
+        row.allow_sticker = data.allow_sticker
         row.min_interval_minutes = data.min_interval_minutes
         row.hours = data.hours.model_dump(mode="json") if data.hours else None
         db.add(row)
@@ -382,11 +527,14 @@ def mailing_router(get_db):
     @router.get("/profiles")
     async def profiles(db: DB, limit: Limit = 50, offset: Offset = 0,
                        q: Annotated[str, Query(max_length=120)] = "",
-                       state: Literal["enabled", "disabled", "running", "paused"] | None = None):
+                       state: Literal["enabled", "disabled", "running", "paused"] | None = None,
+                       dialogue_mode: Literal["text", "ai"] | None = None):
         latest = select(MailingRun.status).where(MailingRun.profile_id == MailingProfile.id).order_by(
             MailingRun.id.desc(),
         ).limit(1).scalar_subquery()
         stmt = select(MailingProfile, latest).where(MailingProfile.archived_at.is_(None))
+        if dialogue_mode:
+            stmt = stmt.where(func.json_extract(MailingProfile.options, "$.dialogue.mode") == dialogue_mode)
         if q.strip():
             stmt = stmt.where(func.gramgpt_casefold(MailingProfile.name).contains(q.strip().casefold(), autoescape=True))
         if state in ("enabled", "disabled"):
@@ -513,7 +661,9 @@ def mailing_router(get_db):
         row = await required(db, MailingMedia, media_id)
         if not await asyncio.to_thread(available_media, row):
             raise HTTPException(404, "Вкладення недоступне")
-        return FileResponse(media_path(row), headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"})
+        filename = f"material-{row.id[:8]}.pdf" if row.kind == "document" else None
+        return FileResponse(media_path(row), filename=filename,
+                            headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"})
 
     @router.delete("/media/{media_id}", status_code=204)
     async def delete_media(media_id: str, db: DB):
@@ -558,11 +708,22 @@ def mailing_router(get_db):
 
     @router.get("/runs")
     async def runs(db: DB, profile_id: Annotated[int | None, Query(gt=0, le=2**63 - 1)] = None,
-                   limit: Limit = 50, offset: Offset = 0):
+                   limit: Limit = 50, offset: Offset = 0, q: Annotated[str, Query(max_length=120)] = "",
+                   state: Literal["running", "paused", "stopped", "completed"] | None = None,
+                   started_from: AwareDatetime | None = None, started_until: AwareDatetime | None = None):
         await db.execute(text("BEGIN"))
         stmt = select(MailingRun)
         if profile_id is not None:
             stmt = stmt.where(MailingRun.profile_id == profile_id)
+        if q.strip():
+            stmt = stmt.where(func.gramgpt_casefold(MailingRun.snapshot["name"].as_string())
+                              .contains(q.strip().casefold(), autoescape=True))
+        if state:
+            stmt = stmt.where(MailingRun.status == state)
+        if started_from:
+            stmt = stmt.where(MailingRun.created_at >= utc_naive(started_from))
+        if started_until:
+            stmt = stmt.where(MailingRun.created_at < utc_naive(started_until))
         rows = (await db.scalars(stmt.order_by(MailingRun.id.desc()).limit(limit).offset(offset))).all()
         counts = await run_counts(db, [row.id for row in rows])
         return [run_data(row, counts.get(row.id, {})) for row in rows]
@@ -625,6 +786,49 @@ def mailing_router(get_db):
         await db.commit()
         return {"plan_id": plan_id, "status": plan.status, "telegram_message_id": plan.telegram_message_id}
 
+    @router.post("/plans/{plan_id}/verify-deletion")
+    async def verify_deletion(plan_id: int, data: DeletionVerification, db: DB):
+        if not data.confirm:
+            raise HTTPException(422, "Підтвердьте перевірку повідомлення в Telegram")
+        scope = select(TelegramAccount.phone, PublicationPlan.chat_id, PublicationPlan.telegram_message_id).select_from(PublicationPlan).join(
+            MailingSlot, MailingSlot.plan_id == PublicationPlan.id,
+        ).join(TelegramAccount, TelegramAccount.id == PublicationPlan.account_id).join(
+            TelegramAccountChat, (TelegramAccountChat.account_id == TelegramAccount.id)
+            & (TelegramAccountChat.telegram_chat_id == PublicationPlan.chat_id),
+        ).where(
+            PublicationPlan.id == plan_id, PublicationPlan.status == "published", PublicationPlan.dry_run.is_(False),
+            PublicationPlan.telegram_message_id.is_not(None), TelegramAccount.enabled.is_(True),
+            TelegramAccount.status == "connected", TelegramAccount.role == "recruiting",
+            TelegramAccountChat.active.is_(True), TelegramAccountChat.rights["can_read"].as_boolean().is_(True),
+        )
+        observed = (await db.execute(scope)).one_or_none()
+        if observed is None:
+            raise HTTPException(409, "Перевіряти можна лише відому публікацію доступного акаунта")
+        phone, chat_id, message_id = observed
+        await db.rollback()
+        try:
+            async with asyncio.timeout(15):
+                missing = await recruiting_publication_is_missing(phone, chat_id, message_id)
+        except DialogSyncError as error:
+            if error.category == "rate_limit":
+                raise HTTPException(429, "Telegram тимчасово обмежив перевірку",
+                                    headers={"Retry-After": str(error.retry_after)}) from None
+            raise HTTPException(409, "Не вдалося підтвердити доступ до публікації") from None
+        except TimeoutError:
+            raise HTTPException(504, "Час очікування Telegram вичерпано") from None
+        except Exception:
+            raise HTTPException(502, "Перевірку публікації не завершено") from None
+        verified_at = utc_now() if missing else None
+        updated = await db.scalar(update(MailingSlot).where(
+            MailingSlot.plan_id == plan_id, scope.where(
+                TelegramAccount.phone == phone, PublicationPlan.telegram_message_id == message_id,
+            ).correlate(None).exists(),
+        ).values(deleted_confirmed_at=verified_at).returning(MailingSlot.plan_id))
+        if updated is None:
+            raise HTTPException(409, "Доступ до публікації змінився під час перевірки")
+        await db.commit()
+        return {"plan_id": plan_id, "deleted_confirmed_at": stamp(verified_at)}
+
     @router.get("/statistics")
     async def statistics(filters: Annotated[StatisticsFilters, Query()], db: DB):
         field = {"profile": MailingRun.profile_id, "account": PublicationPlan.account_id,
@@ -633,14 +837,17 @@ def mailing_router(get_db):
         ids = (select(field.label("identity")).select_from(PublicationPlan).join(MailingSlot).join(MailingRun).join(MailingProfile)
                .where(*conditions)
                .group_by(field).order_by(field).limit(filters.limit).offset(filters.offset).subquery())
-        rows = await db.execute(select(field, PublicationPlan.status, func.count()).select_from(PublicationPlan)
+        rows = await db.execute(select(field, PublicationPlan.status, func.count(), func.count(MailingSlot.deleted_confirmed_at)).select_from(PublicationPlan)
                                 .join(MailingSlot).join(MailingRun).join(MailingProfile)
                                 .join(ids, field.is_not_distinct_from(ids.c.identity))
                                 .where(*conditions)
                                 .group_by(field, PublicationPlan.status).order_by(field, PublicationPlan.status))
         result = {}
-        for identity, status, count in rows:
-            result.setdefault(identity, {})[status] = count
+        for identity, status, count, deleted in rows:
+            values = result.setdefault(identity, {})
+            values[status] = count
+            if deleted:
+                values["confirmed_deleted"] = values.get("confirmed_deleted", 0) + deleted
         return [{"id": identity, "counts": counts} for identity, counts in result.items()]
 
     @router.get("/errors")

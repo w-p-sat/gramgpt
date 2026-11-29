@@ -205,6 +205,33 @@ def generate_vacancy_outline(
     raise _gemini_error(operation, "invalid_vacancy_outline", 502, "Gemini повернув некоректну структуру")
 
 
+class CandidateReplyOutline(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    style: Literal["standard", "brief", "supportive"]
+
+
+def generate_candidate_reply_style(preset: str, reply_kind: str, instruction: str) -> str:
+    operation = "generate_candidate_reply_style"
+    response = _generate_text(
+        operation,
+        contents=[
+            "Обери лише стиль вступної фрази рекрутингової чернетки. Поверни standard, brief або supportive. "
+            "Не генеруй текст відповіді, факти, обіцянки чи контакт із кандидатом.",
+            dumps({"preset": preset, "reply_kind": reply_kind, "instruction": instruction}, ensure_ascii=False),
+        ],
+        config={
+            "response_mime_type": "application/json",
+            "response_json_schema": CandidateReplyOutline.model_json_schema(),
+            "http_options": {"timeout": 15000, "retry_options": {"attempts": 1}},
+        },
+    )
+    try:
+        return CandidateReplyOutline.model_validate_json(response).style
+    except ValidationError as error:
+        raise _gemini_error(operation, "invalid_reply_outline", 502, "Gemini повернув некоректний стиль", error=error) from None
+
+
 def generate_comment(
     post_text: str,
     prompt_type: str = "positive",

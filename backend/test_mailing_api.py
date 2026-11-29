@@ -14,6 +14,7 @@ from zipfile import ZipFile
 
 from sqlalchemy import event, select, update
 from telethon.errors import FloodWaitError, SlowModeWaitError
+from telethon.tl.types import Channel, ChatPhotoEmpty, DocumentAttributeSticker
 
 import database
 import test_classification_queue_api as fixtures
@@ -21,12 +22,12 @@ from backup_sqlite import restore
 from mailing_models import MailingProfile, MailingRun, MailingSlot
 from mailing_rules import MailingMaterialError, mailing_task_capacity
 from models import (
-    CoordinatorControl, CoordinatorTask, PublicationDraft, PublicationPlan,
-    TelegramAccount, TelegramAccountChat, TelegramChat,
+    Candidate, CandidateInquiry, CoordinatorControl, CoordinatorTask, PublicationDraft, PublicationPlan,
+    TelegramAccount, TelegramAccountChat, TelegramChat, TelegramSourcePermission,
 )
 from publication_plans_api import publication_day_bounds
 from publication_service import run_publication_task
-from telegram_service import PublicationNotSent
+from telegram_service import PublicationNotSent, publish_recruiting_announcement
 
 
 ROOT = "/api/chat-mailings"
@@ -165,6 +166,11 @@ class MailingAPITests(unittest.IsolatedAsyncioTestCase):
     async def test_group_history_filters_results_without_granting_access(self):
         async with self.backend() as (client, _):
             await self.seed(client)
+            page = await self.request(client, "GET", "/sources/page", params={
+                "scope": "memberships", "account_ids": [2], "q": "@FIXTURE_GROUP", "limit": 1,
+            })
+            self.assertEqual([entry["telegram_chat_id"] for entry in page], [CHAT])
+            self.assertEqual(await self.request(client, "GET", "/sources/page", params={"chat_ids": [CHAT], "offset": 1}), [])
             query = {"vacancy_id": self.vacancy, "chat_ids": [CHAT, CHAT, -22]}
             self.assertEqual(await self.request(client, "GET", "/sources/unpublished", params=query), {"count": 1})
             _, run = await self.live(client)
@@ -184,6 +190,30 @@ class MailingAPITests(unittest.IsolatedAsyncioTestCase):
             results = await self.request(client, "GET", route, params={"state": "failed"})
             self.assertEqual([item["telegram_chat_id"] for item in results], [CHAT])
             self.sender.assert_not_awaited()
+
+    async def test_country_and_run_filters_keep_account_scope(self):
+        async with self.backend() as (client, _):
+            await self.seed(client)
+            country = await self.request(client, "PATCH", "/accounts/2/country", json={"country": " Польща "})
+            self.assertEqual(country["country"], "Польща")
+            accounts = await self.request(client, "GET", "/accounts", base="/api")
+            self.assertEqual(next(item for item in accounts if item["id"] == 2)["mailing_country"], "Польща")
+            async with self.sessions() as db:
+                now = self.aware_now().replace(tzinfo=None)
+                db.add(CoordinatorTask(account_id=2, task_type="sync", status="pending", priority=1,
+                                       last_error="flood_wait", created_at=now, available_at=now + timedelta(minutes=2)))
+                await db.commit()
+            diagnosis = await self.request(client, "GET", "/accounts/diagnostics", params={"account_ids": [2]})
+            self.assertEqual((diagnosis[0]["busy"], diagnosis[0]["last_error"]), (False, "flood_wait"))
+            self.assertIsNotNone(diagnosis[0]["blocked_until"])
+            profile = await self.profile(client, enabled=True, name="Пошукова кампанія")
+            run = await self.start(client, profile)
+            found = await self.request(client, "GET", "/runs", params={"q": "ПОШУКОВА", "state": "running"})
+            self.assertEqual([item["id"] for item in found], [run["id"]])
+            self.assertEqual(await self.request(client, "GET", "/runs", params={"state": "stopped"}), [])
+            self.assertEqual(await self.request(client, "GET", "/runs", params={
+                "started_until": (self.aware_now() - timedelta(days=1)).isoformat(),
+            }), [])
 
     async def test_ai_draft_uses_operator_options_and_verified_template_fallback(self):
         from ai_service import GeminiError
@@ -243,6 +273,183 @@ class MailingAPITests(unittest.IsolatedAsyncioTestCase):
                 rows = (await db.scalars(select(PublicationPlan).order_by(PublicationPlan.scheduled_at))).all()
                 self.assertEqual([(row.vacancy_id, row.scheduled_at) for row in rows],
                                  [(self.vacancy, first.replace(tzinfo=None)), (another["id"], second.replace(tzinfo=None))])
+            self.sender.assert_not_awaited()
+
+    async def test_neurodialogues_use_only_authorized_voluntary_drafts(self):
+        async with self.backend() as (client, _):
+            await self.seed(client)
+            now = self.aware_now().replace(tzinfo=None)
+            async with self.sessions() as db:
+                candidate = Candidate(telegram_user_id=736, status="new", created_at=now, expires_at=now + timedelta(days=5))
+                inquiry = CandidateInquiry(account_id=2, telegram_user_id=736, telegram_message_id=13,
+                                           text="Synthetic private inquiry", received_at=now, consent_confirmed_at=now)
+                db.add_all([candidate, inquiry, TelegramChat(telegram_chat_id=736, title="Private fixture",
+                                                            chat_type="private", observed_at=now)])
+                await db.flush()
+                db.add_all(TelegramSourcePermission(telegram_chat_id=736, operation=operation, allowed=True)
+                           for operation in ("candidate_inquiry", "ai_analysis"))
+                await db.commit()
+            endpoint = f"/api/candidates/{candidate.id}/reply-drafts"
+            off = await self.profile(client)
+            standard = await self.profile(client, dialogue={"mode": "text", "text": "Дякую за звернення."})
+            ai = await self.profile(client, dialogue={"mode": "ai", "preset": "brief", "instruction": "Короткий вступ"})
+            text_profiles = await self.request(client, "GET", "/profiles", params={"dialogue_mode": "text"})
+            self.assertEqual([row["id"] for row in text_profiles], [standard["id"]])
+            presets = await self.request(client, "GET", "/dialogue-presets")
+            self.assertEqual(len(presets), 5)
+            custom_path = "/dialogue-presets/custom"
+            custom_data = {"name": "Власний", "base_preset": "friendly", "instruction": "Вступ без повторів"}
+            custom = await self.request(client, "POST", custom_path, 201, json=custom_data)
+            custom_id = custom["id"]
+            await self.request(client, "PUT", f"{custom_path}/{custom_id}", json={**custom_data, "name": "Оновлений"})
+            self.assertEqual((await self.request(client, "GET", custom_path))[0]["name"], "Оновлений")
+            campaign = await self.profile(client, dialogue={"mode": "ai", "custom_preset_id": custom_id})
+            payload = {"inquiry_id": inquiry.id}
+            await self.request(client, "POST", endpoint, 409, base="", json={**payload, "mailing_profile_id": off["id"]})
+            draft = await self.request(client, "POST", endpoint, 201, base="",
+                                       json={**payload, "mailing_profile_id": standard["id"]})
+            self.assertIn("Дякую за звернення.", draft["text"])
+            ai_context = {**payload, "mailing_profile_id": ai["id"]}
+            with patch("candidate_replies_api.generate_candidate_reply_style", return_value="brief") as style:
+                await self.request(client, "POST", endpoint, 409, base="", json=ai_context)
+                style.assert_not_called()
+                result = await self.request(client, "POST", endpoint, 201, base="",
+                                            json={**ai_context, "consent_confirmed": True})
+                style.assert_called_once_with("brief", "clarification", "Короткий вступ")
+                self.assertIn("Це рекрутинговий сервіс GramGPT", result["text"])
+            with patch("candidate_replies_api.generate_candidate_reply_style", return_value="supportive") as style:
+                custom_context = {**payload, "mailing_profile_id": campaign["id"], "consent_confirmed": True}
+                await self.request(client, "POST", endpoint, 201, base="", json=custom_context)
+                style.assert_called_once_with("friendly", "clarification", "Вступ без повторів")
+                await self.request(client, "DELETE", f"{custom_path}/{custom_id}", 204)
+                await self.request(client, "POST", endpoint, 409, base="", json=custom_context)
+                self.assertEqual(style.call_count, 1)
+            async with self.sessions() as db:
+                await db.execute(update(Candidate).where(Candidate.id == candidate.id).values(status="opted_out"))
+                await db.commit()
+            await self.request(client, "POST", endpoint, 409, base="",
+                               json={**ai_context, "consent_confirmed": True})
+            self.sender.assert_not_awaited()
+
+    async def test_pdf_document_requires_independent_group_and_account_rights(self):
+        async with self.backend() as (client, _):
+            await self.seed(client)
+            content = b"%PDF-1.4\nxref\n0 1\n0000000000 65535 f\ntrailer\n<< /Size 1 >>\nstartxref\n9\n%%EOF\n"
+            await self.request(client, "POST", "/media", 422, content=b"%PDF-1.4\nwrong file\n%%EOF")
+            document = await self.request(client, "POST", "/media", 201, content=content)
+            self.assertEqual(document["kind"], "document")
+            download = await client.get(f"{ROOT}/media/{document['id']}")
+            self.assertEqual(download.content, content)
+            self.assertTrue(download.headers["Content-Disposition"].startswith("attachment"))
+            profile = await self.profile(client, enabled=True, media_id=document["id"])
+            path = f"/profiles/{profile['id']}/simulate"
+            rejected = await self.request(client, "POST", path)
+            self.assertIn("media_not_allowed", rejected["sources"][0]["errors"])
+            await self.request(client, "PUT", f"/sources/{CHAT}/approval", json={
+                "enabled": True, "rules_reviewed_at": self.policy["updated_at"], "allow_document": True,
+            })
+            no_rights = await self.request(client, "POST", path)
+            self.assertIn("no_account", no_rights["sources"][0]["errors"])
+            async with self.sessions() as db:
+                membership = await db.get(TelegramAccountChat, (2, CHAT))
+                membership.rights = {**membership.rights, "can_send_docs": True}
+                await db.commit()
+            eligible = await self.request(client, "POST", path)
+            self.assertTrue(eligible["eligible"], eligible)
+            self.assertTrue((await self.start(client, profile))["dry_run"])
+            self.sender.assert_not_awaited()
+
+    async def test_markdown_preview_matches_saved_publication_format(self):
+        async with self.backend() as (client, _):
+            await self.seed(client)
+            template = await self.request(client, "POST", "/publication-templates", 201, base="/api", json={
+                "name": "Markdown", "body": "✅ **{title}** · [Details](https://example.invalid)",
+            })
+            profile = await self.profile(client, enabled=True, template_id=template["id"], text_format="markdown")
+            result = await self.request(client, "POST", f"/profiles/{profile['id']}/simulate")
+            item = result["sources"][0]
+            self.assertEqual(item["display_text"], "✅ Driver · Details")
+            self.assertEqual([entity["kind"] for entity in item["entities"]], ["bold", "link"])
+            self.assertEqual(item["entities"][1]["url"], "https://example.invalid")
+            run = await self.start(client, profile)
+            async with self.sessions() as db:
+                slot = await db.scalar(select(MailingSlot).where(MailingSlot.run_id == run["id"]))
+                self.assertEqual(slot.text_format, "markdown")
+            self.sender.assert_not_awaited()
+
+    async def test_static_stickers_require_explicit_approval_and_keep_caption(self):
+        async with self.backend() as (client, _):
+            await self.seed(client)
+            def fixture(width):
+                data = b"\x2f" + (width - 1).to_bytes(4, "little") + b"\x00"
+                chunk = b"WEBPVP8L" + len(data).to_bytes(4, "little") + data
+                return b"RIFF" + len(chunk).to_bytes(4, "little") + chunk
+
+            await self.request(client, "POST", "/media", 422, content=fixture(256))
+            sticker = await self.request(client, "POST", "/media", 201, content=fixture(512))
+            self.assertEqual(sticker["kind"], "sticker")
+            profile = await self.profile(client, media_id=sticker["id"])
+            path = f"/profiles/{profile['id']}/simulate"
+            self.assertIn("media_not_allowed", (await self.request(client, "POST", path))["sources"][0]["errors"])
+            await self.request(client, "PUT", f"/sources/{CHAT}/approval", json={
+                "enabled": True, "rules_reviewed_at": self.policy["updated_at"], "allow_sticker": True,
+            })
+            async with self.sessions() as db:
+                member = await db.get(TelegramAccountChat, (2, CHAT))
+                member.rights = {**member.rights, "can_send_stickers": True}
+                await db.commit()
+            self.assertTrue((await self.request(client, "POST", path))["eligible"])
+            self.sender.assert_not_awaited()
+
+        from types import SimpleNamespace
+        channel = Channel(
+            id=42, title="Synthetic group", photo=ChatPhotoEmpty(), date=None, megagroup=True,
+        )
+        caption = "Synthetic vacancy"
+        fake = SimpleNamespace(connect=AsyncMock(), is_user_authorized=AsyncMock(return_value=True),
+                               get_entity=AsyncMock(return_value=channel), upload_file=AsyncMock(),
+                               send_file=AsyncMock(return_value=SimpleNamespace(id=13, message=caption)), disconnect=AsyncMock())
+        with patch("telegram_service.TelegramClient", return_value=fake):
+            approved = AsyncMock(return_value=True)
+            target = -1000000000042
+            self.assertEqual(await publish_recruiting_announcement(
+                "fixture", target, caption, approved, attachment="fixture.webp", media_kind="sticker",
+            ), 13)
+            params = fake.send_file.call_args.kwargs
+            self.assertEqual(params["caption"], caption)
+            self.assertIsInstance(params["attributes"][0], DocumentAttributeSticker)
+            fake.send_file.return_value = SimpleNamespace(id=14, message="")
+            with self.assertRaisesRegex(RuntimeError, "caption outcome requires verification"):
+                await publish_recruiting_announcement(
+                    "fixture", target, caption, approved, attachment="fixture.webp", media_kind="sticker",
+                )
+
+    async def test_deleted_publication_count_requires_explicit_successful_verification(self):
+        async with self.backend() as (client, _):
+            await self.seed(client)
+            _, run = await self.live(client)
+            async with self.sessions() as db:
+                plan_id = await db.scalar(select(MailingSlot.plan_id).where(MailingSlot.run_id == run["id"]))
+                await db.execute(update(PublicationPlan).where(PublicationPlan.id == plan_id).values(
+                    account_id=2, status="published", telegram_message_id=29,
+                ))
+                await db.commit()
+            path = f"/plans/{plan_id}/verify-deletion"
+            with patch("mailing_api.recruiting_publication_is_missing", new_callable=AsyncMock) as presence:
+                await self.request(client, "POST", path, 422, json={"confirm": False})
+                presence.assert_not_awaited()
+                presence.return_value = False
+                exists = await self.request(client, "POST", path, json={"confirm": True})
+                self.assertIsNone(exists["deleted_confirmed_at"])
+                presence.return_value = True
+                deleted = await self.request(client, "POST", path, json={"confirm": True})
+                self.assertTrue(deleted["deleted_confirmed_at"])
+                self.assertEqual(presence.await_args.args, ("0000002", CHAT, 29))
+            result = await self.request(client, "GET", f"/runs/{run['id']}")
+            self.assertEqual((result["counts"], result["total"]), ({"published": 1, "confirmed_deleted": 1}, 1))
+            tasks = await self.request(client, "GET", f"/runs/{run['id']}/tasks")
+            self.assertEqual(tasks[0]["status"], "published")
+            self.assertEqual(tasks[0]["deleted_confirmed_at"], deleted["deleted_confirmed_at"])
             self.sender.assert_not_awaited()
 
     async def test_profile_limits_cannot_be_relaxed_by_source_settings(self):

@@ -6,11 +6,15 @@ export const button = 'rounded-lg border border-white/15 px-3 py-2 text-sm text-
 export const primary = button + ' bg-[#a3ff12]/15 border-[#a3ff12]/40'
 export const grid = 'grid gap-3 sm:grid-cols-2'
 export const root = 'chat-mailings'
+export const mediaNames = { photo: 'Фото', video: 'Відео', document: 'Документ PDF', sticker: 'Стікер WebP' }
 export const json = (method, value = {}) => ({
   method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(value),
 })
 export function route(path, params = {}) {
-  const query = new URLSearchParams(Object.entries(params).filter(([, value]) => value !== '' && value != null))
+  const query = new URLSearchParams(Object.entries(params).flatMap(([key, value]) => {
+    if (value === '' || value == null) return []
+    return Array.isArray(value) ? value.map(item => [key, item]) : [[key, value]]
+  }))
   return query.size ? path + '?' + query : path
 }
 export const statuses = {

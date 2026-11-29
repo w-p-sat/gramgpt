@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import { button, primary, grid, input, root, route, json, useData, dateLabel } from './mailingData'
+import { button, primary, grid, input, root, route, json, useData, dateLabel, mediaNames, errors } from './mailingData'
 import { CatalogPicker, Field, Check, Feedback, Hours, PanePages } from './MailingControls'
 import { HoursLoader } from './NeuroControls'
 
@@ -8,6 +8,7 @@ const available = account => account.enabled && account.status === 'connected'
   && ['unknown', 'available', undefined].includes(account.availability?.state)
 const assignable = account => account.role === 'recruiting' && available(account)
 const roleNames = { recruiting: 'Рекрутинг', monitoring: 'Моніторинг' }
+const mediaRights = { photo: 'can_send_photos', video: 'can_send_videos', document: 'can_send_docs', sticker: 'can_send_stickers' }
 const availabilityNames = {
   unknown: 'Сесію ще не перевірено',
   available: 'Мережа й авторизація доступні',
@@ -23,18 +24,28 @@ export function Recruiters({ accounts, selected, setSelected, request, perform, 
   const [filter, setFilter] = useState('')
   const [role, setRole] = useState('recruiting')
   const [connection, setConnection] = useState('')
+  const [country, setCountry] = useState('')
+  const [countryDraft, setCountryDraft] = useState('')
   const [page, setPage] = useState(0)
   const [syncId, setSyncId] = useState('')
   const [hoursId, setHoursId] = useState('')
   const [hideBusy, setHideBusy] = useState(false)
   const tasks = useData(request, 'coordinator/tasks?status=running&limit=200', revision, 5000)
   const assigned = new Set(tasks.data?.map(task => task.account_id))
+  const countries = [...new Map(accounts.filter(account => account.mailing_country)
+    .map(account => [local(account.mailing_country), account.mailing_country])).entries()]
+    .sort((a, b) => a[1].localeCompare(b[1], 'uk'))
   const matches = accounts.filter(a => (!hideBusy || !assigned.has(a.id))
     && (!role || (a.role ?? 'none') === role)
     && (!connection || (a.status === 'connected') === (connection === 'connected'))
+    && (!country || (country === 'unset' ? !a.mailing_country : `country:${local(a.mailing_country)}` === country))
     && local([a.name, a.id, a.phone, a.username].join(' ')).includes(local(search)) && (!filter
     || (filter === 'selected' ? selected.includes(a.id) : available(a) === (filter === 'available'))))
   const shown = matches.slice(page * size, (page + 1) * size)
+  const diagnostics = useData(request, shown.length ? route(root + '/accounts/diagnostics', {
+    account_ids: shown.map(account => account.id),
+  }) : null, revision, 5000)
+  const diagnosis = new Map((diagnostics.data ?? []).map(item => [item.account_id, item]))
   const additions = matches.filter(account => assignable(account) && !selected.includes(account.id))
   function toggle(id, checked) { setSelected(checked ? [...selected, id].slice(0, 100) : selected.filter(item => item !== id)) }
   return <div className="space-y-3">
@@ -48,6 +59,10 @@ export function Recruiters({ accounts, selected, setSelected, request, perform, 
         <option value="">Усі</option><option value="available">Доступні</option><option value="unavailable">Недоступні</option><option value="selected">Вибрані</option>
       </select></Field>
       <div className={grid}>
+        <Field label="Країна акаунта"><select className={input} value={country} onChange={e => { setCountry(e.target.value); setPage(0) }}>
+          <option value="">Усі країни</option><option value="unset">Країну не вказано</option>
+          {countries.map(([key, name]) => <option key={key} value={`country:${key}`}>{name}</option>)}
+        </select></Field>
         <Field label="Роль акаунта"><select className={input} value={role} onChange={e => { setRole(e.target.value); setPage(0) }}>
           <option value="">Усі ролі</option><option value="recruiting">Рекрутинг</option>
           <option value="monitoring">Моніторинг</option><option value="none">Без ролі</option>
@@ -60,6 +75,7 @@ export function Recruiters({ accounts, selected, setSelected, request, perform, 
       </div>
       <Check label="Приховати зайняті акаунти" checked={hideBusy} disabled={!tasks.data} onChange={checked => { setHideBusy(checked); setPage(0) }} />
       <Feedback result={tasks} />
+      <Feedback result={diagnostics} />
     <div className="flex flex-wrap items-center gap-2 text-sm">
       <button className={button} type="button" disabled={!additions.length || selected.length >= 100}
         onClick={() => setSelected([...selected, ...additions.map(account => account.id)].slice(0, 100))}>
@@ -74,9 +90,16 @@ export function Recruiters({ accounts, selected, setSelected, request, perform, 
           onChange={checked => toggle(a.id, checked)} />
         <small className="block text-gray-400">{!a.enabled ? 'Вимкнений' : a.status === 'connected' ? 'Підключений' : 'Не підключений'}
           {' · '}{availabilityNames[a.availability?.state] ?? availabilityNames.unknown}
-          {' · '}{roleNames[a.role] ?? 'Без ролі'}{assigned.has(a.id) && ' · Зайнятий завданням'}</small>
+          {' · '}{roleNames[a.role] ?? 'Без ролі'}{a.mailing_country && ` · ${a.mailing_country}`}
+          {assigned.has(a.id) && ' · Зайнятий завданням'}</small>
         {a.availability?.checked_at && <small className="block text-gray-400">
           Перевірено {dateLabel(a.availability.checked_at)} · Остання успішна {dateLabel(a.availability.last_success_at)}
+        </small>}
+        {diagnosis.get(a.id)?.blocked_until && <small className="block text-amber-200">
+          Обмеження Telegram до {dateLabel(diagnosis.get(a.id).blocked_until)}
+        </small>}
+        {diagnosis.get(a.id)?.last_error && <small className="block text-amber-200">
+          Остання помилка: {errors[diagnosis.get(a.id).last_error] ?? 'Помилка завдання'}
         </small>}
       </div>)}
     </div>
@@ -98,7 +121,10 @@ export function Recruiters({ accounts, selected, setSelected, request, perform, 
       </div>
     </div>
     <div className="flex flex-wrap items-end gap-2">
-      <Field label="Акаунт для синхронізації членства"><select className={input} value={syncId} onChange={e => setSyncId(e.target.value)}>
+      <Field label="Акаунт для синхронізації членства"><select className={input} value={syncId} onChange={e => {
+        setSyncId(e.target.value)
+        setCountryDraft(accounts.find(account => String(account.id) === e.target.value)?.mailing_country ?? '')
+      }}>
         <option value="">Вибрати акаунт</option>{accounts.filter(assignable).map(a => <option key={a.id} value={a.id}>{a.name}</option>)}
       </select></Field>
       <button className={button} type="button" disabled={!syncId} onClick={() => perform(async () => {
@@ -112,6 +138,17 @@ export function Recruiters({ accounts, selected, setSelected, request, perform, 
         return 'Результат перевірки оновлено.'
       })}>Перевірити підключення</button>
     </div>
+    {syncId && <form className="flex flex-wrap items-end gap-2" onSubmit={event => {
+      event.preventDefault()
+      perform(async () => {
+        await request(`${root}/accounts/${syncId}/country`, json('PATCH', { country: countryDraft.trim() || null }))
+        return 'Країну акаунта збережено.'
+      })
+    }}>
+      <Field label="Країна вибраного акаунта"><input className={input} maxLength={100} value={countryDraft}
+        onChange={e => setCountryDraft(e.target.value)} /></Field>
+      <button type="submit" className={button}>Зберегти країну</button>
+    </form>}
     {syncId && <p className="text-xs text-gray-400">Остання перевірка {dateLabel(accounts.find(account => String(account.id) === syncId)?.availability?.checked_at)}</p>}
     <Field label="Графік рекрутерів"><select className={input} value={hoursId} onChange={e => setHoursId(e.target.value)}>
       <option value="">Вибрати графік</option><option value="role">Спільні години ролі рекрутингу</option>
@@ -130,6 +167,8 @@ function ApprovalForm({ chat, approval, policy, request, perform }) {
   const [confirmed, setConfirmed] = useState(approval.current)
   const [photo, setPhoto] = useState(approval.allow_photo)
   const [video, setVideo] = useState(approval.allow_video)
+  const [pdf, setPdf] = useState(approval.allow_document ?? false)
+  const [stickers, setStickers] = useState(approval.allow_sticker ?? false)
   const [interval, setInterval] = useState(approval.min_interval_minutes)
   const [hours, setHours] = useState(approval.hours)
   function save(event) {
@@ -141,7 +180,8 @@ function ApprovalForm({ chat, approval, policy, request, perform }) {
       }))
       await request(`${root}/sources/${chat.telegram_chat_id}/approval`, json('PUT', {
         enabled: confirmed && allowed, rules_reviewed_at: result.updated_at,
-        allow_photo: photo, allow_video: video, min_interval_minutes: Number(interval), hours,
+        allow_photo: photo, allow_video: video, allow_document: pdf, allow_sticker: stickers,
+        min_interval_minutes: Number(interval), hours,
       }))
       return 'Правила та погодження джерела збережено.'
     })
@@ -160,14 +200,17 @@ function ApprovalForm({ chat, approval, policy, request, perform }) {
     <Check label="Підтверджую окреме погодження рекламних публікацій" disabled={!allowed} checked={confirmed} onChange={setConfirmed} />
     <Check label="Правила дозволяють фото" checked={photo} onChange={setPhoto} />
     <Check label="Правила дозволяють відео" checked={video} onChange={setVideo} />
+    <Check label="Правила дозволяють документи PDF" checked={pdf} onChange={setPdf} />
+    <Check label="Правила дозволяють стікери WebP" checked={stickers} onChange={setStickers} />
     <Hours title="Робочі години групи" value={hours} onChange={setHours} />
     <button className={primary}>Зберегти правила й погодження</button>
   </form>
 }
 
-function SourceDetails({ chat, request, revision, perform, policies, accountIds, mediaKind }) {
+function SourceDetails({ chat, request, revision, perform, accountIds, mediaKind }) {
   const result = useData(request, groupType(chat) ? `${root}/sources/${chat.telegram_chat_id}/approval` : null, revision)
-  const policy = policies.find(p => p.telegram_chat_id === chat.telegram_chat_id)
+  const policyResult = useData(request, groupType(chat) ? route('publication-sources', { chat_id: chat.telegram_chat_id }) : null, revision)
+  const policy = policyResult.data?.[0]
   const members = chat.accounts.filter(a => a.role === 'recruiting' && accountIds.includes(a.account_id))
   return <div className="space-y-3 rounded-xl border border-white/10 p-3">
     {!groupType(chat) ? <p className="text-sm text-amber-300">Канали видно в каталозі. Кампанії підтримують тільки групи та супергрупи.</p> : <>
@@ -176,7 +219,7 @@ function SourceDetails({ chat, request, revision, perform, policies, accountIds,
         {!members.length && <li>Членство рекрутерів із пулу ще не підтверджено.</li>}
         {members.map(a => {
           const rights = a.rights ?? {}
-          const hasMedia = !mediaKind || rights[mediaKind === 'photo' ? 'can_send_photos' : 'can_send_videos'] === true
+          const hasMedia = !mediaKind || rights[mediaRights[mediaKind]] === true
           const reason = !a.active ? 'не є учасником' : !a.enabled || !a.available ? 'акаунт недоступний'
             : !rights.can_read || !rights.can_send_text ? 'немає права читання або публікації'
               : !hasMedia ? 'немає права надсилати вибране медіа' : 'є право публікації'
@@ -184,13 +227,14 @@ function SourceDetails({ chat, request, revision, perform, policies, accountIds,
         })}
       </ul>
       <Feedback result={result} />
-      {result.data && <ApprovalForm key={JSON.stringify([result.data, policy])} chat={chat} approval={result.data}
+      <Feedback result={policyResult} />
+      {result.data && policyResult.data && <ApprovalForm key={JSON.stringify([result.data, policy])} chat={chat} approval={result.data}
         policy={policy} request={request} perform={perform} />}
     </>}
   </div>
 }
 
-export function Sources({ chats, policies, accountIds, selected, setSelected, request, perform, revision, SourceImportPanel, mediaKind, vacancyId }) {
+export function Sources({ chats, accountIds, selected, setSelected, request, perform, revision, SourceImportPanel, mediaKind, vacancyId }) {
   const [query, setQuery] = useState('')
   const [scope, setScope] = useState('')
   const [page, setPage] = useState(0)
@@ -201,13 +245,16 @@ export function Sources({ chats, policies, accountIds, selected, setSelected, re
   }) : null, revision)
   const unpublishedParams = new URLSearchParams([['vacancy_id', vacancyId], ...selected.map(id => ['chat_ids', id])])
   const unpublished = useData(request, vacancyId && selected.length ? root + '/sources/unpublished?' + unpublishedParams : null, revision)
-  const matches = chats.filter(chat => (scope !== 'groups' || groupType(chat)) && (scope !== 'selected' || selected.includes(chat.telegram_chat_id))
-    && (scope !== 'memberships' || (groupType(chat) && chat.accounts.some(account => account.active && accountIds.includes(account.account_id))))
-    && local([chat.title, chat.username, chat.telegram_chat_id].join(' ')).includes(local(query)))
-  const current = historical ? history.data ?? [] : matches.slice(page * size, (page + 1) * size)
-  const details = chats.find(chat => chat.telegram_chat_id === focus)
+  const catalog = useData(request, historical || (scope === 'selected' && !selected.length) ? null : route(root + '/sources/page', {
+    scope: !scope || scope === 'selected' ? 'all' : scope,
+    q: query, limit: size, offset: page * size,
+    chat_ids: scope === 'selected' ? selected : undefined, account_ids: scope === 'memberships' ? accountIds : undefined,
+  }), revision)
+  const current = (historical ? history.data : catalog.data) ?? []
+  const detail = useData(request, focus ? route(root + '/sources/page', { chat_ids: [focus] }) : null, revision)
+  const details = detail.data?.[0]
   return <div className="space-y-3">
-    <SourceImportPanel chats={chats} importPath="/api/chat-mailings/sources/import" />
+    <SourceImportPanel chats={[...chats, ...current]} paginated importPath="/api/chat-mailings/sources/import" />
     <div className={grid}>
       <Field label="Пошук джерел"><input className={input} maxLength={120} value={query} onChange={e => { setQuery(e.target.value); setPage(0) }} /></Field>
       <Field label="Тип джерела"><select className={input} value={scope} onChange={e => { setScope(e.target.value); setPage(0) }}>
@@ -220,6 +267,8 @@ export function Sources({ chats, policies, accountIds, selected, setSelected, re
     {unpublished.data && <p className="text-sm text-gray-300">Вакансію ще не опубліковано в погоджених групах: {unpublished.data.count}</p>}
     <Feedback result={unpublished} />
     {historical && <Feedback result={history} />}
+    {!historical && <Feedback result={catalog} />}
+    <Feedback result={detail} />
     <div className="grid gap-2 sm:grid-cols-2">
       {current.map(chat => {
         const id = chat.telegram_chat_id
@@ -234,7 +283,7 @@ export function Sources({ chats, policies, accountIds, selected, setSelected, re
     {!current.length && (!historical || history.data) && <p className="text-sm text-gray-400">Джерел на цій сторінці немає.</p>}
     <PanePages page={page} size={size} length={current.length} onPage={setPage} />
     {details && <SourceDetails key={focus} chat={details} request={request} revision={revision} perform={perform}
-      policies={policies} accountIds={accountIds} mediaKind={mediaKind} />}
+      accountIds={accountIds} mediaKind={mediaKind} />}
   </div>
 }
 
@@ -255,17 +304,18 @@ export function Media({ apiUrl, request, perform, revision, value, onChange }) {
     <Feedback result={metadata} /><Feedback result={storage} />
     <CatalogPicker request={request} revision={revision} path={root + '/media'} label="Збережене вкладення"
       placeholder="Без вкладення" value={value} selected={selected} onChange={id => onChange(id || null)}
-      describe={media => `${media.kind === 'photo' ? 'Фото' : 'Відео'} · ${miB(media.size)} · ${media.id.slice(0, 8)}`} />
+      describe={media => `${mediaNames[media.kind]} · ${miB(media.size)} · ${media.id.slice(0, 8)}`} />
     {selected && <div className="space-y-2">
       <p className="text-sm text-gray-400">Розмір вкладення {selected.size.toLocaleString('uk')} байт</p>
-      {selected.kind === 'photo' ? <img className="max-h-56 rounded-lg" alt="Фото кампанії" src={`${apiUrl}/api/${root}/media/${value}`} />
-        : <video className="max-h-56 rounded-lg" aria-label="Відео кампанії" controls preload="metadata" src={`${apiUrl}/api/${root}/media/${value}`} />}
+      {['photo', 'sticker'].includes(selected.kind) ? <img className="max-h-56 rounded-lg" alt={mediaNames[selected.kind]} src={`${apiUrl}/api/${root}/media/${value}`} />
+        : selected.kind === 'document' ? <a className={button} download href={`${apiUrl}/api/${root}/media/${value}`}>Завантажити PDF</a>
+          : <video className="max-h-56 rounded-lg" aria-label="Відео кампанії" controls preload="metadata" src={`${apiUrl}/api/${root}/media/${value}`} />}
     </div>}
     <div className="flex flex-wrap items-end gap-2">
-      <Field label="Фото PNG/JPEG або відео MP4">
+      <Field label="Фото PNG/JPEG, відео MP4, PDF або стікер WebP">
         <span className={button + ' cursor-pointer focus-within:ring-2 focus-within:ring-[#a3ff12]'}>
           Вибрати файл
-          <input className="sr-only" type="file" accept="image/png,image/jpeg,video/mp4"
+          <input className="sr-only" type="file" accept="image/png,image/jpeg,video/mp4,application/pdf,image/webp"
             onChange={e => setFile(e.target.files[0] ?? null)} />
         </span>
       </Field>

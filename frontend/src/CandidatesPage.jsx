@@ -95,12 +95,13 @@ function CandidateIntake({ Section, accounts, sources, request, execute, busy })
   </Section>
 }
 
-function CandidateProfile({ Section, candidate, detail, request, execute, formatDate, busy, reveal, setReveal, remove }) {
+function CandidateProfile({ Section, candidate, detail, request, execute, formatDate, busy, reveal, setReveal, remove, mailingDialogue }) {
   const [inquiryId, setInquiryId] = useState('')
   const [vacancyId, setVacancyId] = useState('')
   const [aiConsent, setAiConsent] = useState(false)
   const [preferencesExport, setPreferencesExport] = useState(false)
   const [deleteReady, setDeleteReady] = useState(false)
+  const [mailingDraft, setMailingDraft] = useState(false)
   const base = `candidates/${candidate.id}`
   const currentStatus = detail?.dialog.status ?? candidate.status
   const canProcess = ['new', 'in_review'].includes(currentStatus)
@@ -185,15 +186,22 @@ function CandidateProfile({ Section, candidate, detail, request, execute, format
       </ul>}
       {detail && detail.matches.vacancies.length === 0 && <p className="text-sm text-gray-400">Актуальних відповідностей поки немає.</p>}
       {inquiry && canProcess && <div className="flex flex-wrap items-end gap-3">
+        {mailingDialogue && <label className="flex items-center gap-2 text-sm text-gray-300">
+          <input type="checkbox" checked={mailingDraft} onChange={event => setMailingDraft(event.target.checked)} />
+          Використати нейродіалоги профілю «{mailingDialogue.name}»
+        </label>}
         <label className="grid gap-1 text-sm text-gray-300">Вакансія у відповіді
           <select className={inputClass} value={vacancyId} disabled={busy} onChange={event => setVacancyId(event.target.value)}>
             <option value="">Без пропозиції вакансії</option>
             {matching.map(item => <option key={item.id} value={item.id}>{item.title}</option>)}
           </select>
         </label>
-        <button className={primaryClass} type="button" disabled={busy || (matching.length > 0 && !selectedVacancy)}
+        <button className={primaryClass} type="button" disabled={busy
+          || (matching.length > 0 && !selectedVacancy && !(mailingDraft && mailingDialogue?.mode === 'text'))
+          || (mailingDraft && mailingDialogue?.mode === 'ai' && !aiConsent)}
           onClick={() => execute(() => request(`${base}/reply-drafts`, sendJson('POST', {
             inquiry_id: inquiry.id, vacancy_id: selectedVacancy ? Number(vacancyId) : null,
+            ...(mailingDraft && mailingDialogue ? { mailing_profile_id: mailingDialogue.id, consent_confirmed: aiConsent } : {}),
           })), 'Чернетку відповіді збережено.')}>Підготувати відповідь</button>
       </div>}
       {detail?.drafts.length > 0 && <ul className="max-h-80 space-y-3 overflow-auto">
@@ -206,7 +214,7 @@ function CandidateProfile({ Section, candidate, detail, request, execute, format
   </div>
 }
 
-export default function CandidatesPage({ Section, request, formatDate }) {
+export default function CandidatesPage({ Section, request, formatDate, mailingDialogue }) {
   const [filter, setFilter] = useState('')
   const [selectedId, setSelectedId] = useState('')
   const [revision, setRevision] = useState(0)
@@ -307,7 +315,7 @@ export default function CandidatesPage({ Section, request, formatDate }) {
         {feedback.error ?? feedback.message}
       </p>}
     </Section>
-    {candidate && <CandidateProfile key={candidate.id} Section={Section} candidate={candidate}
+    {candidate && <CandidateProfile key={candidate.id} Section={Section} candidate={candidate} mailingDialogue={mailingDialogue}
       detail={detail?.id === selectedId ? detail : null} request={request} execute={execute} formatDate={formatDate}
       busy={busy} reveal={reveal} setReveal={setReveal} remove={remove} />}
   </div>

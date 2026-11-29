@@ -5,6 +5,7 @@ from sqlalchemy import func, or_, select, update
 from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.orm import aliased
 
+from mailing_formats import MEDIA_APPROVALS, MEDIA_RIGHTS
 from mailing_models import MailingExcludedGroup, MailingMedia, MailingRun, MailingRunAccount, MailingSlot, MailingSourceApproval
 from models import (
     CoordinatorTask, PublicationDraft, PublicationPlan, PublicationTemplate,
@@ -56,8 +57,8 @@ def mailing_plan_current(now):
             ).correlate(PublicationPlan).exists(),
             or_(MailingSlot.media_id.is_(None), (
                 (MailingMedia.sha256 == MailingSlot.media_sha256) &
-                or_((MailingMedia.kind == "photo") & MailingSourceApproval.allow_photo.is_(True),
-                    (MailingMedia.kind == "video") & MailingSourceApproval.allow_video.is_(True))
+                or_(*((MailingMedia.kind == kind) & getattr(MailingSourceApproval, field).is_(True)
+                      for kind, field in MEDIA_APPROVALS.items()))
             )),
         ).correlate(PublicationPlan).exists()
     )
@@ -99,8 +100,8 @@ def mailing_account_allowed():
         MailingRunAccount.account_id == TelegramAccount.id,
         or_(
             MailingSlot.media_id.is_(None),
-            (MailingMedia.kind == "photo") & TelegramAccountChat.rights["can_send_photos"].as_boolean().is_(True),
-            (MailingMedia.kind == "video") & TelegramAccountChat.rights["can_send_videos"].as_boolean().is_(True),
+            *((MailingMedia.kind == kind) & TelegramAccountChat.rights[field].as_boolean().is_(True)
+              for kind, field in MEDIA_RIGHTS.items()),
         ),
     ).correlate(CoordinatorTask, TelegramAccount).exists()
     return or_(~scoped, eligible)

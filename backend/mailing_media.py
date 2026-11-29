@@ -1,5 +1,6 @@
 import asyncio
 import hashlib
+import re
 import struct
 import zlib
 from pathlib import Path
@@ -81,6 +82,31 @@ def _mp4(data: bytes) -> bool:
     return offset == len(data) and {b"ftyp", b"moov", b"mdat"}.issubset(boxes)
 
 
+def _static_webp_sticker(data: bytes) -> bool:
+    if not (20 <= len(data) <= 512 * 1024 and data[:4] == b"RIFF" and data[8:12] == b"WEBP"
+            and int.from_bytes(data[4:8], "little") + 8 == len(data)):
+        return False
+    offset, image, canvas = 12, None, None
+    while offset + 8 <= len(data):
+        tag, size = struct.unpack_from("<4sI", data, offset)
+        start, end = offset + 8, offset + 8 + size
+        if end + (size & 1) > len(data) or tag in (b"ANIM", b"ANMF"):
+            return False
+        payload = data[start:end]
+        if tag == b"VP8X" and size == 10:
+            if payload[0] & 2:
+                return False
+            canvas = (1 + int.from_bytes(payload[4:7], "little"), 1 + int.from_bytes(payload[7:10], "little"))
+        if tag == b"VP8L" and size > 5 and payload[0] == 0x2F:
+            packed = int.from_bytes(payload[1:5], "little")
+            image = (1 + (packed & 0x3FFF), 1 + ((packed >> 14) & 0x3FFF))
+        if tag == b"VP8 " and size > 10 and payload[3:6] == b"\x9d\x01\x2a":
+            image = tuple(value & 0x3FFF for value in struct.unpack_from("<HH", payload, 6))
+        offset = end + (size & 1)
+    return bool(offset == len(data) and image and (canvas is None or canvas == image)
+                and max(image) == 512 and min(image) >= 1)
+
+
 def validate_media(path: Path) -> tuple[str, str]:
     # The streaming upload enforces MAX_UPLOAD before this bounded validation.
     data = path.read_bytes()
@@ -90,6 +116,14 @@ def validate_media(path: Path) -> tuple[str, str]:
         return "photo", ".jpg"
     if _mp4(data):
         return "video", ".mp4"
+    if _static_webp_sticker(data):
+        return "sticker", ".webp"
+    if data.startswith((b"%PDF-1.", b"%PDF-2.")):
+        trailer = re.search(rb"startxref\s+([0-9]{1,10})\s+%%EOF\s*\Z", data[-1024:])
+        if trailer:
+            offset = int(trailer[1])
+            if data.startswith(b"xref", offset) or re.match(rb"\d+\s+\d+\s+obj\b", data[offset:offset + 32]):
+                return "document", ".pdf"
     raise ValueError("Unsupported or invalid media container")
 
 
@@ -121,7 +155,7 @@ async def upload_media(db, request) -> MailingMedia:
             try:
                 kind, suffix = await asyncio.to_thread(validate_media, partial)
             except ValueError:
-                raise HTTPException(422, "Підтримуються коректні контейнери PNG, JPEG і MP4") from None
+                raise HTTPException(422, "Підтримуються PNG, JPEG, MP4, PDF і статичні WebP-стікери") from None
             await write_transaction(db)
             used, maximum = await media_usage(db)
             if used + size > maximum:

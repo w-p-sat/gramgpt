@@ -311,6 +311,7 @@ async def get_accounts(db: AsyncSession = Depends(get_db)):
             "status": a.status,
             "role": a.role,
             "enabled": a.enabled,
+            "mailing_country": a.mailing_country,
             "created_at": a.created_at.isoformat(),
             "availability": account_availability(state),
         }
@@ -499,8 +500,11 @@ async def update_chat_permission(
 
 
 @app.get("/api/chat-sources")
-async def list_chat_sources(db: AsyncSession = Depends(get_db)) -> list[str]:
-    return await get_source_references(db)
+async def list_chat_sources(
+    db: AsyncSession = Depends(get_db), limit: int | None = Query(None, ge=1, le=200),
+    offset: int = Query(0, ge=0, le=2**31 - 1),
+) -> list[str]:
+    return await get_source_references(db, limit, offset)
 
 
 @app.post("/api/chat-sources/import")

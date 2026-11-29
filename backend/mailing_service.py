@@ -2,15 +2,16 @@ import asyncio
 import hashlib
 import json
 from datetime import datetime, timedelta, timezone
-from typing import Annotated
+from typing import Annotated, Literal
 
 from fastapi import HTTPException
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, StrictBool, model_validator
 from sqlalchemy import func, or_, select
 from sqlalchemy.dialects.sqlite import insert
 
+from mailing_formats import MEDIA_APPROVALS, MEDIA_RIGHTS, format_mailing_text
 from mailing_media import available_media
-from mailing_models import MailingExcludedGroup, MailingMedia, MailingRun, MailingRunAccount, MailingSlot, MailingSourceApproval
+from mailing_models import MailingDialoguePreset, MailingExcludedGroup, MailingMedia, MailingRun, MailingRunAccount, MailingSlot, MailingSourceApproval
 from mailing_rules import fits_hours, respects_interval
 from models import (
     CoordinatorRoleWorkHours, PublicationDraft, PublicationPlan, PublicationTemplate,
@@ -33,6 +34,7 @@ class ChatTemplate(BaseModel):
     chat_id: ChatID
     template_id: PositiveID
     vacancy_id: PositiveID | None = None
+    text_format: Literal["plain", "markdown"] | None = None
     use_shared_media: StrictBool = True
     media_id: str | None = Field(None, pattern=r"^[0-9a-f]{32}$")
 
@@ -51,6 +53,32 @@ class ExtraMaterial(BaseModel):
     template_id: PositiveID
     media_id: str | None = Field(None, pattern=r"^[0-9a-f]{32}$")
     scheduled_at: AwareDatetime
+    text_format: Literal["plain", "markdown"] | None = None
+
+
+DIALOGUE_PRESETS = {
+    "recruiter": "Помічник рекрутера",
+    "brief": "Короткі відповіді",
+    "friendly": "Дружній помічник",
+    "advisor": "Консультант із працевлаштування",
+    "consented_intake": "Уточнення даних за згодою",
+}
+
+
+class MailingDialogueOptions(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+    mode: Literal["off", "text", "ai"] = "off"
+    text: str = Field(default="", max_length=1200)
+    preset: Literal["recruiter", "brief", "friendly", "advisor", "consented_intake"] = "recruiter"
+    custom_preset_id: PositiveID | None = None
+    instruction: str = Field(default="", max_length=1000)
+
+    @model_validator(mode="after")
+    def require_text(self):
+        if self.mode == "text" and not self.text:
+            raise ValueError("Додайте текст стандартної відповіді")
+        return self
 
 
 class MailingOptions(BaseModel):
@@ -62,6 +90,7 @@ class MailingOptions(BaseModel):
     vacancy_id: PositiveID
     template_id: PositiveID
     chat_templates: list[ChatTemplate] = Field(default_factory=list, max_length=100)
+    text_format: Literal["plain", "markdown"] = "plain"
     extra_materials: list[ExtraMaterial] = Field(default_factory=list, max_length=99)
     media_id: str | None = Field(None, pattern=r"^[0-9a-f]{32}$")
     scheduled_at: AwareDatetime
@@ -71,6 +100,7 @@ class MailingOptions(BaseModel):
     max_publications: int = Field(100, ge=1, le=100, strict=True)
     task_concurrency: int = Field(8, ge=1, le=8, strict=True)
     skip_noncritical_errors: StrictBool = False
+    dialogue: MailingDialogueOptions = Field(default_factory=MailingDialogueOptions)
     enabled: StrictBool = False
     dry_run: StrictBool = True
 
@@ -102,6 +132,8 @@ class SourceApprovalInput(BaseModel):
     rules_reviewed_at: AwareDatetime | None = None
     allow_photo: StrictBool = False
     allow_video: StrictBool = False
+    allow_document: StrictBool = False
+    allow_sticker: StrictBool = False
     min_interval_minutes: int = Field(60, ge=1, le=10080, strict=True)
     hours: WorkHours | None = None
 
@@ -122,6 +154,10 @@ async def validate_references(db, options):
         raise HTTPException(422, "Потрібні відомі акаунти з роллю рекрутингу та групи зі спільного каталогу")
     if vacancy is None or not is_current_vacancy(vacancy) or await db.get(PublicationTemplate, options.template_id) is None:
         raise HTTPException(422, "Потрібна чинна перевірена вакансія і збережений шаблон")
+    if options.dialogue.mode == "ai" and options.dialogue.custom_preset_id is not None:
+        preset = await db.get(MailingDialoguePreset, options.dialogue.custom_preset_id)
+        if preset is None or preset.archived_at is not None:
+            raise HTTPException(422, "Користувацький AI-пресет недоступний")
     variants = [*options.chat_templates, *options.extra_materials]
     vacancy_ids = {item.vacancy_id for item in variants if item.vacancy_id is not None}
     if vacancy_ids:
@@ -142,7 +178,7 @@ async def account_choices(db, chat_id, ids, instant, media_kind):
     rights = TelegramAccountChat.rights
     predicate = rights["can_send_text"].as_boolean().is_(True)
     if media_kind:
-        predicate = predicate & rights["can_send_" + ("photos" if media_kind == "photo" else "videos")].as_boolean().is_(True)
+        predicate = predicate & rights[MEDIA_RIGHTS[media_kind]].as_boolean().is_(True)
     rows = await db.execute(
         select(TelegramAccount.id, TelegramAccountWorkHours)
         .join(TelegramAccountChat, TelegramAccountChat.account_id == TelegramAccount.id)
@@ -219,12 +255,14 @@ async def prepare_material(db, profile, coordinator, chat_ids):
         if selected_vacancy is None or not is_current_vacancy(selected_vacancy) or selected_vacancy.valid_until < scheduled.date():
             errors.append("vacancy_stale")
         selected_text = render(selected_template, selected_vacancy) if override else text
+        text_format = (override.text_format if override else None) or options.text_format
+        displayed, entities = format_mailing_text(selected_text, text_format)
         use_shared_media = override is None or isinstance(override, ChatTemplate) and override.use_shared_media
         media_id = options.media_id if use_shared_media else override.media_id
         media, media_verified = await resolve_media(media_id)
         if not media_verified:
             errors.append("media_unavailable")
-        if not selected_text.strip() or len(selected_text.encode("utf-16-le")) // 2 > (1024 if media_id else 4096):
+        if not displayed.strip() or len(displayed.encode("utf-16-le")) // 2 > (1024 if media_id else 4096):
             errors.append("content_invalid")
         if await db.get(MailingExcludedGroup, chat_id):
             errors.append("source_excluded")
@@ -236,7 +274,7 @@ async def prepare_material(db, profile, coordinator, chat_ids):
         if not allowed:
             errors.append("source_not_approved")
         else:
-            if media and not (approval.allow_photo if media.kind == "photo" else approval.allow_video):
+            if media and not getattr(approval, MEDIA_APPROVALS[media.kind]):
                 errors.append("media_not_allowed")
             if not fits_hours(approval.hours, scheduled):
                 errors.append("outside_source_hours")
@@ -262,12 +300,13 @@ async def prepare_material(db, profile, coordinator, chat_ids):
             errors.append("duplicate")
         previews.append({"chat_id": chat_id, "title": chat.title if chat else None,
                          "text": selected_text, "template_id": selected_template.id if selected_template else None,
+                         "display_text": displayed, "entities": entities, "text_format": text_format,
                          "vacancy_id": vacancy_id,
                          "scheduled_at": scheduled.replace(tzinfo=timezone.utc).isoformat(),
                          "media": media_details(media),
                          "rules": policy.rules if policy else None, "eligible_account_ids": choices,
                          "errors": errors})
-        revisions.append((chat_id, scheduled.isoformat(), approval.revision if approval else None, selected_text,
+        revisions.append((chat_id, scheduled.isoformat(), approval.revision if approval else None, selected_text, text_format,
                           (vacancy_id, str(selected_vacancy.updated_at) if selected_vacancy else None),
                           None if selected_template is None else (selected_template.id, str(selected_template.updated_at)),
                           media_details(media)))
@@ -319,6 +358,7 @@ async def create_mailing_run(db, profile, preview, confirm_recruiters):
         db.add(MailingSlot(plan_id=plan_id, run_id=run.id, source_revision=approval.revision,
                            template_updated_at=template.updated_at, media_id=attachment["id"] if attachment else None,
                            media_sha256=attachment["sha256"] if attachment else None,
+                           text_format=material["text_format"],
                            expires_at=at + timedelta(minutes=options.grace_minutes)))
     await db.commit()
     return run

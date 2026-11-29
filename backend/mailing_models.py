@@ -1,6 +1,6 @@
 from datetime import datetime
 
-from sqlalchemy import ForeignKey, Index, JSON, text
+from sqlalchemy import ForeignKey, Index, JSON, false, text
 from sqlalchemy.orm import Mapped, mapped_column
 
 from database import Base
@@ -18,6 +18,17 @@ class MailingProfile(Base):
     updated_at: Mapped[datetime | None]
 
 
+class MailingDialoguePreset(Base):
+    __tablename__ = "mailing_dialogue_presets"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    name: Mapped[str]
+    base_preset: Mapped[str]
+    instruction: Mapped[str]
+    updated_at: Mapped[datetime]
+    archived_at: Mapped[datetime | None]
+
+
 class MailingSourceApproval(Base):
     __tablename__ = "mailing_source_approvals"
 
@@ -27,6 +38,8 @@ class MailingSourceApproval(Base):
     enabled: Mapped[bool]
     allow_photo: Mapped[bool]
     allow_video: Mapped[bool]
+    allow_document: Mapped[bool] = mapped_column(server_default=false())
+    allow_sticker: Mapped[bool] = mapped_column(server_default=false())
     min_interval_minutes: Mapped[int]
     hours: Mapped[dict | None] = mapped_column(JSON)
 
@@ -90,4 +103,6 @@ class MailingSlot(Base):
     template_updated_at: Mapped[datetime]
     media_id: Mapped[str | None] = mapped_column(ForeignKey("mailing_media.id"), index=True)
     media_sha256: Mapped[str | None]
+    text_format: Mapped[str] = mapped_column(server_default="plain")
+    deleted_confirmed_at: Mapped[datetime | None]
     expires_at: Mapped[datetime]
