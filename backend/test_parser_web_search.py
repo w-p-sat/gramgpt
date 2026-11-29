@@ -1,0 +1,105 @@
+import unittest
+from contextlib import closing
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from urllib.error import HTTPError
+from unittest.mock import Mock, patch
+
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
+from parser_catalog import import_rows, source_details, statistics
+from parser_web_api import apply_checks, router
+from parser_web_providers import QuotaError, query_urls, tavily_available, username
+from parser_web_search import configure, connect, control, engine_config, history, init, now, queries, retry_time, status, tick
+
+
+class WebSearchTests(unittest.TestCase):
+    def setUp(self):
+        folder = Path(self.enterContext(TemporaryDirectory()))
+        self.db, self.catalog = folder / "web.db", folder / "catalog.db"
+        init(self.db)
+
+    def test_urls_and_query_generation(self):
+        self.assertEqual(username("https://t.me/s/Public_Chat/123"), "public_chat")
+        for link in ("https://t.me/+secret", "https://t.me/joinchat/invite", "https://t.me/SomeBot",
+                     "https://t.me.evil.example/Public_Chat", "https://t.me/public_chat/help"):
+            self.assertIsNone(username(link))
+        generated = queries({"keywords": '\ufeffkeyword;note\n"Python";technical', "topics": "робота",
+                             "countries": "Польща", "cities": "Варшава", "professions": "QA"})
+        self.assertEqual(generated, ["site:t.me Python", "site:t.me робота Польща Варшава QA"])
+        get = Mock(return_value={"query": {"pages": [{"extlinks": [{"url": "https://t.me/public_chat"}]}]}})
+        self.assertEqual(query_urls("wikimedia", generated[-1], get=get), ["https://t.me/public_chat"])
+        self.assertIn("elquery=t.me", get.call_args.args[0])
+
+    def test_tavily_fails_closed_and_uses_basic_search(self):
+        key = "synthetic-key"
+        payload = {"key": {"usage": 24, "limit": 25}, "account": {"current_plan": "Researcher",
+                   "plan_limit": 1000, "plan_usage": 60, "paygo_limit": 0, "paygo_usage": 0}}
+        self.assertEqual(tavily_available(key, Mock(return_value=payload)), 1)
+        payload["account"]["paygo_limit"] = 1
+        with self.assertRaises(QuotaError):
+            tavily_available(key, Mock(return_value=payload))
+        get = Mock(return_value={"results": []})
+        query_urls("tavily", "site:t.me python", key, get)
+        body = get.call_args.args[2]
+        self.assertEqual(body["search_depth"], "basic")
+        self.assertFalse(body["auto_parameters"])
+
+    def test_serper_and_exa_only_request_bounded_search(self):
+        serper = Mock(return_value={"organic": [{"link": "https://t.me/public_chat", "snippet": "ignored"}]})
+        exa = Mock(return_value={"results": [{"url": "https://t.me/public_chat", "text": "ignored"}]})
+        self.assertEqual(query_urls("serper", "site:t.me test", "fixture", serper), ["https://t.me/public_chat"])
+        self.assertEqual(query_urls("exa", "site:t.me test", "fixture", exa), ["https://t.me/public_chat"])
+        self.assertEqual(serper.call_args.args[2]["num"], 10)
+        self.assertEqual(exa.call_args.args[2]["type"], "lite")
+        self.assertNotIn("contents", exa.call_args.args[2])
+        exhausted = HTTPError("https://google.serper.dev/search", 402, "quota", {}, None)
+        self.assertTrue(retry_time(exhausted, "serper", now()).startswith("9999"))
+
+    def test_scheduler_dedup_quota_and_classification(self):
+        import_rows(self.catalog, [{"username": "existing_chat", "type": "group"}], source_details("tgsonar"))
+        configure({"keywords": "python\nsecond\nthird"}, self.db)
+        engine_config("commoncrawl", True, 1, None, False, False, self.db)
+        engine_config("wikimedia", True, 3, None, False, False, self.db)
+        urls = Mock(return_value=["https://t.me/existing_chat", "https://t.me/synthetic_chat",
+                                  "https://t.me/synthetic_other"])
+        archive = lambda: "CC-MAIN-2026-47"
+        tick(self.db, self.catalog, urls=urls, archive=archive)
+        urls.assert_not_called()
+        control("running", self.db)
+        tick(self.db, self.catalog, urls=urls, archive=archive)
+        self.assertEqual(status(self.db)["pending"], 2)
+        with closing(connect(self.db)) as db, db:
+            db.execute("UPDATE pending SET run_id=42")
+        apply_checks(self.db, self.catalog, 42, {"synthetic_chat": {
+            "username": "synthetic_chat", "telegram_id": -1000000000420, "kind": "supergroup", "title": "Fixture",
+        }})
+        self.assertEqual(statistics(self.catalog)["unique"], 2)
+        self.assertEqual(sum(row["new_groups"] for row in history(self.db)), 1)
+        init(self.db)
+        control("running", self.db)
+        tick(self.db, self.catalog, urls=urls, archive=archive)
+        self.assertEqual(urls.call_count, 3)
+        self.assertEqual(next(row for row in status(self.db)["engines"] if row["id"] == "commoncrawl")["remaining"], 0)
+        self.assertEqual(len({row["query"] for row in history(self.db) if row["provider"] == "wikimedia"}), 2)
+        control("paused", self.db)
+        tick(self.db, self.catalog, urls=urls, archive=archive)
+        self.assertEqual(urls.call_count, 3)
+
+    def test_key_management_does_not_return_secret(self):
+        app = FastAPI()
+        app.include_router(router(self.db))
+        client = TestClient(app)
+        base = "/api/group-search/web"
+        secret = "synthetic-key-Test01"
+        request = {"enabled": True, "cap": 10, "key": secret}
+        self.assertEqual(client.post(base + "/control/start").status_code, 409)
+        self.assertEqual(client.put(base + "/engine/tavily", json=request).status_code, 422)
+        request["free_account"] = True
+        with patch("parser_web_search.protect", return_value=b"ciphertext") as encryption:
+            self.assertEqual(client.put(base + "/engine/tavily", json=request).status_code, 200)
+            encryption.assert_called_once_with(secret.encode())
+        self.assertNotIn(secret, client.get(base + "/settings").text)
+        self.assertEqual(client.put(base + "/engine/tavily", json={"enabled": False, "cap": 10, "remove": True}).status_code, 200)
+        self.assertFalse(next(row for row in status(self.db)["engines"] if row["id"] == "tavily")["has_key"])

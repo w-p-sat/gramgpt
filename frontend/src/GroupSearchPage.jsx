@@ -2,6 +2,7 @@ import { useCallback, useState } from 'react'
 import { dateLabel, json, route, useData } from './mailingData'
 import './groupSearch.css'
 import ParserSources from './ParserSources'
+import ParserWebSearch from './ParserWebSearch'
 
 const root = 'group-search'
 const pageSize = 25
@@ -111,7 +112,7 @@ export default function GroupSearchPage({ apiUrl }) {
   const [catalogFilters, setCatalogFilters] = useState({ q: '', topic: '' })
   const [catalogOffset, setCatalogOffset] = useState(0)
   const rawRequest = useCallback(async (path, options) => {
-    const sourceRequest = path.startsWith(root + '/sources/')
+    const sourceRequest = path.startsWith(root + '/sources/') || path.startsWith(root + '/web/')
     let response
     try {
       response = await fetch(`${apiUrl}/api/${path}`, options)
@@ -259,6 +260,7 @@ export default function GroupSearchPage({ apiUrl }) {
     </Card>
     {showAccounts && <AccountPicker accounts={accounts.data ?? []} request={request} selected={account}
       choose={chooseAccount} reload={reload} onClose={() => setShowAccounts(false)} />}
+    <ParserWebSearch request={request} accounts={accounts.data ?? []} />
     <ParserSources request={request} accounts={accounts.data ?? []} canVerify={!busy && !active && canStart}
       onVerify={username => perform(async () => {
         await send('runs', { account_id: account, queries: ['@' + username],
