@@ -14,7 +14,7 @@ from parser_catalog import CATALOG, import_rows
 from parser_service import write_transaction
 from parser_source_api import control_verification
 from parser_web_providers import KEYLESS, PROVIDERS, UNAVAILABLE
-from parser_web_search import WEB_DB, configure, connect, control, engine_config, history, init, queries, status, tick
+from parser_web_search import WEB_DB, configure, connect, control, engine_config, history, init, queries, refresh_tavily, status, tick
 
 Provider = Literal["commoncrawl", "tavily", "serper", "exa", "wikimedia"]
 
@@ -24,7 +24,7 @@ class Options(BaseModel):
     countries: str = Field("", max_length=12000)
     cities: str = Field("", max_length=12000)
     professions: str = Field("", max_length=12000)
-    keywords: str = Field("", max_length=12000)
+    keywords: str = Field("", max_length=500000)
     minutes: int = Field(60, ge=15, le=43200)
     verification_account: int | None = Field(None, gt=0)
 
@@ -69,6 +69,16 @@ def router(path=WEB_DB, sessions=None):
     @api.get("/history")
     def requests(offset: Annotated[int, Query(ge=0)] = 0):
         return {"items": history(path, offset)}
+
+    @api.post("/engine/tavily/usage")
+    def tavily_usage():
+        try:
+            refresh_tavily(path)
+        except ValueError as error:
+            raise HTTPException(409, str(error))
+        except Exception:
+            raise HTTPException(503, "Не вдалося отримати стан Tavily через API використання")
+        return {"ok": True}
 
     @api.post("/control/{action}")
     async def change(action: Literal["start", "pause", "stop"]):

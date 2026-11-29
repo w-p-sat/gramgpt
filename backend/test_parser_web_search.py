@@ -1,5 +1,6 @@
 import unittest
 from contextlib import closing
+from datetime import timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from urllib.error import HTTPError
@@ -37,7 +38,12 @@ class WebSearchTests(unittest.TestCase):
         payload = {"key": {"usage": 24, "limit": 25}, "account": {"current_plan": "Researcher",
                    "plan_limit": 1000, "plan_usage": 60, "paygo_limit": 0, "paygo_usage": 0}}
         self.assertEqual(tavily_available(key, Mock(return_value=payload)), 1)
+        payload["account"]["paygo_limit"] = None
+        self.assertEqual(tavily_available(key, Mock(return_value=payload)), 1)
         payload["account"]["paygo_limit"] = 1
+        with self.assertRaises(QuotaError):
+            tavily_available(key, Mock(return_value=payload))
+        del payload["account"]["paygo_limit"]
         with self.assertRaises(QuotaError):
             tavily_available(key, Mock(return_value=payload))
         get = Mock(return_value={"results": []})
@@ -86,6 +92,73 @@ class WebSearchTests(unittest.TestCase):
         control("paused", self.db)
         tick(self.db, self.catalog, urls=urls, archive=archive)
         self.assertEqual(urls.call_count, 3)
+
+    def test_cycle_drains_full_list_with_restart_and_interval_after_completion(self):
+        instant = now()
+        words = [f"keyword_{index:03d}" for index in range(135)]
+        configure({"keywords": "\n".join(words), "minutes": 60}, self.db)
+        engine_config("wikimedia", True, 140, None, False, False, self.db)
+        with closing(connect(self.db)) as db, db:
+            db.executemany("INSERT INTO request(provider,query,at,cycle,status) VALUES('wikimedia',?,?,?,'ok')",
+                           (("site:t.me " + word, instant.isoformat(), instant.strftime("%Y-%m")) for word in words[:2]))
+        control("running", self.db)
+        urls = Mock(return_value=[])
+        with patch("parser_web_search.now", return_value=instant):
+            tick(self.db, self.catalog, urls=urls)
+            self.assertEqual(status(self.db)["progress"]["wikimedia"], {
+                "processed": 1, "cached": 2, "interrupted": 0, "remaining": 132, "current": words[3],
+            })
+            self.assertIsNone(status(self.db)["next_at"])
+            control("paused", self.db)
+            init(self.db)
+            tick(self.db, self.catalog, urls=urls)
+            self.assertEqual(urls.call_count, 1)
+            control("running", self.db)
+            for _ in range(132):
+                tick(self.db, self.catalog, urls=urls)
+            self.assertEqual([call.args[1] for call in urls.call_args_list], ["site:t.me " + word for word in words[2:]])
+            result = status(self.db)
+            self.assertEqual(result["progress"]["wikimedia"]["remaining"], 0)
+            self.assertEqual(result["next_at"], (instant + timedelta(hours=1)).isoformat())
+        with patch("parser_web_search.now", return_value=instant + timedelta(minutes=59)):
+            tick(self.db, self.catalog, urls=urls)
+            self.assertEqual(urls.call_count, 133)
+
+    def test_interrupted_reservation_keeps_cursor_and_consumed_quota(self):
+        configure({"keywords": "first\nsecond\nthird"}, self.db)
+        engine_config("wikimedia", True, 100, None, False, False, self.db)
+        init(self.db)
+        with closing(connect(self.db)) as db, db:
+            instant = now()
+            req = db.execute("INSERT INTO request(provider,query,at,cycle,status) VALUES('wikimedia',?,?,?,'reserved')",
+                             ("site:t.me first", instant.isoformat(), instant.strftime("%Y-%m"))).lastrowid
+            db.execute("UPDATE scan_work SET state='sending',request_id=? WHERE position=0", (req,))
+        init(self.db)
+        control("running", self.db)
+        urls = Mock(return_value=[])
+        tick(self.db, self.catalog, urls=urls)
+        self.assertEqual(urls.call_args.args[1], "site:t.me second")
+        self.assertEqual(status(self.db)["progress"]["wikimedia"]["interrupted"], 1)
+        self.assertEqual(next(e for e in status(self.db)["engines"] if e["id"] == "wikimedia")["used"], 2)
+
+    def test_quota_defers_remaining_without_blocking_next_cycle(self):
+        instant = now()
+        configure({"keywords": "first\nsecond", "minutes": 60}, self.db)
+        engine_config("commoncrawl", True, 1, None, False, False, self.db)
+        engine_config("wikimedia", True, 3, None, False, False, self.db)
+        control("running", self.db)
+        urls = Mock(return_value=[])
+        with patch("parser_web_search.now", return_value=instant):
+            for _ in range(2):
+                tick(self.db, self.catalog, urls=urls, archive=lambda: "CC-MAIN-2026-47")
+            result = status(self.db)
+            self.assertEqual(urls.call_count, 3)
+            self.assertEqual(result["progress"]["commoncrawl"]["current"], "second")
+            self.assertEqual(result["next_at"], (instant + timedelta(hours=1)).isoformat())
+            engine_config("commoncrawl", True, 2, None, False, False, self.db)
+        with patch("parser_web_search.now", return_value=instant + timedelta(hours=1)):
+            tick(self.db, self.catalog, urls=urls, archive=lambda: "CC-MAIN-2026-47")
+            self.assertEqual(urls.call_args.args[1], "CC-MAIN-2026-47 second")
 
     def test_key_management_does_not_return_secret(self):
         app = FastAPI()

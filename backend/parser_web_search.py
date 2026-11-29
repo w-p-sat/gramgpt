@@ -5,7 +5,7 @@ import json
 import re
 import sqlite3
 from contextlib import closing
-from datetime import timedelta
+from datetime import datetime, timedelta
 from email.utils import parsedate_to_datetime
 from urllib.error import HTTPError
 
@@ -33,6 +33,14 @@ CREATE INDEX IF NOT EXISTS request_query ON request(provider,query,at);
 CREATE TABLE IF NOT EXISTS pending (
     request_id INTEGER NOT NULL, username TEXT NOT NULL, run_id INTEGER,
     PRIMARY KEY(request_id, username)
+);
+CREATE TABLE IF NOT EXISTS scan (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, started_at TEXT NOT NULL, completed_at TEXT
+);
+CREATE TABLE IF NOT EXISTS scan_work (
+    scan_id INTEGER NOT NULL, provider TEXT NOT NULL, position INTEGER NOT NULL, query TEXT NOT NULL,
+    state TEXT NOT NULL, request_id INTEGER,
+    PRIMARY KEY(scan_id, provider, position)
 );
 """
 
@@ -73,6 +81,13 @@ def init(path=WEB_DB):
         with db:
             db.executemany("INSERT OR IGNORE INTO engine(id,cap) VALUES(?,?)",
                            ((key, provider[1]) for key, provider in PROVIDERS.items()))
+            # A reservation may have reached the upstream before a restart. Do not send it again in this cycle.
+            db.execute("UPDATE request SET status='interrupted' WHERE status='reserved'")
+            db.execute("UPDATE scan_work SET state='interrupted' WHERE state='sending'")
+            if (not db.execute("SELECT 1 FROM scan").fetchone()
+                    and db.execute("SELECT 1 FROM engine WHERE enabled=1 LIMIT 1").fetchone()):
+                options = json.loads(db.execute("SELECT options FROM config").fetchone()[0])
+                start_scan(db, options, now())
 
 
 def queries(options):
@@ -82,7 +97,8 @@ def queries(options):
             values = [first[0] for line in values if (first := next(csv.reader([line], delimiter=";" if ";" in line else ","), []))]
             if values and values[0].strip().casefold() in {"keyword", "keywords", "ключове слово", "ключові слова"}:
                 values = values[1:]
-        return list(dict.fromkeys(line.strip()[:100] for line in values if line.strip()))[:120]
+        unique = list(dict.fromkeys(line.strip() for line in values if line.strip()))
+        return unique if key == "keywords" else [line[:100] for line in unique[:120]]
 
     keywords = items("keywords")
     parts = (items("topics"), items("countries"), items("cities"), items("professions"))
@@ -125,17 +141,53 @@ def status(path=WEB_DB):
             engines.append({"id": row["id"], "name": name, "maximum": maximum, "period": period, "terms": terms,
                             "enabled": bool(row["enabled"]), "has_key": row["secret"] is not None, "cap": row["cap"],
                             "used": used, "remaining": remaining, "status": row["status"], "new_groups": new})
-        return {**config, "engines": engines, "pending": db.execute("SELECT count(DISTINCT username) FROM pending").fetchone()[0]}
+        scan = db.execute("SELECT * FROM scan ORDER BY id DESC LIMIT 1").fetchone()
+        progress = {}
+        for engine in engines:
+            key = engine["id"]
+            if not engine["enabled"]:
+                continue
+            if scan:
+                totals = dict(db.execute("SELECT state,count(*) FROM scan_work WHERE scan_id=? AND provider=? GROUP BY state",
+                                         (scan["id"], key)))
+                current = db.execute("""SELECT query FROM scan_work WHERE scan_id=? AND provider=?
+                    AND state IN ('pending','sending') ORDER BY position LIMIT 1""", (scan["id"], key)).fetchone()
+                progress[key] = {"processed": totals.get("done", 0), "cached": totals.get("cached", 0),
+                                 "interrupted": totals.get("interrupted", 0),
+                                 "remaining": totals.get("pending", 0) + totals.get("sending", 0),
+                                 "current": current[0].removeprefix("site:t.me ") if current else None}
+            else:
+                planned = choices_for(key, config["options"])
+                progress[key] = {"processed": 0, "cached": 0, "interrupted": 0,
+                                 "remaining": len(planned), "current": planned[0].removeprefix("site:t.me ") if planned else None}
+            engine["retry_after"] = db.execute("SELECT retry_after FROM engine WHERE id=?", (key,)).fetchone()[0]
+        return {**config, "engines": engines, "progress": progress,
+                "cycle_active": bool(scan and not scan["completed_at"]),
+                "pending": db.execute("SELECT count(DISTINCT username) FROM pending").fetchone()[0]}
+
+
+def reset_schedule(db):
+    db.execute("DELETE FROM scan_work")
+    db.execute("DELETE FROM scan")
+    db.execute("UPDATE config SET next_at=NULL WHERE id=1")
 
 
 def configure(options, path=WEB_DB):
     with closing(connect(path)) as db, db:
-        db.execute("UPDATE config SET options=?,next_at=NULL WHERE id=1", (json.dumps(options, ensure_ascii=False),))
+        prior = json.loads(db.execute("SELECT options FROM config").fetchone()[0])
+        db.execute("UPDATE config SET options=? WHERE id=1", (json.dumps(options, ensure_ascii=False),))
+        if queries(prior) != queries(options):
+            reset_schedule(db)
+        elif prior.get("minutes", 60) != options.get("minutes", 60):
+            scan = db.execute("SELECT completed_at FROM scan ORDER BY id DESC LIMIT 1").fetchone()
+            if scan and scan[0]:
+                db.execute("UPDATE config SET next_at=? WHERE id=1",
+                           ((datetime.fromisoformat(scan[0]) + timedelta(minutes=options.get("minutes", 60))).isoformat(),))
 
 
 def engine_config(provider, enabled, cap, key, remove, free_account, path=WEB_DB):
     with closing(connect(path)) as db, db:
-        row = db.execute("SELECT secret FROM engine WHERE id=?", (provider,)).fetchone()
+        row = db.execute("SELECT secret,enabled FROM engine WHERE id=?", (provider,)).fetchone()
         if key and not free_account:
             raise ValueError("Підтвердьте безкоштовний акаунт без способу оплати й автоматичних поповнень")
         secret = None if remove else protect(key.encode()) if key else row["secret"]
@@ -143,11 +195,13 @@ def engine_config(provider, enabled, cap, key, remove, free_account, path=WEB_DB
             raise ValueError("Потрібні ключ та підтвердження безкоштовного режиму")
         db.execute("UPDATE engine SET enabled=?,cap=?,secret=?,status='ready',retry_after=NULL,remaining_remote=NULL WHERE id=?",
                    (int(enabled and not remove), cap, secret, provider))
+        if bool(row["enabled"]) != bool(enabled and not remove):
+            reset_schedule(db)
 
 
 def control(mode, path=WEB_DB):
     with closing(connect(path)) as db, db:
-        db.execute("UPDATE config SET state=?,next_at=NULL WHERE id=1", (mode,))
+        db.execute("UPDATE config SET state=? WHERE id=1", (mode,))
 
 
 def history(path=WEB_DB, offset=0):
@@ -160,14 +214,18 @@ def update_engine(db, provider, outcome, *, hours=24, remaining=None, until=None
                (outcome, until or (now() + timedelta(hours=hours)).isoformat(), remaining, provider))
 
 
+def quota_reset(provider, at):
+    if PROVIDERS[provider][2] == "total":
+        return "9999-01-01T00:00:00+00:00"
+    boundary = (at.replace(day=1) + timedelta(days=32)).replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+    return boundary.isoformat()
+
+
 def retry_time(error, provider, at):
     if not isinstance(error, HTTPError):
         return None
     if error.code in (402, 432, 433):
-        if PROVIDERS[provider][2] == "total":
-            return "9999-01-01T00:00:00+00:00"
-        boundary = (at.replace(day=1) + timedelta(days=32)).replace(day=1, hour=0, minute=0, second=0, microsecond=0)
-        return boundary.isoformat()
+        return quota_reset(provider, at)
     if error.code == 429:
         retry = (error.headers or {}).get("Retry-After", "")
         try:
@@ -178,69 +236,137 @@ def retry_time(error, provider, at):
     return None
 
 
-def tick(path=WEB_DB, catalog=CATALOG, *, urls=query_urls, archive=current_archive, available=tavily_available):
+def choices_for(provider, options):
+    planned = queries(options)
+    if provider != "commoncrawl":
+        return planned
+    return list(dict.fromkeys(word.lower() for value in planned for word in value.split()[1:]
+                              if USERNAME.fullmatch(word))) or ["telegram"]
+
+
+def start_scan(db, options, at):
+    deferred = {}
+    for provider, query in db.execute("SELECT provider,query FROM scan_work WHERE state='pending' ORDER BY position"):
+        deferred.setdefault(provider, []).append(query)
+    db.execute("DELETE FROM scan_work")
+    db.execute("DELETE FROM scan")
+    scan = db.execute("INSERT INTO scan(started_at) VALUES(?)", (at.isoformat(),)).lastrowid
+    cutoff = (at - timedelta(days=30)).isoformat()
+    for (provider,) in db.execute("SELECT id FROM engine WHERE enabled=1 ORDER BY id"):
+        recent = {row[0] for row in db.execute(
+            "SELECT query FROM request WHERE provider=? AND status='ok' AND at>?", (provider, cutoff),
+        )}
+        if provider == "commoncrawl":
+            recent = {value.partition(" ")[2] for value in recent}
+        planned = choices_for(provider, options)
+        planned_keys = set(planned)
+        ordered = dict.fromkeys([*(query for query in deferred.get(provider, []) if query in planned_keys), *planned])
+        db.executemany("INSERT INTO scan_work VALUES(?,?,?,?,?,NULL)",
+                       ((scan, provider, index, value, "cached" if value in recent else "pending")
+                        for index, value in enumerate(ordered)))
+    db.execute("UPDATE config SET next_at=NULL WHERE id=1")
+    return scan
+
+
+def refresh_tavily(path=WEB_DB, available=tavily_available):
     with closing(connect(path)) as db:
+        value, current, retry_after = db.execute("SELECT secret,status,retry_after FROM engine WHERE id='tavily'").fetchone()
+        if not value:
+            raise ValueError("Додайте ключ Tavily")
+        if current == "rate_limited" and retry_after and retry_after > now().isoformat():
+            raise ValueError("Tavily обмежив частоту. Наступна дозволена спроба відображається в панелі")
+        key = protect(value, decrypt=True).decode()
+        try:
+            remaining = available(key)
+        except QuotaError as error:
+            with db:
+                db.execute("UPDATE engine SET status='quota',remaining_remote=0,retry_after=? WHERE id='tavily' AND secret=?",
+                           ((now() + timedelta(days=1)).isoformat(), value))
+            raise error
+        with db:
+            db.execute("UPDATE engine SET status='ready',remaining_remote=?,retry_after=NULL WHERE id='tavily' AND secret=?",
+                       (remaining, value))
+
+
+def tick(path=WEB_DB, catalog=CATALOG, *, urls=query_urls, archive=current_archive, available=tavily_available):
+    """Perform at most one request per enabled provider per worker heartbeat."""
+    with closing(connect(path)) as db:
+        at = now()
         with db:
             db.execute("BEGIN IMMEDIATE")
             config = db.execute("SELECT * FROM config").fetchone()
-            at = now()
-            if config["state"] != "running" or config["next_at"] and config["next_at"] > at.isoformat():
+            if config["state"] != "running":
+                return
+            scan = db.execute("SELECT * FROM scan ORDER BY id DESC LIMIT 1").fetchone()
+            if scan and scan["completed_at"] and config["next_at"] and config["next_at"] > at.isoformat():
                 return
             options = json.loads(config["options"])
+            scan_id = scan["id"] if scan and not scan["completed_at"] else start_scan(db, options, at)
             db.execute("DELETE FROM pending WHERE run_id IS NULL AND request_id IN (SELECT id FROM request WHERE at<?)",
                        ((at - timedelta(days=30)).isoformat(),))
-            db.execute("UPDATE config SET next_at=? WHERE id=1",
-                       ((at + timedelta(minutes=options.get("minutes", 60))).isoformat(),))
-        for row in db.execute("SELECT * FROM engine WHERE enabled=1").fetchall():
+        for row in db.execute("SELECT * FROM engine WHERE enabled=1 ORDER BY id").fetchall():
             provider = row["id"]
             if db.execute("SELECT state FROM config").fetchone()[0] != "running":
                 return
-            if row["retry_after"] and row["retry_after"] > at.isoformat():
+            work = db.execute("""SELECT position,query,state FROM scan_work WHERE scan_id=? AND provider=?
+                AND state IN ('pending','sending') ORDER BY position LIMIT 1""", (scan_id, provider)).fetchone()
+            if not work or work["state"] == "sending" or row["retry_after"] and row["retry_after"] > at.isoformat():
                 continue
             if usage(db, provider) >= row["cap"]:
                 with db:
-                    update_engine(db, provider, "quota", remaining=0)
+                    update_engine(db, provider, "quota", remaining=0, until=quota_reset(provider, at))
                 continue
             request_id, remaining = None, None
             try:
-                choices = queries(options)
-                if provider == "commoncrawl":
-                    names = list(dict.fromkeys(word.lower() for value in choices for word in value.split()[1:]
-                                               if USERNAME.fullmatch(word))) or ["telegram"]
-                    edition = archive()
-                    choices = [edition + " " + name for name in names]
-                recent = {item[0] for item in db.execute("""SELECT query FROM request WHERE provider=?
-                    AND (status='ok' AND at>? OR at>?)""",
-                    (provider, (at - timedelta(days=30)).isoformat(), (at - timedelta(hours=1)).isoformat()))}
-                query = next((value for value in choices if value not in recent), None)
-                if not query:
-                    continue
+                query = work["query"] if provider != "commoncrawl" else archive() + " " + work["query"]
                 key = protect(row["secret"], decrypt=True).decode() if row["secret"] else ""
                 if provider == "tavily":
                     remaining = available(key)
                 with db:
                     db.execute("BEGIN IMMEDIATE")
                     live = db.execute("SELECT enabled,cap,secret FROM engine WHERE id=?", (provider,)).fetchone()
-                    if (db.execute("SELECT state FROM config").fetchone()[0] != "running" or not live["enabled"]
-                            or live["secret"] != row["secret"] or usage(db, provider) >= live["cap"]):
+                    active = db.execute("SELECT state FROM config").fetchone()[0] == "running"
+                    if not active or not live["enabled"] or live["secret"] != row["secret"] or usage(db, provider) >= live["cap"]:
+                        continue
+                    claimed = db.execute("""UPDATE scan_work SET state='sending' WHERE scan_id=? AND provider=?
+                        AND position=? AND state='pending'""", (scan_id, provider, work["position"]))
+                    if not claimed.rowcount:
                         continue
                     request_id = db.execute("INSERT INTO request(provider,query,at,cycle,status) VALUES(?,?,?,?,?)",
                                             (provider, query, at.isoformat(), cycle(provider), "reserved")).lastrowid
+                    db.execute("UPDATE scan_work SET request_id=? WHERE scan_id=? AND provider=? AND position=?",
+                               (request_id, scan_id, provider, work["position"]))
                 links = urls(provider, query, key)
                 names = set(filter(None, map(username, links)))
                 existing = lookup_usernames(catalog, names)
                 with db:
                     db.execute("UPDATE request SET status='ok',count=? WHERE id=?", (len(names), request_id))
+                    db.execute("UPDATE scan_work SET state='done' WHERE request_id=?", (request_id,))
                     db.executemany("INSERT OR IGNORE INTO pending(request_id,username) VALUES(?,?)",
                                    ((request_id, name) for name in sorted(names - existing.keys())))
-                    # A single candidate is resolved even if several engines returned the same username in this slot.
-                    db.execute("UPDATE engine SET status='ready',retry_after=NULL,remaining_remote=? WHERE id=?",
-                               (remaining - 1 if remaining is not None else None, provider))
+                    db.execute("UPDATE engine SET status='ready',retry_after=NULL,remaining_remote=? WHERE id=? AND secret IS ?",
+                               (remaining - 1 if remaining is not None else None, provider, row["secret"]))
             except Exception as error:
                 http = error.code if isinstance(error, HTTPError) else None
-                outcome = "quota" if isinstance(error, QuotaError) or http in (402, 429, 432, 433) else "error"
+                outcome = ("rate_limited" if http == 429 else "quota"
+                           if isinstance(error, QuotaError) or http in (402, 432, 433) else "error")
                 with db:
-                    update_engine(db, provider, outcome, hours=24 if outcome == "quota" or http in (401, 403) else 1,
-                                  remaining=0 if outcome == "quota" else None, until=retry_time(error, provider, at))
+                    current = db.execute("SELECT secret FROM engine WHERE id=?", (provider,)).fetchone()
+                    if current["secret"] == row["secret"]:
+                        update_engine(db, provider, outcome,
+                                      hours=24 if outcome in ("quota", "rate_limited") or http in (401, 403) else 1,
+                                      remaining=0 if outcome == "quota" else None, until=retry_time(error, provider, at))
                     if request_id:
                         db.execute("UPDATE request SET status=? WHERE id=?", (outcome, request_id))
+                        db.execute("UPDATE scan_work SET state='pending',request_id=NULL WHERE request_id=?", (request_id,))
+        with db:
+            db.execute("BEGIN IMMEDIATE")
+            finished = now()
+            if db.execute("""UPDATE scan SET completed_at=? WHERE id=? AND completed_at IS NULL AND NOT EXISTS(
+                    SELECT 1 FROM scan_work AS work JOIN engine ON engine.id=work.provider
+                    WHERE work.scan_id=? AND (work.state='sending' OR
+                        (work.state='pending' AND engine.status!='quota')))""",
+                          (finished.isoformat(), scan_id, scan_id)).rowcount:
+                minutes = json.loads(db.execute("SELECT options FROM config").fetchone()[0]).get("minutes", 60)
+                db.execute("UPDATE config SET next_at=? WHERE id=1",
+                           ((finished + timedelta(minutes=minutes)).isoformat(),))

@@ -3,10 +3,11 @@ import { dateLabel, json, route, useData } from './mailingData'
 
 const root = 'group-search/web'
 const labels = { running: 'Працює', stopped: 'Зупинено', paused: 'На паузі', ready: 'Готово',
-  ok: 'Виконано', error: 'Помилка API', quota: 'Безкоштовна квота недоступна', reserved: 'Запит зарезервовано' }
+  ok: 'Виконано', error: 'Помилка API', quota: 'Безкоштовна квота недоступна', reserved: 'Запит зарезервовано',
+  rate_limited: 'Обмеження частоти запитів', interrupted: 'Перервано під час перезапуску' }
 const fields = { topics: 'Теми', countries: 'Країни', cities: 'Міста', professions: 'Професії', keywords: 'Ключові слова' }
 
-function EngineForm({ engine, save, busy, accountRequired }) {
+function EngineForm({ engine, save, busy, accountRequired, progress, checkUsage }) {
   const [enabled, setEnabled] = useState(engine.enabled)
   const [cap, setCap] = useState(engine.cap)
   const [key, setKey] = useState('')
@@ -17,7 +18,13 @@ function EngineForm({ engine, save, busy, accountRequired }) {
   }}>
     <h3><a href={engine.terms} target="_blank" rel="noreferrer">{engine.name}</a></h3>
     <p>{labels[engine.status]} · Використано тут: {engine.used} · Залишок ліміту: {engine.remaining}
-      {' · '}Нові групи: {engine.new_groups} · {engine.period === 'month' ? 'місячний ліміт' : 'загальний ліміт'}</p>
+      {' · '}Вперше додано в каталог: {engine.new_groups} · {engine.period === 'month' ? 'місячний ліміт' : 'загальний ліміт'}</p>
+    {progress && <p>Опрацьовано: {progress.processed} · Уже виконані раніше: {progress.cached}
+      {' · '}Залишилося: {progress.remaining}
+      {progress.interrupted > 0 && ' · Перервано: ' + progress.interrupted}
+      {progress.current && <><br />Поточне або наступне слово: {progress.current}</>}
+      {progress.remaining > 0 && engine.retry_after && engine.retry_after.slice(0, 4) !== '9999' &&
+        <><br />Наступна спроба джерела: {dateLabel(engine.retry_after)}</>}</p>}
     <div className="group-search-row">
       <label><input type="checkbox" checked={enabled} onChange={event => setEnabled(event.target.checked)} /> Увімкнути</label>
       <label className="group-search-field">Ліміт запитів<input type="number" required min={1} max={engine.maximum}
@@ -30,6 +37,9 @@ function EngineForm({ engine, save, busy, accountRequired }) {
           {' '}Безкоштовний акаунт без платного балансу, способу оплати й автоматичних поповнень</label>
       </>}
       <button disabled={busy}>Зберегти джерело</button>
+      {engine.id === 'tavily' && engine.has_key && <button type="button" disabled={busy} onClick={checkUsage}>
+        Перевірити квоту
+      </button>}
       {engine.has_key && <button type="button" disabled={busy} onClick={() => {
         save(engine.id, { enabled: false, cap: Number(cap), remove: true }, () => { setKey(''); setEnabled(false) })
       }}>Видалити ключ</button>}
@@ -65,6 +75,8 @@ export default function ParserWebSearch({ request, accounts }) {
     {(error || settings.error || history.error) && <p role="alert">{error || settings.error || history.error}</p>}
     {config && form && <>
       <strong>{labels[config.state]}</strong>
+      <p>Наступний цикл: {config.next_at ? dateLabel(config.next_at) : config.cycle_active
+        ? 'після завершення поточного циклу' : 'ще не заплановано'}</p>
       <div className="group-search-row">
         <button type="button" disabled={busy || config.state === 'running' || !config.engines.some(engine => engine.enabled)}
           onClick={() => send('/control/start', 'POST', {})}>Запустити</button>
@@ -80,16 +92,16 @@ export default function ParserWebSearch({ request, accounts }) {
       }}>
         <div className="group-search-filters">
           {Object.entries(fields).map(([key, label]) => <label key={key} className="group-search-field">{label}
-            <textarea maxLength={12000} rows={2} placeholder="Одне значення на рядок" value={form[key]}
+            <textarea maxLength={key === 'keywords' ? 500000 : 12000} rows={2} placeholder="Одне значення на рядок" value={form[key]}
               onChange={event => update(key, event.target.value)} /></label>)}
           <label className="group-search-field">Список ключових слів TXT або CSV<input type="file" accept=".txt,.csv,text/plain,text/csv"
             onChange={async event => {
               const file = event.target.files[0]
               if (!file) return
-              if (file.size > 64000) { setError('Файл ключових слів має бути меншим за 64 КБ.'); return }
+              if (file.size > 1000000) { setError('Розмір файлу ключових слів обмежений 1 МБ.'); return }
               try {
                 const data = await file.text()
-                if (data.length > 12000) { setError('Список ключових слів перевищує 12 000 символів.'); return }
+                if (data.length > 500000) { setError('Список ключових слів перевищує 500 000 символів.'); return }
                 setError(''); update('keywords', data)
               } catch { setError('Не вдалося прочитати файл ключових слів.') }
             }} /></label>
@@ -107,6 +119,7 @@ export default function ParserWebSearch({ request, accounts }) {
       <p>Common Crawl шукає точні URL у вебархіві. Для додавання груп потрібен акаунт і дозвіл на перевірку через координатор.
         {' · '}Очікують підтвердження: {config.pending}</p>
       {config.engines.map(engine => <EngineForm key={engine.id} engine={engine} busy={busy} accountRequired={!config.keyless.includes(engine.id)}
+        progress={config.progress?.[engine.id]} checkUsage={() => send('/engine/tavily/usage', 'POST', {})}
         save={(id, data, after) => send('/engine/' + id, 'PUT', data, after)} />)}
       <ul>{Object.entries(config.unavailable).map(([name, reason]) => <li key={name}>{name} · {reason}</li>)}</ul>
     </>}
