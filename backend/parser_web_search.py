@@ -50,6 +50,9 @@ CREATE TABLE IF NOT EXISTS web_link_count (
 CREATE TABLE IF NOT EXISTS scan_scope (
     scope TEXT PRIMARY KEY, scan_id INTEGER NOT NULL UNIQUE
 );
+CREATE TABLE IF NOT EXISTS bot_search_cursor (
+    token TEXT PRIMARY KEY, state TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS web_candidate (
     request_id INTEGER NOT NULL, fingerprint TEXT NOT NULL, name TEXT, outcome TEXT NOT NULL,
     reason TEXT NOT NULL, duplicate INTEGER NOT NULL DEFAULT 0, added INTEGER NOT NULL DEFAULT 0,
@@ -376,7 +379,7 @@ def target_key(target, filters):
     return fingerprint(json.dumps([criteria, filters], sort_keys=True, ensure_ascii=False))
 
 
-def capture(db, request_id, links, known, *, target=None, filters=None):
+def capture(db, request_id, links, known, *, target=None, filters=None, verify_unclassified=False):
     names = set()
     repeats = 0
     # Prefer rows with metadata when a provider returns both a bare link and a search result.
@@ -389,6 +392,8 @@ def capture(db, request_id, links, known, *, target=None, filters=None):
             duplicate_reason = known.get(name) or queued_duplicate(db, name, now())
             outcome, reason = ("duplicate", duplicate_reason) if duplicate_reason else ("pending", "awaiting_telegram")
             decision = assess({**row, "username": name}, target, filters, public=True) if target is not None else None
+            if verify_unclassified and decision == ("review", "target_missing_evidence"):
+                decision = ("candidate", "awaiting_telegram")
             if decision and not duplicate_reason:
                 category, target_reason = decision
                 if category != "candidate":

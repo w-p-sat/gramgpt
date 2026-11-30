@@ -155,7 +155,8 @@ export default function GroupSearchPage({ apiUrl }) {
   const [usernameScope, setUsernameScope] = useState('preset')
   const [targetSelection, setTargetSelection] = useState([])
   const [period, setPeriod] = useState({ since: '', until: '' })
-  const [botImport, setBotImport] = useState({ source: 'teleseeker', links: '' })
+  const [botEnabled, setBotEnabled] = useState(false)
+  const [botPages, setBotPages] = useState(10)
   const rawRequest = useCallback(async (path, options) => {
     const sourceRequest = path.startsWith(root + '/sources/') || path.startsWith(root + '/web/')
     let response
@@ -192,6 +193,7 @@ export default function GroupSearchPage({ apiUrl }) {
     view: targetView, q: targetQuery, offset: targetOffset, limit: pageSize, sort: targetSort,
   }) : null, revision, 5000)
   const latest = useData(request, root + '/runs?limit=1', revision, 1500)
+  const bot = useData(request, root + '/web/bot', revision, 5000)
   const coordinated = useData(request, activePreset ? route(root + '/runs', { preset_id: activePreset, limit: 1 }) : null, revision, 1500)
   const run = latest.data?.[0]
   const running = run?.status === 'running'
@@ -248,7 +250,7 @@ export default function GroupSearchPage({ apiUrl }) {
       const verifies = Boolean(cfg.options.verification_account)
       const nativeRun = coordinated.data?.[0]
       const turnOn = action === 'start' || action === 'resume'
-      if (turnOn && (native || verifies)) {
+      if (turnOn && (native || verifies || botEnabled)) {
         const { automation, running: dispatching } = await request('coordinator/status')
         if (automation.emergency_stopped) throw new Error('Пошук Telegram заблоковано аварійною зупинкою.')
         if (!automation.enabled) {
@@ -272,6 +274,8 @@ export default function GroupSearchPage({ apiUrl }) {
         operations.push(send(`web/control/${action === 'resume' ? 'start' : action}`))
       }
       if (target.catalog_search) operations.push(send(`sources/control/${action === 'resume' ? 'start' : action}`))
+      if (turnOn && botEnabled) operations.push(send('web/bot/start', { authorized: true, pages: Number(botPages) }))
+      if (!turnOn && ['running', 'paused'].includes(bot.data?.state)) operations.push(send(`web/bot/${action}`))
       if (verification) {
         const { state } = verification
         const next = turnOn ? { stopped: 'start', paused: 'resume' }[state]
@@ -583,19 +587,27 @@ export default function GroupSearchPage({ apiUrl }) {
     </details>
     </details>
     <details><summary>03. Пошук через Telegram-ботів</summary>
-      <p>Отримання груп із каталогів пошукових Telegram-ботів через дозволені інтеграції.</p>
-      <p>TeleSeeker та @en_SearchBot · дозвіл на автоматизований доступ не підтверджено.</p>
-      <p>Автоматичний пошук у каталозі Telediscover доступний у блоці «Пошук через інтернет».</p>
-      <Field label="Джерело результатів"><select value={botImport.source}
-        onChange={event => setBotImport({ ...botImport, source: event.target.value })}>
-        <option value="teleseeker">TeleSeeker</option><option value="en_searchbot">@en_SearchBot</option>
-        <option value="manual">Інше погоджене джерело</option></select></Field>
-      <Field label="Публічні посилання або @username"><textarea rows={5} value={botImport.links}
-        onChange={event => setBotImport({ ...botImport, links: event.target.value })} /></Field>
-      <button type="button" disabled={busy || !activePreset || !botImport.links.trim()} onClick={() => perform(async () => {
-        const result = await send('web/manual-results', botImport)
-        return `Імпортовано посилань · ${result.found}. До перевірки · ${result.queued}.`
-      })}>Імпортувати результати</button>
+      <p>@en_SearchBot використовує запити активного пресету й акаунт перевірки.</p>
+      <Check label="Сервіс дозволив автоматизацію · підключити @en_SearchBot до запуску" checked={botEnabled} onChange={setBotEnabled} />
+      <Field label="Дозволена кількість сторінок на запит"><input type="number" min="1" max="50" value={botPages}
+        onChange={event => setBotPages(event.target.value)} /></Field>
+      {bot.data && <p>{displayStatus(bot.data.state)} · Запити {bot.data.position}/{bot.data.queries} ·
+        Знайдено унікальних імен {bot.data.found} · Нових груп {bot.data.new_groups} · Повторів {bot.data.duplicates}</p>}
+      {bot.data?.uncertain && <p role="status">Відповідь на останню дію не підтверджено. Повтор заблоковано.</p>}
+      {bot.error && <p role="status">Статус бота недоступний. {bot.error}</p>}
+      <button type="button" disabled={busy || !bot.data?.found} onClick={() => perform(async () => {
+        const response = await rawRequest(`${root}/web/bot/usernames`)
+        if (response.status === 204) return 'Немає підтверджених груп бота за активним пресетом.'
+        const url = URL.createObjectURL(await response.blob())
+        const link = document.createElement('a')
+        link.href = url
+        link.download = 'en-searchbot-groups.txt'
+        document.body.appendChild(link)
+        link.click()
+        link.remove()
+        setTimeout(() => URL.revokeObjectURL(url), 1000)
+        return 'TXT з іменами груп бота підготовлено.'
+      })}>Вивантажити підтверджені групи бота (.txt)</button>
     </details>
     <ParserWebSearch request={request} accounts={accounts.data ?? []} presetRevision={revision} />
     <ParserSources request={request} accounts={accounts.data ?? []} canVerify={!busy && !active && canStart}

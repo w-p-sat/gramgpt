@@ -8,7 +8,7 @@ from sqlalchemy import func, select, update
 from sqlalchemy.dialects.sqlite import insert
 
 from automation_control import automation_allowed
-from group_discovery_models import AUTOMATIC_PRESET, DiscoveredGroup, GroupSearchEvent, GroupSearchMatch, GroupSearchPreset, GroupSearchRun
+from group_discovery_models import AUTOMATIC_PRESET, SEARCH_BOT, DiscoveredGroup, GroupSearchEvent, GroupSearchMatch, GroupSearchPreset, GroupSearchRun
 from group_discovery_telegram import GroupSearchInterrupted, discover_public_groups
 from models import CoordinatorTask, TelegramAccount, TelegramAccountAvailability
 from parser_catalog import CATALOG, lookup_usernames, search as search_catalog
@@ -206,6 +206,11 @@ class GroupDiscovery:
         filters = SearchFilters.model_validate(run.filters)
         target = TargetCriteria.model_validate(run.filters["target"]) if run.filters.get("target") else None
         run_id, position, keyword, phone = run.id, run.position, run.queries[run.position], account.phone
+        if run.filters.get(SEARCH_BOT):
+            from parser_web_api import run_bot_page
+
+            await run_bot_page(db, task.id, run, phone, target, filters.model_dump())
+            return
         coordinated = bool(run.filters.get(AUTOMATIC_PRESET)) and not keyword.startswith("@")
         recent = set()
         if coordinated:

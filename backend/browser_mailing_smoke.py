@@ -564,9 +564,7 @@ async def exercise_target_presets(page, base, fixture, web, catalog, downloads):
     await page.contains("Цільовий каталог · Астрономія")
     assert (await page.request("group-search/web/settings"))["options"]["minutes"] == 75
     await page.click("03. Пошук через Telegram-ботів")
-    await page.fill("Публічні посилання або @username", "@synthetic_manual_group")
-    await page.click("Імпортувати результати")
-    await page.contains("Імпортовано посилань · 1")
+    await page.contains("Сервіс дозволив автоматизацію · підключити @en_SearchBot до запуску")
     await page.click("03. Пошук через Telegram-ботів")
     await page.click("05. Готові каталоги груп")
     file = fixture.db_path.parent / "catalog-import.txt"

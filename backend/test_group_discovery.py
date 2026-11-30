@@ -9,11 +9,12 @@ from contextlib import closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from fastapi import FastAPI
+from telethon.errors import FloodWaitError
 
 from telethon.tl.functions.channels import GetFullChannelRequest
 from telethon.tl.functions.contacts import SearchRequest
 from telethon.tl.functions.messages import SearchGlobalRequest
-from telethon.tl.types import Channel, ChatBannedRights
+from telethon.tl.types import Channel, ChatBannedRights, InlineButtonTypeCallback
 
 import test_classification_queue_api as fixtures
 from group_discovery_telegram import GroupSearchInterrupted, channel_snapshot, discover_public_groups
@@ -47,6 +48,61 @@ def snapshot(group_id, name, rights):
 
 
 class GroupDiscoveryTests(unittest.IsolatedAsyncioTestCase):
+    async def test_search_bot_persists_pages_deduplicates_and_exports(self):
+        from parser_search_bot import BOT_PROVIDER
+
+        web = self.db_path.with_name("web_search.db")
+        app = FastAPI()
+        app.include_router(web_router(web, self.sessions))
+        next_page = SimpleNamespace(text="Next", button=SimpleNamespace(type=InlineButtonTypeCallback(b"next")),
+                                    data=b"next", url=None, click=AsyncMock())
+        first = SimpleNamespace(id=22, out=False, raw_text="Astronomy · @sky_group",
+                                buttons=[[next_page]], get_entities_text=lambda _: [])
+        second = SimpleNamespace(id=22, out=False, raw_text="Astronomy · @sky_group\nStars · @stars_group",
+                                 buttons=[], get_entities_text=lambda _: [])
+        fake = AsyncMock()
+        fake.is_user_authorized.return_value = True
+        fake.send_message.return_value = SimpleNamespace(id=21)
+        fake.get_messages.side_effect = [[first], first, [second]]
+
+        async with self.backend() as (client, _), fixtures.AsyncClient(
+            transport=fixtures.ASGITransport(app=app), base_url="http://test",
+        ) as web_client:
+            await self.seed()
+            body = {"name": "Bot fixture", "account_id": 1, "queries": ["astronomy"],
+                    "target": {"keywords": ["astronomy"]}}
+            preset = (await self.api(client, "POST", "/presets", 201, json=body)).json()
+            await self.api(web_client, "POST", f"/web/preset/{preset['id']}")
+            await self.api(web_client, "POST", "/web/bot/start", 422, json={"authorized": False, "pages": 10})
+            with (
+                patch("parser_web_api.WEB_DB", web),
+                patch("parser_web_api.CATALOG", self.catalog),
+                patch("parser_search_bot.TelegramClient", return_value=fake),
+                patch("parser_search_bot.ACTION_DELAY", 0),
+            ):
+                await self.api(web_client, "POST", "/web/bot/start", json={"authorized": True, "pages": 10})
+                await client.post("/api/coordinator/start")
+                async with asyncio.timeout(24):
+                    while (await self.api(web_client, "GET", "/web/bot")).json()["state"] != "completed":
+                        await asyncio.sleep(.1)
+            fake.send_message.assert_awaited_once()
+            self.assertEqual(fake.send_message.await_args.args[1], "astronomy")
+            next_page.click.assert_awaited_once()
+            await self.api(web_client, "GET", "/web/bot/usernames", 204)
+            state = (await self.api(web_client, "GET", "/web/bot")).json()
+            self.assertEqual((state["found"], state["duplicates"], state["position"]), (2, 1, 1))
+            with closing(connect(web)) as db:
+                self.assertEqual(db.execute("SELECT count(*) FROM request WHERE provider=?", (BOT_PROVIDER,)).fetchone()[0], 2)
+                self.assertEqual({row[0] for row in db.execute("SELECT username FROM pending")}, {"sky_group", "stars_group"})
+            async with self.sessions() as db:
+                stamp = now().isoformat()
+                db.add(DiscoveredGroup(id=-1000001, title="Astronomy", search_title="astronomy", username="sky_group",
+                                       kind="supergroup", status="open", metadata_json={"rights": {"text": True}},
+                                       first_seen_at=stamp, checked_at=stamp))
+                await db.commit()
+            response = await self.api(web_client, "GET", "/web/bot/usernames")
+            self.assertEqual(response.content, b"@sky_group\n")
+
     async def test_username_export_500_1000_10000(self):
         app = FastAPI()
 
@@ -434,6 +490,24 @@ class MetadataTests(unittest.TestCase):
 
 
 class TelegramAdapterTests(unittest.IsolatedAsyncioTestCase):
+    async def test_bot_floodwait_and_uncertain_action_never_repost(self):
+        from parser_search_bot import search_page
+
+        fake = AsyncMock()
+        fake.is_user_authorized.return_value = True
+        fake.send_message.side_effect = FloodWaitError(request=None, capture=13)
+        reserve = AsyncMock()
+        can_continue = AsyncMock(return_value=True)
+        with patch("parser_search_bot.TelegramClient", return_value=fake), patch("parser_search_bot.ACTION_DELAY", 0):
+            with self.assertRaises(ValueError):
+                await search_page("000777", "fixture", {"inflight": True}, reserve, can_continue)
+            fake.send_message.assert_not_awaited()
+            with self.assertRaises(DialogSyncError) as caught:
+                await search_page("000777", "fixture", {}, reserve, can_continue)
+        self.assertEqual((caught.exception.category, caught.exception.retry_after), ("rate_limit", 13))
+        self.assertEqual([call.args[0] for call in reserve.await_args_list], [{"inflight": True}, {}])
+        fake.send_message.assert_awaited_once()
+
     async def test_global_search_sets_groups_only(self):
         client = AsyncMock(return_value=SimpleNamespace(chats=[]))
         client.is_user_authorized.return_value = True

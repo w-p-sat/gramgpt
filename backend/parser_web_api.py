@@ -11,8 +11,10 @@ from pydantic import BaseModel, Field, SecretStr
 from sqlalchemy import func, select
 
 from automation_control import automation_allowed
-from group_discovery_models import AUTOMATIC_PRESET, WEB_VERIFICATION, DiscoveredGroup, GroupSearchPreset, GroupSearchRun
-from group_discovery_service import ACTIVE, SearchFilters, SearchOptions, eligible_account, new_run
+from group_discovery_models import AUTOMATIC_PRESET, SEARCH_BOT, WEB_VERIFICATION, DiscoveredGroup, GroupSearchPreset, GroupSearchRun
+from group_discovery_service import ACTIVE, SearchFilters, SearchOptions, add_event, eligible_account, new_run
+from group_discovery_telegram import GroupSearchInterrupted
+from parser_search_bot import BOT_PROVIDER, search_page
 from parser_catalog import CATALOG, import_rows, iter_target_catalog
 from parser_service import write_transaction
 from models import CoordinatorControl
@@ -100,8 +102,104 @@ class ManualResults(BaseModel):
     links: str = Field(max_length=1_000_000)
 
 
+class BotStart(BaseModel):
+    authorized: Literal[True]
+    pages: int = Field(ge=1, le=50)
+
+
 def router(path=WEB_DB, sessions=None, *, dispatch_ready=None):
     api = APIRouter(prefix="/api/group-search/web", tags=["Parser V3"])
+
+    @api.get("/bot")
+    async def bot_status():
+        if sessions is None:
+            raise HTTPException(503, "Координатор недоступний")
+        async with sessions() as db:
+            run = await db.scalar(bot_runs().order_by(GroupSearchRun.id.desc()).limit(1))
+            stats = await asyncio.to_thread(bot_stats, path, run.id if run else None)
+            cursor = await asyncio.to_thread(bot_cursor, path, bot_token(run)) if run else {}
+            return {**stats, "id": run.id if run else None, "state": run.status if run else "stopped",
+                    "position": run.position if run else 0, "queries": len(run.queries) if run else 0,
+                    "uncertain": bool(cursor.get("inflight"))}
+
+    @api.get("/bot/usernames")
+    async def bot_usernames():
+        from starlette.responses import Response
+
+        if sessions is None:
+            raise HTTPException(503, "Координатор недоступний")
+        names, ids = await asyncio.to_thread(bot_identifiers, path)
+        options = (await asyncio.to_thread(status, path))["options"]
+        if not options.get("target") or not (names or ids):
+            return Response(status_code=204)
+        target = TargetCriteria.model_validate(options["target"])
+        filters = options.get("target_filters", {})
+        async with sessions() as db:
+            rows = await db.scalars(select(DiscoveredGroup).where(
+                DiscoveredGroup.username.is_not(None), DiscoveredGroup.status.in_(("open", "limited")),
+            ))
+            output = set()
+            for row in rows:
+                name = row.username.lower()
+                if (name not in names and row.id not in ids) or username("https://t.me/" + name) != name:
+                    continue
+                evidence = {**row.metadata_json, "title": row.title, "username": name, "kind": row.kind,
+                            "language": row.language, "country": row.geography, "status": row.status,
+                            "description": row.description, "members": row.members}
+                if assess(evidence, target, filters, checked=True, account_id=options.get("verification_account"))[0] == "confirmed":
+                    output.add(name)
+        if not output:
+            return Response(status_code=204)
+        return Response("".join(f"@{name}\n" for name in sorted(output)), media_type="text/plain",
+                        headers={"Content-Disposition": 'attachment; filename="en-searchbot-groups.txt"'})
+
+    @api.post("/bot/start")
+    async def start_bot(data: BotStart):
+        if sessions is None:
+            raise HTTPException(503, "Координатор недоступний")
+        async with verification_lock:
+            options = (await asyncio.to_thread(status, path))["options"]
+            preset_id, account = options.get("preset_id"), options.get("verification_account")
+            if not preset_id or not options.get("target") or not account:
+                raise HTTPException(409, "Застосуйте пресет і виберіть акаунт перевірки")
+            async with sessions() as db:
+                await write_transaction(db)
+                if (not await db.scalar(select(automation_allowed(allow_paused=True)))
+                        or not await eligible_account(db, account)):
+                    raise HTTPException(409, "Увімкніть координатор і виберіть доступний акаунт")
+                existing = await db.scalar(bot_runs().where(GroupSearchRun.status.in_(ACTIVE)).limit(1))
+                if existing:
+                    if existing.filters.get(AUTOMATIC_PRESET) != preset_id or existing.account_id != account:
+                        raise HTTPException(409, "Завершіть попередній запуск бота")
+                    if (await asyncio.to_thread(bot_cursor, path, bot_token(existing))).get("inflight"):
+                        raise HTTPException(409, "Повтор заблоковано, бо бот не підтвердив останню дію")
+                    run_id = existing.id
+                else:
+                    words = list(dict.fromkeys(query.removeprefix("site:t.me ")[:160].strip() for query in queries(options)))
+                    if not words or any(word.startswith("/") for word in words):
+                        raise HTTPException(422, "Пресет не містить пошукових запитів")
+                    run = await new_run(db, SearchOptions(
+                        account_id=account, queries=words, target=TargetCriteria.model_validate(options["target"]),
+                        filters=SearchFilters.model_validate(options.get("target_filters", {})),
+                    ))
+                    run.filters = {**run.filters, AUTOMATIC_PRESET: preset_id, SEARCH_BOT: data.pages}
+                    run_id = run.id
+                    await db.commit()
+            await control_verification(sessions, run_id, "start")
+        return {"id": run_id}
+
+    @api.post("/bot/{action}")
+    async def control_bot(action: Literal["pause", "stop"]):
+        if sessions is None:
+            raise HTTPException(503, "Координатор недоступний")
+        async with verification_lock:
+            async with sessions() as db:
+                run_id = await db.scalar(select(GroupSearchRun.id).where(
+                    func.json_extract(GroupSearchRun.filters, "$." + SEARCH_BOT).is_not(None),
+                    GroupSearchRun.status.in_(ACTIVE),
+                ).limit(1))
+            await control_verification(sessions, run_id, action)
+        return {"ok": True}
 
     @api.get("/settings")
     def settings():
@@ -124,6 +222,9 @@ def router(path=WEB_DB, sessions=None, *, dispatch_ready=None):
             raise HTTPException(503, "Пресети недоступні")
         async with verification_lock:
             async with sessions() as db:
+                active_bot = await db.scalar(bot_runs().where(GroupSearchRun.status.in_(ACTIVE)).limit(1))
+                if active_bot and active_bot.filters.get(AUTOMATIC_PRESET) != preset_id:
+                    raise HTTPException(409, "Зупиніть пошук через бота перед зміною пресету")
                 preset = await db.get(GroupSearchPreset, preset_id)
                 if preset is None:
                     raise HTTPException(404, "Пресет не знайдено")
@@ -245,6 +346,90 @@ def router(path=WEB_DB, sessions=None, *, dispatch_ready=None):
         return {"ok": True}
 
     return api
+
+
+def bot_runs():
+    return select(GroupSearchRun).where(func.json_extract(GroupSearchRun.filters, "$." + SEARCH_BOT).is_not(None))
+
+
+def bot_stats(path, run_id):
+    with closing(connect(path)) as db:
+        row = db.execute("""SELECT count(DISTINCT c.fingerprint), coalesce(sum(c.added),0),coalesce(sum(c.duplicate),0)
+            FROM request r JOIN web_candidate c ON c.request_id=r.id WHERE r.provider=? AND r.cycle LIKE ?""",
+                         (BOT_PROVIDER, f"bot:{run_id}:%")).fetchone()
+    return dict(zip(("found", "new_groups", "duplicates"), row))
+
+
+def bot_identifiers(path):
+    with closing(connect(path)) as db:
+        rows = db.execute("""SELECT c.name,i.telegram_id FROM request r JOIN web_candidate c ON c.request_id=r.id
+            LEFT JOIN web_identity i ON i.fingerprint=c.fingerprint WHERE r.provider=?""", (BOT_PROVIDER,)).fetchall()
+    return ({row[0] for row in rows if row[0]}, {row[1] for row in rows if row[1] is not None})
+
+
+def bot_cursor(path, token, state=None):
+    with closing(connect(path)) as db, db:
+        if state is not None:
+            db.execute("INSERT OR REPLACE INTO bot_search_cursor VALUES(?,?)", (token, json.dumps(state)))
+        row = db.execute("SELECT state FROM bot_search_cursor WHERE token=?", (token,)).fetchone()
+        return json.loads(row[0]) if row else {}
+
+
+def store_bot_page(path, catalog, token, keyword, links, cursor, target, filters):
+    names = {username(item["url"]) for item in links}
+    known = known_candidates(catalog, names - {None}, now())
+    with closing(connect(path)) as db, db:
+        if links:
+            request_id = db.execute("""INSERT INTO request(provider,query,at,cycle,status,count)
+                VALUES(?,?,?,?,'ok',?)""", (BOT_PROVIDER, keyword, now().isoformat(), token, len(names))).lastrowid
+            candidates = capture(db, request_id, links, known, target=target, filters=filters, verify_unclassified=True)
+            db.executemany("INSERT OR IGNORE INTO pending(request_id,username) VALUES(?,?)",
+                           ((request_id, name) for name in candidates))
+        db.execute("INSERT OR REPLACE INTO bot_search_cursor VALUES(?,?)", (token, json.dumps(cursor)))
+
+
+def bot_token(run):
+    return f"bot:{run.id}:{run.started_at}:{run.position}"
+
+
+async def run_bot_page(db, task_id, run, phone, target, filters, *, path=None, catalog=None):
+    path, catalog = path or WEB_DB, catalog or CATALOG
+    run_id, position, keyword = run.id, run.position, run.queries[run.position]
+    maximum = run.filters[SEARCH_BOT]
+    token = bot_token(run)
+    await db.rollback()
+
+    async def can_continue():
+        active = await db.scalar(select(GroupSearchRun.id).where(
+            GroupSearchRun.id == run_id, GroupSearchRun.task_id == task_id,
+            GroupSearchRun.status == "running", automation_allowed(),
+        ))
+        await db.rollback()
+        return active is not None
+
+    async def reserve(state):
+        await asyncio.to_thread(bot_cursor, path, token, state)
+
+    cursor = await asyncio.to_thread(bot_cursor, path, token)
+    if not cursor.get("done"):
+        try:
+            links, cursor = await search_page(phone, keyword, cursor, reserve, can_continue)
+        except GroupSearchInterrupted:
+            return
+        if cursor["pages"] >= maximum and not cursor["done"]:
+            cursor.update(done=True, limited=True)
+        await asyncio.to_thread(store_bot_page, path, catalog, token, keyword, links, cursor, target, filters)
+    await write_transaction(db)
+    current = await db.get(GroupSearchRun, run_id)
+    if current.status != "running" or current.task_id != task_id:
+        return
+    current.task_id = None
+    if cursor.get("done"):
+        current.position += 1
+        add_event(db, current, "bot_page_limit" if cursor.get("limited") else "query_completed")
+    if current.position == len(current.queries):
+        current.status, current.finished_at = "completed", now().isoformat()
+    await db.commit()
 
 
 def pending(path, catalog=None, options=None, *, checked=()):

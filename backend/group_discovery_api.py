@@ -9,7 +9,7 @@ from sqlalchemy import delete, func, or_, select
 from sqlalchemy.dialects.sqlite import insert
 from starlette.responses import Response, StreamingResponse
 
-from group_discovery_models import AUTOMATIC_PRESET, WEB_VERIFICATION, DiscoveredGroup, GroupSearchEvent, GroupSearchMatch, GroupSearchPreset, GroupSearchRun
+from group_discovery_models import AUTOMATIC_PRESET, SEARCH_BOT, WEB_VERIFICATION, DiscoveredGroup, GroupSearchEvent, GroupSearchMatch, GroupSearchPreset, GroupSearchRun
 from group_discovery_service import ACTIVE, SearchFilters, SearchOptions, add_event, eligible_account, new_run, normalized, now
 from models import CoordinatorTask, RecruitingSourcePolicy, TelegramChat, TelegramSourcePermission
 from parser_catalog import CATALOG, iter_target_catalog, search as search_catalog, statistics as catalog_statistics
@@ -293,7 +293,8 @@ def group_discovery_router(get_db, web_path=None):
                    preset_id: Annotated[int | None, Query(gt=0)] = None):
         query = select(GroupSearchRun)
         if preset_id is not None:
-            query = query.where(func.json_extract(GroupSearchRun.filters, "$." + AUTOMATIC_PRESET) == preset_id)
+            query = query.where(func.json_extract(GroupSearchRun.filters, "$." + AUTOMATIC_PRESET) == preset_id,
+                                func.json_extract(GroupSearchRun.filters, "$." + SEARCH_BOT).is_(None))
         rows = await db.scalars(query.order_by(GroupSearchRun.id.desc()).offset(offset).limit(limit))
         return [run_data(row) for row in rows]
 
@@ -482,10 +483,11 @@ def group_discovery_router(get_db, web_path=None):
                 raise HTTPException(409, "Застосуйте пресет перед спільним запуском")
             active = list(await db.scalars(select(GroupSearchRun).where(GroupSearchRun.status.in_(ACTIVE))))
             for existing in active:
-                if existing.filters.get(AUTOMATIC_PRESET) == preset_id:
+                if existing.filters.get(AUTOMATIC_PRESET) == preset_id and not existing.filters.get(SEARCH_BOT):
                     return run_data(existing)
             account = account or current.get("verification_account")
-            if any(not row.filters.get(WEB_VERIFICATION) or row.account_id != account for row in active):
+            if any(row.account_id != account or not (row.filters.get(WEB_VERIFICATION) or
+                   (row.filters.get(SEARCH_BOT) and row.filters.get(AUTOMATIC_PRESET) == preset_id)) for row in active):
                 raise HTTPException(409, "Завершіть попередній пошук перед запуском пресету")
         else:
             await require_idle(db)
