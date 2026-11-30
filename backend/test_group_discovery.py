@@ -69,6 +69,9 @@ class GroupDiscoveryTests(unittest.IsolatedAsyncioTestCase):
                 await db.commit()
             base = f"{ROOT}/presets/{preset.id}/usernames"
             async with fixtures.AsyncClient(transport=fixtures.ASGITransport(app=app), base_url="http://test") as client:
+                empty = await client.post(base, json={"scope": "selected"})
+                self.assertEqual(empty.status_code, 204)
+                self.assertNotIn("Content-Disposition", empty.headers)
                 for total in (500, 1000, 10000):
                     data = ({"scope": "selected", "selected": [f"id:{-n}" for n in range(1, total + 1)]}
                             if total != 10000 else {"scope": "preset"})

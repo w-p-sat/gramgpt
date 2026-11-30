@@ -283,6 +283,8 @@ def group_discovery_router(get_db, web_path=None):
         names = export_names(rows)
         if data.preview:
             return {"count": len(names)}
+        if not names:
+            return Response(status_code=204)
         return Response("".join(f"@{name}\n" for name in names), media_type="text/plain",
                         headers={"Content-Disposition": 'attachment; filename="telegram-usernames.txt"'})
 

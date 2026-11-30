@@ -350,21 +350,25 @@ export default function GroupSearchPage({ apiUrl }) {
     } catch (error) { setMessage({ error: true, text: error.message }) }
     finally { event.target.value = '' }
   }
-  function downloadUsernames() {
+  function downloadUsernames(scope) {
     perform(async () => {
       const path = `${root}/presets/${activePreset}/usernames`
-      const data = { scope: usernameScope, q: targetQuery, selected: targetSelection,
-        since: period.since ? new Date(period.since).toISOString() : null,
-        until: period.until ? new Date(period.until).toISOString() : null }
-      const { count } = await request(path, json('POST', { ...data, preview: true }))
-      if (!count) return 'Немає username для вивантаження.'
-      if (!window.confirm(`Вивантажити username для ${count} груп?`)) return 'Вивантаження скасовано.'
+      const data = { scope, q: scope === 'filter' ? targetQuery : '',
+        selected: scope === 'selected' ? targetSelection : [],
+        since: scope === 'period' && period.since ? new Date(period.since).toISOString() : null,
+        until: scope === 'period' && period.until ? new Date(period.until).toISOString() : null }
       const response = await rawRequest(path, json('POST', data))
-      const url = URL.createObjectURL(await response.blob())
+      if (response.status === 204) return 'Немає підтверджених груп для цього обсягу експорту.'
+      const file = await response.blob()
+      if (!file.size) return 'Немає підтверджених груп для цього обсягу експорту.'
+      const url = URL.createObjectURL(file)
       const link = document.createElement('a')
-      link.href = url; link.download = 'telegram-usernames.txt'; link.click()
+      link.href = url; link.download = 'telegram-usernames.txt'
+      document.body.appendChild(link)
+      link.click()
+      link.remove()
       setTimeout(() => URL.revokeObjectURL(url), 1000)
-      return `Вивантажено username · ${count}`
+      return 'TXT з іменами груп підготовлено.'
     })
   }
   function savePreset(copy = false) {
@@ -596,7 +600,9 @@ export default function GroupSearchPage({ apiUrl }) {
         {usernameScope === 'period' && [['since', 'З дати'], ['until', 'До дати']].map(([key, label]) =>
           <Field label={label} key={key}><input type="datetime-local" value={period[key]}
             onChange={event => setPeriod({ ...period, [key]: event.target.value })} /></Field>)}
-        <button type="button" disabled={busy} onClick={downloadUsernames}>Вивантажити всі username (.txt)</button>
+        <button type="button" disabled={busy} onClick={() => downloadUsernames('all')}>Вивантажити всі username (.txt)</button>
+        <button type="button" disabled={busy || (usernameScope === 'selected' && !targetSelection.length)}
+          onClick={() => downloadUsernames(usernameScope)}>Вивантажити за вибраним обсягом</button>
       </div>
       {targetCatalog.error && <p role="alert">{targetCatalog.error}</p>}
       {targetCatalog.data && <>
