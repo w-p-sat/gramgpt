@@ -1,0 +1,116 @@
+import re
+import unicodedata
+from typing import Annotated, Literal
+
+from pydantic import BaseModel, Field
+
+
+Term = Annotated[str, Field(min_length=1, max_length=160, pattern=r"\w")]
+
+
+class TargetCriteria(BaseModel):
+    categories: dict[Term, Annotated[list[Term], Field(min_length=1, max_length=60)]] = Field(default_factory=dict, max_length=50)
+    keywords: list[Term] = Field(default_factory=list, max_length=1500)
+    stop_words: list[Term] = Field(default_factory=list, max_length=150)
+    languages: list[Term] = Field(default_factory=list, max_length=30)
+    countries: list[Term] = Field(default_factory=list, max_length=60)
+    cities: list[Term] = Field(default_factory=list, max_length=60)
+    professions: list[Term] = Field(default_factory=list, max_length=60)
+    minimum_matches: int = Field(1, ge=1, le=20)
+    rights: list[Literal["text", "photo", "video", "document", "link_previews"]] = Field(default_factory=list, max_length=5)
+    account_rights: bool = False
+    providers: dict[Literal["exa", "serper", "tavily", "wikimedia", "commoncrawl"], int] = Field(
+        default_factory=dict, max_length=5,
+    )
+    minutes: int = Field(60, ge=15, le=43200)
+
+
+def terms(value):
+    return " ".join(re.findall(r"[^\W_]+", unicodedata.normalize("NFKC", value or "").casefold()))
+
+
+def has_term(text, phrase):
+    keyword = terms(phrase)
+    return bool(keyword and f" {keyword} " in f" {text} ")
+
+
+def assess(row, target, filters, *, public=False, checked=False, account_id=None):
+    """Return a reversible classification based on the evidence available at this stage."""
+    kind = row.get("kind")
+    rights = row.get("rights") or {}
+    username = row.get("username") or ""
+    title = terms(row.get("title"))
+    if public and not kind:
+        # Treat explicit Telegram page labels as hints. Ambiguous contact pages stay in review.
+        kind = next((label for label in ("channel", "bot", "profile")
+                     if f" {title} ".startswith(f" telegram {label} ")), None)
+        if not kind and re.match(r"^\s*[\d\s,.]+\s+(?:subscribers|подписчиков|підписників)\b",
+                                 row.get("description") or "", re.IGNORECASE):
+            kind = "channel"
+    text = terms(f"{row.get('title') or ''} {row.get('description') or ''} {username}")
+    if kind in {"bot", "profile", "user"} or (public and username.lower().endswith("bot")):
+        return "rejected", "target_not_group"
+    if kind == "channel" or kind and kind not in filters.get("kinds", ["group", "supergroup"]):
+        return "rejected", "target_kind"
+    if row.get("status") == "unavailable":
+        return "rejected", "target_unavailable"
+    if any(has_term(text, word) for word in [*target.stop_words, *filters.get("stop_words", "").split(",")]):
+        return "irrelevant", "target_stop_word"
+    geographic = target.countries or ([filters["geography"]] if filters.get("geography") else [])
+    languages = target.languages or ([filters["language"]] if filters.get("language") else [])
+    attributes = (("language", languages), ("country", geographic))
+    for key, allowed in attributes:
+        value = row.get(key)
+        if value and allowed and terms(value) not in {terms(option) for option in allowed}:
+            return "irrelevant", "target_" + key
+    members = row.get("members")
+    for key, compare in (("min_members", int.__lt__), ("max_members", int.__gt__)):
+        bound = filters.get(key)
+        if bound is not None and isinstance(members, int) and compare(members, bound):
+            return "irrelevant", "target_members"
+    required = target.keywords + [word for words in target.categories.values() for word in words]
+    matches = {terms(word) for word in required if has_term(text, word)}
+    enough = len(matches) >= target.minimum_matches
+    dimensions = (target.cities, target.professions)
+    qualified = all(not values or any(has_term(text, value) for value in values) for values in dimensions) and all(
+        not filters.get(field) or has_term(terms(row.get(field)), filters[field]) for field in ("title", "description")
+    )
+    if not (enough and qualified):
+        if checked or (public and row.get("description") and row.get("title")) or (
+                not public and (row.get("description") or row.get("title") not in (None, "", username))):
+            return "irrelevant", "target_keywords"
+        return "review", "target_missing_evidence"
+    if not checked:
+        return "candidate", "target_match"
+    if not username or kind not in {"group", "supergroup"}:
+        return "review", "target_missing_evidence"
+    if any(allowed and not row.get(key) for key, allowed in attributes):
+        return "review", "target_missing_evidence"
+    if members is None and any(filters.get(key) is not None for key in ("min_members", "max_members")):
+        return "review", "target_missing_evidence"
+    for field, bound, compare in (
+        ("slow_mode", filters.get("max_slow_mode"), int.__gt__),
+        ("online_count", filters.get("min_online"), int.__lt__),
+    ):
+        if bound is not None and row.get(field) is None:
+            return "review", "target_missing_evidence"
+        if bound is not None and compare(row[field], bound):
+            return "irrelevant", "target_activity"
+    required_rights = set(target.rights) | ({"text"} if filters.get("open_only") or target.account_rights and not target.rights else set())
+    account = (row.get("account_rights") or {}) if account_id is not None and row.get("checked_account_id") == account_id else {}
+    if any(rights.get(right) is False or target.account_rights and account.get(right) is False for right in required_rights):
+        return "rejected", "target_rights"
+    if any(rights.get(right) is not True or target.account_rights and account.get(right) is not True for right in required_rights):
+        return "review", "target_rights_unknown"
+    return "confirmed", "target_match"
+
+
+EMPLOYMENT = TargetCriteria(categories={
+    "Робота в Росії": ["работа в россии", "работа россия", "вакансии россия"],
+    "Робота в Білорусі": ["работа в беларуси", "работа беларусь", "вакансии беларусь"],
+    "Робота за кордоном": ["работа за границей", "робота за кордоном", "jobs abroad"],
+    "Вахтова робота": ["вахта", "вахтовая работа", "работа вахтой"],
+    "Пошук роботи": ["ищу работу", "поиск работы", "пошук роботи", "job search"],
+    "Вакансії": ["вакансии", "вакансії", "job vacancies"],
+    "Професійні чати працевлаштування": ["трудоустройство", "працевлаштування", "job opportunities"],
+}, rights=["text"])

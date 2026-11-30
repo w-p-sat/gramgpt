@@ -286,6 +286,11 @@ def with_origins(db, row):
     )
     return {**dict(row), "origins": [dict(origin) for origin in origins]}
 
+def iter_target_catalog(path):
+    if path.exists():
+        with closing(connect(path)) as db:
+            yield from map(dict, db.execute("SELECT * FROM candidate ORDER BY id DESC"))
+
 
 def lookup_usernames(path, usernames):
     if not usernames or not path.exists():

@@ -11,17 +11,18 @@ from pydantic import BaseModel, Field, SecretStr
 from sqlalchemy import func, select
 
 from automation_control import automation_allowed
-from group_discovery_models import WEB_VERIFICATION, DiscoveredGroup, GroupSearchRun
+from group_discovery_models import WEB_VERIFICATION, DiscoveredGroup, GroupSearchPreset, GroupSearchRun
 from group_discovery_service import ACTIVE, SearchFilters, SearchOptions, eligible_account, new_run
-from parser_catalog import CATALOG, import_rows
+from parser_catalog import CATALOG, import_rows, iter_target_catalog
 from parser_service import write_transaction
 from models import CoordinatorControl
 from parser_source_api import control_verification
 from parser_web_providers import KEYLESS, PROVIDERS, UNAVAILABLE
 from parser_web_search import (
-    WEB_DB, configure, connect, control, diagnostics, engine_config, fingerprint, history, init, known_candidates,
-    now, queries, recent_verdict, refresh_tavily, status, tick,
+    WEB_DB, candidate_audit, configure, connect, control, diagnostics, engine_config, fingerprint, history, init,
+    known_candidates, now, preset_options, provider_caps, queries, recent_verdict, refresh_tavily, status, tick,
 )
+from parser_targets import TargetCriteria, assess
 
 Provider = Literal["commoncrawl", "tavily", "serper", "exa", "wikimedia"]
 VerificationAction = Literal["start", "pause", "resume", "stop"]
@@ -41,6 +42,12 @@ def verification_stats(path):
         db.execute("BEGIN")
         state = db.execute("SELECT state FROM candidate_verification WHERE id=1").fetchone()[0]
         queued = db.execute("SELECT count(*) FROM pending").fetchone()[0]
+        options = json.loads(db.execute("SELECT options FROM config WHERE id=1").fetchone()[0])
+        ready = queued
+        if options.get("target") is not None:
+            names = {row[0] for row in db.execute("SELECT username FROM pending")}
+            audit = candidate_audit(path, TargetCriteria.model_validate(options["target"]), options.get("target_filters", {}))
+            ready = sum(item["username"] in names and item["audit_category"] == "candidate" for item in audit)
         reasons = {}
         processed = 0
         confirmed = set()
@@ -48,7 +55,7 @@ def verification_stats(path):
             WITH latest AS (
                 SELECT c.*,row_number() OVER(PARTITION BY c.fingerprint ORDER BY c.request_id DESC) AS rank
                 FROM web_candidate c
-                WHERE c.outcome NOT IN ('pending','duplicate','invalid_link')
+                WHERE c.outcome NOT IN ('pending','duplicate','invalid_link','target_review','target_irrelevant','target_rejected')
                   AND NOT EXISTS(SELECT 1 FROM pending p
                       WHERE p.request_id=c.request_id AND p.username=c.name COLLATE NOCASE)
             )
@@ -64,7 +71,7 @@ def verification_stats(path):
                 reasons[reason] = reasons.get(reason, 0) + 1
         recent = db.execute("SELECT count(*) FROM candidate_completion WHERE checked_at>=?",
                             ((now() - timedelta(minutes=5)).isoformat(),)).fetchone()[0]
-        return {"state": state, "queued": queued, "processed": processed, "confirmed": len(confirmed),
+        return {"state": state, "queued": queued, "eligible_queued": ready, "processed": processed, "confirmed": len(confirmed),
                 "rejected": sum(reasons.values()), "reasons": reasons, "rate_per_minute": recent / 5}
 
 
@@ -97,9 +104,29 @@ def router(path=WEB_DB, sessions=None, *, dispatch_ready=None):
 
     @api.put("/settings")
     def save(data: Options):
-        options = data.model_dump()
+        current = status(path)["options"]
+        options = data.model_dump() if current.get("preset_id") is None else {
+            **current, "verification_account": data.verification_account,
+        }
         configure(options, path)
         return {"queries": len(queries(options))}
+
+    @api.post("/preset/{preset_id}")
+    async def choose_preset(preset_id: int):
+        if sessions is None:
+            raise HTTPException(503, "Пресети недоступні")
+        async with verification_lock:
+            async with sessions() as db:
+                preset = await db.get(GroupSearchPreset, preset_id)
+                if preset is None:
+                    raise HTTPException(404, "Пресет не знайдено")
+            current = (await asyncio.to_thread(status, path))["options"]
+            next_options = preset_options(current, preset)
+            try:
+                await asyncio.to_thread(configure, next_options, path, selection=True)
+            except ValueError as error:
+                raise HTTPException(409, str(error)) from error
+        return {"queries": len(queries(next_options))}
 
     @api.put("/engine/{provider}")
     def engine(provider: Provider, data: Engine):
@@ -135,10 +162,13 @@ def router(path=WEB_DB, sessions=None, *, dispatch_ready=None):
 
     @api.post("/control/{action}")
     async def change(action: Literal["start", "pause", "stop"]):
-        current = await asyncio.to_thread(status, path)
-        if action == "start" and not any(engine["enabled"] for engine in current["engines"]):
-            raise HTTPException(409, "Увімкніть хоча б одну пошукову систему")
-        await asyncio.to_thread(control, {"start": "running", "pause": "paused", "stop": "stopped"}[action], path)
+        async with verification_lock:
+            current = await asyncio.to_thread(status, path)
+            caps = provider_caps(current["options"])
+            if action == "start" and not any(engine["enabled"] and (caps is None or engine["id"] in caps)
+                                              for engine in current["engines"]):
+                raise HTTPException(409, "Увімкніть хоча б одне джерело, вибране в пресеті")
+            await asyncio.to_thread(control, {"start": "running", "pause": "paused", "stop": "stopped"}[action], path)
         return {"ok": True}
 
     @api.get("/verification")
@@ -153,7 +183,7 @@ def router(path=WEB_DB, sessions=None, *, dispatch_ready=None):
                     retry_at = pause.paused_until.replace(tzinfo=timezone.utc)
         rate = data["rate_per_minute"] if allowed and data["state"] == "running" else 0
         return {**data, "coordinator_ready": bool(allowed), "retry_at": retry_at, "rate_per_minute": rate,
-                "eta_seconds": 0 if not data["queued"] else ceil(60 * data["queued"] / rate) if rate else None}
+                "eta_seconds": 0 if not data["eligible_queued"] else ceil(60 * data["eligible_queued"] / rate) if rate else None}
 
     @api.post("/verification/{action}")
     async def change_verification(action: VerificationAction):
@@ -189,9 +219,21 @@ def router(path=WEB_DB, sessions=None, *, dispatch_ready=None):
     return api
 
 
-def pending(path, catalog=None):
+def pending(path, catalog=None, options=None):
+    target = TargetCriteria.model_validate(options["target"]) if options and options.get("target") is not None else None
+    eligible = None
+    if target:
+        audit = candidate_audit(path, target, options.get("target_filters", {}))
+        eligible = {item["username"]: item["request_id"] for item in audit if item["audit_category"] == "candidate"}
     with closing(connect(path)) as db, db:
-        if catalog is not None:
+        if eligible is not None:
+            instant = now()
+            # Reconsider stored decisions when the selected preset changes.
+            db.executemany("""INSERT OR IGNORE INTO pending(request_id,username)
+                SELECT request_id,name FROM web_candidate WHERE request_id=? AND name=?
+                AND outcome IN ('target_review','target_irrelevant')""",
+                           ((request_id, name) for name, request_id in eligible.items() if not recent_verdict(db, name, instant)))
+        elif catalog is not None:
             names = [row[0] for row in db.execute("SELECT username FROM pending WHERE run_id IS NULL")]
             instant = now()
             for index in range(0, len(names), 500):
@@ -213,8 +255,13 @@ def pending(path, catalog=None):
             ), ranked AS (
                 SELECT username,first_id,row_number() OVER(PARTITION BY provider ORDER BY first_id,username) AS turn
                 FROM first_seen
-            ) SELECT username FROM ranked GROUP BY username ORDER BY min(turn),min(first_id),username LIMIT 10
-        """)]
+            ) SELECT username FROM ranked GROUP BY username ORDER BY min(turn),min(first_id),username
+        """) if eligible is None or row[0] in eligible and not recent_verdict(db, row[0], now())][:10]
+
+
+def inventory_candidates(catalog, target, filters, checked):
+    return [row["username"] for row in iter_target_catalog(catalog)
+            if row["username"] not in checked and assess(row, target, filters)[0] == "candidate"][:10]
 
 
 def record_active_errors(path, run_id, failures):
@@ -339,20 +386,34 @@ async def reconcile(sessions, path, catalog):
         return
     if config["state"] != "running":
         return
-    account = json.loads(config["options"]).get("verification_account")
-    if not account:
+    options = json.loads(config["options"])
+    account = options.get("verification_account")
+    target = TargetCriteria.model_validate(options["target"]) if options.get("target") is not None else None
+    criteria = options.get("target_filters", {})
+    kinds = [kind for kind in criteria.get("kinds", ["group", "supergroup"]) if kind != "channel"]
+    if not account or not kinds:
         return
     async with sessions() as db:
         await write_transaction(db)
         if (not await db.scalar(select(automation_allowed())) or not await eligible_account(db, account)
                 or await db.scalar(select(GroupSearchRun.id).where(GroupSearchRun.status.in_(ACTIVE)).limit(1))):
             return
-        names = await asyncio.to_thread(pending, path, catalog)
+        names = await asyncio.to_thread(pending, path, catalog, options)
+        if target and not names:
+            checked = set(await db.scalars(select(func.lower(DiscoveredGroup.username))
+                                           .where(DiscoveredGroup.username.is_not(None))))
+            runs = await db.scalars(select(GroupSearchRun).where(
+                func.json_extract(GroupSearchRun.filters, "$.target").is_not(None),
+            ))
+            checked.update(query.removeprefix("@").lower() for run in runs
+                           for position, query in enumerate(run.queries[:run.position])
+                           if query.startswith("@") and str(position) in run.counters.get("candidate_outcomes", {}))
+            names = await asyncio.to_thread(inventory_candidates, catalog, target, criteria, checked)
         if not names:
             return
         run = await new_run(db, SearchOptions(account_id=account, queries=["@" + name for name in names],
-                            filters=SearchFilters(kinds=["group", "supergroup"], check_rights=True,
-                                                  open_only=False, available_only=False)))
+                            filters=SearchFilters(kinds=kinds, check_rights=True,
+                                                  open_only=False, available_only=False), target=target))
         run.filters = {**run.filters, WEB_VERIFICATION: True}
         with closing(connect(path)) as local, local:
             local.executemany("UPDATE pending SET run_id=? WHERE username=? AND run_id IS NULL",

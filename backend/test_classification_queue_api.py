@@ -101,6 +101,7 @@ class ClassificationQueueAPITests(unittest.IsolatedAsyncioTestCase):
                 sessions, Path(directory) / "web_search.db", Path(directory) / "source_catalog.db",
             ),
         ))
+        self.enterContext(patch("group_discovery_api.WEB_DB", Path(directory) / "web_search.db"))
         self.result = JobRequestClassification(
             is_job_seeker=True, occupation=None, country=None,
             confidence=0.9, reason="Synthetic job search",

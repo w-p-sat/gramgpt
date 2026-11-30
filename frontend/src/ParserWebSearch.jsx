@@ -70,12 +70,14 @@ export function CandidateVerification({ request }) {
         : !data.coordinator_ready && <p>Для перевірки потрібен активний координатор.</p>}
       <dl className="group-search-metrics">
         <div><dt>Кандидати в черзі</dt><dd>{format.format(data.queued)}</dd></div>
+        {data.eligible_queued != null && data.eligible_queued !== data.queued &&
+          <div><dt>Відповідають активному пресету</dt><dd>{format.format(data.eligible_queued)}</dd></div>}
         <div><dt>Опрацьовані кандидати</dt><dd>{format.format(data.processed)}</dd></div>
         <div><dt>Підтверджені групи</dt><dd>{format.format(data.confirmed)}</dd></div>
         <div><dt>Відхилені кандидати</dt><dd>{format.format(data.rejected)}</dd></div>
         <div><dt>Поточна швидкість перевірки</dt><dd>{format.format(data.rate_per_minute)} / хв</dd></div>
         <div><dt>Орієнтовний час завершення</dt>
-          <dd>{data.eta_seconds == null ? 'Ще не розраховано' : data.eta_seconds === 0 ? 'Черга порожня'
+          <dd>{data.eta_seconds == null ? 'Ще не розраховано' : data.eta_seconds === 0 ? 'Немає записів до перевірки'
             : `Приблизно ${format.format(Math.ceil(data.eta_seconds / 60))} хв`}</dd></div>
       </dl>
       <h3>Причини відхилення</h3>
@@ -126,7 +128,7 @@ function EngineForm({ engine, save, busy, accountRequired, progress, checkUsage 
   </form>
 }
 
-export default function ParserWebSearch({ request, accounts }) {
+export default function ParserWebSearch({ request, accounts, presetRevision }) {
   const [open, setOpen] = useState(false)
   const [edit, setEdit] = useState(null)
   const [revision, setRevision] = useState(0)
@@ -134,7 +136,7 @@ export default function ParserWebSearch({ request, accounts }) {
   const [auditId, setAuditId] = useState(null)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
-  const settings = useData(request, open ? root + '/settings' : null, revision, 5000)
+  const settings = useData(request, open ? root + '/settings' : null, `${revision}:${presetRevision}`, 5000)
   const history = useData(request, open ? route(root + '/history', { offset }) : null, revision, 5000)
   const audit = useData(request, open ? route(root + '/diagnostics', { request_id: auditId }) : null, revision, 5000)
   const config = settings.data
@@ -156,10 +158,12 @@ export default function ParserWebSearch({ request, accounts }) {
     {(error || settings.error || history.error) && <p role="alert">{error || settings.error || history.error}</p>}
     {config && form && <>
       <strong>{labels[config.state]}</strong>
+      {config.options.preset_name && <p>Пресет · {config.options.preset_name}</p>}
       <p>Наступний цикл: {config.next_at ? dateLabel(config.next_at) : config.cycle_active
         ? 'після завершення поточного циклу' : 'ще не заплановано'}</p>
       <div className="group-search-row">
-        <button type="button" disabled={busy || config.state === 'running' || !config.engines.some(engine => engine.enabled)}
+        <button type="button" disabled={busy || config.state === 'running' || !config.engines.some(engine =>
+          engine.enabled && (!config.options.target || engine.id in config.options.target.providers))}
           onClick={() => send('/control/start', 'POST', {})}>Запустити</button>
         <button type="button" disabled={busy || config.state !== 'running'}
           onClick={() => send('/control/pause', 'POST', {})}>Пауза</button>
@@ -172,7 +176,7 @@ export default function ParserWebSearch({ request, accounts }) {
           verification_account: Number(form.verification_account) || null }, () => setEdit(null))
       }}>
         <div className="group-search-filters">
-          {Object.entries(fields).map(([key, label]) => <label key={key} className="group-search-field">{label}
+          {!config.options.target && <>{Object.entries(fields).map(([key, label]) => <label key={key} className="group-search-field">{label}
             <textarea maxLength={key === 'keywords' ? 500000 : 12000} rows={2} placeholder="Одне значення на рядок" value={form[key]}
               onChange={event => update(key, event.target.value)} /></label>)}
           <label className="group-search-field">Список ключових слів TXT або CSV<input type="file" accept=".txt,.csv,text/plain,text/csv"
@@ -187,7 +191,7 @@ export default function ParserWebSearch({ request, accounts }) {
               } catch { setError('Не вдалося прочитати файл ключових слів.') }
             }} /></label>
           <label className="group-search-field">Інтервал у хвилинах<input type="number" min={15} max={43200} required
-            value={form.minutes} onChange={event => update('minutes', event.target.value)} /></label>
+            value={form.minutes} onChange={event => update('minutes', event.target.value)} /></label></>}
           <label className="group-search-field">Акаунт для підтвердження груп<select value={form.verification_account ?? ''}
             onChange={event => update('verification_account', event.target.value)}>
             <option value="">Перевірку вимкнено</option>
@@ -195,7 +199,7 @@ export default function ParserWebSearch({ request, accounts }) {
               {account.name || '#' + account.id}</option>)}
           </select></label>
         </div>
-        <button disabled={busy || !edit}>Зберегти розклад і запити</button>
+        <button disabled={busy || !edit}>{config.options.target ? 'Зберегти акаунт' : 'Зберегти розклад і запити'}</button>
       </form>
       <p>Common Crawl шукає точні URL у вебархіві. Для додавання груп потрібен акаунт і дозвіл на перевірку через координатор.
         {' · '}Очікують підтвердження: {config.pending}</p>

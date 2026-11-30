@@ -4,17 +4,21 @@ from datetime import datetime, timedelta
 from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 from sqlalchemy import delete, func, or_, select
 from sqlalchemy.dialects.sqlite import insert
 from starlette.responses import StreamingResponse
 
 from group_discovery_models import WEB_VERIFICATION, DiscoveredGroup, GroupSearchEvent, GroupSearchMatch, GroupSearchPreset, GroupSearchRun
 from group_discovery_service import ACTIVE, SearchFilters, SearchOptions, add_event, eligible_account, new_run, normalized, now
-from models import CoordinatorTask, TelegramChat
-from parser_catalog import CATALOG, search as search_catalog, statistics as catalog_statistics
+from models import CoordinatorTask, RecruitingSourcePolicy, TelegramChat, TelegramSourcePermission
+from parser_catalog import CATALOG, iter_target_catalog, search as search_catalog, statistics as catalog_statistics
 from parser_exports import MEDIA_TYPES, csv_line, stream_xlsx
 from parser_service import write_transaction
+from parser_targets import TargetCriteria, assess
+from parser_web_providers import PROVIDERS
+from parser_web_search import WEB_DB, candidate_audit, configure as configure_web, preset_options, queries as web_queries, status as web_status
+from parser_web_providers import USERNAME
 
 GroupView = Literal["open", "all", "closed", "review", "unavailable"]
 Sort = Literal["recent", "title", "members"]
@@ -38,8 +42,26 @@ class ExportSelection(Selection):
 
 
 class PresetData(SearchOptions):
+    account_id: int | None = Field(None, gt=0)
     name: str = Field(min_length=1, max_length=120, pattern=r"\S")
     interval_minutes: int | None = Field(None, ge=60, le=43200)
+
+    @model_validator(mode="after")
+    def validate_preset(self):
+        if self.interval_minutes and self.account_id is None:
+            raise ValueError("Для пошуку за розкладом потрібен акаунт")
+        if self.target and any(not 1 <= cap <= PROVIDERS[key][1] for key, cap in self.target.providers.items()):
+            raise ValueError("Квота виходить за межі джерела")
+        if self.target and not (self.target.keywords or self.target.categories):
+            raise ValueError("Додайте цільові категорії або ключові слова")
+        if self.target and self.target.account_rights and not self.account_id:
+            raise ValueError("Виберіть акаунт, права якого потрібно перевіряти")
+        return self
+
+
+class TargetVerification(BaseModel):
+    username: str = Field(min_length=5, max_length=32)
+    account_id: int | None = Field(None, gt=0)
 
 
 def criteria(view, q):
@@ -113,9 +135,12 @@ EXPORT_FIELDS = (
 )
 
 
-def group_discovery_router(get_db):
+def group_discovery_router(get_db, web_path=None):
     router = APIRouter(prefix="/api/group-search", tags=["Group Search"])
     DB = Annotated[object, Depends(get_db)]
+
+    def web_database():
+        return web_path if web_path is not None else WEB_DB
 
     @router.get("/catalog")
     async def catalog(db: DB, q: Annotated[str, Query(max_length=160)] = "",
@@ -151,6 +176,60 @@ def group_discovery_router(get_db):
     @router.get("/catalog/stats")
     async def catalog_stats():
         return await asyncio.to_thread(catalog_statistics, CATALOG)
+
+    @router.get("/presets/{preset_id}/catalog")
+    async def target_catalog(preset_id: int, db: DB,
+                             view: Literal["confirmed", "candidate", "review", "irrelevant", "rejected"] = "confirmed",
+                             q: Annotated[str, Query(max_length=160)] = "",
+                             offset: Annotated[int, Query(ge=0)] = 0,
+                             limit: Annotated[int, Query(ge=1, le=100)] = 25):
+        preset = await lookup(db, GroupSearchPreset, preset_id)
+        target = TargetCriteria.model_validate(preset.options.get("target") or {"keywords": preset.options["queries"]})
+        filters, account = preset.options.get("filters", {}), preset.options.get("account_id")
+        saved = await db.scalars(select(DiscoveredGroup).where(DiscoveredGroup.username.is_not(None))
+                                 .order_by(DiscoveredGroup.checked_at, DiscoveredGroup.id))
+        groups = {row.username.lower(): row for row in saved}
+        by_id = {row.id: row for row in groups.values()}
+        terminal = await target_rejections(db)
+        allowed = set(await db.scalars(select(RecruitingSourcePolicy.telegram_chat_id).join(
+            TelegramSourcePermission,
+            (TelegramSourcePermission.telegram_chat_id == RecruitingSourcePolicy.telegram_chat_id)
+            & (TelegramSourcePermission.operation == "recruiting_publication"),
+        ).where(TelegramSourcePermission.allowed.is_(True))))
+        accumulated = await asyncio.to_thread(target_rows, CATALOG, web_database(), target, filters)
+        names = {item.get("username") for item in accumulated}
+        accumulated.extend({"username": name, "telegram_id": group.id} for name, group in groups.items() if name not in names)
+        counts = dict.fromkeys(("confirmed", "candidate", "review", "irrelevant", "rejected"), 0)
+        items, identities = [], set()
+        for item in accumulated:
+            username = item.get("username")
+            group = by_id.get(item.get("telegram_id")) or groups.get(username)
+            if group:
+                if item.get("telegram_id") not in (None, group.id):
+                    group = None
+                else:
+                    evidence = {**item, **group.metadata_json, "username": group.username, "kind": group.kind,
+                                "language": group.language or item.get("language"), "country": group.geography or item.get("country"),
+                                "status": group.status, "title": group.title, "description": group.description or item.get("description"),
+                                "members": group.members if group.members is not None else item.get("members")}
+                    item.update(evidence, telegram_id=group.id, checked_at=group.checked_at)
+            identity = ("id", group.id) if group else ("name", username or item["fingerprint"])
+            if identity in identities:
+                continue
+            identities.add(identity)
+            if not group and username in terminal:
+                category, reason = "rejected", terminal[username]
+            elif group or not item.get("audit_category"):
+                category, reason = assess(item, target, filters, checked=bool(group), account_id=account)
+            else:
+                category, reason = item["audit_category"], item["audit_reason"]
+            counts[category] += 1
+            if category == view and normalized(q) in normalized(f"{item.get('username') or ''} {item.get('title') or ''} {item.get('description') or ''}"):
+                items.append({"key": ":".join(map(str, identity)), "username": item.get("username"),
+                              "title": item.get("title"), "members": item.get("members"),
+                              "kind": item.get("kind"), "reason": reason, "checked_at": item.get("checked_at"),
+                              "text": (item.get("rights") or {}).get("text"), "publication": bool(group and group.id in allowed)})
+        return {"items": items[offset:offset + limit], "total": len(items), "counts": counts}
 
     @router.get("/runs")
     async def runs(db: DB, offset: Annotated[int, Query(ge=0)] = 0, limit: Annotated[int, Query(ge=1, le=50)] = 15):
@@ -301,8 +380,21 @@ def group_discovery_router(get_db):
             db.add(row)
         row.name = data.name.strip()
         row.options = data.model_dump(exclude={"name", "interval_minutes"})
+        if data.target:
+            row.options["filters"]["check_rights"] = True
+            generated = [value.removeprefix("site:t.me ")[:160].strip() for value in web_queries(
+                {"target": data.target.model_dump()})]
+            row.options["queries"] = list(dict.fromkeys(value for value in generated if len(value) >= 2))[:100] or data.queries
         row.interval_minutes = data.interval_minutes
         row.next_at = (now() + timedelta(minutes=data.interval_minutes)).isoformat() if data.interval_minutes else None
+        path = web_database()
+        if preset_id and path.exists():
+            current = (await asyncio.to_thread(web_status, path))["options"]
+            if current.get("preset_id") == preset_id:
+                try:
+                    await asyncio.to_thread(configure_web, preset_options(current, row), path, selection=True)
+                except ValueError as error:
+                    raise HTTPException(409, str(error)) from error
         await db.commit()
         return preset_data(row)
 
@@ -314,11 +406,74 @@ def group_discovery_router(get_db):
     async def update_preset(preset_id: int, data: PresetData, db: DB):
         return await save_preset(db, data, preset_id)
 
+    @router.post("/presets/{preset_id}/run", status_code=201)
+    async def run_preset(preset_id: int, db: DB):
+        await write_transaction(db)
+        preset = await lookup(db, GroupSearchPreset, preset_id)
+        await require_idle(db)
+        await require_account(db, preset.options.get("account_id"))
+        run = await new_run(db, SearchOptions.model_validate(preset.options))
+        await db.commit()
+        return run_data(run)
+
+    @router.post("/presets/{preset_id}/verify", status_code=201)
+    async def verify_target(preset_id: int, data: TargetVerification, db: DB):
+        name = data.username.lower()
+        if not USERNAME.fullmatch(name):
+            raise HTTPException(422, "Некоректне публічне ім’я")
+        await write_transaction(db)
+        preset = await lookup(db, GroupSearchPreset, preset_id)
+        target = TargetCriteria.model_validate(preset.options.get("target") or {"keywords": preset.options["queries"]})
+        filters = preset.options.get("filters", {})
+        rows = await asyncio.to_thread(target_rows, CATALOG, web_database(), target, filters)
+        match = next((item for item in rows if item.get("username") == name), None)
+        category = (match.get("audit_category") or assess(match, target, filters)[0]) if match else None
+        if category not in {"candidate", "review"} or name in await target_rejections(db):
+            raise HTTPException(409, "Запис не очікує перевірки за цим пресетом")
+        await require_idle(db)
+        account = preset.options.get("account_id") or data.account_id
+        await require_account(db, account)
+        run = await new_run(db, SearchOptions(account_id=account, queries=["@" + name], target=target,
+                            filters=SearchFilters(kinds=["group", "supergroup"], check_rights=True,
+                                                  open_only=False, available_only=False)))
+        await db.commit()
+        return run_data(run)
+
     @router.delete("/presets/{preset_id}", status_code=204)
     async def remove_preset(preset_id: int, db: DB):
         await write_transaction(db)
         row = await lookup(db, GroupSearchPreset, preset_id)
+        path = web_database()
+        if path.exists():
+            current = (await asyncio.to_thread(web_status, path))["options"]
+            if current.get("preset_id") == preset_id:
+                prior = {key: value for key, value in current.items()
+                         if key not in {"preset_id", "preset_name", "target", "target_filters"}}
+                try:
+                    await asyncio.to_thread(configure_web, prior, path, selection=True)
+                except ValueError as error:
+                    raise HTTPException(409, str(error)) from error
         await db.delete(row)
         await db.commit()
 
     return router
+
+
+def target_rows(catalog, web_path, target, filters):
+    rows = list(iter_target_catalog(catalog))
+    names = {row["username"] for row in rows}
+    rows.extend(row for row in candidate_audit(web_path, target, filters) if row.get("username") not in names)
+    return rows
+
+
+async def target_rejections(db):
+    runs = await db.scalars(select(GroupSearchRun).where(
+        func.json_extract(GroupSearchRun.filters, "$.target").is_not(None),
+    ).order_by(GroupSearchRun.id))
+    rejected = {}
+    for run in runs:
+        for position, name in enumerate(run.queries):
+            result = run.counters.get("candidate_outcomes", {}).get(str(position), {})
+            if result.get("outcome") in {"channel", "bot_profile", "unavailable"}:
+                rejected[name.removeprefix("@").lower()] = result["reason"]
+    return rejected

@@ -13,6 +13,7 @@ from group_discovery_telegram import GroupSearchInterrupted, discover_public_gro
 from models import CoordinatorTask, TelegramAccount, TelegramAccountAvailability
 from parser_catalog import CATALOG, lookup_usernames, search as search_catalog
 from parser_service import write_transaction
+from parser_targets import TargetCriteria, assess
 from telegram_service import DialogSyncError
 
 ACTIVE = ("running", "paused")
@@ -66,6 +67,7 @@ class SearchOptions(BaseModel):
     account_id: int = Field(gt=0)
     queries: list[str] = Field(min_length=1, max_length=100)
     filters: SearchFilters = Field(default_factory=SearchFilters)
+    target: TargetCriteria | None = None
 
     @field_validator("queries")
     @classmethod
@@ -123,7 +125,8 @@ def add_event(db, run, category):
 
 async def new_run(db, options, *, recheck_ids=None):
     run = GroupSearchRun(
-        account_id=options.account_id, queries=options.queries, filters=options.filters.model_dump(),
+        account_id=options.account_id, queries=options.queries,
+        filters={**options.filters.model_dump(), **({"target": options.target.model_dump()} if options.target else {})},
         status="running", started_at=now().isoformat(), counters=dict.fromkeys(COUNTERS, 0),
         recheck=recheck_ids is not None, recheck_ids=recheck_ids,
     )
@@ -197,6 +200,7 @@ class GroupDiscovery:
         if not account:
             return
         filters = SearchFilters.model_validate(run.filters)
+        target = TargetCriteria.model_validate(run.filters["target"]) if run.filters.get("target") else None
         run_id, position, keyword, phone = run.id, run.position, run.queries[run.position], account.phone
         expected = run.recheck_ids[position] if run.recheck_ids else None
         entry = {}
@@ -330,6 +334,11 @@ class GroupDiscovery:
                 await db.execute(insert(GroupSearchMatch).values(
                     group_id=snapshot["id"], query=normalized(keyword),
                 ).on_conflict_do_nothing())
+            if target:
+                category, _ = assess({**snapshot, "language": language, "country": geography,
+                                      "checked_account_id": task.account_id}, target, filters.model_dump(),
+                                     checked=True, account_id=task.account_id)
+                counts["target_" + category] = counts.get("target_" + category, 0) + 1
         add_event(db, run, "query_completed")
         if direct:
             if not entry:

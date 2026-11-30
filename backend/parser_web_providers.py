@@ -91,7 +91,11 @@ def tavily_available(key, get=read):
     return remaining
 
 
-def query_urls(provider, query, key="", get=read):
+def query_urls(provider, query, key="", get=read, *, metadata=False):
+    def results(rows, url_key, snippet_key):
+        return [{"url": row[url_key], "title": row.get("title"), "description": row.get(snippet_key)}
+                if metadata else row[url_key] for row in rows if row.get(url_key)]
+
     if provider == "commoncrawl":
         # Exact URL lookup keeps the query small and avoids scanning the entire t.me hostname.
         archive, _, name = query.partition(" ")
@@ -119,16 +123,20 @@ def query_urls(provider, query, key="", get=read):
             "query": query, "search_depth": "basic", "auto_parameters": False, "include_domains": ["t.me"],
             "max_results": 10, "include_answer": False, "include_raw_content": False, "include_images": False,
         })
-        return [item["url"] for item in result["results"] if item.get("url")]
+        return results(result["results"], "url", "content")
     if provider == "serper":
         result = get("https://google.serper.dev/search", {"X-API-KEY": key}, {"q": query, "num": 10})
-        return [item["link"] for item in result.get("organic", []) if item.get("link")]
+        return results(result.get("organic", []), "link", "snippet")
     if provider == "exa":
         result = get("https://api.exa.ai/search", {"x-api-key": key}, {
             "query": query.removeprefix("site:t.me "), "type": "lite", "numResults": 10, "includeDomains": ["t.me"],
         })
-        return [item["url"] for item in result["results"] if item.get("url")]
+        return results(result["results"], "url", "text")
     raise ValueError("Невідома пошукова система")
+
+
+def query_results(provider, query, key):
+    return query_urls(provider, query, key, metadata=True)
 
 
 def current_archive(get=read):

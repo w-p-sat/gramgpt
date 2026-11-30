@@ -12,7 +12,8 @@ from urllib.error import HTTPError
 
 from parser_catalog import CATALOG, lookup_usernames
 from parser_source_registry import now
-from parser_web_providers import KEYLESS, PROVIDERS, USERNAME, QuotaError, current_archive, query_urls, tavily_available, username
+from parser_web_providers import KEYLESS, PROVIDERS, USERNAME, QuotaError, current_archive, query_results, tavily_available, username
+from parser_targets import TargetCriteria, assess
 
 WEB_DB = CATALOG.with_name("parser_v3_web.db")
 SCHEMA = """
@@ -46,6 +47,9 @@ CREATE TABLE IF NOT EXISTS scan_work (
 CREATE TABLE IF NOT EXISTS web_link_count (
     request_id INTEGER PRIMARY KEY, found INTEGER NOT NULL, repeated INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS scan_scope (
+    scope TEXT PRIMARY KEY, scan_id INTEGER NOT NULL UNIQUE
+);
 CREATE TABLE IF NOT EXISTS web_candidate (
     request_id INTEGER NOT NULL, fingerprint TEXT NOT NULL, name TEXT, outcome TEXT NOT NULL,
     reason TEXT NOT NULL, duplicate INTEGER NOT NULL DEFAULT 0, added INTEGER NOT NULL DEFAULT 0,
@@ -63,6 +67,15 @@ CREATE TABLE IF NOT EXISTS candidate_completion (
     request_id INTEGER NOT NULL, fingerprint TEXT NOT NULL, checked_at TEXT NOT NULL,
     PRIMARY KEY(request_id,fingerprint)
 );
+CREATE TABLE IF NOT EXISTS web_target_decision (
+    request_id INTEGER NOT NULL, fingerprint TEXT NOT NULL, criteria TEXT NOT NULL,
+    category TEXT NOT NULL, reason TEXT NOT NULL,
+    PRIMARY KEY(request_id,fingerprint)
+);
+CREATE TABLE IF NOT EXISTS web_request_preset (
+    request_id INTEGER PRIMARY KEY, preset_id INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS request_by_preset ON web_request_preset(preset_id,request_id);
 """
 
 
@@ -113,13 +126,25 @@ def init(path=WEB_DB):
                 WHERE older.fingerprint=candidate.fingerprint AND older.request_id<candidate.request_id)""")
             compact_pending(db)
             db.execute("CREATE UNIQUE INDEX IF NOT EXISTS pending_username ON pending(username COLLATE NOCASE)")
-            if (not db.execute("SELECT 1 FROM scan").fetchone()
+            options = json.loads(db.execute("SELECT options FROM config").fetchone()[0])
+            if not db.execute("SELECT 1 FROM scan_scope").fetchone():
+                legacy = db.execute("SELECT id FROM scan ORDER BY id DESC LIMIT 1").fetchone()
+                if legacy:
+                    db.execute("INSERT INTO scan_scope VALUES(?,?)", (scope_key(db, options), legacy[0]))
+            if (not current_scan(db, options)
                     and db.execute("SELECT 1 FROM engine WHERE enabled=1 LIMIT 1").fetchone()):
-                options = json.loads(db.execute("SELECT options FROM config").fetchone()[0])
                 start_scan(db, options, now())
 
 
 def queries(options):
+    if options.get("target") is not None:
+        target = TargetCriteria.model_validate(options["target"])
+        subjects = [*target.keywords, *(word for words in target.categories.values() for word in words)]
+        qualifiers = (target.countries, target.cities, target.professions)
+        return list(dict.fromkeys("site:t.me " + text for values in itertools.islice(
+            itertools.product(subjects, *(values or [""] for values in qualifiers)), 1500,
+        ) if (text := " ".join(" ".join(values).split())[:320])))
+
     def items(key):
         values = options.get(key, "").removeprefix("\ufeff").splitlines()
         if key == "keywords":
@@ -152,16 +177,34 @@ def usage(db, provider):
     return db.execute("SELECT count(*) FROM request WHERE provider=? AND cycle=?",
                       (provider, cycle(provider))).fetchone()[0]
 
+def preset_usage(db, provider, preset_id):
+    return db.execute("""SELECT count(*) FROM request r JOIN web_request_preset p ON p.request_id=r.id
+                         WHERE provider=? AND cycle=? AND preset_id=?""", (provider, cycle(provider), preset_id)).fetchone()[0]
+
+
+def scope_key(db, options):
+    enabled = [row[0] for row in db.execute("SELECT id FROM engine WHERE enabled=1 ORDER BY id")]
+    return fingerprint(json.dumps([options.get("preset_id"), queries(options), provider_caps(options), enabled], sort_keys=True))
+
+
+def current_scan(db, options):
+    return db.execute("SELECT s.* FROM scan s JOIN scan_scope p ON s.id=p.scan_id WHERE p.scope=?",
+                      (scope_key(db, options),)).fetchone()
+
 
 def status(path=WEB_DB):
     with closing(connect(path)) as db:
         config = dict(db.execute("SELECT * FROM config").fetchone())
         config["options"] = json.loads(config["options"])
+        caps = provider_caps(config["options"])
+        preset_id = config["options"].get("preset_id")
         engines = []
         for row in db.execute("SELECT * FROM engine ORDER BY id"):
             name, maximum, period, terms = PROVIDERS[row["id"]]
             used = usage(db, row["id"])
             remaining = max(0, row["cap"] - used)
+            if caps is not None:
+                remaining = min(remaining, max(0, caps.get(row["id"], 0) - preset_usage(db, row["id"], preset_id)))
             if row["status"] == "quota" and row["retry_after"] and row["retry_after"] > now().isoformat():
                 remaining = 0
             elif row["id"] == "tavily" and row["remaining_remote"] is not None:
@@ -170,7 +213,7 @@ def status(path=WEB_DB):
             engines.append({"id": row["id"], "name": name, "maximum": maximum, "period": period, "terms": terms,
                             "enabled": bool(row["enabled"]), "has_key": row["secret"] is not None, "cap": row["cap"],
                             "used": used, "remaining": remaining, "status": row["status"], "new_groups": new})
-        scan = db.execute("SELECT * FROM scan ORDER BY id DESC LIMIT 1").fetchone()
+        scan = current_scan(db, config["options"])
         progress = {}
         for engine in engines:
             key = engine["id"]
@@ -195,23 +238,27 @@ def status(path=WEB_DB):
                 "pending": db.execute("SELECT count(DISTINCT username) FROM pending").fetchone()[0]}
 
 
-def reset_schedule(db):
-    db.execute("DELETE FROM scan_work")
-    db.execute("DELETE FROM scan")
-    db.execute("UPDATE config SET next_at=NULL WHERE id=1")
+def refresh_schedule(db, options):
+    scan = current_scan(db, options)
+    next_at = None
+    if scan and scan["completed_at"]:
+        next_at = (datetime.fromisoformat(scan["completed_at"]) + timedelta(minutes=options.get("minutes", 60))).isoformat()
+    db.execute("UPDATE config SET next_at=? WHERE id=1", (next_at,))
 
 
-def configure(options, path=WEB_DB):
+def configure(options, path=WEB_DB, *, selection=False):
     with closing(connect(path)) as db, db:
-        prior = json.loads(db.execute("SELECT options FROM config").fetchone()[0])
+        db.execute("BEGIN IMMEDIATE")
+        config = db.execute("SELECT options,state,run_id FROM config").fetchone()
+        prior = json.loads(config["options"])
+        if selection and (config["state"] == "running" or db.execute(
+                "SELECT 1 FROM candidate_verification WHERE state='running'").fetchone()):
+            raise ValueError("Призупиніть вебпошук і перевірку перед зміною пресету")
+        if selection and config["run_id"] and any(prior.get(key) != options.get(key) for key in
+                ("preset_id", "target", "target_filters", "verification_account")):
+            raise ValueError("Зупиніть поточну партію перевірки перед зміною пресету")
         db.execute("UPDATE config SET options=? WHERE id=1", (json.dumps(options, ensure_ascii=False),))
-        if queries(prior) != queries(options):
-            reset_schedule(db)
-        elif prior.get("minutes", 60) != options.get("minutes", 60):
-            scan = db.execute("SELECT completed_at FROM scan ORDER BY id DESC LIMIT 1").fetchone()
-            if scan and scan[0]:
-                db.execute("UPDATE config SET next_at=? WHERE id=1",
-                           ((datetime.fromisoformat(scan[0]) + timedelta(minutes=options.get("minutes", 60))).isoformat(),))
+        refresh_schedule(db, options)
 
 
 def engine_config(provider, enabled, cap, key, remove, free_account, path=WEB_DB):
@@ -225,7 +272,7 @@ def engine_config(provider, enabled, cap, key, remove, free_account, path=WEB_DB
         db.execute("UPDATE engine SET enabled=?,cap=?,secret=?,status='ready',retry_after=NULL,remaining_remote=NULL WHERE id=?",
                    (int(enabled and not remove), cap, secret, provider))
         if bool(row["enabled"]) != bool(enabled and not remove):
-            reset_schedule(db)
+            refresh_schedule(db, json.loads(db.execute("SELECT options FROM config WHERE id=1").fetchone()[0]))
 
 
 def control(mode, path=WEB_DB):
@@ -296,27 +343,94 @@ def recent_verdict(db, name, at):
     return None
 
 
-def capture(db, request_id, links, known):
+def provider_caps(options):
+    return options["target"].get("providers", {}) if options.get("target") is not None else None
+
+
+def active_target(path=WEB_DB):
+    if not path.exists():
+        return None, {}
+    with closing(connect(path)) as db:
+        row = db.execute("SELECT options FROM config WHERE id=1").fetchone()
+    options = json.loads(row["options"]) if row else {}
+    return (TargetCriteria.model_validate(options["target"]) if options.get("target") is not None else None,
+            options.get("target_filters", {}))
+
+
+def preset_options(current, preset):
+    options = preset.options
+    target = TargetCriteria.model_validate(options.get("target") or {"keywords": options["queries"]})
+    return {**current, "preset_id": preset.id, "preset_name": preset.name, "target": target.model_dump(),
+            "target_filters": options.get("filters", {}),
+            "verification_account": options.get("account_id") or current.get("verification_account"),
+            "minutes": target.minutes}
+
+
+def target_key(target, filters):
+    criteria = target.model_dump(exclude={"providers", "minutes"})
+    return fingerprint(json.dumps([criteria, filters], sort_keys=True, ensure_ascii=False))
+
+
+def capture(db, request_id, links, known, *, target=None, filters=None):
     names = set()
     repeats = 0
-    for link in links:
+    # Prefer rows with metadata when a provider returns both a bare link and a search result.
+    for result in sorted(links, key=lambda item: not isinstance(item, dict)):
+        row = result if isinstance(result, dict) else {"url": result}
+        link = row["url"]
         name = username(link, allow_bot=True)
         identity = fingerprint(name or str(link))
         if name:
             duplicate_reason = known.get(name) or queued_duplicate(db, name, now())
             outcome, reason = ("duplicate", duplicate_reason) if duplicate_reason else ("pending", "awaiting_telegram")
+            decision = assess({**row, "username": name}, target, filters, public=True) if target is not None else None
+            if decision and not duplicate_reason:
+                category, target_reason = decision
+                if category != "candidate":
+                    outcome, reason = "target_" + category, target_reason
             repeated = bool(db.execute("""SELECT 1 FROM web_candidate WHERE fingerprint=? AND outcome!='invalid_link'
                                           LIMIT 1""", (identity,)).fetchone())
         else:
             outcome, reason, repeated = "invalid_link", "url_not_public_telegram_username", False
         result = db.execute("INSERT OR IGNORE INTO web_candidate VALUES(?,?,?,?,?,?,0)",
                             (request_id, identity, name, outcome, reason, int(repeated or outcome == "duplicate")))
+        if name and decision and result.rowcount:
+            db.execute("INSERT INTO web_target_decision VALUES(?,?,?,?,?)",
+                       (request_id, identity, target_key(target, filters), *decision))
         if name and not result.rowcount:
             repeats += 1
         if name and outcome == "pending":
             names.add(name)
     db.execute("INSERT INTO web_link_count VALUES(?,?,?)", (request_id, len(links), repeats))
     return names
+
+
+def candidate_audit(path, target, filters):
+    if not path.exists():
+        return []
+    with closing(connect(path)) as db:
+        decisions = db.execute("SELECT 1 FROM sqlite_master WHERE name='web_target_decision'").fetchone()
+        join = ("LEFT JOIN web_target_decision d ON d.request_id=c.request_id AND d.fingerprint=c.fingerprint "
+                "AND d.criteria=?") if decisions else ""
+        extra = "d.category,d.reason AS target_reason" if decisions else "NULL AS category,NULL AS target_reason"
+        rows = db.execute(f"""WITH latest AS (
+            SELECT *, row_number() OVER(PARTITION BY fingerprint ORDER BY request_id DESC) AS rank
+            FROM web_candidate WHERE outcome NOT IN ('invalid_link','duplicate')
+        ) SELECT c.*, {extra} FROM latest c {join} WHERE c.rank=1 ORDER BY c.request_id DESC,c.fingerprint""",
+                          (target_key(target, filters),) if decisions else ())
+        items = []
+        for row in rows:
+            item = {"username": row["name"], "fingerprint": row["fingerprint"]}
+            if row["outcome"] in {"channel", "bot_profile", "unavailable"}:
+                category, reason = "rejected", row["reason"]
+            elif row["outcome"] == "unknown":
+                category, reason = "review", row["reason"]
+            elif row["category"]:
+                category, reason = row["category"], row["target_reason"]
+            else:
+                category, reason = assess(item, target, filters, public=True)
+            items.append({**item, "request_id": row["request_id"], "audit_category": category, "audit_reason": reason})
+        return items
 
 
 def diagnostics(path=WEB_DB, request_id=None, offset=0):
@@ -367,20 +481,30 @@ def retry_time(error, provider, at):
 
 
 def choices_for(provider, options):
+    caps = provider_caps(options)
+    if caps is not None and provider not in caps:
+        return []
     planned = queries(options)
     if provider != "commoncrawl":
         return planned
-    return list(dict.fromkeys(word.lower() for value in planned for word in value.split()[1:]
-                              if USERNAME.fullmatch(word))) or ["telegram"]
+    exact = list(dict.fromkeys(word.lower() for value in planned for word in value.split()[1:]
+                              if USERNAME.fullmatch(word)))
+    return exact if caps is not None else exact or ["telegram"]
 
 
 def start_scan(db, options, at):
     deferred = {}
-    for provider, query in db.execute("SELECT provider,query FROM scan_work WHERE state='pending' ORDER BY position"):
-        deferred.setdefault(provider, []).append(query)
-    db.execute("DELETE FROM scan_work")
-    db.execute("DELETE FROM scan")
+    prior = current_scan(db, options)
+    if prior:
+        for provider, query in db.execute("""SELECT provider,query FROM scan_work
+            WHERE scan_id=? AND state IN ('pending','preset_quota') ORDER BY position""", (prior["id"],)):
+            deferred.setdefault(provider, []).append(query)
     scan = db.execute("INSERT INTO scan(started_at) VALUES(?)", (at.isoformat(),)).lastrowid
+    db.execute("INSERT INTO scan_scope VALUES(?,?) ON CONFLICT(scope) DO UPDATE SET scan_id=excluded.scan_id",
+               (scope_key(db, options), scan))
+    if prior:
+        db.execute("DELETE FROM scan_work WHERE scan_id=?", (prior["id"],))
+        db.execute("DELETE FROM scan WHERE id=?", (prior["id"],))
     cutoff = (at - timedelta(days=30)).isoformat()
     for (provider,) in db.execute("SELECT id FROM engine WHERE enabled=1 ORDER BY id"):
         recent = {row[0] for row in db.execute(
@@ -418,7 +542,7 @@ def refresh_tavily(path=WEB_DB, available=tavily_available):
                        (remaining, value))
 
 
-def tick(path=WEB_DB, catalog=CATALOG, *, urls=query_urls, archive=current_archive, available=tavily_available):
+def tick(path=WEB_DB, catalog=CATALOG, *, urls=query_results, archive=current_archive, available=tavily_available):
     """Perform at most one request per enabled provider per worker heartbeat."""
     with closing(connect(path)) as db:
         at = now()
@@ -427,13 +551,18 @@ def tick(path=WEB_DB, catalog=CATALOG, *, urls=query_urls, archive=current_archi
             config = db.execute("SELECT * FROM config").fetchone()
             if config["state"] != "running":
                 return
-            scan = db.execute("SELECT * FROM scan ORDER BY id DESC LIMIT 1").fetchone()
+            options = json.loads(config["options"])
+            scan = current_scan(db, options)
             if scan and scan["completed_at"] and config["next_at"] and config["next_at"] > at.isoformat():
                 return
-            options = json.loads(config["options"])
+            target = TargetCriteria.model_validate(options["target"]) if options.get("target") is not None else None
+            caps = provider_caps(options)
+            preset_id = options.get("preset_id")
             scan_id = scan["id"] if scan and not scan["completed_at"] else start_scan(db, options, at)
         for row in db.execute("SELECT * FROM engine WHERE enabled=1 ORDER BY id").fetchall():
             provider = row["id"]
+            if caps is not None and provider not in caps:
+                continue
             if db.execute("SELECT state FROM config").fetchone()[0] != "running":
                 return
             work = db.execute("""SELECT position,query,state FROM scan_work WHERE scan_id=? AND provider=?
@@ -443,6 +572,11 @@ def tick(path=WEB_DB, catalog=CATALOG, *, urls=query_urls, archive=current_archi
             if usage(db, provider) >= row["cap"]:
                 with db:
                     update_engine(db, provider, "quota", remaining=0, until=quota_reset(provider, at))
+                continue
+            if caps is not None and preset_usage(db, provider, preset_id) >= caps[provider]:
+                with db:
+                    db.execute("UPDATE scan_work SET state='preset_quota' WHERE scan_id=? AND provider=? AND state='pending'",
+                               (scan_id, provider))
                 continue
             request_id, remaining = None, None
             try:
@@ -454,7 +588,8 @@ def tick(path=WEB_DB, catalog=CATALOG, *, urls=query_urls, archive=current_archi
                     db.execute("BEGIN IMMEDIATE")
                     live = db.execute("SELECT enabled,cap,secret FROM engine WHERE id=?", (provider,)).fetchone()
                     active = db.execute("SELECT state FROM config").fetchone()[0] == "running"
-                    if not active or not live["enabled"] or live["secret"] != row["secret"] or usage(db, provider) >= live["cap"]:
+                    if (not active or not live["enabled"] or live["secret"] != row["secret"] or usage(db, provider) >= live["cap"]
+                            or caps is not None and preset_usage(db, provider, preset_id) >= caps[provider]):
                         continue
                     claimed = db.execute("""UPDATE scan_work SET state='sending' WHERE scan_id=? AND provider=?
                         AND position=? AND state='pending'""", (scan_id, provider, work["position"]))
@@ -462,15 +597,17 @@ def tick(path=WEB_DB, catalog=CATALOG, *, urls=query_urls, archive=current_archi
                         continue
                     request_id = db.execute("INSERT INTO request(provider,query,at,cycle,status) VALUES(?,?,?,?,?)",
                                             (provider, query, at.isoformat(), cycle(provider), "reserved")).lastrowid
+                    if preset_id is not None:
+                        db.execute("INSERT INTO web_request_preset VALUES(?,?)", (request_id, preset_id))
                     db.execute("UPDATE scan_work SET request_id=? WHERE scan_id=? AND provider=? AND position=?",
                                (request_id, scan_id, provider, work["position"]))
                 links = urls(provider, query, key)
-                names = set(filter(None, (username(link, allow_bot=True) for link in links)))
+                names = set(filter(None, (username(link["url"] if isinstance(link, dict) else link, allow_bot=True) for link in links)))
                 existing = known_candidates(catalog, names, at)
                 with db:
                     db.execute("UPDATE request SET status='ok',count=? WHERE id=?", (len(names), request_id))
                     db.execute("UPDATE scan_work SET state='done' WHERE request_id=?", (request_id,))
-                    candidates = capture(db, request_id, links, existing)
+                    candidates = capture(db, request_id, links, existing, target=target, filters=options.get("target_filters", {}))
                     db.executemany("INSERT OR IGNORE INTO pending(request_id,username) VALUES(?,?)",
                                    ((request_id, name) for name in sorted(candidates)))
                     db.execute("UPDATE engine SET status='ready',retry_after=NULL,remaining_remote=? WHERE id=? AND secret IS ?",
@@ -496,6 +633,5 @@ def tick(path=WEB_DB, catalog=CATALOG, *, urls=query_urls, archive=current_archi
                     WHERE work.scan_id=? AND (work.state='sending' OR
                         (work.state='pending' AND engine.status!='quota')))""",
                           (finished.isoformat(), scan_id, scan_id)).rowcount:
-                minutes = json.loads(db.execute("SELECT options FROM config").fetchone()[0]).get("minutes", 60)
-                db.execute("UPDATE config SET next_at=? WHERE id=1",
-                           ((finished + timedelta(minutes=minutes)).isoformat(),))
+                live_options = json.loads(db.execute("SELECT options FROM config WHERE id=1").fetchone()[0])
+                refresh_schedule(db, live_options)

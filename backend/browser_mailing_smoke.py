@@ -490,17 +490,150 @@ async def exercise_candidate_verification(page, base, client, web, catalog):
         await client.put("/api/coordinator/automation", json={"enabled": False})
 
 
+async def exercise_target_presets(page, base, fixture, web, catalog):
+    from parser_catalog import import_rows, source_details
+    from parser_web_search import engine_config, tick
+    from group_discovery_models import DiscoveredGroup
+    from group_discovery_service import now
+    from test_group_discovery import snapshot
+    from unittest.mock import AsyncMock, Mock, patch
+
+    engine_config("wikimedia", True, 10, None, False, False, web)
+    matches = [("sky_confirmed", "Клуб телескопів", "Телескоп і зорі. Київ. Спостерігач."),
+               ("cooking_confirmed", "Рецепти", "Випічка вдома")]
+    import_rows(catalog, [{"username": name, "title": title, "description": description, "type": "chat"}
+                          for name, title, description in matches], source_details("tgsonar"))
+    async with fixture.sessions() as db:
+        for key, (name, title, description) in enumerate(matches, 1):
+            instant = now().isoformat()
+            meta = {**snapshot(-key, title, True), "username": name, "description": description}
+            db.add(DiscoveredGroup(id=-key, username=name, title=title, search_title=title.lower(),
+                                   description=description, kind="supergroup", status="open", members=50,
+                                   language="uk" if key == 1 else None, geography="Україна" if key == 1 else None,
+                                   metadata_json=meta, first_seen_at=instant, checked_at=instant))
+        await db.commit()
+
+    def results(provider, query, key):
+        if "телескоп" in query or "зорі" in query:
+            return [{"url": "https://t.me/sky_new", "title": "Телескоп і зорі", "description": "Київ, спостерігач"},
+                    {"url": "https://t.me/sky_store", "title": "Телескоп", "description": "Продаж телескопів"},
+                    "https://t.me/sky_not_sure"]
+        return [{"url": "https://t.me/cooking_new", "title": "Рецепти", "description": "Рецепти у спільноті"}]
+
+    searches = Mock(side_effect=results)
+    fixture.enterContext(patch("parser_web_api.tick", side_effect=lambda *args: tick(*args, urls=searches)))
+    await page.call("Page.enable")
+    await page.call("Emulation.setDeviceMetricsOverride", width=1500, height=1100, deviceScaleFactor=1, mobile=False)
+    await page.call("Page.navigate", url=base + "/index.html")
+    await page.click("Парсер")
+    await page.click("Пошукові пресети")
+    await page.fill("Назва пресету", "Астрономія")
+    await page.fill("Категорії та синоніми", "Спостереження | телескоп")
+    await page.fill("Стоп-слова", "продаж")
+    await page.fill("Мін. учасників", "20")
+    await page.fill("Макс. учасників", "100")
+    await page.fill("Коди мов", "uk")
+    await page.fill("Країни", "Україна")
+    await page.fill("Міста", "Київ")
+    await page.fill("Професії", "спостерігач")
+    await page.fill("Вимагати право · Фото", True)
+    await page.fill("Інтервал вебпошуку у хвилинах", "75")
+    keywords = fixture.db_path.parent / "keywords.csv"
+    keywords.write_text("keywords\nзорі\n", encoding="utf-8")
+    node = await page.call("Runtime.evaluate", expression="document.querySelector('input[accept=\".csv,.txt\"]')")
+    await page.call("DOM.setFileInputFiles", objectId=node["result"]["objectId"], files=[str(keywords)])
+    await page.wait("[...document.querySelectorAll('textarea')].some(e => e.value === 'зорі')")
+    await page.fill("Wikimedia", True)
+    await page.fill("Квота пресету · Wikimedia", "1")
+    await page.click("Зберегти пресет")
+    await page.contains("Пресет збережено.")
+    await page.click("Застосувати пресет")
+    await page.contains("Цільовий каталог · Астрономія")
+    assert (await page.request("group-search/web/settings"))["options"]["minutes"] == 75
+    await page.contains("Клуб телескопів")
+    await page.contains("Не погоджено")
+    await page.click("Вебпошук Telegram-груп")
+    await page.click("Запустити")
+    await page.wait("fetch('/api/group-search/web/history').then(r=>r.json()).then(x=>x.items.some(i=>i.status==='ok'))")
+    await page.click("Пауза")
+    await page.fill("Категорія записів", "irrelevant")
+    await page.contains("@sky_store")
+    await page.fill("Категорія записів", "review")
+    await page.contains("@sky_not_sure")
+    await page.click("Вебпошук Telegram-груп")
+
+    await page.fill("Редагувати пресет", "0")
+    await page.click("Вибрати акаунти")
+    await page.fill("Номер телефону, ID або username", "Recruiter 2")
+    await page.fill("Recruiter 2 · #2", True)
+    await page.click("Закрити")
+    await page.fill("Назва пресету", "Кулінарія")
+    await page.fill("Категорії та синоніми", "Випічка | рецепти")
+    await page.fill("Wikimedia", True)
+    await page.fill("Квота пресету · Wikimedia", "1")
+    await page.click("Зберегти пресет")
+    await page.contains("Пресет збережено.")
+    await page.click("Застосувати пресет")
+    await page.contains("Цільовий каталог · Кулінарія")
+    await page.contains("Рецепти")
+    await page.click("Вебпошук Telegram-груп")
+    await page.click("Запустити")
+    await page.wait("""fetch('/api/group-search/web/history').then(r=>r.json())
+        .then(x=>x.items.filter(i=>i.status==='ok').length === 2)""")
+    await page.click("Зупинити")
+    await page.click("Вебпошук Telegram-груп")
+    assert searches.call_count == 2 and "рецепти" in searches.call_args.args[1]
+    async def telegram(_phone, *, username, query, **kwargs):
+        if query:
+            assert "рецепти" in query
+            return []
+        assert username == "cooking_new"
+        return [{**snapshot(-1002, "Рецепти · нова перевірена група", True), "username": username}]
+
+    telegram_search = fixture.enterContext(patch("group_discovery_service.discover_public_groups",
+                                                 new_callable=AsyncMock, side_effect=telegram))
+    await page.click("Увімкнути координатор")
+    await page.click("Запустити пошук Telegram")
+    await page.wait("fetch('/api/group-search/runs?limit=1').then(r=>r.json()).then(x=>x[0]?.status==='completed')")
+    await page.click("Перевірка кандидатів")
+    await page.click("Запустити")
+    await page.contains("Рецепти · нова перевірена група")
+    await page.click("Зупинити")
+    await page.wait("fetch('/api/group-search/web/settings').then(r=>r.json()).then(x=>x.run_id===null)")
+    await page.click("Перевірка кандидатів")
+    await page.evaluate("""fetch('/api/coordinator/automation', {method:'PUT',
+        headers:{'Content-Type':'application/json'},body:'{"enabled":false}'}).then(r=>r.ok)""")
+    assert telegram_search.await_count == 2
+    await page.fill("Мінімум збігів фраз", "2")
+    await page.click("Зберегти пресет")
+    await page.contains("У цій категорії немає записів за поточним фільтром.")
+    await page.click("Копіювати під новою назвою")
+    await page.wait("[...document.querySelectorAll('option')].some(e=>e.textContent==='Кулінарія (копія)')")
+    await page.click("Видалити пресет")
+    await page.contains("Пресет видалено.")
+    await page.call("Page.reload")
+    await page.contains("Цільовий каталог · Кулінарія")
+    await page.call("Emulation.setDeviceMetricsOverride", width=390, height=844, deviceScaleFactor=1, mobile=True)
+    await page.wait("document.documentElement.scrollWidth <= innerWidth + 1")
+    print("Chrome: save, CSV, two web topics, triage, Telegram search and verification, edit, copy, delete, reload, mobile.", flush=True)
+
+
 async def run(dist, fixture):
     async with asyncio.timeout(240):
         base = "http://127.0.0.1:18783"
         if not any(base in asset.read_text(encoding="utf-8") for asset in (dist / "assets").glob("index-*.js")):
             raise RuntimeError(f"Build frontend with VITE_API_URL={base} for the isolated browser test")
-        if "--candidate-verification" in sys.argv:
+        if "--candidate-verification" in sys.argv or "--target-presets" in sys.argv:
             from parser_web_api import router as web_router
             web = fixture.db_path.with_name("web_search.db")
             catalog = fixture.db_path.with_name("source_catalog.db")
             original_routes = main.app.router.routes[:]
             main.app.include_router(web_router(web, fixture.sessions))
+            if "--target-presets" in sys.argv:
+                from group_discovery_api import group_discovery_router
+                from unittest.mock import patch
+                fixture.enterContext(patch("group_discovery_api.CATALOG", catalog))
+                main.app.include_router(group_discovery_router(main.get_db, web))
             main.app.router.routes[:] = main.app.router.routes[len(original_routes):] + original_routes
         main.app.mount("/", StaticFiles(directory=dist, html=True))
         server = uvicorn.Server(uvicorn.Config(main.app, host="127.0.0.1", port=18783, log_level="warning"))
@@ -542,7 +675,16 @@ async def run(dist, fixture):
                     page = ChromePage(socket)
                     try:
                         await page.call("Emulation.setTimezoneOverride", timezoneId="UTC")
-                        if "--candidate-verification" in sys.argv:
+                        if "--target-presets" in sys.argv:
+                            await exercise_target_presets(page, base, fixture, web, catalog)
+                            fixture.sender.assert_not_awaited()
+                            if "--working" in sys.argv:
+                                await page.call("Emulation.clearDeviceMetricsOverride")
+                                await page.call("Page.navigate", url="http://localhost:5173/")
+                                await page.click("Парсер")
+                                await page.contains("Цільовий каталог · Працевлаштування")
+                                await page.contains("Підтверджені цільові групи")
+                        elif "--candidate-verification" in sys.argv:
                             searches = fixture.enterContext(patch("group_discovery_service.discover_public_groups",
                                                                   new_callable=AsyncMock))
                             await exercise_candidate_verification(page, base, client, web, catalog)

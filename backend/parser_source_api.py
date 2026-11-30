@@ -14,6 +14,8 @@ from group_discovery_service import ACTIVE, SearchFilters, SearchOptions, add_ev
 from models import CoordinatorTask
 from parser_catalog import search
 from parser_service import write_transaction
+from parser_targets import assess
+from parser_web_search import active_target
 from parser_source_providers import PROVIDERS, TERMS
 from parser_source_registry import (
     CATALOG, REGISTRY, configure, connect, control, decision, init, list_rows, log, metrics, now, state, tick,
@@ -111,7 +113,7 @@ def router(path=REGISTRY, catalog=CATALOG, sessions=None):
     return api
 
 
-async def queue_checks(sessions, path, catalog):
+async def queue_checks(sessions, path, catalog, *, target=None, filters=None):
     config = await asyncio.to_thread(state, path)
     account = config["verification_account"]
     at = now()
@@ -123,7 +125,9 @@ async def queue_checks(sessions, path, catalog):
         links = registry.execute("""SELECT id,username FROM source WHERE username!='' AND state='review'
                                     AND id>? ORDER BY id LIMIT 2""", (config["verification_link_offset"],)).fetchall()
     link_offset = links[-1]["id"] if links else 0
-    names = list(dict.fromkeys([*(row["username"] for row in links), *(row["username"] for row in candidates)]))
+    inventory = [{"username": row["username"]} for row in links] + candidates
+    names = list(dict.fromkeys(row["username"] for row in inventory
+                              if target is None or assess(row, target, filters)[0] == "candidate"))
     if names:
         async with sessions() as db:
             await write_transaction(db)
@@ -148,7 +152,7 @@ async def queue_checks(sessions, path, catalog):
         else:
             offset = 0
     else:
-        run_id, offset = None, 0
+        run_id, offset = None, offset + len(candidates) if candidates else 0
     with closing(connect(path)) as db, db:
         db.execute("UPDATE settings SET verification_offset=?, verification_link_offset=?, verify_after=? WHERE id=1",
                    (offset, link_offset, (at + timedelta(hours=1)).isoformat()))
@@ -167,7 +171,8 @@ async def worker(sessions, path=REGISTRY, catalog=CATALOG):
             try:
                 await asyncio.to_thread(tick, path, catalog, stopping=stop.is_set)
                 if not stop.is_set():
-                    await queue_checks(sessions, path, catalog)
+                    target, filters = await asyncio.to_thread(active_target) if path == REGISTRY else (None, {})
+                    await queue_checks(sessions, path, catalog, target=target, filters=filters)
             except Exception:
                 logging.getLogger(__name__).exception("Помилка циклу пошуку джерел Parser V3")
             try:

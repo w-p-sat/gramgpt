@@ -12,7 +12,8 @@ from fastapi.testclient import TestClient
 from parser_catalog import import_rows, lookup_usernames, source_details, statistics
 from parser_web_api import apply_checks, pending, router
 from parser_web_providers import QuotaError, query_urls, tavily_available, username
-from parser_web_search import configure, connect, control, diagnostics, engine_config, history, init, now, queries, recent_verdict, retry_time, status, tick
+from parser_web_search import candidate_audit, configure, connect, control, diagnostics, engine_config, history, init, now, queries, recent_verdict, retry_time, status, tick
+from parser_targets import TargetCriteria, assess
 
 
 class WebSearchTests(unittest.TestCase):
@@ -20,6 +21,39 @@ class WebSearchTests(unittest.TestCase):
         folder = Path(self.enterContext(TemporaryDirectory()))
         self.db, self.catalog = folder / "web.db", folder / "catalog.db"
         init(self.db)
+
+    def test_target_preset_queries_quota_and_triage(self):
+        astronomy = TargetCriteria(categories={"Астрономія": ["телескоп", "зорі"]},
+                                   stop_words=["продаж"], providers={"wikimedia": 1}, rights=["text"])
+        options = {"preset_id": 1, "target": astronomy.model_dump(), "target_filters": {}}
+        configure(options, self.db)
+        engine_config("wikimedia", True, 5, None, False, False, self.db)
+        engine_config("commoncrawl", True, 5, None, False, False, self.db)
+        control("running", self.db)
+        urls = Mock(return_value=[
+            {"url": "https://t.me/sky_club", "title": "Телескоп", "description": "Аматори"},
+            {"url": "https://t.me/sky_channel", "title": "Телескоп", "description": "15 000 subscribers. Астрономія"},
+            {"url": "https://t.me/sky_robotbot", "title": "Телескоп"},
+            {"url": "https://t.me/sky_sales", "title": "Продаж", "description": "Телескоп"},
+            {"url": "https://t.me/recipes_forum", "title": "Рецепти", "description": "Домашня випічка"},
+            "https://t.me/unknown_kind",
+        ])
+        tick(self.db, self.catalog, urls=urls)
+        tick(self.db, self.catalog, urls=urls)
+        urls.assert_called_once_with("wikimedia", "site:t.me телескоп", "")
+        self.assertEqual(pending(self.db, self.catalog, options), ["sky_club"])
+        outcomes = {row["username"]: row["audit_category"] for row in candidate_audit(self.db, astronomy, {})}
+        self.assertEqual(outcomes, {"sky_club": "candidate", "sky_channel": "rejected", "sky_robotbot": "rejected",
+                                    "sky_sales": "irrelevant", "recipes_forum": "irrelevant", "unknown_kind": "review"})
+        cooking = TargetCriteria(keywords=["рецепти"], providers={"wikimedia": 1})
+        configure({"preset_id": 2, "target": cooking.model_dump()}, self.db)
+        tick(self.db, self.catalog, urls=urls)
+        self.assertEqual(urls.call_args.args[1], "site:t.me рецепти")
+        self.assertEqual(len(history(self.db)), 2)
+        row = {"username": "sky_club", "kind": "group", "title": "Телескоп", "rights": {"text": True}}
+        self.assertEqual(assess(row, astronomy, {})[0], "candidate")
+        self.assertEqual(assess(row, astronomy, {}, checked=True)[0], "confirmed")
+        self.assertEqual(assess({**row, "rights": {}}, astronomy, {}, checked=True)[0], "review")
 
     def test_urls_and_query_generation(self):
         self.assertEqual(username("https://t.me/s/Public_Chat/123"), "public_chat")

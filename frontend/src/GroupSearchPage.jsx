@@ -4,6 +4,41 @@ import './groupSearch.css'
 import ParserSources from './ParserSources'
 import ParserWebSearch, { CandidateVerification } from './ParserWebSearch'
 
+const targetDefaults = { categories: '', keywords: '', stop_words: '', languages: '', countries: '', cities: '',
+  professions: '', minimum_matches: 1, rights: [], account_rights: false, providers: {}, minutes: 60 }
+const targetLists = [['keywords', 'Ключові слова'], ['stop_words', 'Стоп-слова'], ['languages', 'Коди мов'],
+  ['countries', 'Країни'], ['cities', 'Міста'], ['professions', 'Професії']]
+const targetViews = { confirmed: 'Підтверджені цільові групи', candidate: 'Кандидати на перевірку',
+  review: 'Потребують уточнення', irrelevant: 'Нерелевантні записи', rejected: 'Відхилені кандидати' }
+const targetReasons = { target_match: 'Відповідає критеріям', target_kind: 'Інший тип спільноти',
+  target_not_group: 'Бот або профіль', target_unavailable: 'Група недоступна', target_stop_word: 'Стоп-слово',
+  target_language: 'Інша мова', target_country: 'Інша країна', target_members: 'Кількість поза діапазоном',
+  target_keywords: 'Замало збігів', target_missing_evidence: 'Недостатньо даних',
+  target_activity: 'Поза межами активності',
+  target_rights: 'Потрібне право обмежено', target_rights_unknown: 'Право не підтверджено',
+  telegram_bot: 'Бот', telegram_profile: 'Особистий профіль', telegram_broadcast_channel: 'Канал',
+  legacy_no_verdict: 'Причина історичної перевірки невідома' }
+const lines = text => text.split(/\r?\n/).map(value => value.trim()).filter(Boolean)
+
+function editTarget(target) {
+  if (!target) return targetDefaults
+  return { ...targetDefaults, ...target,
+    ...Object.fromEntries(targetLists.map(([key]) => [key, (target[key] ?? []).join('\n')])),
+    categories: Object.entries(target.categories ?? {}).map(([name, values]) => [name, ...values].join(' | ')).join('\n'),
+  }
+}
+
+function targetPayload(draft) {
+  return { ...draft, minimum_matches: Number(draft.minimum_matches), minutes: Number(draft.minutes),
+    ...Object.fromEntries(targetLists.map(([key]) => [key, lines(draft[key])])),
+    categories: Object.fromEntries(lines(draft.categories).map(line => {
+      const [name, ...terms] = line.split('|').map(value => value.trim()).filter(Boolean)
+      return [name, terms.length ? terms : [name]]
+    })),
+    providers: Object.fromEntries(Object.entries(draft.providers).map(([name, cap]) => [name, Number(cap)])),
+  }
+}
+
 const root = 'group-search'
 const pageSize = 25
 const defaults = {
@@ -111,6 +146,10 @@ export default function GroupSearchPage({ apiUrl }) {
   const [interval, setInterval] = useState('')
   const [catalogFilters, setCatalogFilters] = useState({ q: '', topic: '' })
   const [catalogOffset, setCatalogOffset] = useState(0)
+  const [targetDraft, setTargetDraft] = useState(targetDefaults)
+  const [targetView, setTargetView] = useState('confirmed')
+  const [targetQuery, setTargetQuery] = useState('')
+  const [targetOffset, setTargetOffset] = useState(0)
   const rawRequest = useCallback(async (path, options) => {
     const sourceRequest = path.startsWith(root + '/sources/') || path.startsWith(root + '/web/')
     let response
@@ -141,6 +180,11 @@ export default function GroupSearchPage({ apiUrl }) {
   const reload = () => setRevision(value => value + 1)
   const accounts = useData(request, 'accounts', revision)
   const coordinator = useData(request, 'coordinator/status', revision, 3000)
+  const webSettings = useData(request, root + '/web/settings', revision, 5000)
+  const activePreset = webSettings.data?.options?.preset_id
+  const targetCatalog = useData(request, activePreset ? route(`${root}/presets/${activePreset}/catalog`, {
+    view: targetView, q: targetQuery, offset: targetOffset, limit: pageSize,
+  }) : null, revision, 5000)
   const latest = useData(request, root + '/runs?limit=1', revision, 1500)
   const run = latest.data?.[0]
   const running = run?.status === 'running'
@@ -228,18 +272,43 @@ export default function GroupSearchPage({ apiUrl }) {
   function selectPreset(id) {
     const value = presets.data?.find(item => item.id === id)
     setPreset(id); setPresetName(value?.name ?? ''); setInterval(value?.interval_minutes ?? '')
+    setTargetDraft(editTarget(value?.target))
     if (value) {
-      chooseAccount(value.account_id); setQueries(value.queries.join('\n')); setFilters({ ...defaults, ...value.filters })
+      if (value.account_id) chooseAccount(value.account_id)
+      setQueries(value.queries.join('\n')); setFilters({ ...defaults, ...value.filters })
       setView(value.filters.open_only ? 'open' : 'all'); resetSelection()
+    } else {
+      setQueries(''); setFilters(defaults); resetSelection()
     }
+  }
+  const updateTarget = (key, value) => setTargetDraft(current => ({ ...current, [key]: value }))
+  async function importKeywords(event) {
+    const file = event.target.files?.[0]
+    if (!file) return
+    try {
+      if (file.size > 256000) throw new Error('Файл ключових слів завеликий.')
+      const imported = lines((await file.text()).replace(/^\uFEFF/, '')).map(line => {
+        if (!file.name.toLowerCase().endsWith('.csv')) return line
+        return line.match(/^"((?:[^"]|"")*)"|^([^,;]+)/)?.slice(1).find(value => value != null)?.replaceAll('""', '"').trim() ?? ''
+      }).filter(word => word && !/^(keywords?|ключове слово|ключові слова)$/i.test(word))
+      setTargetDraft(current => ({ ...current, keywords: [...new Set([...lines(current.keywords), ...imported])].slice(0, 1500).join('\n') }))
+    } catch (error) { setMessage({ error: true, text: error.message }) }
+    finally { event.target.value = '' }
   }
   function savePreset(copy = false) {
     if (interval && !window.confirm('Увімкнути пошук за розкладом для цього акаунта?')) return
     perform(async () => {
-      const data = { ...options(), name: presetName, interval_minutes: Number(interval) || null }
+      const target = targetPayload(targetDraft)
+      if (!target.keywords.length && !Object.keys(target.categories).length) target.keywords = queryList
+      const generated = [...new Set([...target.keywords, ...Object.values(target.categories).flat()])]
+        .filter(word => word.length >= 2 && word.length <= 160).slice(0, 100)
+      const name = copy && presets.data?.some(item => item.name === presetName.trim())
+        ? `${presetName.trim().slice(0, 105)} (копія)` : presetName
+      const data = { ...options(), account_id: account || null, queries: queryList.length ? queryList : generated,
+        target, name, interval_minutes: Number(interval) || null }
       const result = await send(preset && !copy ? `presets/${preset}` : 'presets', data, preset && !copy ? 'PUT' : 'POST')
-      setPreset(result.id)
-      return 'Заготовку збережено.'
+      setPreset(result.id); setPresetName(result.name)
+      return 'Пресет збережено.'
     })
   }
   const fields = [['language', 'Мова'], ['geography', 'Географічна тематика'], ['min_members', 'Мін. учасників'],
@@ -260,7 +329,7 @@ export default function GroupSearchPage({ apiUrl }) {
     </Card>
     {showAccounts && <AccountPicker accounts={accounts.data ?? []} request={request} selected={account}
       choose={chooseAccount} reload={reload} onClose={() => setShowAccounts(false)} />}
-    <ParserWebSearch request={request} accounts={accounts.data ?? []} />
+    <ParserWebSearch request={request} accounts={accounts.data ?? []} presetRevision={revision} />
     <CandidateVerification request={request} />
     <ParserSources request={request} accounts={accounts.data ?? []} canVerify={!busy && !active && canStart}
       onVerify={username => perform(async () => {
@@ -268,7 +337,38 @@ export default function GroupSearchPage({ apiUrl }) {
           filters: { open_only: false, available_only: false, check_rights: true } })
         return 'Перевірку групи додано до черги.'
       })} />
-    <details>
+    {activePreset ? <details open>
+      <summary>Цільовий каталог · {webSettings.data.options.preset_name}</summary>
+      <div className="group-search-row">
+        <Field label="Категорія записів"><select value={targetView} onChange={event => {
+          setTargetView(event.target.value); setTargetOffset(0)
+        }}>{Object.entries(targetViews).map(([key, label]) => <option key={key} value={key}>{label}</option>)}</select></Field>
+        <Field label="Фільтр записів"><input value={targetQuery} maxLength={160} onChange={event => {
+          setTargetQuery(event.target.value); setTargetOffset(0)
+        }} /></Field>
+      </div>
+      {targetCatalog.error && <p role="alert">{targetCatalog.error}</p>}
+      {targetCatalog.data && <>
+        <dl className="group-search-metrics">{Object.entries(targetViews).map(([key, label]) =>
+          <div key={key}><dt>{label}</dt><dd>{targetCatalog.data.counts[key]}</dd></div>)}</dl>
+        <div className="group-search-table"><table>
+          <thead><tr><th>Група або публічне ім’я</th><th>Учасники</th><th>Надсилання тексту</th><th>Дозвіл на вакансії</th><th>Результат</th><th>Дії</th></tr></thead>
+          <tbody>{targetCatalog.data.items.map(item => <tr key={item.key}>
+            <td>{item.username ? <a href={`https://t.me/${encodeURIComponent(item.username)}`} target="_blank" rel="noreferrer">
+              {item.title || '@' + item.username}</a> : 'Знеособлений запис'}</td><td>{item.members ?? '—'}</td>
+            <td>{right(item.text)}</td><td>{item.publication ? 'Підтверджено' : 'Не погоджено'}</td>
+            <td>{targetReasons[item.reason] ?? 'Історичний результат'}</td>
+            <td>{item.username && ['candidate', 'review'].includes(targetView) && <button type="button" disabled={busy || active}
+              onClick={() => perform(async () => {
+                await send(`presets/${activePreset}/verify`, { username: item.username, account_id: account || null })
+                return 'Запис додано до перевірки Telegram.'
+              })}>Перевірити</button>}</td>
+          </tr>)}</tbody>
+        </table></div>
+        {!targetCatalog.data.total && <p>У цій категорії немає записів за поточним фільтром.</p>}
+        <Pager offset={targetOffset} total={targetCatalog.data.total} setOffset={setTargetOffset} />
+      </>}
+    </details> : <details>
       <summary>Локальний каталог груп</summary>
       {catalogStats.data && <p>Унікальні групи: {catalogStats.data.unique} · Російськомовні: {catalogStats.data.russian}
         {catalogStats.data.sources.map(item => <span key={item.source}> · {item.source}: {item.groups}</span>)}</p>}
@@ -309,23 +409,66 @@ export default function GroupSearchPage({ apiUrl }) {
         <button type="button" disabled={catalog.data?.items.length !== pageSize}
           onClick={() => setCatalogOffset(value => value + pageSize)}>Далі</button>
       </div>
-    </details>
-    <details><summary>Заготовки пошуку</summary><div className="group-search-row">
-      <Field label="Завантажити заготовку"><select value={preset} onChange={event => selectPreset(Number(event.target.value))}>
-        <option value={0}>Нова заготовка</option>
+    </details>}
+    <details><summary>Пошукові пресети</summary><div className="group-search-row">
+      <Field label="Редагувати пресет"><select value={preset} onChange={event => selectPreset(Number(event.target.value))}>
+        <option value={0}>Новий пресет</option>
         {presets.data?.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}
       </select></Field>
-      <Field label="Назва заготовки"><input value={presetName} maxLength={120} onChange={event => setPresetName(event.target.value)} /></Field>
-      <Field label="Розклад у хвилинах (порожньо — вимкнено)"><input type="number" min={60} max={43200}
+      <Field label="Назва пресету"><input value={presetName} maxLength={120} onChange={event => setPresetName(event.target.value)} /></Field>
+      <Field label="Розклад пошуку Telegram у хвилинах"><input type="number" min={60} max={43200}
         value={interval} onChange={event => setInterval(event.target.value)} /></Field>
-      <button type="button" disabled={busy || !canStart || !queryList.length || !presetName.trim()} onClick={() => savePreset()}>Зберегти</button>
+      <button type="button" disabled={busy || !presetName.trim() || !(queryList.length || targetDraft.keywords.trim() || targetDraft.categories.trim())}
+        onClick={() => savePreset()}>Зберегти пресет</button>
       <button type="button" disabled={busy || !preset || !presetName.trim()} onClick={() => savePreset(true)}>Копіювати під новою назвою</button>
+      <button type="button" disabled={busy || !preset} onClick={() => perform(async () => {
+        await send(`web/preset/${preset}`); setTargetView('confirmed'); setTargetOffset(0); return 'Пресет застосовано.'
+      })}>Застосувати пресет</button>
+      <button type="button" disabled={busy || !preset || active} onClick={() => perform(async () => {
+        await send(`presets/${preset}/run`); return 'Пошук Telegram додано до черги.'
+      })}>Запустити пошук Telegram</button>
       <button type="button" disabled={busy || !preset} onClick={() => {
-        if (window.confirm('Видалити заготовку?')) perform(async () => {
-          await send(`presets/${preset}`, {}, 'DELETE'); selectPreset(0); return 'Заготовку видалено.'
+        if (window.confirm('Видалити пресет?')) perform(async () => {
+          await send(`presets/${preset}`, {}, 'DELETE'); selectPreset(0); return 'Пресет видалено.'
         })
-      }}>Видалити заготовку</button>
-    </div></details>
+      }}>Видалити пресет</button>
+    </div>
+      <div className="group-search-filters">
+        <Field label="Категорії та синоніми"><textarea rows={5} value={targetDraft.categories}
+          placeholder="Категорія | фраза | інша фраза" onChange={event => updateTarget('categories', event.target.value)} /></Field>
+        {targetLists.map(([key, label]) => <Field key={key} label={label}>
+          <textarea rows={3} value={targetDraft[key]} onChange={event => updateTarget(key, event.target.value)} />
+        </Field>)}
+        <Field label="Імпортувати ключові слова"><input type="file" accept=".csv,.txt" onChange={importKeywords} /></Field>
+        <Field label="Мінімум збігів фраз"><input type="number" min={1} max={20} value={targetDraft.minimum_matches}
+          onChange={event => updateTarget('minimum_matches', event.target.value)} /></Field>
+        <Field label="Інтервал вебпошуку у хвилинах"><input type="number" min={15} max={43200} value={targetDraft.minutes}
+          onChange={event => updateTarget('minutes', event.target.value)} /></Field>
+      </div>
+      <p>Додавайте значення з нового рядка. У категорії відокремлюйте назву й пошукові фрази знаком |. Кількість учасників і типи спільнот задаються у фільтрах пошуку.</p>
+      <div className="group-search-row">
+        {Object.entries({ text: 'Текст', photo: 'Фото', video: 'Відео', document: 'Документи',
+          link_previews: 'Попередній перегляд посилань' }).map(([key, label]) =>
+          <Check key={key} label={`Вимагати право · ${label}`} checked={targetDraft.rights.includes(key)}
+            onChange={on => updateTarget('rights', on ? [...targetDraft.rights, key] : targetDraft.rights.filter(value => value !== key))} />)}
+        <Check label="Підтвердити права вибраного акаунта" checked={targetDraft.account_rights}
+          onChange={on => updateTarget('account_rights', on)} />
+      </div>
+      <div className="group-search-row">
+        {webSettings.data?.engines.map(engine => <div key={engine.id}>
+          <Check label={engine.name} checked={engine.id in targetDraft.providers} onChange={on => {
+            const providers = { ...targetDraft.providers }
+            if (on) providers[engine.id] = engine.cap
+            else delete providers[engine.id]
+            updateTarget('providers', providers)
+          }} />
+          {engine.id in targetDraft.providers && <Field label={`Квота пресету · ${engine.name}`}>
+            <input type="number" min={1} max={engine.maximum} value={targetDraft.providers[engine.id]}
+              onChange={event => updateTarget('providers', { ...targetDraft.providers, [engine.id]: event.target.value })} />
+          </Field>}
+        </div>)}
+      </div>
+    </details>
     <div className="group-search-columns">
       <Card title="Пошукові запити">
         <Field label="Один запит на рядок"><textarea rows={12} value={queries} maxLength={16100}
@@ -354,9 +497,11 @@ export default function GroupSearchPage({ apiUrl }) {
     </div>
     <Card title="Керування пошуком">
       <div className="group-search-row">
-        <button type="button" className="group-search-primary" disabled={busy || active || !canStart || !queryList.length || !filters.kinds.length}
+        <button type="button" className="group-search-primary" disabled={busy || active || (!activePreset && (!canStart || !queryList.length || !filters.kinds.length))}
           onClick={() => perform(async () => {
-            await send('runs', options()); return 'Запит на пошук збережено.'
+            if (activePreset) await send(`presets/${activePreset}/run`)
+            else await send('runs', options())
+            return 'Запит на пошук збережено.'
           })}>Почати пошук</button>
         {[['pause', 'Пауза', running], ['resume', 'Відновити', run?.status === 'paused'],
           ['stop', 'Зупинити', active], ['repeat', 'Повторити пошук', run && !active]].map(([action, label, enabled]) =>
@@ -382,6 +527,7 @@ export default function GroupSearchPage({ apiUrl }) {
       </>}
       <dl className="group-search-metrics">{counts.map(([key, label]) => <div key={key}><dt>{label}</dt><dd>{run?.counters[key] ?? 0}</dd></div>)}</dl>
     </Card>
+    <details open={!activePreset}><summary>Журнал знайдених спільнот і експорт</summary>
     <Card title="Знайдені групи">
       <div className="group-search-row">
         <Field label="Назва, username, посилання або ID"><input value={search} maxLength={120} onChange={event => { setSearch(event.target.value); resetSelection() }} /></Field>
@@ -426,7 +572,7 @@ export default function GroupSearchPage({ apiUrl }) {
           onClick={() => exportData(format, exportScope)}>
           {format === 'copy' ? 'Копіювати список посилань' : `Експорт ${format.toUpperCase()}`}</button>)}
       </div>
-    </Card>
+    </Card></details>
     {focus && <Modal title="Деталі групи" onClose={() => setFocus(null)}>{detail.data && <>
       <strong>{detail.data.title}</strong><p>{detail.data.description || 'Опис недоступний.'}</p>
       <p>Пошукові запити: {detail.data.queries.join(', ') || '—'}</p><h3>Загальні права учасників</h3><Rights rights={detail.data.rights} />
