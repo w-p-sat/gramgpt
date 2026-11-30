@@ -15,7 +15,7 @@ from group_discovery_models import AUTOMATIC_PRESET, BOT_HISTORY, SEARCH_BOT, WE
 from group_discovery_service import ACTIVE, SearchFilters, SearchOptions, add_event, eligible_account, new_run
 from group_discovery_telegram import GroupSearchInterrupted
 from parser_search_bot import BOT_PROVIDER, HISTORY_PROVIDER, BotProtocolError, read_history_batch, search_page
-from parser_catalog import CATALOG, import_rows, iter_target_catalog
+from parser_catalog import CATALOG, import_rows, iter_target_catalog, lookup_usernames
 from parser_service import write_transaction
 from models import CoordinatorControl, CoordinatorTask
 from parser_source_api import control_verification
@@ -39,19 +39,54 @@ def verification_state(path, state=None):
                              JOIN config c ON c.id=v.id WHERE v.id=1""").fetchone()
 
 
-def verification_stats(path):
+def queue_audit(path, db, target, filters, catalog):
+    names = {row[0].lower() for row in db.execute("SELECT username FROM pending")}
+    evidence = lookup_usernames(catalog, names) if catalog else {}
+    audit = candidate_audit(path, target, filters, queued_names=names, catalog_evidence=evidence, connection=db)
+    return names, {row["username"]: row for row in audit if row["username"]}
+
+
+def checked_evidence(row):
+    return {**row.metadata_json, "title": row.title, "username": row.username.lower(), "kind": row.kind,
+            "language": row.language, "country": row.geography, "status": row.status,
+            "description": row.description, "members": row.members}
+
+
+def recent_checked_group(group, target, account, instant):
+    return (group.checked_at >= (instant - timedelta(days=7)).isoformat()
+            and (not target.verify_writing or not target.account_rights
+                 or group.metadata_json.get("checked_account_id") == account))
+
+
+def verification_stats(path, catalog=CATALOG, groups=()):
     with closing(connect(path)) as db:
         db.execute("BEGIN")
         state = db.execute("SELECT state FROM candidate_verification WHERE id=1").fetchone()[0]
         queued = db.execute("SELECT count(*) FROM pending").fetchone()[0]
         duplicates = db.execute("SELECT count(*) FROM web_candidate WHERE duplicate=1 OR outcome='duplicate'").fetchone()[0]
         options = json.loads(db.execute("SELECT options FROM config WHERE id=1").fetchone()[0])
+        target = TargetCriteria.model_validate(options["target"]) if options.get("target") is not None else None
+        filters = options.get("target_filters", {})
         ready = queued
-        if options.get("target") is not None:
-            names = {row[0] for row in db.execute("SELECT username FROM pending")}
-            audit = candidate_audit(path, TargetCriteria.model_validate(options["target"]), options.get("target_filters", {}))
-            ready = sum(item["username"] in names and item["audit_category"] == "candidate" for item in audit)
+        blocked = {}
+        groups_by_id = {group.id: group for group in groups}
+        groups_by_name = {group.username.lower(): group for group in groups if group.username}
+        if target is not None:
+            names, audit = queue_audit(path, db, target, filters, catalog)
+            instant = now()
+            for name in names:
+                item = audit.get(name)
+                group = groups_by_name.get(name)
+                recently_checked = recent_verdict(db, name, instant) or (
+                    group and recent_checked_group(group, target, options.get("verification_account"), instant))
+                reason = "recent_telegram_verification" if recently_checked else (
+                    "candidate_evidence_missing" if item is None else
+                    item["audit_reason"] if item["audit_category"] != "candidate" else None)
+                if reason:
+                    blocked[reason] = blocked.get(reason, 0) + 1
+            ready -= sum(blocked.values())
         reasons = {}
+        review_reasons = {}
         processed = 0
         confirmed = set()
         for row in db.execute("""
@@ -62,21 +97,35 @@ def verification_stats(path):
                   AND NOT EXISTS(SELECT 1 FROM pending p
                       WHERE p.request_id=c.request_id AND p.username=c.name COLLATE NOCASE)
             )
-            SELECT l.fingerprint,l.outcome,l.reason,i.telegram_id FROM latest l
+            SELECT l.fingerprint,l.name,l.outcome,l.reason,i.telegram_id FROM latest l
             LEFT JOIN web_identity i ON i.fingerprint=l.fingerprint WHERE l.rank=1
         """):
             processed += 1
-            if row["outcome"] in {"open", "closed", "review"} and row["reason"] not in {
+            reason = row["reason"]
+            if row["outcome"] in {"open", "closed", "review"} and reason not in {
                     "catalog_identity_conflict", "catalog_invalid_group"}:
-                confirmed.add(row["telegram_id"] or row["fingerprint"])
-            else:
-                reason = row["reason"]
-                reasons[reason] = reasons.get(reason, 0) + 1
+                if target is None:
+                    confirmed.add(row["telegram_id"] or row["fingerprint"])
+                    continue
+                group = groups_by_id.get(row["telegram_id"]) if row["telegram_id"] else groups_by_name.get(row["name"])
+                if group and group.username:
+                    category, reason = assess(checked_evidence(group), target, filters, checked=True,
+                                              account_id=options.get("verification_account"))
+                    if category == "confirmed":
+                        confirmed.add(group.id)
+                        continue
+                else:
+                    category, reason = "review", "target_missing_evidence"
+                if category == "review":
+                    review_reasons[reason] = review_reasons.get(reason, 0) + 1
+                    continue
+            reasons[reason] = reasons.get(reason, 0) + 1
         recent = db.execute("SELECT count(*) FROM candidate_completion WHERE checked_at>=?",
                             ((now() - timedelta(minutes=5)).isoformat(),)).fetchone()[0]
-        return {"state": state, "queued": queued, "eligible_queued": ready, "duplicates": duplicates,
+        return {"state": state, "queued": queued, "eligible_queued": ready, "queue_blocked": blocked, "duplicates": duplicates,
                 "processed": processed, "confirmed": len(confirmed),
-                "rejected": sum(reasons.values()), "reasons": reasons, "rate_per_minute": recent / 5}
+                "rejected": sum(reasons.values()), "reasons": reasons, "rate_per_minute": recent / 5,
+                "unconfirmed": sum(review_reasons.values()), "review_reasons": review_reasons}
 
 
 class Options(BaseModel):
@@ -171,10 +220,8 @@ def router(path=WEB_DB, sessions=None, *, dispatch_ready=None):
                 name = row.username.lower()
                 if (name not in names and row.id not in ids) or username("https://t.me/" + name) != name:
                     continue
-                evidence = {**row.metadata_json, "title": row.title, "username": name, "kind": row.kind,
-                            "language": row.language, "country": row.geography, "status": row.status,
-                            "description": row.description, "members": row.members}
-                if assess(evidence, target, filters, checked=True, account_id=options.get("verification_account"))[0] == "confirmed":
+                if assess(checked_evidence(row), target, filters, checked=True,
+                          account_id=options.get("verification_account"))[0] == "confirmed":
                     output.add(name)
         if not output:
             return Response(status_code=204)
@@ -371,14 +418,16 @@ def router(path=WEB_DB, sessions=None, *, dispatch_ready=None):
 
     @api.get("/verification")
     async def verification():
-        data = await asyncio.to_thread(verification_stats, path)
         allowed, retry_at = False, None
+        groups = []
         if sessions:
             async with sessions() as db:
+                groups = list(await db.scalars(select(DiscoveredGroup).where(DiscoveredGroup.username.is_not(None))))
                 allowed = await db.scalar(select(automation_allowed())) and (dispatch_ready is None or dispatch_ready())
                 pause = await db.scalar(select(CoordinatorControl).where(coordinator_pause_condition()))
                 if pause and pause.pause_reason == "rate_limit" and pause.paused_until:
                     retry_at = pause.paused_until.replace(tzinfo=timezone.utc)
+        data = await asyncio.to_thread(verification_stats, path, CATALOG, groups)
         rate = data["rate_per_minute"] if allowed and data["state"] == "running" else 0
         return {**data, "coordinator_ready": bool(allowed), "retry_at": retry_at, "rate_per_minute": rate,
                 "eta_seconds": 0 if not data["eligible_queued"] else ceil(60 * data["eligible_queued"] / rate) if rate else None}
@@ -537,23 +586,17 @@ async def run_bot_page(db, task_id, run, phone, target, filters, *, path=None, c
 def pending(path, catalog=None, options=None, *, checked=()):
     target = TargetCriteria.model_validate(options["target"]) if options and options.get("target") is not None else None
     eligible = None
-    if target:
-        audit = candidate_audit(path, target, options.get("target_filters", {}))
-        eligible = {item["username"]: item["request_id"] for item in audit if item["audit_category"] == "candidate"}
     with closing(connect(path)) as db, db:
-        if eligible is not None:
+        if target:
+            _, audit = queue_audit(path, db, target, options.get("target_filters", {}), catalog)
+            eligible = {name: item["request_id"] for name, item in audit.items()
+                        if item["audit_category"] == "candidate" and name not in checked}
             instant = now()
-            for name in eligible.keys() & set(checked):
-                entry = db.execute("DELETE FROM pending WHERE username=? COLLATE NOCASE AND run_id IS NULL RETURNING request_id",
-                                   (name,)).fetchone()
-                if entry:
-                    db.execute("""UPDATE web_candidate SET outcome='duplicate',duplicate=1,reason='recent_telegram_verification'
-                                  WHERE request_id=? AND fingerprint=?""", (entry[0], fingerprint(name)))
-                del eligible[name]
             # Reconsider stored decisions when the selected preset changes.
             db.executemany("""INSERT OR IGNORE INTO pending(request_id,username)
-                SELECT request_id,name FROM web_candidate WHERE request_id=? AND name=?
-                AND outcome IN ('target_review','target_irrelevant')""",
+                SELECT c.request_id,c.name FROM web_candidate c WHERE c.request_id=? AND c.name=?
+                AND c.outcome IN ('target_review','target_irrelevant')
+                AND NOT EXISTS (SELECT 1 FROM pending p WHERE p.username=c.name COLLATE NOCASE)""",
                            ((request_id, name) for name, request_id in eligible.items() if not recent_verdict(db, name, instant)))
         elif catalog is not None:
             names = [row[0] for row in db.execute("SELECT username FROM pending WHERE run_id IS NULL")]
@@ -746,9 +789,10 @@ async def reconcile(sessions, path, catalog):
             names = await asyncio.to_thread(inventory_candidates, catalog, target, criteria, checked)
         if not names:
             return
+        filters = SearchFilters.model_validate({**criteria, "kinds": kinds, "check_rights": target.verify_writing
+                                                if target else True})
         run = await new_run(db, SearchOptions(account_id=account, queries=["@" + name for name in names],
-                            filters=SearchFilters(kinds=kinds, check_rights=True,
-                                                  open_only=False, available_only=False), target=target))
+                                             filters=filters, target=target))
         run.filters = {**run.filters, WEB_VERIFICATION: True}
         with closing(connect(path)) as local, local:
             local.executemany("UPDATE pending SET run_id=? WHERE username=? AND run_id IS NULL",

@@ -653,7 +653,7 @@ export default function GroupSearchPage({ apiUrl }) {
         document.body.appendChild(link)
         link.click()
         link.remove()
-        setTimeout(() => URL.revokeObjectURL(url), 1000)
+        setTimeout(() => URL.revokeObjectURL(url), 30000)
         return 'TXT з іменами груп бота підготовлено.'
       }, setBotExportFeedback)}>Вивантажити підтверджені групи бота (.txt)</button>
       {botExportFeedback && <p role={botExportFeedback.error ? 'alert' : 'status'}>{botExportFeedback.text}</p>}
@@ -665,7 +665,7 @@ export default function GroupSearchPage({ apiUrl }) {
           filters: { open_only: false, available_only: false, check_rights: true } })
         return 'Перевірку групи додано до черги.'
       })} />
-    <CandidateVerification request={request} />
+    <CandidateVerification request={request} presetRevision={revision} />
     <details open><summary>07. Готова база груп та експорт</summary>
       <p>Підтверджені цільові групи, які відповідають вибраному пресету.</p>
     {activePreset ? <details open>

@@ -6,7 +6,7 @@ import json
 import re
 import sqlite3
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
+from contextlib import closing, nullcontext
 from datetime import datetime, timedelta
 from email.utils import parsedate_to_datetime
 from urllib.error import HTTPError
@@ -74,6 +74,10 @@ CREATE TABLE IF NOT EXISTS candidate_completion (
 CREATE TABLE IF NOT EXISTS web_target_decision (
     request_id INTEGER NOT NULL, fingerprint TEXT NOT NULL, criteria TEXT NOT NULL,
     category TEXT NOT NULL, reason TEXT NOT NULL,
+    PRIMARY KEY(request_id,fingerprint)
+);
+CREATE TABLE IF NOT EXISTS web_candidate_evidence (
+    request_id INTEGER NOT NULL, fingerprint TEXT NOT NULL, metadata TEXT NOT NULL,
     PRIMARY KEY(request_id,fingerprint)
 );
 CREATE TABLE IF NOT EXISTS web_request_preset (
@@ -370,14 +374,21 @@ def preset_options(current, preset):
     options = preset.options
     target = TargetCriteria.model_validate(options.get("target") or {"keywords": options["queries"]})
     return {**current, "preset_id": preset.id, "preset_name": preset.name, "target": target.model_dump(),
-            "target_filters": options.get("filters", {}),
+            "target_filters": {**options.get("filters", {}), "check_rights": target.verify_writing},
             "verification_account": options.get("account_id") or current.get("verification_account"),
             "minutes": target.minutes}
 
 
-def target_key(target, filters):
+def raw_target_key(target, filters):
     criteria = target.model_dump(exclude={"providers", "minutes"})
     return fingerprint(json.dumps([criteria, filters], sort_keys=True, ensure_ascii=False))
+
+
+def target_key(target, filters):
+    return raw_target_key(target, {**(filters or {}), "check_rights": target.verify_writing})
+
+
+EVIDENCE_FIELDS = ("title", "description", "kind", "language", "country", "members", "status")
 
 
 def capture(db, request_id, links, known, *, target=None, filters=None, verify_unclassified=False):
@@ -408,6 +419,11 @@ def capture(db, request_id, links, known, *, target=None, filters=None, verify_u
         if name and decision and result.rowcount:
             db.execute("INSERT INTO web_target_decision VALUES(?,?,?,?,?)",
                        (request_id, identity, target_key(target, filters), *decision))
+        if name and result.rowcount:
+            evidence = {key: row[key] for key in EVIDENCE_FIELDS if row.get(key) is not None}
+            if evidence:
+                db.execute("INSERT INTO web_candidate_evidence VALUES(?,?,?)",
+                           (request_id, identity, json.dumps(evidence, ensure_ascii=False)))
         if name and not result.rowcount:
             repeats += 1
         if name and outcome == "pending":
@@ -416,30 +432,56 @@ def capture(db, request_id, links, known, *, target=None, filters=None, verify_u
     return names
 
 
-def candidate_audit(path, target, filters):
+def candidate_audit(path, target, filters, *, queued_names=None, catalog_evidence=None, connection=None):
     if not path.exists():
         return []
-    with closing(connect(path)) as db:
+    with (nullcontext(connection) if connection is not None else closing(connect(path))) as db:
         decisions = db.execute("SELECT 1 FROM sqlite_master WHERE name='web_target_decision'").fetchone()
-        join = ("LEFT JOIN web_target_decision d ON d.request_id=c.request_id AND d.fingerprint=c.fingerprint "
-                "AND d.criteria=?") if decisions else ""
-        extra = "d.category,d.reason AS target_reason" if decisions else "NULL AS category,NULL AS target_reason"
-        rows = db.execute(f"""WITH latest AS (
+        key = target_key(target, filters)
+        legacy = raw_target_key(target, filters)
+        opposite = raw_target_key(target, {**(filters or {}), "check_rights": not target.verify_writing})
+        saved = {}
+        if decisions:
+            for entry in db.execute("SELECT * FROM web_target_decision WHERE criteria IN (?,?,?)", (key, legacy, opposite)):
+                fingerprint_key = (entry["request_id"], entry["fingerprint"])
+                if fingerprint_key not in saved or entry["criteria"] == key:
+                    saved[fingerprint_key] = (entry["category"], entry["reason"])
+        evidence = {}
+        if db.execute("SELECT 1 FROM sqlite_master WHERE name='web_candidate_evidence'").fetchone():
+            for entry in db.execute("SELECT fingerprint,metadata FROM web_candidate_evidence ORDER BY request_id DESC"):
+                evidence.setdefault(entry["fingerprint"], []).append(json.loads(entry["metadata"]))
+        rows = db.execute("""WITH latest AS (
             SELECT *, row_number() OVER(PARTITION BY fingerprint ORDER BY request_id DESC) AS rank
             FROM web_candidate WHERE outcome NOT IN ('invalid_link','duplicate')
-        ) SELECT c.*, {extra} FROM latest c {join} WHERE c.rank=1 ORDER BY c.request_id DESC,c.fingerprint""",
-                          (target_key(target, filters),) if decisions else ())
+        ) SELECT * FROM latest WHERE rank=1 ORDER BY request_id DESC,fingerprint""")
         items = []
+        order = {"candidate": 0, "review": 1, "irrelevant": 2, "rejected": 3}
         for row in rows:
             item = {"username": row["name"], "fingerprint": row["fingerprint"]}
             if row["outcome"] in {"channel", "bot_profile", "unavailable"}:
                 category, reason = "rejected", row["reason"]
             elif row["outcome"] == "unknown":
                 category, reason = "review", row["reason"]
-            elif row["category"]:
-                category, reason = row["category"], row["target_reason"]
             else:
-                category, reason = assess(item, target, filters, public=True)
+                observations = evidence.get(row["fingerprint"], [])
+                catalog_row = (catalog_evidence or {}).get(row["name"])
+                if catalog_row:
+                    observations = [catalog_row, *observations]
+                decisions_for_name = [assess({**metadata, **item}, target, filters, public=True)
+                                      for metadata in observations]
+                previous = saved.get((row["request_id"], row["fingerprint"]))
+                if previous:
+                    decisions_for_name.append(previous)
+                if catalog_row and decisions_for_name[0][0] == "rejected":
+                    category, reason = decisions_for_name[0]
+                elif decisions_for_name:
+                    category, reason = min(decisions_for_name, key=lambda verdict: order[verdict[0]])
+                else:
+                    category, reason = assess(item, target, filters, public=True)
+                if (queued_names is not None and row["name"]
+                        and (row["name"] in queued_names or previous == ("review", "target_missing_evidence"))
+                        and (category, reason) == ("review", "target_missing_evidence")):
+                    category, reason = "candidate", "awaiting_telegram"
             items.append({**item, "request_id": row["request_id"], "audit_category": category, "audit_reason": reason})
         return items
 

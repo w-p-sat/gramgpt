@@ -416,6 +416,51 @@ class GroupDiscoveryTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((await self.api(client, "GET", "/runs")).json()[0]["position"], 0)
             await self.api(client, "POST", f"/runs/{run['id']}/stop")
 
+    async def test_web_verification_separates_queue_admission_from_preset_confirmation(self):
+        web = self.catalog.with_name("verification_web.db")
+        init_web(web)
+        configure_web({"verification_account": 1, "target": {"keywords": ["astronomy"], "languages": ["ru"]},
+                       "target_filters": {"min_members": 100, "max_members": 200, "check_rights": True}}, web)
+        with closing(connect(web)) as db, db:
+            db.execute("INSERT INTO request(id,provider,query,at,cycle,status) VALUES(1,'wikimedia','fixture',?,'fixture','ok')",
+                       (now().isoformat(),))
+            names = capture(db, 1, [f"https://t.me/group_{value}" for value in (101, 102, 103, 104)], {})
+            db.executemany("INSERT INTO pending(request_id,username) VALUES(1,?)", ((name,) for name in names))
+        app = FastAPI()
+        app.include_router(web_router(web, self.sessions))
+        async with self.backend(automation_on=False) as (client, _), fixtures.AsyncClient(
+                transport=fixtures.ASGITransport(app=app), base_url="http://test") as web_client:
+            await self.seed()
+            before = (await self.api(web_client, "GET", "/web/verification")).json()
+            self.assertEqual((before["eligible_queued"], before["confirmed"]), (4, 0))
+            await client.put("/api/coordinator/automation", json={"enabled": True})
+            await self.api(web_client, "POST", "/web/verification/start")
+            await reconcile(self.sessions, web, self.catalog)
+            run = (await self.api(client, "GET", "/runs")).json()[0]
+            self.assertEqual((run["filters"]["min_members"], run["filters"]["max_members"]), (100, 200))
+            self.assertFalse(run["filters"]["check_rights"])
+
+            async def lookup(_phone, *, username, check_rights, **_kwargs):
+                self.assertFalse(check_rights)
+                identifier = int(username.split("_")[-1])
+                title = "Astronomy" if identifier == 103 else "Astronomy учёные"
+                row = snapshot(-identifier, title, False)
+                row.update(description="", members=99 if identifier == 102 else 150,
+                           public_access=identifier != 104)
+                return [row]
+
+            self.search.side_effect = lookup
+            await client.post("/api/coordinator/start")
+            async with asyncio.timeout(30):
+                while (await self.api(client, "GET", "/runs")).json()[0]["status"] != "completed":
+                    await asyncio.sleep(.1)
+            await reconcile(self.sessions, web, self.catalog)
+            data = (await self.api(web_client, "GET", "/web/verification")).json()
+            self.assertEqual((data["queued"], data["processed"], data["confirmed"], data["rejected"], data["unconfirmed"]),
+                             (0, 4, 1, 2, 1))
+            self.assertEqual(data["reasons"], {"target_members": 1, "telegram_group_unavailable": 1})
+            self.assertEqual(data["review_reasons"], {"target_missing_evidence": 1})
+
     async def test_web_candidate_controls_preserve_progress_and_respect_floodwait(self):
         web = self.catalog.with_name("verification_web.db")
         init_web(web)

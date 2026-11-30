@@ -27,6 +27,13 @@ const reasons = {
   telegram_unauthorized: 'Акаунт Telegram не авторизовано', telegram_unavailable: 'Telegram недоступний',
   telegram_failed: 'Помилка перевірки Telegram', verification_expired: 'Строк очікування перевірки минув',
   legacy_no_verdict: 'Попередня версія не зберегла причину', legacy_public_group: 'Знайдено збережений результат перевірки',
+  candidate_evidence_missing: 'Немає запису джерела',
+  target_missing_evidence: 'Бракує даних для остаточного підтвердження',
+  target_keywords: 'Тематика не відповідає пресету', target_stop_word: 'Виявлено стоп-слово',
+  target_language: 'Мова не відповідає пресету', target_country: 'Країна не відповідає пресету',
+  target_members: 'Кількість учасників поза межами пресету', target_kind: 'Тип спільноти не відповідає пресету',
+  target_not_group: 'Запис не є групою', target_unavailable: 'Група недоступна', target_activity: 'Активність поза межами пресету',
+  target_rights: 'Права не відповідають пресету', target_rights_unknown: 'Права не підтверджено',
 }
 
 const verificationActions = [
@@ -36,11 +43,11 @@ const verificationActions = [
   ['stop', 'Зупинити', null],
 ]
 
-export function CandidateVerification({ request }) {
+export function CandidateVerification({ request, presetRevision }) {
   const [revision, setRevision] = useState(0)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
-  const { data, error: loadError } = useData(request, root + '/verification', revision, 5000)
+  const { data, error: loadError } = useData(request, root + '/verification', `${revision}:${presetRevision}`, 5000)
   const format = new Intl.NumberFormat('uk-UA', { maximumFractionDigits: 1 })
 
   async function control(action) {
@@ -71,21 +78,29 @@ export function CandidateVerification({ request }) {
         : !data.coordinator_ready && <p>Перевірка очікує готовності координатора.</p>}
       <dl className="group-search-metrics">
         <div><dt>Кандидати в черзі</dt><dd>{format.format(data.queued)}</dd></div>
-        {data.eligible_queued != null && data.eligible_queued !== data.queued &&
-          <div><dt>Відповідають активному пресету</dt><dd>{format.format(data.eligible_queued)}</dd></div>}
+        {data.eligible_queued != null &&
+          <div><dt>Допущені до перевірки</dt><dd>{format.format(data.eligible_queued)}</dd></div>}
         <div><dt>Опрацьовані кандидати</dt><dd>{format.format(data.processed)}</dd></div>
         <div><dt>Підтверджені групи</dt><dd>{format.format(data.confirmed)}</dd></div>
         <div><dt>Відхилені кандидати</dt><dd>{format.format(data.rejected)}</dd></div>
+        {data.unconfirmed > 0 && <div><dt>Потребують даних</dt><dd>{format.format(data.unconfirmed)}</dd></div>}
         <div><dt>Дублікати</dt><dd>{format.format(data.duplicates ?? 0)}</dd></div>
         <div><dt>Поточна швидкість перевірки</dt><dd>{format.format(data.rate_per_minute)} / хв</dd></div>
         <div><dt>Орієнтовний час завершення</dt>
           <dd>{data.eta_seconds == null ? 'Ще не розраховано' : data.eta_seconds === 0 ? 'Немає записів до перевірки'
             : `Приблизно ${format.format(Math.ceil(data.eta_seconds / 60))} хв`}</dd></div>
       </dl>
+      {Object.keys(data.queue_blocked ?? {}).length > 0 && <>
+        <h3>Причини недопуску до перевірки</h3>
+        <ul>{Object.entries(data.queue_blocked).map(([reason, count]) =>
+          <li key={reason}>{reasons[reason] ?? reason} · {format.format(count)}</li>)}</ul>
+      </>}
       <h3>Причини відхилення</h3>
       {data.rejected ? <ul>{Object.entries(data.reasons).sort((a, b) => b[1] - a[1]).map(([reason, count]) =>
         <li key={reason}>{reasons[reason] ?? 'Інша причина'} · {format.format(count)}</li>)}</ul>
         : <p>Відхилених кандидатів поки немає.</p>}
+      {data.unconfirmed > 0 && <ul aria-label="Причини непідтвердження">{Object.entries(data.review_reasons).map(([reason, count]) =>
+        <li key={reason}>{reasons[reason] ?? reason} · {format.format(count)}</li>)}</ul>}
     </>}
   </details>
 }

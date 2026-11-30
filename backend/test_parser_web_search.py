@@ -67,7 +67,8 @@ class WebSearchTests(unittest.TestCase):
         self.assertEqual({item["username"]: item["audit_category"] for item in candidate_audit(self.db, target, {})},
                          {"orbit_club": "candidate", "orbit_channel": "rejected"})
         self.assertEqual(pending(self.db, self.catalog, options, checked={"orbit_club"}), [])
-        self.assertEqual(diagnostics(self.db)["duplicates"], 1)
+        self.assertEqual(diagnostics(self.db)["duplicates"], 0)
+        self.assertEqual(pending(self.db, self.catalog, options), ["orbit_club"])
 
     def test_target_preset_queries_quota_and_triage(self):
         astronomy = TargetCriteria(categories={"Астрономія": ["телескоп", "зорі"]},
@@ -88,12 +89,14 @@ class WebSearchTests(unittest.TestCase):
         tick(self.db, self.catalog, urls=urls)
         tick(self.db, self.catalog, urls=urls)
         urls.assert_called_once_with("wikimedia", "site:t.me телескоп", "")
-        self.assertEqual(pending(self.db, self.catalog, options), ["sky_club"])
+        self.assertEqual(pending(self.db, self.catalog, options), ["sky_club", "unknown_kind"])
         outcomes = {row["username"]: row["audit_category"] for row in candidate_audit(self.db, astronomy, {})}
         self.assertEqual(outcomes, {"sky_club": "candidate", "sky_channel": "rejected", "sky_robotbot": "rejected",
                                     "sky_sales": "irrelevant", "recipes_forum": "irrelevant", "unknown_kind": "review"})
         cooking = TargetCriteria(keywords=["рецепти"], providers={"wikimedia": 1})
         configure({"preset_id": 2, "target": cooking.model_dump()}, self.db)
+        self.assertIn("recipes_forum", pending(self.db, self.catalog, {"target": cooking.model_dump()}))
+        self.assertNotIn("sky_club", pending(self.db, self.catalog, {"target": cooking.model_dump()}))
         tick(self.db, self.catalog, urls=urls)
         self.assertEqual(urls.call_args.args[1], "site:t.me рецепти")
         self.assertEqual(len(history(self.db)), 2)

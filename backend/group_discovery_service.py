@@ -8,7 +8,7 @@ from sqlalchemy import func, select, update
 from sqlalchemy.dialects.sqlite import insert
 
 from automation_control import automation_allowed
-from group_discovery_models import AUTOMATIC_PRESET, SEARCH_BOT, DiscoveredGroup, GroupSearchEvent, GroupSearchMatch, GroupSearchPreset, GroupSearchRun
+from group_discovery_models import AUTOMATIC_PRESET, SEARCH_BOT, WEB_VERIFICATION, DiscoveredGroup, GroupSearchEvent, GroupSearchMatch, GroupSearchPreset, GroupSearchRun
 from group_discovery_telegram import GroupSearchInterrupted, discover_public_groups
 from models import CoordinatorTask, TelegramAccount, TelegramAccountAvailability
 from parser_catalog import CATALOG, lookup_usernames, search as search_catalog
@@ -212,6 +212,7 @@ class GroupDiscovery:
             await run_bot_page(db, task.id, run, phone, target, filters.model_dump())
             return
         coordinated = bool(run.filters.get(AUTOMATIC_PRESET)) and not keyword.startswith("@")
+        verify_target = bool(run.filters.get(WEB_VERIFICATION) and target)
         recent = set()
         if coordinated:
             cached = select(DiscoveredGroup.id).where(DiscoveredGroup.checked_at >= (now() - timedelta(days=7)).isoformat())
@@ -229,7 +230,7 @@ class GroupDiscovery:
         def needs_details(snapshot):
             language, _ = thematic_fields(snapshot["title"], None)
             category, _ = assess(snapshot, target, criteria, public=True)
-            return (bool(target.languages and not language) or category == "review"
+            return (bool((target.languages or filters.language) and not language) or category == "review"
                     or bool(target.countries or target.cities or target.professions or filters.description or filters.stop_words or target.stop_words)
                     or (snapshot["members"] is None and (filters.min_members is not None or filters.max_members is not None))
                     or filters.max_slow_mode is not None or filters.min_online is not None)
@@ -313,11 +314,13 @@ class GroupDiscovery:
                 language, geography = group.language or language, group.geography or geography
             if not expected and snapshot["kind"] not in filters.kinds:
                 continue
-            if not expected and not matches_filters(snapshot, language, geography, filters):
+            if not expected and not verify_target and not matches_filters(snapshot, language, geography, filters):
                 continue
             if expected and group is None:
                 continue
             if direct and snapshot["kind"] in ("group", "supergroup"):
+                if verify_target and snapshot.get("public_access") is False:
+                    snapshot = {**snapshot, "status": "unavailable"}
                 state = snapshot["status"]
                 diagnose("open" if state == "limited" else state, {
                     "open": "telegram_public_text_allowed", "limited": "telegram_public_text_allowed",

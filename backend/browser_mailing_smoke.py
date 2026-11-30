@@ -676,7 +676,21 @@ async def exercise_bot_export(page, base, fixture, web, downloads):
     await page.click("Парсер")
     await page.click("03. Пошук через Telegram-ботів")
     button = "Вивантажити підтверджені групи бота (.txt)"
-    await page.click(button)
+
+    async def click_export():
+        point = await page.wait(f"""(() => {{
+            const button = [...document.querySelectorAll('button')]
+                .find(node => node.textContent === {json.dumps(button)} && !node.disabled);
+            if (!button) return null;
+            button.scrollIntoView({{block:'center'}});
+            const rect = button.getBoundingClientRect();
+            if (!rect.width || !rect.height) return null;
+            return {{x: rect.x + rect.width / 2, y: rect.y + rect.height / 2}};
+        }})()""")
+        for event in ("mousePressed", "mouseReleased"):
+            await page.call("Input.dispatchMouseEvent", type=event, button="left", clickCount=1, **point)
+
+    await click_export()
     await page.contains("Немає підтверджених груп бота за активним пресетом.")
     assert not list(downloads.iterdir())
     async with fixture.sessions() as db:
@@ -686,11 +700,15 @@ async def exercise_bot_export(page, base, fixture, web, downloads):
                                    kind="supergroup", status="open", metadata_json={"public_access": True},
                                    first_seen_at=stamp, checked_at=stamp))
         await db.commit()
-    await page.click(button)
+    await click_export()
     file = downloads / "en-searchbot-groups.txt"
-    async with asyncio.timeout(10):
-        while not file.is_file():
-            await asyncio.sleep(.1)
+    try:
+        async with asyncio.timeout(15):
+            while not file.is_file():
+                await asyncio.sleep(.1)
+    except TimeoutError:
+        feedback = await page.evaluate("[...document.querySelectorAll('[role=status],[role=alert]')].map(e=>e.textContent)")
+        raise AssertionError(f"TXT download missing. Feedback: {feedback!r}") from None
     assert file.read_bytes() == "@sky_group\n@stars_group\n".encode("utf-8")
     content_type = await page.evaluate("""fetch('/api/group-search/web/bot/usernames')
         .then(response => response.headers.get('content-type'))""")
