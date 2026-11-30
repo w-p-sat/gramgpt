@@ -1,5 +1,7 @@
+from datetime import datetime, timezone
+
 from pydantic import BaseModel, StrictBool
-from sqlalchemy import and_, select, update
+from sqlalchemy import and_, or_, select, update
 from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -27,7 +29,15 @@ def automation_allowed(*, allow_paused: bool = False):
     ).exists()
     if allow_paused:
         return enabled
-    return and_(enabled, ~select(CoordinatorControl.id).where(CoordinatorControl.id == 1).exists())
+    return and_(enabled, ~select(CoordinatorControl.id).where(coordinator_pause_condition()).exists())
+
+
+def coordinator_pause_condition():
+    utc_now = datetime.now(timezone.utc).replace(tzinfo=None)
+    return and_(CoordinatorControl.id == 1, or_(
+        CoordinatorControl.pause_reason != "rate_limit", CoordinatorControl.paused_until.is_(None),
+        CoordinatorControl.paused_until > utc_now,
+    ))
 
 
 async def get_automation(db: AsyncSession) -> AutomationState:

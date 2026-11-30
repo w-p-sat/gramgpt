@@ -522,7 +522,7 @@ async def exercise_target_presets(page, base, fixture, web, catalog, downloads):
         return [{"url": "https://t.me/cooking_new", "title": "Рецепти", "description": "Рецепти у спільноті"}]
 
     searches = Mock(side_effect=results)
-    fixture.enterContext(patch("parser_web_api.tick", side_effect=lambda *args: tick(*args, urls=searches)))
+    fixture.enterContext(patch("parser_web_api.tick", side_effect=lambda *args, **kwargs: tick(*args, urls=searches, **kwargs)))
     await page.call("Page.enable")
     await page.call("Emulation.setDeviceMetricsOverride", width=1500, height=1100, deviceScaleFactor=1, mobile=False)
     await page.call("Page.navigate", url=base + "/index.html")

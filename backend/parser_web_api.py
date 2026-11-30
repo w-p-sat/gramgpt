@@ -10,7 +10,7 @@ from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel, Field, SecretStr
 from sqlalchemy import func, select
 
-from automation_control import automation_allowed
+from automation_control import automation_allowed, coordinator_pause_condition
 from group_discovery_models import AUTOMATIC_PRESET, SEARCH_BOT, WEB_VERIFICATION, DiscoveredGroup, GroupSearchPreset, GroupSearchRun
 from group_discovery_service import ACTIVE, SearchFilters, SearchOptions, add_event, eligible_account, new_run
 from group_discovery_telegram import GroupSearchInterrupted
@@ -136,7 +136,7 @@ def router(path=WEB_DB, sessions=None, *, dispatch_ready=None):
         filters = options.get("target_filters", {})
         async with sessions() as db:
             rows = await db.scalars(select(DiscoveredGroup).where(
-                DiscoveredGroup.username.is_not(None), DiscoveredGroup.status.in_(("open", "limited")),
+                DiscoveredGroup.username.is_not(None), DiscoveredGroup.status != "unavailable",
             ))
             output = set()
             for row in rows:
@@ -307,7 +307,7 @@ def router(path=WEB_DB, sessions=None, *, dispatch_ready=None):
         if sessions:
             async with sessions() as db:
                 allowed = await db.scalar(select(automation_allowed())) and (dispatch_ready is None or dispatch_ready())
-                pause = await db.get(CoordinatorControl, 1)
+                pause = await db.scalar(select(CoordinatorControl).where(coordinator_pause_condition()))
                 if pause and pause.pause_reason == "rate_limit" and pause.paused_until:
                     retry_at = pause.paused_until.replace(tzinfo=timezone.utc)
         rate = data["rate_per_minute"] if allowed and data["state"] == "running" else 0
@@ -628,7 +628,7 @@ async def reconcile(sessions, path, catalog):
             cached = select(func.lower(DiscoveredGroup.username)).where(
                 DiscoveredGroup.username.is_not(None), DiscoveredGroup.checked_at >= (now() - timedelta(days=7)).isoformat(),
             )
-            if target.account_rights:
+            if target.verify_writing and target.account_rights:
                 cached = cached.where(func.json_extract(DiscoveredGroup.metadata_json, "$.checked_account_id") == account)
             recent = set(await db.scalars(cached))
         names = await asyncio.to_thread(pending, path, catalog, options, checked=recent)
@@ -676,7 +676,7 @@ async def worker(sessions, path=WEB_DB, catalog=CATALOG):
     stop = asyncio.Event()
 
     async def search():
-        await asyncio.to_thread(tick, path, catalog)
+        await asyncio.to_thread(tick, path, catalog, parallel=True)
 
     async def verify():
         async with verification_lock:

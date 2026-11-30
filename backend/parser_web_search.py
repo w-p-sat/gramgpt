@@ -5,6 +5,7 @@ import itertools
 import json
 import re
 import sqlite3
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from datetime import datetime, timedelta
 from email.utils import parsedate_to_datetime
@@ -564,7 +565,76 @@ def refresh_tavily(path=WEB_DB, available=tavily_available):
                        (remaining, value))
 
 
-def tick(path=WEB_DB, catalog=CATALOG, *, urls=query_results, archive=current_archive, available=tavily_available):
+def engine_tick(path, catalog, row, scan_id, at, options, selected, target, caps, preset_id, urls, archive, available):
+    with closing(connect(path)) as db:
+        provider = row["id"]
+        if caps is not None and provider not in caps:
+            return
+        if db.execute("SELECT state FROM config").fetchone()[0] != "running":
+            return
+        work = db.execute("""SELECT position,query,state FROM scan_work WHERE scan_id=? AND provider=?
+            AND state IN ('pending','sending') ORDER BY position LIMIT 1""", (scan_id, provider)).fetchone()
+        if not work or work["state"] == "sending" or row["retry_after"] and row["retry_after"] > at.isoformat():
+            return
+        if usage(db, provider) >= row["cap"]:
+            with db:
+                update_engine(db, provider, "quota", remaining=0, until=quota_reset(provider, at))
+            return
+        if caps is not None and preset_usage(db, provider, preset_id) >= caps[provider]:
+            with db:
+                db.execute("UPDATE scan_work SET state='preset_quota' WHERE scan_id=? AND provider=? AND state='pending'",
+                           (scan_id, provider))
+            return
+        request_id, remaining = None, None
+        try:
+            query = work["query"] if provider != "commoncrawl" else archive() + " " + work["query"]
+            key = protect(row["secret"], decrypt=True).decode() if row["secret"] else ""
+            if provider == "tavily":
+                remaining = available(key)
+            with db:
+                db.execute("BEGIN IMMEDIATE")
+                live = db.execute("SELECT enabled,cap,secret FROM engine WHERE id=?", (provider,)).fetchone()
+                active = db.execute("SELECT 1 FROM config WHERE state='running' AND options=?", (selected,)).fetchone()
+                if (not active or not live["enabled"] or live["secret"] != row["secret"] or usage(db, provider) >= live["cap"]
+                        or caps is not None and preset_usage(db, provider, preset_id) >= caps[provider]):
+                    return
+                claimed = db.execute("""UPDATE scan_work SET state='sending' WHERE scan_id=? AND provider=?
+                    AND position=? AND state='pending'""", (scan_id, provider, work["position"]))
+                if not claimed.rowcount:
+                    return
+                request_id = db.execute("INSERT INTO request(provider,query,at,cycle,status) VALUES(?,?,?,?,?)",
+                                        (provider, query, at.isoformat(), cycle(provider), "reserved")).lastrowid
+                if preset_id is not None:
+                    db.execute("INSERT INTO web_request_preset VALUES(?,?)", (request_id, preset_id))
+                db.execute("UPDATE scan_work SET request_id=? WHERE scan_id=? AND provider=? AND position=?",
+                           (request_id, scan_id, provider, work["position"]))
+            links = urls(provider, query, key)
+            names = set(filter(None, (username(link["url"] if isinstance(link, dict) else link, allow_bot=True) for link in links)))
+            existing = known_candidates(catalog, names, at)
+            with db:
+                db.execute("UPDATE request SET status='ok',count=? WHERE id=?", (len(names), request_id))
+                db.execute("UPDATE scan_work SET state='done' WHERE request_id=?", (request_id,))
+                candidates = capture(db, request_id, links, existing, target=target, filters=options.get("target_filters", {}))
+                db.executemany("INSERT OR IGNORE INTO pending(request_id,username) VALUES(?,?)",
+                               ((request_id, name) for name in sorted(candidates)))
+                next_request = (now() + timedelta(minutes=1)).isoformat() if provider == "telediscover" else None
+                db.execute("UPDATE engine SET status='ready',retry_after=?,remaining_remote=? WHERE id=? AND secret IS ?",
+                           (next_request, remaining - 1 if remaining is not None else None, provider, row["secret"]))
+        except Exception as error:
+            http = error.code if isinstance(error, HTTPError) else None
+            outcome = ("rate_limited" if http == 429 else "quota"
+                       if isinstance(error, QuotaError) or http in (402, 432, 433) else "error")
+            with db:
+                current = db.execute("SELECT secret FROM engine WHERE id=?", (provider,)).fetchone()
+                if current["secret"] == row["secret"]:
+                    update_engine(db, provider, outcome,
+                                  hours=24 if outcome in ("quota", "rate_limited") or http in (401, 403) else 1,
+                                  remaining=0 if outcome == "quota" else None, until=retry_time(error, provider, at))
+                if request_id:
+                    db.execute("UPDATE request SET status=? WHERE id=?", (outcome, request_id))
+                    db.execute("UPDATE scan_work SET state='pending',request_id=NULL WHERE request_id=?", (request_id,))
+
+def tick(path=WEB_DB, catalog=CATALOG, *, urls=query_results, archive=current_archive, available=tavily_available, parallel=False):
     """Perform at most one request per enabled provider per worker heartbeat."""
     with closing(connect(path)) as db:
         at = now()
@@ -581,73 +651,17 @@ def tick(path=WEB_DB, catalog=CATALOG, *, urls=query_results, archive=current_ar
             caps = provider_caps(options)
             preset_id = options.get("preset_id")
             scan_id = scan["id"] if scan and not scan["completed_at"] else start_scan(db, options, at)
-        for row in db.execute("SELECT * FROM engine WHERE enabled=1 ORDER BY id").fetchall():
-            provider = row["id"]
-            if caps is not None and provider not in caps:
-                continue
-            if db.execute("SELECT state FROM config").fetchone()[0] != "running":
-                return
-            work = db.execute("""SELECT position,query,state FROM scan_work WHERE scan_id=? AND provider=?
-                AND state IN ('pending','sending') ORDER BY position LIMIT 1""", (scan_id, provider)).fetchone()
-            if not work or work["state"] == "sending" or row["retry_after"] and row["retry_after"] > at.isoformat():
-                continue
-            if usage(db, provider) >= row["cap"]:
-                with db:
-                    update_engine(db, provider, "quota", remaining=0, until=quota_reset(provider, at))
-                continue
-            if caps is not None and preset_usage(db, provider, preset_id) >= caps[provider]:
-                with db:
-                    db.execute("UPDATE scan_work SET state='preset_quota' WHERE scan_id=? AND provider=? AND state='pending'",
-                               (scan_id, provider))
-                continue
-            request_id, remaining = None, None
-            try:
-                query = work["query"] if provider != "commoncrawl" else archive() + " " + work["query"]
-                key = protect(row["secret"], decrypt=True).decode() if row["secret"] else ""
-                if provider == "tavily":
-                    remaining = available(key)
-                with db:
-                    db.execute("BEGIN IMMEDIATE")
-                    live = db.execute("SELECT enabled,cap,secret FROM engine WHERE id=?", (provider,)).fetchone()
-                    active = db.execute("SELECT state FROM config").fetchone()[0] == "running"
-                    if (not active or not live["enabled"] or live["secret"] != row["secret"] or usage(db, provider) >= live["cap"]
-                            or caps is not None and preset_usage(db, provider, preset_id) >= caps[provider]):
-                        continue
-                    claimed = db.execute("""UPDATE scan_work SET state='sending' WHERE scan_id=? AND provider=?
-                        AND position=? AND state='pending'""", (scan_id, provider, work["position"]))
-                    if not claimed.rowcount:
-                        continue
-                    request_id = db.execute("INSERT INTO request(provider,query,at,cycle,status) VALUES(?,?,?,?,?)",
-                                            (provider, query, at.isoformat(), cycle(provider), "reserved")).lastrowid
-                    if preset_id is not None:
-                        db.execute("INSERT INTO web_request_preset VALUES(?,?)", (request_id, preset_id))
-                    db.execute("UPDATE scan_work SET request_id=? WHERE scan_id=? AND provider=? AND position=?",
-                               (request_id, scan_id, provider, work["position"]))
-                links = urls(provider, query, key)
-                names = set(filter(None, (username(link["url"] if isinstance(link, dict) else link, allow_bot=True) for link in links)))
-                existing = known_candidates(catalog, names, at)
-                with db:
-                    db.execute("UPDATE request SET status='ok',count=? WHERE id=?", (len(names), request_id))
-                    db.execute("UPDATE scan_work SET state='done' WHERE request_id=?", (request_id,))
-                    candidates = capture(db, request_id, links, existing, target=target, filters=options.get("target_filters", {}))
-                    db.executemany("INSERT OR IGNORE INTO pending(request_id,username) VALUES(?,?)",
-                                   ((request_id, name) for name in sorted(candidates)))
-                    next_request = (now() + timedelta(minutes=1)).isoformat() if provider == "telediscover" else None
-                    db.execute("UPDATE engine SET status='ready',retry_after=?,remaining_remote=? WHERE id=? AND secret IS ?",
-                               (next_request, remaining - 1 if remaining is not None else None, provider, row["secret"]))
-            except Exception as error:
-                http = error.code if isinstance(error, HTTPError) else None
-                outcome = ("rate_limited" if http == 429 else "quota"
-                           if isinstance(error, QuotaError) or http in (402, 432, 433) else "error")
-                with db:
-                    current = db.execute("SELECT secret FROM engine WHERE id=?", (provider,)).fetchone()
-                    if current["secret"] == row["secret"]:
-                        update_engine(db, provider, outcome,
-                                      hours=24 if outcome in ("quota", "rate_limited") or http in (401, 403) else 1,
-                                      remaining=0 if outcome == "quota" else None, until=retry_time(error, provider, at))
-                    if request_id:
-                        db.execute("UPDATE request SET status=? WHERE id=?", (outcome, request_id))
-                        db.execute("UPDATE scan_work SET state='pending',request_id=NULL WHERE request_id=?", (request_id,))
+        jobs = db.execute("SELECT * FROM engine WHERE enabled=1 ORDER BY id").fetchall()
+        def execute(row):
+            engine_tick(path, catalog, row, scan_id, at, options, config["options"], target, caps, preset_id,
+                        urls, archive, available)
+        if parallel and len(jobs) > 1:
+            with ThreadPoolExecutor(max_workers=min(len(jobs), 6)) as pool:
+                for _ in pool.map(execute, jobs):
+                    pass
+        else:
+            for row in jobs:
+                execute(row)
         with db:
             db.execute("BEGIN IMMEDIATE")
             finished = now()

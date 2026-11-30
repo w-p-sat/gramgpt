@@ -3,6 +3,7 @@ from contextlib import closing
 from datetime import timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Event
 from urllib.error import HTTPError
 from unittest.mock import Mock, patch
 
@@ -21,6 +22,26 @@ class WebSearchTests(unittest.TestCase):
         folder = Path(self.enterContext(TemporaryDirectory()))
         self.db, self.catalog = folder / "web.db", folder / "catalog.db"
         init(self.db)
+
+    def test_slow_web_engine_does_not_block_another_engine(self):
+        configure({"keywords": "astronomy"}, self.db)
+        for provider in ("commoncrawl", "wikimedia"):
+            engine_config(provider, True, 5, None, False, False, self.db)
+        control("running", self.db)
+        other_finished = Event()
+        observed = []
+
+        def search(provider, *_):
+            if provider == "commoncrawl":
+                observed.append(other_finished.wait(3))
+            else:
+                other_finished.set()
+            return []
+
+        tick(self.db, self.catalog, urls=search, archive=lambda: "CC-MAIN-2026-47", parallel=True)
+        self.assertEqual(observed, [True])
+        self.assertEqual({row["provider"] for row in history(self.db) if row["status"] == "ok"},
+                         {"commoncrawl", "wikimedia"})
 
     def test_telediscover_uses_public_metadata_and_cooldown(self):
         rows = [
@@ -79,7 +100,11 @@ class WebSearchTests(unittest.TestCase):
         row = {"username": "sky_club", "kind": "group", "title": "Телескоп", "rights": {"text": True}}
         self.assertEqual(assess(row, astronomy, {})[0], "candidate")
         self.assertEqual(assess(row, astronomy, {}, checked=True)[0], "confirmed")
-        self.assertEqual(assess({**row, "rights": {}}, astronomy, {}, checked=True)[0], "review")
+        self.assertEqual(assess({**row, "rights": {}}, astronomy, {}, checked=True)[0], "confirmed")
+        writing = astronomy.model_copy(update={"verify_writing": True})
+        self.assertEqual(assess({**row, "rights": {}}, writing, {}, checked=True)[0], "review")
+        self.assertEqual(assess({**row, "status": "closed", "rights": {"text": False}}, astronomy, {}, checked=True)[0], "confirmed")
+        self.assertEqual(assess({**row, "public_access": False}, astronomy, {}, checked=True)[0], "review")
 
     def test_urls_and_query_generation(self):
         self.assertEqual(username("https://t.me/s/Public_Chat/123"), "public_chat")

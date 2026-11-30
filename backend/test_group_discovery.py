@@ -1,5 +1,6 @@
 import asyncio
 import unittest
+from datetime import timedelta
 from time import perf_counter
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
@@ -27,7 +28,7 @@ from parser_source_api import control_verification, queue_checks
 from parser_source_registry import configure, control, init, state
 from parser_web_api import reconcile, router as web_router, verification_stats, worker as web_worker
 from parser_web_search import capture, configure as configure_web, connect, control as control_web, init as init_web
-from models import TelegramAccount, TelegramAccountChat, TelegramSourcePermission
+from models import CoordinatorControl, TelegramAccount, TelegramAccountChat, TelegramSourcePermission
 from sqlalchemy import event, func, insert, select, update
 from telegram_service import DialogSyncError
 
@@ -401,6 +402,10 @@ class GroupDiscoveryTests(unittest.IsolatedAsyncioTestCase):
             import_rows(self.catalog, [{"type": "group", "username": "astronomy_fixture",
                                         "title": "Astronomy group"}], source_details("tgsonar"))
             native = (await self.api(client, "POST", f"/presets/{preset['id']}/run?coordinated=true", 201)).json()
+            async with self.sessions() as db:
+                db.add(CoordinatorControl(id=1, pause_reason="rate_limit", paused_until=(now() - timedelta(seconds=1)).replace(tzinfo=None)))
+                await db.commit()
+            self.assertFalse((await client.get("/api/coordinator/status")).json()["paused"])
             self.assertEqual((await self.api(client, "POST", f"/presets/{preset['id']}/run?coordinated=true", 201)).json()["id"],
                              native["id"])
             await self.api(web_client, "POST", "/web/verification/start")

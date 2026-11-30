@@ -81,27 +81,31 @@ def channel_snapshot(entity, full=None, *, unavailable=False, check_rights=True)
         "description": getattr(full, "about", None),
         "members": members if members is not None else entity.participants_count,
         "status": status, "rights": rights, "account_rights": account_rights,
+        "public_access": bool(username and not restricted and not entity.min and entity.access_hash is not None),
         "membership_required": bool(entity.left), "online_count": getattr(full, "online_count", None),
         "slow_mode": slow_mode, "admins_only": True if channel else None if public_rules is None else bool(public_rules.send_messages),
         "advertising_allowed": None,
     }
 
 
-async def inspect_channel(client, entity, check_rights):
-    if not check_rights or entity.restricted or entity.min or entity.access_hash is None:
-        return channel_snapshot(entity, check_rights=check_rights)
+async def inspect_channel(client, entity, check_rights, needs_details=None):
+    shallow = channel_snapshot(entity, check_rights=check_rights)
+    if entity.restricted or entity.min or entity.access_hash is None:
+        return shallow
+    if not check_rights and not (needs_details and needs_details(shallow)):
+        return shallow
     try:
         result = await client(GetFullChannelRequest(entity))
     except (ChannelPrivateError, ChannelInvalidError):
         return channel_snapshot(entity, unavailable=True)
     updated = next((chat for chat in result.chats if isinstance(chat, Channel) and chat.id == entity.id), entity)
-    return channel_snapshot(updated, result.full_chat)
+    return channel_snapshot(updated, result.full_chat, check_rights=check_rights)
 
 
 @guarded_telegram_read
 async def discover_public_groups(
     phone, *, query=None, username=None, limit=20, kinds=("supergroup",), check_rights=True, can_continue=None,
-    catalog_usernames=(), diagnose=None, global_groups=False, inspect_candidate=None,
+    catalog_usernames=(), diagnose=None, global_groups=False, inspect_candidate=None, needs_details=None,
 ):
     client = TelegramClient(
         str(get_session_path(phone)), TELEGRAM_API_ID, TELEGRAM_API_HASH,
@@ -172,7 +176,7 @@ async def discover_public_groups(
         for entity in list(public.values())[:limit]:
             if can_continue and not await can_continue():
                 raise GroupSearchInterrupted
-            snapshots.append(await inspect_channel(client, entity, check_rights))
+            snapshots.append(await inspect_channel(client, entity, check_rights, needs_details))
         return snapshots
     finally:
         await client.disconnect()

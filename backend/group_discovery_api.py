@@ -54,7 +54,7 @@ class PresetData(SearchOptions):
             raise ValueError("Квота виходить за межі джерела")
         if self.target and not (self.target.keywords or self.target.categories):
             raise ValueError("Додайте цільові категорії або ключові слова")
-        if self.target and self.target.account_rights and not self.account_id:
+        if self.target and self.target.verify_writing and self.target.account_rights and not self.account_id:
             raise ValueError("Виберіть акаунт, права якого потрібно перевіряти")
         return self
 
@@ -443,7 +443,7 @@ def group_discovery_router(get_db, web_path=None):
         row.name = data.name.strip()
         row.options = data.model_dump(exclude={"name", "interval_minutes"})
         if data.target:
-            row.options["filters"]["check_rights"] = True
+            row.options["filters"]["check_rights"] = data.target.verify_writing
             generated = [value.removeprefix("site:t.me ")[:160].strip() for value in web_queries(
                 {"target": data.target.model_dump()})]
             row.options["queries"] = list(dict.fromkeys(value for value in generated if len(value) >= 2)) or data.queries

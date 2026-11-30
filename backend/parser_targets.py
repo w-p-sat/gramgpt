@@ -19,6 +19,7 @@ class TargetCriteria(BaseModel):
     minimum_matches: int = Field(1, ge=1, le=20)
     rights: list[Literal["text", "photo", "video", "document", "link_previews"]] = Field(default_factory=list, max_length=5)
     account_rights: bool = False
+    verify_writing: bool = False
     telegram_search: Literal["contacts", "global", "disabled"] = "contacts"
     catalog_search: bool = False
     providers: dict[Literal["exa", "serper", "tavily", "wikimedia", "commoncrawl", "telediscover"], int] = Field(
@@ -98,6 +99,10 @@ def assess(row, target, filters, *, public=False, checked=False, account_id=None
             return "review", "target_missing_evidence"
         if bound is not None and compare(row[field], bound):
             return "irrelevant", "target_activity"
+    if row.get("public_access") is False:
+        return "review", "target_missing_evidence"
+    if not target.verify_writing:
+        return "confirmed", "target_match"
     required_rights = set(target.rights) | {"text"}
     account = (row.get("account_rights") or {}) if account_id is not None and row.get("checked_account_id") == account_id else {}
     if any(rights.get(right) is False or target.account_rights and account.get(right) is False for right in required_rights):

@@ -7,7 +7,7 @@ from typing import Annotated, Literal
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from fastapi import FastAPI, Depends, HTTPException, Query, Request, Response
-from automation_control import AutomationSwitch, automation_allowed, emergency_stop, get_automation, reset_emergency, set_automation
+from automation_control import AutomationSwitch, automation_allowed, coordinator_pause_condition, emergency_stop, get_automation, reset_emergency, set_automation
 from coordinator_service import (
     BackgroundWorker, CoordinatorAlreadyRunning, CoordinatorScheduleEntry, CoordinatorScheduleRequest, CoordinatorScheduleToggle,
     CoordinatorTaskEntry, TaskActivityEntry, TaskStatus, TaskType, account_coordinator,
@@ -1411,7 +1411,7 @@ async def update_coordinator_settings(
 async def get_coordinator_status(db: AsyncSession = Depends(get_db)):
     status = await asyncio.to_thread(account_coordinator.get_status)
     automation = await get_automation(db)
-    pause = await db.get(CoordinatorControl, 1)
+    pause = await db.scalar(select(CoordinatorControl).where(coordinator_pause_condition()))
     until = pause.paused_until if pause is not None else None
     return {
         **status,

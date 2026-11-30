@@ -5,7 +5,7 @@ import ParserSources from './ParserSources'
 import ParserWebSearch, { CandidateVerification } from './ParserWebSearch'
 
 const targetDefaults = { categories: '', keywords: '', stop_words: '', languages: '', countries: '', cities: '',
-  professions: '', minimum_matches: 1, rights: [], account_rights: false, providers: {}, minutes: 60,
+  professions: '', minimum_matches: 1, rights: [], account_rights: false, verify_writing: false, providers: {}, minutes: 60,
   telegram_search: 'contacts', catalog_search: false }
 const targetLists = [['keywords', 'Ключові слова'], ['stop_words', 'Стоп-слова'], ['languages', 'Коди мов'],
   ['countries', 'Країни'], ['cities', 'Міста'], ['professions', 'Професії']]
@@ -473,8 +473,12 @@ export default function GroupSearchPage({ apiUrl }) {
         {Object.entries({ text: 'Текст', photo: 'Фото', video: 'Відео', document: 'Документи',
           link_previews: 'Попередній перегляд посилань' }).map(([key, label]) =>
           <Check key={key} label={`Вимагати право · ${label}`} checked={targetDraft.rights.includes(key)}
+            disabled={!targetDraft.verify_writing}
             onChange={on => updateTarget('rights', on ? [...targetDraft.rights, key] : targetDraft.rights.filter(value => value !== key))} />)}
+        <Check label="Перевіряти право писати для цільового каталогу" checked={targetDraft.verify_writing}
+          onChange={on => updateTarget('verify_writing', on)} />
         <Check label="Підтвердити права вибраного акаунта" checked={targetDraft.account_rights}
+          disabled={!targetDraft.verify_writing}
           onChange={on => updateTarget('account_rights', on)} />
         <Check label="Пошук ліцензованих каталогів" checked={targetDraft.catalog_search}
           onChange={on => updateTarget('catalog_search', on)} />
@@ -512,10 +516,10 @@ export default function GroupSearchPage({ apiUrl }) {
         </Field>)}</div>
         <div className="group-search-row">
           <Check label="Тільки відкриті чати" checked={filters.open_only} onChange={value => {
-            setFilters(current => ({ ...current, open_only: value, check_rights: value || current.check_rights }))
+            setFilters(current => ({ ...current, open_only: value }))
             setView(value ? 'open' : 'all'); resetSelection()
           }} />
-          <Check label="Перевіряти права" disabled={filters.open_only} checked={filters.check_rights} onChange={value => updateFilter('check_rights', value)} />
+          {!activePreset && <Check label="Перевіряти права" checked={filters.check_rights} onChange={value => updateFilter('check_rights', value)} />}
           <Check label="Тільки доступні" checked={filters.available_only} onChange={value => updateFilter('available_only', value)} />
         </div>
       </Card>
@@ -527,7 +531,8 @@ export default function GroupSearchPage({ apiUrl }) {
       <div className="group-search-row">
         <button type="button" onClick={() => setShowAccounts(true)}>Вибрати акаунти</button>
         <span>{accountInfo ? `1 вибрано · ${accountInfo.name || '#' + account}` : '0 вибрано'}</span>
-        <span>{serverReady ? 'Координатор працює' : 'Для виконання потрібен увімкнений координатор'}</span>
+        <span>{serverReady ? 'Координатор працює' : coordinator.data?.running && coordinator.data?.automation?.enabled
+          ? 'Координатор на паузі' : 'Для виконання потрібен увімкнений координатор'}</span>
         {coordinator.data && !coordinator.data.automation.emergency_stopped
           && (!coordinator.data.running || !coordinator.data.automation.enabled)
           && <button type="button" disabled={busy} onClick={enableCoordinator}>Увімкнути координатор</button>}

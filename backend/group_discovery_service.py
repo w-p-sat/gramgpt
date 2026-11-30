@@ -58,8 +58,6 @@ class SearchFilters(BaseModel):
             raise ValueError("Невідомий тип джерела")
         if self.min_members is not None and self.max_members is not None and self.min_members > self.max_members:
             raise ValueError("Некоректний діапазон учасників")
-        if self.open_only and not self.check_rights:
-            raise ValueError("Для відкритих чатів потрібна перевірка прав")
         return self
 
 
@@ -205,6 +203,8 @@ class GroupDiscovery:
             return
         filters = SearchFilters.model_validate(run.filters)
         target = TargetCriteria.model_validate(run.filters["target"]) if run.filters.get("target") else None
+        if target:
+            filters.check_rights = target.verify_writing
         run_id, position, keyword, phone = run.id, run.position, run.queries[run.position], account.phone
         if run.filters.get(SEARCH_BOT):
             from parser_web_api import run_bot_page
@@ -215,7 +215,7 @@ class GroupDiscovery:
         recent = set()
         if coordinated:
             cached = select(DiscoveredGroup.id).where(DiscoveredGroup.checked_at >= (now() - timedelta(days=7)).isoformat())
-            if target and target.account_rights:
+            if target and target.verify_writing and target.account_rights:
                 cached = cached.where(func.json_extract(DiscoveredGroup.metadata_json, "$.checked_account_id") == task.account_id)
             recent = set(await db.scalars(cached))
         criteria = filters.model_dump()
@@ -225,6 +225,14 @@ class GroupDiscovery:
                 return False
             outcome, _ = assess({"title": title, "username": name, "kind": kind}, target, criteria, public=True)
             return outcome not in {"irrelevant", "rejected"}
+
+        def needs_details(snapshot):
+            language, _ = thematic_fields(snapshot["title"], None)
+            category, _ = assess(snapshot, target, criteria, public=True)
+            return (bool(target.languages and not language) or category == "review"
+                    or bool(target.countries or target.cities or target.professions or filters.description or filters.stop_words or target.stop_words)
+                    or (snapshot["members"] is None and (filters.min_members is not None or filters.max_members is not None))
+                    or filters.max_slow_mode is not None or filters.min_online is not None)
         expected = run.recheck_ids[position] if run.recheck_ids else None
         entry = {}
 
@@ -255,6 +263,7 @@ class GroupDiscovery:
                     **({"diagnose": diagnose} if direct else {}),
                     **({"global_groups": True} if target and target.telegram_search == "global" and not direct and not expected else {}),
                     **({"inspect_candidate": inspect_candidate} if coordinated and target else {}),
+                    **({"needs_details": needs_details} if target and not filters.check_rights else {}),
                     **({"catalog_usernames": [row["username"] for row in candidates]} if candidates and not direct else {}),
                 )
                 catalog_matches = await asyncio.to_thread(lookup_usernames, CATALOG, [row["username"] for row in results])
@@ -342,11 +351,19 @@ class GroupDiscovery:
                 if merged:
                     source_metadata = {"origins": list(merged.values()),
                                        "topic": source_metadata.get("topic") or group.metadata_json.get("topic")}
+            evidence = {**snapshot, "checked_account_id": task.account_id, **source_metadata}
+            if group and not filters.check_rights and snapshot["status"] != "unavailable":
+                previous = group.metadata_json
+                evidence["rights"] = previous.get("rights", snapshot["rights"])
+                if previous.get("checked_account_id") == task.account_id:
+                    evidence["account_rights"] = previous.get("account_rights", snapshot["account_rights"])
+                if snapshot.get("public_access") and group.status in {"open", "closed", "limited"}:
+                    evidence["status"] = group.status
             values = dict(
                 title=snapshot["title"], username=snapshot["username"], description=snapshot["description"],
-                kind=snapshot["kind"], status=snapshot["status"], members=snapshot["members"], language=language,
+                kind=snapshot["kind"], status=evidence["status"], members=snapshot["members"], language=language,
                 geography=geography, search_title=normalized(snapshot["title"]),
-                metadata_json={**snapshot, "checked_account_id": task.account_id, **source_metadata},
+                metadata_json=evidence,
                 checked_at=instant,
             )
             if group:
