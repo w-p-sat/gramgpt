@@ -101,7 +101,7 @@ async def inspect_channel(client, entity, check_rights):
 @guarded_telegram_read
 async def discover_public_groups(
     phone, *, query=None, username=None, limit=20, kinds=("supergroup",), check_rights=True, can_continue=None,
-    catalog_usernames=(), diagnose=None, global_groups=False,
+    catalog_usernames=(), diagnose=None, global_groups=False, inspect_candidate=None,
 ):
     client = TelegramClient(
         str(get_session_path(phone)), TELEGRAM_API_ID, TELEGRAM_API_HASH,
@@ -164,6 +164,8 @@ async def discover_public_groups(
             if not entity.megagroup and not entity.broadcast:
                 continue
             kind = "supergroup" if entity.megagroup else "channel"
+            if inspect_candidate and not inspect_candidate(get_peer_id(entity), entity.title, active_username(entity), kind):
+                continue
             if username is not None or kind in kinds:
                 public[get_peer_id(entity)] = entity
         snapshots = []

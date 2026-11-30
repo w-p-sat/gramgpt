@@ -201,7 +201,7 @@ async def worker(sessions, path=REGISTRY, catalog=CATALOG):
                     terms = [word.removeprefix("site:t.me ") for word in queries(options)]
                     plan = (fingerprint(json.dumps(terms)), terms)
                 await asyncio.to_thread(tick, path, catalog, stopping=stop.is_set, planned=plan)
-                if not stop.is_set():
+                if not stop.is_set() and target is None:
                     await queue_checks(sessions, path, catalog, target=target, filters=filters)
             except Exception:
                 logging.getLogger(__name__).exception("Помилка циклу пошуку джерел Parser V3")

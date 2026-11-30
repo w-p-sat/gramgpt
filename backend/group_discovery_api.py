@@ -9,7 +9,7 @@ from sqlalchemy import delete, func, or_, select
 from sqlalchemy.dialects.sqlite import insert
 from starlette.responses import Response, StreamingResponse
 
-from group_discovery_models import WEB_VERIFICATION, DiscoveredGroup, GroupSearchEvent, GroupSearchMatch, GroupSearchPreset, GroupSearchRun
+from group_discovery_models import AUTOMATIC_PRESET, WEB_VERIFICATION, DiscoveredGroup, GroupSearchEvent, GroupSearchMatch, GroupSearchPreset, GroupSearchRun
 from group_discovery_service import ACTIVE, SearchFilters, SearchOptions, add_event, eligible_account, new_run, normalized, now
 from models import CoordinatorTask, RecruitingSourcePolicy, TelegramChat, TelegramSourcePermission
 from parser_catalog import CATALOG, iter_target_catalog, search as search_catalog, statistics as catalog_statistics
@@ -287,8 +287,12 @@ def group_discovery_router(get_db, web_path=None):
                         headers={"Content-Disposition": 'attachment; filename="telegram-usernames.txt"'})
 
     @router.get("/runs")
-    async def runs(db: DB, offset: Annotated[int, Query(ge=0)] = 0, limit: Annotated[int, Query(ge=1, le=50)] = 15):
-        rows = await db.scalars(select(GroupSearchRun).order_by(GroupSearchRun.id.desc()).offset(offset).limit(limit))
+    async def runs(db: DB, offset: Annotated[int, Query(ge=0)] = 0, limit: Annotated[int, Query(ge=1, le=50)] = 15,
+                   preset_id: Annotated[int | None, Query(gt=0)] = None):
+        query = select(GroupSearchRun)
+        if preset_id is not None:
+            query = query.where(func.json_extract(GroupSearchRun.filters, "$." + AUTOMATIC_PRESET) == preset_id)
+        rows = await db.scalars(query.order_by(GroupSearchRun.id.desc()).offset(offset).limit(limit))
         return [run_data(row) for row in rows]
 
     @router.get("/runs/{run_id}/events")
@@ -462,14 +466,31 @@ def group_discovery_router(get_db, web_path=None):
         return await save_preset(db, data, preset_id)
 
     @router.post("/presets/{preset_id}/run", status_code=201)
-    async def run_preset(preset_id: int, db: DB):
+    async def run_preset(preset_id: int, db: DB, coordinated: bool = False):
         await write_transaction(db)
         preset = await lookup(db, GroupSearchPreset, preset_id)
         if (preset.options.get("target") or {}).get("telegram_search") == "disabled":
             raise HTTPException(409, "Внутрішній пошук Telegram вимкнено у пресеті")
-        await require_idle(db)
-        await require_account(db, preset.options.get("account_id"))
-        run = await new_run(db, SearchOptions.model_validate(preset.options))
+        options = preset.options
+        account = options.get("account_id")
+        if coordinated:
+            path = web_database()
+            current = (await asyncio.to_thread(web_status, path))["options"] if path.exists() else {}
+            if current.get("preset_id") != preset_id:
+                raise HTTPException(409, "Застосуйте пресет перед спільним запуском")
+            active = list(await db.scalars(select(GroupSearchRun).where(GroupSearchRun.status.in_(ACTIVE))))
+            for existing in active:
+                if existing.filters.get(AUTOMATIC_PRESET) == preset_id:
+                    return run_data(existing)
+            account = account or current.get("verification_account")
+            if any(not row.filters.get(WEB_VERIFICATION) or row.account_id != account for row in active):
+                raise HTTPException(409, "Завершіть попередній пошук перед запуском пресету")
+        else:
+            await require_idle(db)
+        await require_account(db, account)
+        run = await new_run(db, SearchOptions.model_validate({**options, "account_id": account}))
+        if coordinated:
+            run.filters = {**run.filters, AUTOMATIC_PRESET: preset_id}
         await db.commit()
         return run_data(run)
 

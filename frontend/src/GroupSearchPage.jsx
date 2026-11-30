@@ -192,6 +192,7 @@ export default function GroupSearchPage({ apiUrl }) {
     view: targetView, q: targetQuery, offset: targetOffset, limit: pageSize, sort: targetSort,
   }) : null, revision, 5000)
   const latest = useData(request, root + '/runs?limit=1', revision, 1500)
+  const coordinated = useData(request, activePreset ? route(root + '/runs', { preset_id: activePreset, limit: 1 }) : null, revision, 1500)
   const run = latest.data?.[0]
   const running = run?.status === 'running'
   const active = running || run?.status === 'paused'
@@ -244,17 +245,42 @@ export default function GroupSearchPage({ apiUrl }) {
       if (!activePreset || !target) throw new Error('Застосуйте пошуковий пресет.')
       const webEnabled = cfg.engines.some(engine => engine.enabled && engine.id in target.providers)
       const native = target.telegram_search !== 'disabled'
+      const verifies = Boolean(cfg.options.verification_account)
+      const nativeRun = coordinated.data?.[0]
+      const turnOn = action === 'start' || action === 'resume'
+      if (turnOn && (native || verifies)) {
+        const { automation, running: dispatching } = await request('coordinator/status')
+        if (automation.emergency_stopped) throw new Error('Пошук Telegram заблоковано аварійною зупинкою.')
+        if (!automation.enabled) {
+          if (!window.confirm('Увімкнути координатор GramGPT для пошуку та перевірки? Інші погоджені завдання теж можуть виконуватися.')) {
+            return 'Запуск скасовано.'
+          }
+          await request('coordinator/automation', json('PUT', { enabled: true }))
+        }
+        if (!dispatching) await request('coordinator/start', { method: 'POST' })
+      }
+      const verification = verifies || !turnOn ? await request(root + '/web/verification') : null
       const operations = []
-      if (action === 'start' && native && !active) operations.push(send(`presets/${activePreset}/run`))
-      if (run && !run.candidate_verification && ((action === 'pause' && running) ||
-          (action === 'resume' && run.status === 'paused') || (action === 'stop' && active))) {
-        operations.push(send(`runs/${run.id}/${action}`))
+      if (action === 'start' && native && !['running', 'paused'].includes(nativeRun?.status)) {
+        operations.push(send(`presets/${activePreset}/run?coordinated=true`))
+      }
+      if (nativeRun && ((action === 'pause' && nativeRun.status === 'running') ||
+          (turnOn && nativeRun.status === 'paused') || (action === 'stop' && ['running', 'paused'].includes(nativeRun.status)))) {
+        operations.push(send(`runs/${nativeRun.id}/${turnOn ? 'resume' : action}`))
       }
       if ((action === 'start' || action === 'resume') ? webEnabled : cfg.state !== 'stopped') {
         operations.push(send(`web/control/${action === 'resume' ? 'start' : action}`))
       }
       if (target.catalog_search) operations.push(send(`sources/control/${action === 'resume' ? 'start' : action}`))
-      if (action === 'start' && !operations.length) throw new Error('Увімкніть джерело пошуку в активному пресеті.')
+      if (verification) {
+        const { state } = verification
+        const next = turnOn ? { stopped: 'start', paused: 'resume' }[state]
+          : action === 'pause' && state === 'running' || action === 'stop' && state !== 'stopped' ? action : null
+        if (next) operations.push(send(`web/verification/${next}`))
+      }
+      if (action === 'start' && !operations.length && nativeRun?.status !== 'running') {
+        throw new Error('Увімкніть джерело пошуку в активному пресеті.')
+      }
       const failures = (await Promise.allSettled(operations)).filter(result => result.status === 'rejected')
       if (failures.length) throw new Error(failures.map(result => result.reason.message).join(' · '))
       return 'Стан пошуку оновлено.'
@@ -527,6 +553,7 @@ export default function GroupSearchPage({ apiUrl }) {
     <details><summary>03. Пошук через Telegram-ботів</summary>
       <p>Отримання груп із каталогів пошукових Telegram-ботів через дозволені інтеграції.</p>
       <p>TeleSeeker та @en_SearchBot · дозвіл на автоматизований доступ не підтверджено.</p>
+      <p>Автоматичний пошук у каталозі Telediscover доступний у блоці «Пошук через інтернет».</p>
       <Field label="Джерело результатів"><select value={botImport.source}
         onChange={event => setBotImport({ ...botImport, source: event.target.value })}>
         <option value="teleseeker">TeleSeeker</option><option value="en_searchbot">@en_SearchBot</option>

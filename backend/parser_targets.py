@@ -21,8 +21,8 @@ class TargetCriteria(BaseModel):
     account_rights: bool = False
     telegram_search: Literal["contacts", "global", "disabled"] = "contacts"
     catalog_search: bool = False
-    providers: dict[Literal["exa", "serper", "tavily", "wikimedia", "commoncrawl"], int] = Field(
-        default_factory=dict, max_length=5,
+    providers: dict[Literal["exa", "serper", "tavily", "wikimedia", "commoncrawl", "telediscover"], int] = Field(
+        default_factory=dict, max_length=6,
     )
     minutes: int = Field(60, ge=15, le=43200)
 

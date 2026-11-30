@@ -11,7 +11,7 @@ from pydantic import BaseModel, Field, SecretStr
 from sqlalchemy import func, select
 
 from automation_control import automation_allowed
-from group_discovery_models import WEB_VERIFICATION, DiscoveredGroup, GroupSearchPreset, GroupSearchRun
+from group_discovery_models import AUTOMATIC_PRESET, WEB_VERIFICATION, DiscoveredGroup, GroupSearchPreset, GroupSearchRun
 from group_discovery_service import ACTIVE, SearchFilters, SearchOptions, eligible_account, new_run
 from parser_catalog import CATALOG, import_rows, iter_target_catalog
 from parser_service import write_transaction
@@ -24,7 +24,7 @@ from parser_web_search import (
 )
 from parser_targets import TargetCriteria, assess
 
-Provider = Literal["commoncrawl", "tavily", "serper", "exa", "wikimedia"]
+Provider = Literal["commoncrawl", "tavily", "serper", "exa", "wikimedia", "telediscover"]
 VerificationAction = Literal["start", "pause", "resume", "stop"]
 verification_lock = asyncio.Lock()
 
@@ -247,7 +247,7 @@ def router(path=WEB_DB, sessions=None, *, dispatch_ready=None):
     return api
 
 
-def pending(path, catalog=None, options=None):
+def pending(path, catalog=None, options=None, *, checked=()):
     target = TargetCriteria.model_validate(options["target"]) if options and options.get("target") is not None else None
     eligible = None
     if target:
@@ -256,6 +256,13 @@ def pending(path, catalog=None, options=None):
     with closing(connect(path)) as db, db:
         if eligible is not None:
             instant = now()
+            for name in eligible.keys() & set(checked):
+                entry = db.execute("DELETE FROM pending WHERE username=? COLLATE NOCASE AND run_id IS NULL RETURNING request_id",
+                                   (name,)).fetchone()
+                if entry:
+                    db.execute("""UPDATE web_candidate SET outcome='duplicate',duplicate=1,reason='recent_telegram_verification'
+                                  WHERE request_id=? AND fingerprint=?""", (entry[0], fingerprint(name)))
+                del eligible[name]
             # Reconsider stored decisions when the selected preset changes.
             db.executemany("""INSERT OR IGNORE INTO pending(request_id,username)
                 SELECT request_id,name FROM web_candidate WHERE request_id=? AND name=?
@@ -425,9 +432,21 @@ async def reconcile(sessions, path, catalog):
     async with sessions() as db:
         await write_transaction(db)
         if (not await db.scalar(select(automation_allowed())) or not await eligible_account(db, account)
-                or await db.scalar(select(GroupSearchRun.id).where(GroupSearchRun.status.in_(ACTIVE)).limit(1))):
+                or await db.scalar(select(GroupSearchRun.id).where(
+                    GroupSearchRun.status.in_(ACTIVE),
+                    (func.coalesce(func.json_extract(GroupSearchRun.filters, "$." + AUTOMATIC_PRESET), 0)
+                     != (options.get("preset_id") or -1)) | (GroupSearchRun.account_id != account),
+                ).limit(1))):
             return
-        names = await asyncio.to_thread(pending, path, catalog, options)
+        recent = set()
+        if target:
+            cached = select(func.lower(DiscoveredGroup.username)).where(
+                DiscoveredGroup.username.is_not(None), DiscoveredGroup.checked_at >= (now() - timedelta(days=7)).isoformat(),
+            )
+            if target.account_rights:
+                cached = cached.where(func.json_extract(DiscoveredGroup.metadata_json, "$.checked_account_id") == account)
+            recent = set(await db.scalars(cached))
+        names = await asyncio.to_thread(pending, path, catalog, options, checked=recent)
         if target and not names:
             checked = set(await db.scalars(select(func.lower(DiscoveredGroup.username))
                                            .where(DiscoveredGroup.username.is_not(None))))

@@ -1,7 +1,7 @@
 import json
 import re
 from urllib.error import HTTPError
-from urllib.parse import urlencode, urlsplit
+from urllib.parse import quote, urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 
@@ -11,8 +11,9 @@ PROVIDERS = {
     "serper": ("Serper", 2500, "total", "https://serper.dev/terms"),
     "exa": ("Exa", 2500, "month", "https://exa.ai/pricing"),
     "wikimedia": ("Wikimedia", 100, "month", "https://foundation.wikimedia.org/wiki/Policy:Terms_of_Use"),
+    "telediscover": ("Telediscover", 120, "month", "https://telediscover.com/docs/api"),
 }
-KEYLESS = {"commoncrawl", "wikimedia"}
+KEYLESS = {"commoncrawl", "wikimedia", "telediscover"}
 UNAVAILABLE = {
     "Bing": "Попередній Bing Search API припинено.",
     "Google": "Custom Search JSON API закрито для нових клієнтів.",
@@ -23,7 +24,7 @@ USERNAME = re.compile(r"[a-zA-Z][a-zA-Z0-9_]{4,31}\Z")
 RESERVED = {"share", "joinchat", "login", "proxy", "addstickers", "addemoji", "addtheme", "socks", "boost",
             "contact", "setlanguage", "invoice", "addlist", "confirmphone", "bg", "giftcode", "addstickers"}
 HOSTS = {"index.commoncrawl.org", "api.tavily.com", "google.serper.dev", "api.exa.ai",
-         "en.wikipedia.org", "uk.wikipedia.org", "ru.wikipedia.org"}
+         "en.wikipedia.org", "uk.wikipedia.org", "ru.wikipedia.org", "telediscover.com"}
 
 
 class QuotaError(ValueError):
@@ -93,6 +94,26 @@ def tavily_available(key, get=read):
 
 
 def query_urls(provider, query, key="", get=read, *, metadata=False):
+    if provider == "telediscover":
+        term = query.removeprefix("site:t.me ").strip()
+        if not term or "/" in term or len(term) > 80:
+            return []
+        try:
+            listings = get("https://telediscover.com/api/v1/search/" + quote(term, safe=""))
+        except HTTPError as error:
+            if error.code == 404:
+                return []
+            raise
+        if not isinstance(listings, list):
+            raise ValueError("Некоректний формат каталогу Telediscover")
+        return [
+            {"url": "https://t.me/" + item["username"], "title": item.get("name"),
+             "description": item.get("short_description"), "kind": item["type"],
+             "language": directory_language(item.get("language")), "members": item.get("total_members")}
+            if metadata else "https://t.me/" + item["username"]
+            for item in listings[:8] if isinstance(item, dict) and item.get("type") in {"channel", "supergroup"}
+            and isinstance(item.get("username"), str) and USERNAME.fullmatch(item["username"])
+        ]
     def results(rows, url_key, snippet_key):
         return [{"url": row[url_key], "title": row.get("title"), "description": row.get(snippet_key)}
                 if metadata else row[url_key] for row in rows if row.get(url_key)]
@@ -138,6 +159,15 @@ def query_urls(provider, query, key="", get=read, *, metadata=False):
 
 def query_results(provider, query, key):
     return query_urls(provider, query, key, metadata=True)
+
+
+def directory_language(value):
+    if not isinstance(value, str):
+        return None
+    value = value.strip().lower()
+    return {"english": "en", "russian": "ru", "ukrainian": "uk", "german": "de", "polish": "pl",
+            "french": "fr", "spanish": "es", "portuguese": "pt"}.get(value,
+                value if re.fullmatch(r"[a-z]{2,3}", value) else None)
 
 
 def current_archive(get=read):

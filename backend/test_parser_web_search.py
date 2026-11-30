@@ -22,6 +22,32 @@ class WebSearchTests(unittest.TestCase):
         self.db, self.catalog = folder / "web.db", folder / "catalog.db"
         init(self.db)
 
+    def test_telediscover_uses_public_metadata_and_cooldown(self):
+        rows = [
+            {"username": "orbit_club", "name": "Astronomy club", "type": "supergroup",
+             "language": "english", "short_description": "Astronomy", "total_members": 80},
+            {"username": "orbit_channel", "name": "Astronomy channel", "type": "channel"},
+        ]
+        get = Mock(return_value=rows)
+        result = query_urls("telediscover", "site:t.me astronomy club", get=get, metadata=True)
+        get.assert_called_once_with("https://telediscover.com/api/v1/search/astronomy%20club")
+        self.assertEqual(result[0]["language"], "en")
+        self.assertEqual(result[0]["members"], 80)
+        target = TargetCriteria(keywords=["astronomy", "orbit"], languages=["en"], providers={"telediscover": 2})
+        options = {"preset_id": 1, "target": target.model_dump()}
+        engine_config("telediscover", True, 2, None, False, False, self.db)
+        configure(options, self.db)
+        control("running", self.db)
+        search = Mock(return_value=result)
+        tick(self.db, self.catalog, urls=search)
+        tick(self.db, self.catalog, urls=search)
+        search.assert_called_once()
+        self.assertEqual(pending(self.db, self.catalog, options), ["orbit_club"])
+        self.assertEqual({item["username"]: item["audit_category"] for item in candidate_audit(self.db, target, {})},
+                         {"orbit_club": "candidate", "orbit_channel": "rejected"})
+        self.assertEqual(pending(self.db, self.catalog, options, checked={"orbit_club"}), [])
+        self.assertEqual(diagnostics(self.db)["duplicates"], 1)
+
     def test_target_preset_queries_quota_and_triage(self):
         astronomy = TargetCriteria(categories={"Астрономія": ["телескоп", "зорі"]},
                                    stop_words=["продаж"], providers={"wikimedia": 1}, rights=["text"])

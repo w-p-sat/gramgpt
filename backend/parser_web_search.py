@@ -500,6 +500,8 @@ def choices_for(provider, options):
     if caps is not None and provider not in caps:
         return []
     planned = queries(options)
+    if provider == "telediscover":
+        return [value for value in planned if len(value.removeprefix("site:t.me ")) <= 80 and "/" not in value]
     if provider != "commoncrawl":
         return planned
     exact = list(dict.fromkeys(word.lower() for value in planned for word in value.split()[1:]
@@ -625,8 +627,9 @@ def tick(path=WEB_DB, catalog=CATALOG, *, urls=query_results, archive=current_ar
                     candidates = capture(db, request_id, links, existing, target=target, filters=options.get("target_filters", {}))
                     db.executemany("INSERT OR IGNORE INTO pending(request_id,username) VALUES(?,?)",
                                    ((request_id, name) for name in sorted(candidates)))
-                    db.execute("UPDATE engine SET status='ready',retry_after=NULL,remaining_remote=? WHERE id=? AND secret IS ?",
-                               (remaining - 1 if remaining is not None else None, provider, row["secret"]))
+                    next_request = (now() + timedelta(minutes=1)).isoformat() if provider == "telediscover" else None
+                    db.execute("UPDATE engine SET status='ready',retry_after=?,remaining_remote=? WHERE id=? AND secret IS ?",
+                               (next_request, remaining - 1 if remaining is not None else None, provider, row["secret"]))
             except Exception as error:
                 http = error.code if isinstance(error, HTTPError) else None
                 outcome = ("rate_limited" if http == 429 else "quota"

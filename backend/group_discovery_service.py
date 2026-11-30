@@ -8,7 +8,7 @@ from sqlalchemy import func, select, update
 from sqlalchemy.dialects.sqlite import insert
 
 from automation_control import automation_allowed
-from group_discovery_models import DiscoveredGroup, GroupSearchEvent, GroupSearchMatch, GroupSearchPreset, GroupSearchRun
+from group_discovery_models import AUTOMATIC_PRESET, DiscoveredGroup, GroupSearchEvent, GroupSearchMatch, GroupSearchPreset, GroupSearchRun
 from group_discovery_telegram import GroupSearchInterrupted, discover_public_groups
 from models import CoordinatorTask, TelegramAccount, TelegramAccountAvailability
 from parser_catalog import CATALOG, lookup_usernames, search as search_catalog
@@ -170,7 +170,10 @@ class GroupDiscovery:
                 options = SearchOptions.model_validate(preset.options)
                 if await eligible_account(db, options.account_id):
                     await new_run(db, options)
-        run = await db.scalar(select(GroupSearchRun).where(GroupSearchRun.status == "running").order_by(GroupSearchRun.id).limit(1))
+        run = await db.scalar(select(GroupSearchRun).where(GroupSearchRun.status == "running").order_by(
+            func.coalesce(func.json_extract(GroupSearchRun.counters, "$.dispatched_at"), GroupSearchRun.started_at),
+            GroupSearchRun.id,
+        ).limit(1))
         if run is not None:
             task = await db.get(CoordinatorTask, run.task_id) if run.task_id is not None else None
             if not await eligible_account(db, run.account_id):
@@ -188,6 +191,7 @@ class GroupDiscovery:
                         target_account_id=run.account_id,
                     )
                     run.task_id = task.id
+                    run.counters = {**run.counters, "dispatched_at": timestamp.isoformat()}
                 except CoordinatorQueueFull:
                     pass
         await db.commit()
@@ -202,6 +206,20 @@ class GroupDiscovery:
         filters = SearchFilters.model_validate(run.filters)
         target = TargetCriteria.model_validate(run.filters["target"]) if run.filters.get("target") else None
         run_id, position, keyword, phone = run.id, run.position, run.queries[run.position], account.phone
+        coordinated = bool(run.filters.get(AUTOMATIC_PRESET)) and not keyword.startswith("@")
+        recent = set()
+        if coordinated:
+            cached = select(DiscoveredGroup.id).where(DiscoveredGroup.checked_at >= (now() - timedelta(days=7)).isoformat())
+            if target and target.account_rights:
+                cached = cached.where(func.json_extract(DiscoveredGroup.metadata_json, "$.checked_account_id") == task.account_id)
+            recent = set(await db.scalars(cached))
+        criteria = filters.model_dump()
+
+        def inspect_candidate(peer_id, title, name, kind):
+            if peer_id in recent:
+                return False
+            outcome, _ = assess({"title": title, "username": name, "kind": kind}, target, criteria, public=True)
+            return outcome not in {"irrelevant", "rejected"}
         expected = run.recheck_ids[position] if run.recheck_ids else None
         entry = {}
 
@@ -221,7 +239,7 @@ class GroupDiscovery:
         try:
             async with asyncio.timeout(55):
                 direct = not expected and re.fullmatch(r"@[a-zA-Z0-9_]{1,32}", keyword)
-                candidates = [] if expected or direct or filters.limit < 2 or "supergroup" not in filters.kinds else await asyncio.to_thread(
+                candidates = [] if coordinated or expected or direct or filters.limit < 2 or "supergroup" not in filters.kinds else await asyncio.to_thread(
                     search_catalog, CATALOG, keyword, language=filters.language, country=filters.geography,
                     min_members=filters.min_members, max_members=filters.max_members, limit=min(5, filters.limit // 2),
                 )
@@ -231,6 +249,7 @@ class GroupDiscovery:
                     limit=filters.limit, kinds=filters.kinds, check_rights=filters.check_rights, can_continue=can_continue,
                     **({"diagnose": diagnose} if direct else {}),
                     **({"global_groups": True} if target and target.telegram_search == "global" and not direct and not expected else {}),
+                    **({"inspect_candidate": inspect_candidate} if coordinated and target else {}),
                     **({"catalog_usernames": [row["username"] for row in candidates]} if candidates and not direct else {}),
                 )
                 catalog_matches = await asyncio.to_thread(lookup_usernames, CATALOG, [row["username"] for row in results])

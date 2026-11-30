@@ -4,6 +4,7 @@ from sqlalchemy.orm import Mapped, mapped_column
 from database import Base
 
 WEB_VERIFICATION = "_web_candidate_verification"
+AUTOMATIC_PRESET = "_automatic_preset_id"
 
 
 class GroupSearchRun(Base):

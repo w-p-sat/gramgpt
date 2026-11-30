@@ -327,6 +327,40 @@ class GroupDiscoveryTests(unittest.IsolatedAsyncioTestCase):
             await self.wait(client, "completed")
             self.assertEqual((await self.api(client, "GET", "/runs")).json()[0]["queries"], ["пошук"])
 
+    async def test_coordinated_preset_interleaves_native_and_verification(self):
+        web = self.db_path.with_name("web_search.db")
+        app = FastAPI()
+        app.include_router(web_router(web, self.sessions))
+        async with self.backend() as (client, _), fixtures.AsyncClient(
+            transport=fixtures.ASGITransport(app=app), base_url="http://test",
+        ) as web_client:
+            await self.seed()
+            body = {"name": "Coordinated", "account_id": 1, "queries": ["astronomy"],
+                    "target": {"keywords": ["astronomy", "orbit", "planets"]}}
+            preset = (await self.api(client, "POST", "/presets", 201, json=body)).json()
+            await self.api(web_client, "POST", f"/web/preset/{preset['id']}")
+            import_rows(self.catalog, [{"type": "group", "username": "astronomy_fixture",
+                                        "title": "Astronomy group"}], source_details("tgsonar"))
+            native = (await self.api(client, "POST", f"/presets/{preset['id']}/run?coordinated=true", 201)).json()
+            self.assertEqual((await self.api(client, "POST", f"/presets/{preset['id']}/run?coordinated=true", 201)).json()["id"],
+                             native["id"])
+            await self.api(web_client, "POST", "/web/verification/start")
+            await reconcile(self.sessions, web, self.catalog)
+            async def lookup(_phone, *, username, **kwargs):
+                if not username:
+                    return []
+                kwargs["diagnose"]("open", "telegram_public_text_allowed")
+                return [{**snapshot(-999, "Astronomy group", True), "username": username}]
+
+            self.search.side_effect = lookup
+            await client.post("/api/coordinator/start")
+            async with asyncio.timeout(25):
+                while self.search.await_count < 4:
+                    await asyncio.sleep(.1)
+            calls = [call.kwargs["username"] for call in self.search.await_args_list]
+            self.assertIn("astronomy_fixture", calls[:3])
+            self.assertEqual((await self.api(client, "GET", f"/runs?preset_id={preset['id']}")).json()[0]["id"], native["id"])
+
     async def test_pause_interrupts_active_query_without_committing_partial_results(self):
         async with self.backend() as (client, _):
             await self.seed()
