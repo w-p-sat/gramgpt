@@ -5,6 +5,7 @@ import unicodedata
 from contextlib import asynccontextmanager
 
 from telethon.errors import FloodWaitError
+from telethon.helpers import add_surrogate, del_surrogate
 from telethon.tl.types import InlineButtonTypeCallback, InlineButtonTypeUrl, MessageEntityTextUrl
 
 from parser_web_providers import username
@@ -50,11 +51,13 @@ def signature(message):
     return hashlib.sha256(raw.encode()).hexdigest()
 
 
-def extract(message):
+def extract(message, *, marked_only=False):
     found = {}
     rejected = set()
 
     def add(link, title):
+        if marked_only and "👥" not in title:
+            return
         if name := username("https://t.me/" + link[1:] if link.startswith("@") else link):
             if NON_GROUP.search(title):
                 rejected.add(name)
@@ -67,7 +70,12 @@ def extract(message):
     for button in buttons(message):
         if isinstance(button.button.type, InlineButtonTypeUrl):
             add(button.url, button.text)
+    raw = add_surrogate(message.raw_text or "") if marked_only else ""
     for entity, text in message.get_entities_text(MessageEntityTextUrl):
+        if marked_only:
+            start = raw.rfind("\n", 0, entity.offset) + 1
+            end = raw.find("\n", entity.offset + entity.length)
+            text = del_surrogate(raw[start:end if end != -1 else len(raw)])
         add(entity.url, text)
     return [result for name, result in found.items() if name not in rejected]
 
@@ -109,17 +117,19 @@ async def read_history_batch(phone, cursor, can_continue):
     await asyncio.sleep(ACTION_DELAY)
     if not await can_continue():
         raise GroupSearchInterrupted()
-    async with connected_client(phone) as client:
-        peer = await client.get_input_entity(BOT)
-        messages = await client.get_messages(peer, limit=HISTORY_BATCH, offset_id=cursor.get("before", 0))
+    after = cursor.get("after", 0)
+    async with asyncio.timeout(30):
+        async with connected_client(phone) as client:
+            peer = await client.get_input_entity(BOT)
+            messages = await client.get_messages(peer, limit=HISTORY_BATCH, offset_id=after, reverse=True)
     links = [
-        item for message in messages if not message.out and groups_applied(message)
-        for item in extract(message)
+        item for message in messages if not message.out
+        for item in extract(message, marked_only=not groups_applied(message))
     ]
     return links, {
-        "before": min((message.id for message in messages), default=cursor.get("before", 0)),
-        "pages": cursor.get("pages", 0) + bool(messages),
-        "messages": cursor.get("messages", 0) + len(messages),
+        "after": max((message.id for message in messages), default=after),
+        "pages": (cursor.get("pages", 0) if "after" in cursor else 0) + bool(messages),
+        "messages": (cursor.get("messages", 0) if "after" in cursor else 0) + len(messages),
         "done": len(messages) < HISTORY_BATCH,
     }
 

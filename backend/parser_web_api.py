@@ -17,7 +17,7 @@ from group_discovery_telegram import GroupSearchInterrupted
 from parser_search_bot import BOT_PROVIDER, HISTORY_PROVIDER, BotProtocolError, read_history_batch, search_page
 from parser_catalog import CATALOG, import_rows, iter_target_catalog
 from parser_service import write_transaction
-from models import CoordinatorControl
+from models import CoordinatorControl, CoordinatorTask
 from parser_source_api import control_verification
 from parser_web_providers import KEYLESS, PROVIDERS, UNAVAILABLE, username
 from parser_web_search import (
@@ -129,7 +129,19 @@ def router(path=WEB_DB, sessions=None, *, dispatch_ready=None):
             run = await db.scalar(bot_runs(history=history).order_by(GroupSearchRun.id.desc()).limit(1))
             stats = await asyncio.to_thread(bot_stats, path, run.id if run else None, HISTORY_PROVIDER if history else BOT_PROVIDER)
             cursor = await asyncio.to_thread(bot_cursor, path, bot_token(run, position=0 if history else None)) if run else {}
-            return {**stats, "id": run.id if run else None, "state": run.status if run else "stopped",
+            execution = {}
+            if history and run and run.status == "running":
+                task = await db.get(CoordinatorTask, run.task_id) if run.task_id else None
+                if dispatch_ready is not None and not dispatch_ready():
+                    execution["wait_reason"] = "coordinator_not_running"
+                elif not await db.scalar(select(automation_allowed(allow_paused=True))):
+                    execution["wait_reason"] = "automation_disabled"
+                elif not await db.scalar(select(automation_allowed())):
+                    execution["wait_reason"] = "coordinator_paused"
+                else:
+                    execution["wait_reason"] = None if task and task.status == "running" else "waiting_for_task"
+                execution["task_state"] = task.status if task else None
+            return {**stats, **execution, "id": run.id if run else None, "state": run.status if run else "stopped",
                     "position": run.position if run else 0, "queries": len(run.queries) if run else 0,
                     "keyword": run.queries[run.position] if run and run.position < len(run.queries) else None,
                     "page": cursor.get("pages", 0), "total_pages": cursor.get("total_pages"),
@@ -180,6 +192,8 @@ def router(path=WEB_DB, sessions=None, *, dispatch_ready=None):
     async def start_bot_run(pages, *, history):
         if sessions is None:
             raise HTTPException(503, "Координатор недоступний")
+        if history and dispatch_ready is not None and not dispatch_ready():
+            raise HTTPException(409, "Диспетчер координатора зупинено. Увімкніть координатор для читання історії.")
         async with verification_lock:
             options = (await asyncio.to_thread(status, path))["options"]
             preset_id, account = options.get("preset_id"), options.get("verification_account")
@@ -476,6 +490,7 @@ async def run_bot_page(db, task_id, run, phone, target, filters, *, path=None, c
 
     cursor = await asyncio.to_thread(bot_cursor, path, token)
     if not cursor.get("done"):
+        history_step = "history_read"
         try:
             if cursor.get("blocked"):
                 raise BotProtocolError(cursor["error"])
@@ -487,6 +502,7 @@ async def run_bot_page(db, task_id, run, phone, target, filters, *, path=None, c
                 cursor.pop("blocked", None)
                 cursor.pop("error", None)
                 cursor.update(done=True, limited=True)
+            history_step = "history_store"
             await asyncio.to_thread(store_bot_page, path, catalog, token, keyword, links, cursor, target, filters,
                                     HISTORY_PROVIDER if history else BOT_PROVIDER)
             if cursor.get("blocked"):
@@ -497,6 +513,8 @@ async def run_bot_page(db, task_id, run, phone, target, filters, *, path=None, c
             code = str(error) if isinstance(error, BotProtocolError) else (
                 "telegram_flood_wait" if getattr(error, "category", None) == "rate_limit" else
                 "reply_timeout" if isinstance(error, TimeoutError) else type(error).__name__)
+            if history and code != "telegram_flood_wait":
+                code = f"{history_step}:{type(error).__name__}"
             try:
                 checkpoint = await asyncio.to_thread(bot_cursor, path, token)
                 await reserve({**checkpoint, "error": code, "blocked": isinstance(error, BotProtocolError)})

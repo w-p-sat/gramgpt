@@ -15,7 +15,7 @@ from telethon.errors import FloodWaitError
 from telethon.tl.functions.channels import GetFullChannelRequest
 from telethon.tl.functions.contacts import SearchRequest
 from telethon.tl.functions.messages import SearchGlobalRequest
-from telethon.tl.types import Channel, ChatBannedRights, InlineButtonTypeCallback
+from telethon.tl.types import Channel, ChatBannedRights, InlineButtonTypeCallback, MessageEntityTextUrl
 
 import test_classification_queue_api as fixtures
 from group_discovery_telegram import GroupSearchInterrupted, channel_snapshot, discover_public_groups
@@ -52,25 +52,38 @@ class GroupDiscoveryTests(unittest.IsolatedAsyncioTestCase):
     async def test_bot_history_reads_existing_messages_and_queues_unique_groups(self):
         from parser_search_bot import HISTORY_BATCH, HISTORY_PROVIDER
 
-        def message(message_id, body, *, outgoing=False, buttons=None):
+        def message(message_id, body, *, outgoing=False, buttons=None, entities=()):
             return SimpleNamespace(id=message_id, out=outgoing, raw_text=body, buttons=buttons,
-                                   get_entities_text=lambda _: [])
+                                   get_entities_text=lambda _: entities)
 
         web = self.db_path.with_name("web_search.db")
         app = FastAPI()
-        app.include_router(web_router(web, self.sessions))
+        dispatching = False
+        app.include_router(web_router(web, self.sessions, dispatch_ready=lambda: dispatching))
         click = AsyncMock()
         next_button = SimpleNamespace(text="➡️", button=SimpleNamespace(type=InlineButtonTypeCallback(b"next")),
                                       click=click)
         fake = AsyncMock()
-        fake.get_messages.side_effect = [
-            [message(40, "Группы\nAstronomy · @sky_group\nКанал: @sky_channel\n@helper_bot",
-                     buttons=[[next_button]])]
-            + [message(index, "Группы\nAstronomy · @outgoing_name", outgoing=True)
-               for index in range(39, 40 - HISTORY_BATCH, -1)],
-            [message(10, "Каналы\nAstronomy · @other_channel"),
-             message(9, "Группы\nAstronomy · @sky_group\nAstronomy · @stars_group")],
-        ]
+        mixed = "Результаты\n👥 Astronomy · Linked stars\n📢 Astronomy · @other_channel\n👥 @helper_bot"
+        link_offset = len(mixed[:mixed.index("Linked stars")].encode("utf-16-le")) // 2
+        entity = MessageEntityTextUrl(link_offset, len("Linked stars"), "https://t.me/stars_group")
+        batches = iter([
+            [message(index, "Введіть запит", buttons=[[next_button]]) for index in range(1, HISTORY_BATCH + 1)],
+            [message(31, "Группы\nAstronomy · @sky_group\nКанал: @sky_channel"),
+             message(32, mixed + "\n👥 Astronomy · @sky_group", entities=[(entity, "Linked stars")]),
+             message(33, "👥 Astronomy · @outgoing_name", outgoing=True)],
+        ])
+
+        async def read_messages(_peer, *, limit, offset_id, reverse):
+            self.assertEqual(limit, HISTORY_BATCH)
+            self.assertTrue(reverse)
+            if offset_id:
+                progress = (await self.api(web_client, "GET", "/web/bot/history")).json()
+                self.assertEqual((progress["messages"], progress["found"], progress["task_state"]),
+                                 (HISTORY_BATCH, 0, "running"))
+            return next(batches)
+
+        fake.get_messages.side_effect = read_messages
         async with self.backend() as (client, _), fixtures.AsyncClient(
             transport=fixtures.ASGITransport(app=app), base_url="http://test",
         ) as web_client:
@@ -79,13 +92,19 @@ class GroupDiscoveryTests(unittest.IsolatedAsyncioTestCase):
                     "target": {"keywords": ["astronomy"]}}
             preset = (await self.api(client, "POST", "/presets", 201, json=body)).json()
             await self.api(web_client, "POST", f"/web/preset/{preset['id']}")
+            await self.api(web_client, "POST", "/web/bot/history/start", 409, json={"authorized": True})
             with (
                 patch("parser_web_api.WEB_DB", web),
                 patch("parser_web_api.CATALOG", self.catalog),
                 patch("parser_search_bot.TelegramClient", return_value=fake),
                 patch("parser_search_bot.ACTION_DELAY", 0),
             ):
+                dispatching = True
                 await self.api(web_client, "POST", "/web/bot/history/start", json={"authorized": True})
+                dispatching = False
+                waiting = (await self.api(web_client, "GET", "/web/bot/history")).json()
+                self.assertEqual(waiting["wait_reason"], "coordinator_not_running")
+                dispatching = True
                 await client.post("/api/coordinator/start")
                 async with asyncio.timeout(24):
                     while True:
@@ -94,15 +113,16 @@ class GroupDiscoveryTests(unittest.IsolatedAsyncioTestCase):
                             break
                         await asyncio.sleep(.1)
             self.assertEqual((result["messages"], result["found"], result["duplicates"], result["queued"]),
-                             (HISTORY_BATCH + 2, 2, 1, 2))
+                             (HISTORY_BATCH + 3, 2, 0, 2))
             self.assertEqual([call.kwargs["offset_id"] for call in fake.get_messages.await_args_list],
-                             [0, 41 - HISTORY_BATCH])
+                             [0, HISTORY_BATCH])
+            self.assertTrue(all(call.kwargs["reverse"] for call in fake.get_messages.await_args_list))
             self.assertIsNone((await self.api(web_client, "GET", "/web/bot")).json()["id"])
             fake.send_message.assert_not_awaited()
             click.assert_not_awaited()
             with closing(connect(web)) as db:
                 self.assertEqual(db.execute("SELECT count(*) FROM request WHERE provider=?",
-                                            (HISTORY_PROVIDER,)).fetchone()[0], 2)
+                                            (HISTORY_PROVIDER,)).fetchone()[0], 1)
                 self.assertEqual({row[0] for row in db.execute("SELECT username FROM pending")},
                                  {"sky_group", "stars_group"})
 

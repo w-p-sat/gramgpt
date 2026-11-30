@@ -631,7 +631,12 @@ export default function GroupSearchPage({ apiUrl }) {
           await send('web/bot/history/stop')
           return 'Обробку історії зупинено.'
         })}>Зупинити обробку історії</button>}
-      {botHistory.data?.id && <p>Історія · {displayStatus(botHistory.data.state)} · Повідомлень {botHistory.data.messages} ·
+      {botHistory.data?.id && <p>Історія · {botHistory.data.wait_reason ? ({
+        coordinator_not_running: 'Диспетчер координатора зупинено',
+        automation_disabled: 'Автоматизацію вимкнено',
+        coordinator_paused: 'Координатор на паузі',
+        waiting_for_task: 'Очікує завдання координатора',
+      }[botHistory.data.wait_reason]) : displayStatus(botHistory.data.state)} · Повідомлень {botHistory.data.messages} ·
         Унікальних імен {botHistory.data.found} · У черзі {botHistory.data.queued} · Повторів {botHistory.data.duplicates}</p>}
       {botHistory.data?.error && <p role="status">{botHistory.data.error === 'telegram_flood_wait'
         ? 'Читання історії очікує завершення обмеження Telegram.'
