@@ -134,6 +134,26 @@ class GroupDiscoveryTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("group_101", response.text)
             self.assertNotIn("group_102", response.text)
 
+    async def test_legacy_case_duplicates_hidden_from_search_and_export(self):
+        async with self.backend(automation_on=False) as (client, _):
+            async with self.sessions() as db:
+                for key, name, checked in (
+                    (-101, "Group_Case", "2026-11-28T00:00:00+00:00"),
+                    (-102, "group_case", "2026-11-29T00:00:00+00:00"),
+                ):
+                    meta = snapshot(key, name, True)
+                    meta.update(username=name, link="https://t.me/" + name)
+                    db.add(DiscoveredGroup(id=key, title=name, search_title=name.lower(), username=name,
+                                           kind="supergroup", status="open", metadata_json=meta,
+                                           first_seen_at=checked, checked_at=checked))
+                await db.commit()
+            result = (await self.api(client, "GET", "/groups?view=all&q=GROUP_CASE")).json()
+            self.assertEqual([row["id"] for row in result["items"]], [-102])
+            exported = await self.api(client, "POST", "/export/txt", json={"all_filtered": True, "view": "all"})
+            self.assertEqual(exported.text.strip(), "https://t.me/group_case")
+            async with self.sessions() as db:
+                self.assertEqual(await db.scalar(select(func.count()).select_from(DiscoveredGroup)), 2)
+
     async def test_source_scheduler_persists_and_pauses_its_own_verification(self):
         registry = self.catalog.with_name("registry.db")
         init(registry)

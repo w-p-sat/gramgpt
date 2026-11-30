@@ -9,10 +9,10 @@ from unittest.mock import Mock, patch
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from parser_catalog import import_rows, source_details, statistics
-from parser_web_api import apply_checks, router
+from parser_catalog import import_rows, lookup_usernames, source_details, statistics
+from parser_web_api import apply_checks, pending, router
 from parser_web_providers import QuotaError, query_urls, tavily_available, username
-from parser_web_search import configure, connect, control, diagnostics, engine_config, history, init, now, queries, retry_time, status, tick
+from parser_web_search import configure, connect, control, diagnostics, engine_config, history, init, now, queries, recent_verdict, retry_time, status, tick
 
 
 class WebSearchTests(unittest.TestCase):
@@ -192,6 +192,57 @@ class WebSearchTests(unittest.TestCase):
         bot = next(item for item in audit["items"] if item["outcome"] == "bot_profile")
         self.assertIsNone(bot["name"])
         self.assertEqual(bot["reason"], "telegram_bot")
+
+    def test_repeated_name_is_audited_without_queuing_a_second_row(self):
+        configure({"keywords": "first\nsecond"}, self.db)
+        engine_config("wikimedia", True, 100, None, False, False, self.db)
+        control("running", self.db)
+        tick(self.db, self.catalog, urls=lambda *args: ["https://t.me/EXAMPLE_chat"])
+        tick(self.db, self.catalog, urls=lambda *args: ["https://t.me/s/example_chat/20"])
+        with closing(connect(self.db)) as db:
+            self.assertEqual(db.execute("SELECT username FROM pending").fetchall()[0][0], "example_chat")
+            self.assertEqual(db.execute("SELECT count(*) FROM pending").fetchone()[0], 1)
+        latest = diagnostics(self.db, history(self.db)[0]["id"])
+        self.assertEqual(latest["items"][0]["reason"], "already_queued")
+
+    def test_alias_identity_is_deduplicated_and_recent_verdict_expires(self):
+        details = source_details("tgsonar")
+        import_rows(self.catalog, [{"username": "first_alias", "telegram_id": -1000000000456,
+                                   "type": "supergroup", "title": "Original"}], details)
+        configure({"keywords": "first\nsecond"}, self.db)
+        engine_config("wikimedia", True, 100, None, False, False, self.db)
+        control("running", self.db)
+        tick(self.db, self.catalog, urls=lambda *args: ["https://t.me/second_alias"])
+        with closing(connect(self.db)) as db, db:
+            db.execute("UPDATE pending SET run_id=9")
+        apply_checks(self.db, self.catalog, 9, {"second_alias": {
+            "username": "first_alias", "telegram_id": -1000000000456, "kind": "supergroup", "title": "Changed",
+        }}, {"second_alias": {"outcome": "open", "reason": "telegram_public_text_allowed"}})
+        self.assertEqual(statistics(self.catalog)["unique"], 1)
+        record = lookup_usernames(self.catalog, ["first_alias"])["first_alias"]
+        self.assertEqual(record["title"], "Original")
+        self.assertEqual(len(record["origins"]), 1)
+        self.assertEqual(diagnostics(self.db, history(self.db)[0]["id"])["items"][0]["reason"],
+                         "telegram_id_or_username_already_in_catalog")
+        tick(self.db, self.catalog, urls=lambda *args: ["https://t.me/second_alias"])
+        self.assertEqual(pending(self.db), [])
+        self.assertEqual(diagnostics(self.db, history(self.db)[0]["id"])["items"][0]["reason"],
+                         "recent_telegram_verification")
+        with closing(connect(self.db)) as db, db:
+            db.execute("UPDATE web_identity SET checked_at=?", ((now() - timedelta(days=8)).isoformat(),))
+        with closing(connect(self.db)) as db:
+            self.assertIsNone(recent_verdict(db, "second_alias", now()))
+
+    def test_existing_queue_compaction_keeps_assigned_candidate_and_audit(self):
+        with closing(connect(self.db)) as db, db:
+            db.execute("DROP INDEX pending_username")
+            db.executemany("INSERT INTO pending VALUES(?,?,?)",
+                           ((1, "SAME_chat", None), (2, "same_chat", 9), (3, "unique_chat", None)))
+        init(self.db)
+        with closing(connect(self.db)) as db:
+            self.assertEqual([tuple(row) for row in db.execute("SELECT * FROM pending ORDER BY request_id")],
+                             [(2, "same_chat", 9), (3, "unique_chat", None)])
+        self.assertEqual(diagnostics(self.db, 1)["items"][0]["reason"], "already_queued")
 
     def test_key_management_does_not_return_secret(self):
         app = FastAPI()

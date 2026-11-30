@@ -52,6 +52,9 @@ CREATE TABLE IF NOT EXISTS web_candidate (
     PRIMARY KEY(request_id,fingerprint)
 );
 CREATE INDEX IF NOT EXISTS web_candidate_identity ON web_candidate(fingerprint);
+CREATE TABLE IF NOT EXISTS web_identity (
+    fingerprint TEXT PRIMARY KEY, telegram_id INTEGER, checked_at TEXT NOT NULL
+);
 """
 
 
@@ -96,10 +99,12 @@ def init(path=WEB_DB):
             db.execute("UPDATE scan_work SET state='interrupted' WHERE state='sending'")
             for request_id, name in db.execute("SELECT request_id,username FROM pending").fetchall():
                 db.execute("INSERT OR IGNORE INTO web_candidate VALUES(?,?,?,'pending','legacy_pending',0,0)",
-                           (request_id, fingerprint(name), name))
+                           (request_id, fingerprint(normalize_name(name)), normalize_name(name)))
             db.execute("""UPDATE web_candidate AS candidate SET duplicate=1
                 WHERE reason='legacy_pending' AND EXISTS(SELECT 1 FROM web_candidate AS older
                 WHERE older.fingerprint=candidate.fingerprint AND older.request_id<candidate.request_id)""")
+            compact_pending(db)
+            db.execute("CREATE UNIQUE INDEX IF NOT EXISTS pending_username ON pending(username COLLATE NOCASE)")
             if (not db.execute("SELECT 1 FROM scan").fetchone()
                     and db.execute("SELECT 1 FROM engine WHERE enabled=1 LIMIT 1").fetchone()):
                 options = json.loads(db.execute("SELECT options FROM config").fetchone()[0])
@@ -229,6 +234,60 @@ def fingerprint(value):
     return hashlib.sha256(value.encode("utf-8", errors="replace")).hexdigest()
 
 
+def normalize_name(name):
+    return name.strip().lower().removeprefix("@")
+
+
+def compact_pending(db):
+    seen = set()
+    removed = 0
+    for row in db.execute("""SELECT rowid,request_id,username FROM pending
+                            ORDER BY run_id IS NULL,request_id,rowid""").fetchall():
+        name = normalize_name(row["username"])
+        if name in seen:
+            db.execute("DELETE FROM pending WHERE rowid=?", (row["rowid"],))
+            db.execute("""UPDATE web_candidate SET outcome='duplicate',reason='already_queued',duplicate=1
+                          WHERE request_id=? AND fingerprint=?""", (row["request_id"], fingerprint(name)))
+            removed += 1
+        else:
+            seen.add(name)
+            if name != row["username"]:
+                db.execute("UPDATE pending SET username=? WHERE rowid=?", (name, row["rowid"]))
+    return removed
+
+
+def recent_discovered(catalog, names, at):
+    path = catalog.with_name("gramgpt.db")
+    if not names or not path.is_file():
+        return set()
+    with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE name='discovered_groups'").fetchone():
+            return set()
+        placeholders = ",".join("?" for _ in names)
+        return {row[0] for row in db.execute(
+            f"SELECT lower(username) FROM discovered_groups WHERE lower(username) IN ({placeholders}) AND checked_at>=?",
+            (*names, (at - timedelta(days=7)).isoformat()),
+        )}
+
+
+def known_candidates(catalog, names, at):
+    return {**dict.fromkeys(recent_discovered(catalog, names, at), "recent_telegram_verification"),
+            **dict.fromkeys(lookup_usernames(catalog, names), "username_already_in_catalog")}
+
+
+def queued_duplicate(db, name, at):
+    if db.execute("SELECT 1 FROM pending WHERE username=? COLLATE NOCASE", (name,)).fetchone():
+        return "already_queued"
+    return recent_verdict(db, name, at)
+
+
+def recent_verdict(db, name, at):
+    if db.execute("SELECT 1 FROM web_identity WHERE fingerprint=? AND checked_at>=?",
+                  (fingerprint(name), (at - timedelta(days=7)).isoformat())).fetchone():
+        return "recent_telegram_verification"
+    return None
+
+
 def capture(db, request_id, links, known):
     names = set()
     repeats = 0
@@ -236,7 +295,8 @@ def capture(db, request_id, links, known):
         name = username(link, allow_bot=True)
         identity = fingerprint(name or str(link))
         if name:
-            outcome, reason = ("duplicate", "username_already_in_catalog") if name in known else ("pending", "awaiting_telegram")
+            duplicate_reason = known.get(name) or queued_duplicate(db, name, now())
+            outcome, reason = ("duplicate", duplicate_reason) if duplicate_reason else ("pending", "awaiting_telegram")
             repeated = bool(db.execute("""SELECT 1 FROM web_candidate WHERE fingerprint=? AND outcome!='invalid_link'
                                           LIMIT 1""", (identity,)).fetchone())
         else:
@@ -404,7 +464,7 @@ def tick(path=WEB_DB, catalog=CATALOG, *, urls=query_urls, archive=current_archi
                                (request_id, scan_id, provider, work["position"]))
                 links = urls(provider, query, key)
                 names = set(filter(None, (username(link, allow_bot=True) for link in links)))
-                existing = lookup_usernames(catalog, names)
+                existing = known_candidates(catalog, names, at)
                 with db:
                     db.execute("UPDATE request SET status='ok',count=? WHERE id=?", (len(names), request_id))
                     db.execute("UPDATE scan_work SET state='done' WHERE request_id=?", (request_id,))

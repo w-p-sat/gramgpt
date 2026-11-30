@@ -13,6 +13,7 @@ const checks = { pending: 'Очікують перевірки', channel: 'Ка�
 const reasons = {
   legacy_pending: 'Відновлено зі збереженої черги', awaiting_telegram: 'Очікує підтвердження Telegram',
   username_already_in_catalog: 'Публічне ім’я вже є в каталозі', url_not_public_telegram_username: 'Немає публічного імені Telegram',
+  already_queued: 'Ім’я вже є в черзі перевірки', recent_telegram_verification: 'Ім’я вже перевірено, строк повторної перевірки ще не настав',
   telegram_username_unavailable: 'Telegram не зміг знайти або відкрити ім’я', telegram_private_group: 'Telegram повернув приватну групу',
   telegram_username_invalid: 'Telegram відхилив формат публічного імені', telegram_username_not_occupied: 'Публічне ім’я ніким не зайняте',
   telegram_group_invalid: 'Telegram відхилив ідентифікатор групи',

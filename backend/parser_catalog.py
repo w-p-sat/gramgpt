@@ -181,7 +181,7 @@ def candidate(row):
     }
 
 
-def import_rows(path, rows, details, *, may_continue=None, receipt=None):
+def import_rows(path, rows, details, *, may_continue=None, receipt=None, only_new=False):
     imported = datetime.now(timezone.utc).isoformat()
     counts = dict(new=0, updated=0, skipped=0, conflicts=0)
     with closing(connect(path)) as db:
@@ -203,6 +203,9 @@ def import_rows(path, rows, details, *, may_continue=None, receipt=None):
                 by_id = db.execute("SELECT * FROM candidate WHERE telegram_id=:telegram_id", value).fetchone()
                 if by_name and value["telegram_id"] and by_name["telegram_id"] not in (None, value["telegram_id"]):
                     counts["conflicts"] += 1
+                    continue
+                if only_new and (by_id or by_name):
+                    counts["duplicates"] = counts.get("duplicates", 0) + 1
                     continue
                 if by_name and by_id and by_name["id"] != by_id["id"]:
                     counts["merged"] = counts.get("merged", 0) + 1

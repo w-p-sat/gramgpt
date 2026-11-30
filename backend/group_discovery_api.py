@@ -43,7 +43,11 @@ class PresetData(SearchOptions):
 
 
 def criteria(view, q):
-    filters = []
+    ranked = select(DiscoveredGroup.id, func.row_number().over(
+        partition_by=func.lower(DiscoveredGroup.username),
+        order_by=(DiscoveredGroup.checked_at.desc(), DiscoveredGroup.id.desc()),
+    ).label("position")).where(DiscoveredGroup.username.is_not(None)).subquery()
+    filters = [DiscoveredGroup.id.not_in(select(ranked.c.id).where(ranked.c.position > 1))]
     if view == "open":
         filters.extend((DiscoveredGroup.status.in_(("open", "limited")), DiscoveredGroup.kind != "channel"))
     elif view != "all":

@@ -15,8 +15,8 @@ from parser_service import write_transaction
 from parser_source_api import control_verification
 from parser_web_providers import KEYLESS, PROVIDERS, UNAVAILABLE
 from parser_web_search import (
-    WEB_DB, configure, connect, control, diagnostics, engine_config, fingerprint, history, init, queries,
-    refresh_tavily, status, tick,
+    WEB_DB, configure, connect, control, diagnostics, engine_config, fingerprint, history, init, known_candidates,
+    now, queries, recent_verdict, refresh_tavily, status, tick,
 )
 
 Provider = Literal["commoncrawl", "tavily", "serper", "exa", "wikimedia"]
@@ -100,8 +100,23 @@ def router(path=WEB_DB, sessions=None):
     return api
 
 
-def pending(path):
-    with closing(connect(path)) as db:
+def pending(path, catalog=None):
+    with closing(connect(path)) as db, db:
+        if catalog is not None:
+            names = [row[0] for row in db.execute("SELECT username FROM pending WHERE run_id IS NULL")]
+            instant = now()
+            for index in range(0, len(names), 500):
+                batch = names[index:index + 500]
+                known = known_candidates(catalog, batch, instant)
+                for name in batch:
+                    reason = known.get(name) or recent_verdict(db, name, instant)
+                    if not reason:
+                        continue
+                    entry = db.execute("DELETE FROM pending WHERE username=? COLLATE NOCASE AND run_id IS NULL RETURNING request_id",
+                                       (name,)).fetchone()
+                    if entry:
+                        db.execute("""UPDATE web_candidate SET outcome='duplicate',reason=?,duplicate=1
+                                    WHERE request_id=? AND fingerprint=?""", (reason, entry[0], fingerprint(name)))
         return [row[0] for row in db.execute("""
             WITH first_seen AS (
                 SELECT p.username,r.provider,min(p.request_id) AS first_id FROM pending p
@@ -136,7 +151,8 @@ def apply_checks(path, catalog, run_id, verified, outcomes=None):
                 details = ("web-" + row["provider"], terms, "provider-terms", name)
                 try:
                     receipt = fingerprint(f"{row['provider']}:{row['request_id']}:{row['at']}:{row['username']}")
-                    imported = import_rows(catalog, [{**snapshot, "observed_at": row["at"]}], details, receipt=receipt)
+                    imported = import_rows(catalog, [{**snapshot, "observed_at": row["at"]}], details,
+                                           receipt=receipt, only_new=True)
                 except Exception:
                     with db:
                         db.execute("UPDATE web_candidate SET outcome='verification_error',reason='catalog_write_failed' WHERE request_id=? AND fingerprint=?",
@@ -144,7 +160,7 @@ def apply_checks(path, catalog, run_id, verified, outcomes=None):
                     raise
                 if imported["conflicts"]:
                     reason, duplicate = "catalog_identity_conflict", True
-                elif imported["updated"]:
+                elif imported["updated"] or imported.get("duplicates"):
                     reason, duplicate = "telegram_id_or_username_already_in_catalog", True
                 elif imported["skipped"]:
                     reason = "catalog_invalid_group"
@@ -155,6 +171,12 @@ def apply_checks(path, catalog, run_id, verified, outcomes=None):
                                      (run_id, row["request_id"], row["username"]))
                 if not removed.rowcount:
                     continue
+                if classification in {"open", "closed", "review", "channel", "bot_profile", "unavailable"}:
+                    names = {row["username"], snapshot["username"].lower()} if snapshot else {row["username"]}
+                    db.executemany("""INSERT INTO web_identity VALUES(?,?,?)
+                        ON CONFLICT(fingerprint) DO UPDATE SET telegram_id=excluded.telegram_id,checked_at=excluded.checked_at""",
+                                   ((fingerprint(name), snapshot["telegram_id"] if snapshot else None, now().isoformat())
+                                    for name in names))
                 db.execute("UPDATE request SET new_groups=new_groups+? WHERE id=?", (imported["new"], row["request_id"]))
                 db.execute("""UPDATE web_candidate SET outcome=?,reason=?,added=?,duplicate=max(duplicate,?),
                     name=CASE WHEN ? IN ('bot_profile','unknown','unavailable') THEN NULL ELSE name END
@@ -222,7 +244,7 @@ async def reconcile(sessions, path, catalog):
     if config["state"] != "running":
         return
     account = config["options"].get("verification_account")
-    names = await asyncio.to_thread(pending, path)
+    names = await asyncio.to_thread(pending, path, catalog)
     if not account or not names:
         return
     async with sessions() as db:
