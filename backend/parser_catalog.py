@@ -1,6 +1,7 @@
 """Offline catalog of public group candidates and their provenance."""
 
 import csv
+import json
 import re
 import sqlite3
 from contextlib import closing
@@ -47,6 +48,9 @@ CREATE INDEX IF NOT EXISTS origin_source ON origin(source, candidate_id);
 CREATE VIRTUAL TABLE IF NOT EXISTS candidate_fts USING fts5(words, tokenize='unicode61');
 CREATE TABLE IF NOT EXISTS catalog_growth (
     day TEXT PRIMARY KEY, added INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS catalog_receipt (
+    token TEXT PRIMARY KEY, result TEXT NOT NULL
 );
 """
 
@@ -177,13 +181,17 @@ def candidate(row):
     }
 
 
-def import_rows(path, rows, details, *, may_continue=None):
+def import_rows(path, rows, details, *, may_continue=None, receipt=None):
     imported = datetime.now(timezone.utc).isoformat()
     counts = dict(new=0, updated=0, skipped=0, conflicts=0)
     with closing(connect(path)) as db:
         db.executescript(SCHEMA)
         with db:
             db.execute("BEGIN IMMEDIATE")
+            if receipt:
+                saved = db.execute("SELECT result FROM catalog_receipt WHERE token=?", (receipt,)).fetchone()
+                if saved:
+                    return json.loads(saved[0])
             for index, raw in enumerate(rows):
                 if may_continue and index % 256 == 0 and not may_continue():
                     raise InterruptedError("Імпорт призупинено")
@@ -236,6 +244,8 @@ def import_rows(path, rows, details, *, may_continue=None):
             db.execute("""INSERT INTO catalog_growth VALUES (?, ?)
                        ON CONFLICT(day) DO UPDATE SET added=added+excluded.added""",
                        (imported[:10], counts["new"] - counts.get("merged", 0)))
+            if receipt:
+                db.execute("INSERT INTO catalog_receipt VALUES (?,?)", (receipt, json.dumps(counts)))
     return counts
 
 

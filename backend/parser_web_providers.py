@@ -58,7 +58,7 @@ def read(url, headers=None, body=None, *, lines=False):
         return json.loads(result)
 
 
-def username(url):
+def username(url, *, allow_bot=False):
     try:
         parts = urlsplit(url)
     except (TypeError, ValueError):
@@ -71,7 +71,7 @@ def username(url):
     if not path or len(path) > 2 or len(path) == 2 and not (path[1].isascii() and path[1].isdigit()):
         return None
     name = path[0].lower()
-    return name if USERNAME.fullmatch(name) and name not in RESERVED and not name.endswith("bot") else None
+    return name if USERNAME.fullmatch(name) and name not in RESERVED and (allow_bot or not name.endswith("bot")) else None
 
 
 def tavily_available(key, get=read):

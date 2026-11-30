@@ -14,7 +14,10 @@ from parser_catalog import CATALOG, import_rows
 from parser_service import write_transaction
 from parser_source_api import control_verification
 from parser_web_providers import KEYLESS, PROVIDERS, UNAVAILABLE
-from parser_web_search import WEB_DB, configure, connect, control, engine_config, history, init, queries, refresh_tavily, status, tick
+from parser_web_search import (
+    WEB_DB, configure, connect, control, diagnostics, engine_config, fingerprint, history, init, queries,
+    refresh_tavily, status, tick,
+)
 
 Provider = Literal["commoncrawl", "tavily", "serper", "exa", "wikimedia"]
 
@@ -70,6 +73,10 @@ def router(path=WEB_DB, sessions=None):
     def requests(offset: Annotated[int, Query(ge=0)] = 0):
         return {"items": history(path, offset)}
 
+    @api.get("/diagnostics")
+    def audit(request_id: Annotated[int | None, Query(gt=0)] = None, offset: Annotated[int, Query(ge=0)] = 0):
+        return diagnostics(path, request_id, offset)
+
     @api.post("/engine/tavily/usage")
     def tavily_usage():
         try:
@@ -95,63 +102,124 @@ def router(path=WEB_DB, sessions=None):
 
 def pending(path):
     with closing(connect(path)) as db:
-        return [row[0] for row in db.execute("""SELECT username FROM pending WHERE run_id IS NULL
-                    GROUP BY username ORDER BY min(request_id),username LIMIT 10""")]
+        return [row[0] for row in db.execute("""
+            WITH first_seen AS (
+                SELECT p.username,r.provider,min(p.request_id) AS first_id FROM pending p
+                JOIN request r ON r.id=p.request_id WHERE p.run_id IS NULL GROUP BY p.username,r.provider
+            ), ranked AS (
+                SELECT username,first_id,row_number() OVER(PARTITION BY provider ORDER BY first_id,username) AS turn
+                FROM first_seen
+            ) SELECT username FROM ranked GROUP BY username ORDER BY min(turn),min(first_id),username LIMIT 10
+        """)]
 
 
-def apply_checks(path, catalog, run_id, verified):
+def record_active_errors(path, run_id, failures):
+    with closing(connect(path)) as db, db:
+        db.executemany("""UPDATE web_candidate SET outcome='verification_error',reason=?
+            WHERE fingerprint=? AND request_id IN (SELECT request_id FROM pending WHERE run_id=? AND username=?)""",
+                       ((reason, fingerprint(name), run_id, name) for name, reason in failures.items()))
+
+
+def apply_checks(path, catalog, run_id, verified, outcomes=None):
     with closing(connect(path)) as db:
         rows = db.execute("""SELECT pending.*, request.provider, request.at FROM pending
                              JOIN request ON request.id=pending.request_id WHERE pending.run_id=? ORDER BY request.id""",
                           (run_id,)).fetchall()
         for row in rows:
             snapshot = verified.get(row["username"])
+            outcome = (outcomes or {}).get(row["username"], {})
+            classification = outcome.get("outcome", "review" if snapshot else "unknown")
+            reason = outcome.get("reason", "legacy_public_group" if snapshot else "legacy_no_verdict")
+            duplicate = False
             if snapshot:
                 name, _, _, terms = PROVIDERS[row["provider"]]
                 details = ("web-" + row["provider"], terms, "provider-terms", name)
-                imported = import_rows(catalog, [{**snapshot, "observed_at": row["at"]}], details)
+                try:
+                    receipt = fingerprint(f"{row['provider']}:{row['request_id']}:{row['at']}:{row['username']}")
+                    imported = import_rows(catalog, [{**snapshot, "observed_at": row["at"]}], details, receipt=receipt)
+                except Exception:
+                    with db:
+                        db.execute("UPDATE web_candidate SET outcome='verification_error',reason='catalog_write_failed' WHERE request_id=? AND fingerprint=?",
+                                   (row["request_id"], fingerprint(row["username"])))
+                    raise
+                if imported["conflicts"]:
+                    reason, duplicate = "catalog_identity_conflict", True
+                elif imported["updated"]:
+                    reason, duplicate = "telegram_id_or_username_already_in_catalog", True
+                elif imported["skipped"]:
+                    reason = "catalog_invalid_group"
             else:
                 imported = {"new": 0}
             with db:
+                removed = db.execute("DELETE FROM pending WHERE run_id=? AND request_id=? AND username=?",
+                                     (run_id, row["request_id"], row["username"]))
+                if not removed.rowcount:
+                    continue
                 db.execute("UPDATE request SET new_groups=new_groups+? WHERE id=?", (imported["new"], row["request_id"]))
-                db.execute("DELETE FROM pending WHERE run_id=? AND request_id=? AND username=?",
-                           (run_id, row["request_id"], row["username"]))
+                db.execute("""UPDATE web_candidate SET outcome=?,reason=?,added=?,duplicate=max(duplicate,?),
+                    name=CASE WHEN ? IN ('bot_profile','unknown','unavailable') THEN NULL ELSE name END
+                    WHERE request_id=? AND fingerprint=?""",
+                           (classification, reason, imported["new"], int(duplicate), classification,
+                            row["request_id"], fingerprint(row["username"])))
         with db:
             db.execute("UPDATE config SET run_id=NULL WHERE run_id=?", (run_id,))
 
 
 async def reconcile(sessions, path, catalog):
     config = await asyncio.to_thread(status, path)
-    if config["state"] != "running":
-        return
     run_id = config["run_id"]
     if run_id:
         async with sessions() as db:
             run = await db.get(GroupSearchRun, run_id)
+            if run and run.status in ACTIVE:
+                failures = {}
+                for position, candidate in enumerate(run.queries):
+                    result = run.counters.get("candidate_outcomes", {}).get(str(position), {})
+                    if result.get("outcome") == "verification_error":
+                        failures[candidate.removeprefix("@").lower()] = result["reason"]
+                if failures:
+                    await asyncio.to_thread(record_active_errors, path, run_id, failures)
             if run and run.status == "paused":
                 # Recover a verification paused by the coordinator during an application restart.
-                if await db.scalar(select(automation_allowed())):
+                if config["state"] == "running" and await db.scalar(select(automation_allowed())):
                     await control_verification(sessions, run_id, "start")
                 return
             if run and run.status in ACTIVE:
                 return
             if not run or run.status != "completed":
+                if config["state"] != "running":
+                    return
                 with closing(connect(path)) as local, local:
                     local.execute("UPDATE pending SET run_id=NULL WHERE run_id=?", (run_id,))
                     local.execute("UPDATE config SET run_id=NULL WHERE run_id=?", (run_id,))
                 return
             names = [name.removeprefix("@").lower() for name in run.queries]
+            raw_outcomes = run.counters.get("candidate_outcomes", {})
+            outcomes = {name: raw_outcomes[str(pos)] for pos, name in enumerate(names) if str(pos) in raw_outcomes}
             matches = await db.scalars(select(DiscoveredGroup).where(
                 func.lower(DiscoveredGroup.username).in_(names),
                 DiscoveredGroup.checked_at >= run.started_at,
+                DiscoveredGroup.checked_at <= run.finished_at,
                 DiscoveredGroup.kind.in_(("group", "supergroup")), DiscoveredGroup.status != "unavailable",
                 func.json_extract(DiscoveredGroup.metadata_json, "$.checked_account_id") == run.account_id,
             ))
-            verified = {row.username.lower(): {
-                "telegram_id": row.id, "username": row.username, "title": row.title, "description": row.description,
-                "kind": row.kind, "language": row.language, "country": row.geography, "members": row.members,
-            } for row in matches}
-        await asyncio.to_thread(apply_checks, path, catalog, run_id, verified)
+            verified = {}
+            for row in matches:
+                name = row.username.lower()
+                if name in outcomes:
+                    continue
+                verified[name] = {
+                    "telegram_id": row.id, "username": row.username, "title": row.title, "description": row.description,
+                    "kind": row.kind, "language": row.language, "country": row.geography, "members": row.members,
+                }
+                outcomes[name] = {"outcome": "open" if row.status == "limited" else row.status,
+                                  "reason": "legacy_public_group"}
+            for name, result in outcomes.items():
+                if result.get("snapshot") and result["outcome"] in {"open", "closed", "review"}:
+                    verified[name] = result["snapshot"]
+        await asyncio.to_thread(apply_checks, path, catalog, run_id, verified, outcomes)
+        return
+    if config["state"] != "running":
         return
     account = config["options"].get("verification_account")
     names = await asyncio.to_thread(pending, path)

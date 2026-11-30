@@ -6,6 +6,27 @@ const labels = { running: 'Працює', stopped: 'Зупинено', paused: '
   ok: 'Виконано', error: 'Помилка API', quota: 'Безкоштовна квота недоступна', reserved: 'Запит зарезервовано',
   rate_limited: 'Обмеження частоти запитів', interrupted: 'Перервано під час перезапуску' }
 const fields = { topics: 'Теми', countries: 'Країни', cities: 'Міста', professions: 'Професії', keywords: 'Ключові слова' }
+const checks = { pending: 'Очікують перевірки', channel: 'Канали', bot_profile: 'Боти та особисті профілі',
+  unavailable: 'Недоступні групи', closed: 'Закриті групи', open: 'Відкриті групи', verification_error: 'Помилки перевірки',
+  review: 'Права невідомі', unknown: 'Історичний результат без категорії',
+  invalid_link: 'Непридатні посилання', duplicate: 'Дублікат' }
+const reasons = {
+  legacy_pending: 'Відновлено зі збереженої черги', awaiting_telegram: 'Очікує підтвердження Telegram',
+  username_already_in_catalog: 'Публічне ім’я вже є в каталозі', url_not_public_telegram_username: 'Немає публічного імені Telegram',
+  telegram_username_unavailable: 'Telegram не зміг знайти або відкрити ім’я', telegram_private_group: 'Telegram повернув приватну групу',
+  telegram_username_invalid: 'Telegram відхилив формат публічного імені', telegram_username_not_occupied: 'Публічне ім’я ніким не зайняте',
+  telegram_group_invalid: 'Telegram відхилив ідентифікатор групи',
+  telegram_no_public_group: 'Telegram не повернув публічну групу', telegram_bot: 'Telegram підтвердив бота',
+  telegram_profile: 'Telegram підтвердив особистий профіль', telegram_broadcast_channel: 'Telegram підтвердив канал',
+  telegram_group_unavailable: 'Telegram обмежив доступ до групи', telegram_default_text_restricted: 'Типові права забороняють текст',
+  telegram_public_text_allowed: 'Типові права дозволяють текст', telegram_text_rights_unknown: 'Типові текстові права не визначені',
+  catalog_write_failed: 'Помилка запису SQLite', catalog_identity_conflict: 'Конфлікт Telegram ID та публічного імені',
+  telegram_id_or_username_already_in_catalog: 'Telegram ID або ім’я вже є в каталозі', catalog_invalid_group: 'Запис не пройшов перевірку каталогу',
+  telegram_rate_limit: 'Telegram обмежив запити', telegram_timeout: 'Telegram не відповів вчасно',
+  telegram_unauthorized: 'Акаунт Telegram не авторизовано', telegram_unavailable: 'Telegram недоступний',
+  telegram_failed: 'Помилка перевірки Telegram', verification_expired: 'Строк очікування перевірки минув',
+  legacy_no_verdict: 'Попередня версія не зберегла причину', legacy_public_group: 'Знайдено збережений результат перевірки',
+}
 
 function EngineForm({ engine, save, busy, accountRequired, progress, checkUsage }) {
   const [enabled, setEnabled] = useState(engine.enabled)
@@ -52,10 +73,12 @@ export default function ParserWebSearch({ request, accounts }) {
   const [edit, setEdit] = useState(null)
   const [revision, setRevision] = useState(0)
   const [offset, setOffset] = useState(0)
+  const [auditId, setAuditId] = useState(null)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const settings = useData(request, open ? root + '/settings' : null, revision, 5000)
   const history = useData(request, open ? route(root + '/history', { offset }) : null, revision, 5000)
+  const audit = useData(request, open ? route(root + '/diagnostics', { request_id: auditId }) : null, revision, 5000)
   const config = settings.data
   const form = edit ?? config?.options
   const update = (name, value) => setEdit(current => ({ ...(current ?? config.options), [name]: value }))
@@ -123,12 +146,37 @@ export default function ParserWebSearch({ request, accounts }) {
         save={(id, data, after) => send('/engine/' + id, 'PUT', data, after)} />)}
       <ul>{Object.entries(config.unavailable).map(([name, reason]) => <li key={name}>{name} · {reason}</li>)}</ul>
     </>}
+    <h3>Діагностика кандидатів</h3>
+    {auditId && <button type="button" onClick={() => setAuditId(null)}>Показати всі запити</button>}
+    {audit.error && <p role="alert">{audit.error}</p>}
+    {audit.data && <>
+      <dl className="group-search-metrics">
+        {Object.entries({
+          'Знайдено посилань': audit.data.found_links ?? 'Невідомо',
+          'Унікальні кандидати': audit.data.unique_candidates,
+          'Дублікати': audit.data.duplicates,
+          ...Object.fromEntries(Object.entries(checks).filter(([key]) => key !== 'duplicate')
+            .map(([key, label]) => [label, audit.data.outcomes[key] ?? 0])),
+          'Успішно додано до бази': audit.data.added,
+        }).map(([label, value]) => <div key={label}><dt>{label}</dt><dd>{value}</dd></div>)}
+      </dl>
+      {audit.data.historical.requests > 0 && <p>Попередня історія містить {audit.data.historical.observations} спостережень
+        {' '}у {audit.data.historical.requests} запитах. Повні посилання й окремі причини тоді не зберігалися.</p>}
+      {auditId && <div className="group-search-table"><table>
+        <thead><tr><th>Кандидат</th><th>Результат</th><th>Причина</th><th>Каталог</th></tr></thead>
+        <tbody>{audit.data.items.map(item => <tr key={item.ref}><td>{item.name ? '@' + item.name : item.ref}</td>
+          <td>{checks[item.outcome]}</td><td>{reasons[item.reason] ?? 'Причина не зафіксована'}</td>
+          <td>{item.added ? 'Додано' : item.duplicate ? 'Дублікат' : '—'}</td></tr>)}</tbody>
+      </table></div>}
+    </>}
     <h3>Історія вебпошуку</h3>
     <div className="group-search-table"><table>
       <thead><tr><th>Час</th><th>Джерело</th><th>Запит або випуск архіву</th><th>Результат</th><th>Кандидати</th><th>Нові групи</th></tr></thead>
       <tbody>{history.data?.items.map(item => <tr key={item.id}><td>{dateLabel(item.at)}</td>
         <td>{config?.engines.find(engine => engine.id === item.provider)?.name ?? item.provider}</td>
-        <td>{item.query}</td><td>{labels[item.status]}</td><td>{item.count}</td><td>{item.new_groups}</td></tr>)}</tbody>
+        <td>{item.query}</td><td>{labels[item.status]}</td><td><button type="button"
+          onClick={() => setAuditId(item.id)} aria-label={'Причини для запиту №' + item.id}>{item.count}</button></td>
+        <td>{item.new_groups}</td></tr>)}</tbody>
     </table></div>
     <div className="group-search-row">
       <button type="button" disabled={!offset} onClick={() => setOffset(value => value - 25)}>Назад</button>

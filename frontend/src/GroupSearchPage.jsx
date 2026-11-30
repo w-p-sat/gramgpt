@@ -149,8 +149,8 @@ export default function GroupSearchPage({ apiUrl }) {
   const catalog = useData(request, route(root + '/catalog', {
     ...catalogFilters, language: filters.language, country: filters.geography, min_members: filters.min_members,
     max_members: filters.max_members, offset: catalogOffset, limit: pageSize,
-  }), datasetRevision)
-  const catalogStats = useData(request, root + '/catalog/stats', revision)
+  }), datasetRevision, 5000)
+  const catalogStats = useData(request, root + '/catalog/stats', revision, 5000)
   const catalogUnfiltered = ![catalogFilters.q, catalogFilters.topic, filters.language, filters.geography,
     filters.min_members, filters.max_members].some(value => value != null && String(value).trim())
   const groups = useData(request, route(root + '/groups', { view, q: search, sort, offset }), datasetRevision)

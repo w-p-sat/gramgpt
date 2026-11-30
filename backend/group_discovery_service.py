@@ -199,6 +199,11 @@ class GroupDiscovery:
         filters = SearchFilters.model_validate(run.filters)
         run_id, position, keyword, phone = run.id, run.position, run.queries[run.position], account.phone
         expected = run.recheck_ids[position] if run.recheck_ids else None
+        entry = {}
+
+        def diagnose(outcome, reason):
+            entry.update(outcome=outcome, reason=reason)
+
         await db.rollback()
 
         async def can_continue():
@@ -220,6 +225,7 @@ class GroupDiscovery:
                     phone, query=None if expected or direct else keyword,
                     username=keyword.removeprefix("@") if expected or direct else None,
                     limit=filters.limit, kinds=filters.kinds, check_rights=filters.check_rights, can_continue=can_continue,
+                    **({"diagnose": diagnose} if direct else {}),
                     **({"catalog_usernames": [row["username"] for row in candidates]} if candidates and not direct else {}),
                 )
                 catalog_matches = await asyncio.to_thread(lookup_usernames, CATALOG, [row["username"] for row in results])
@@ -233,7 +239,11 @@ class GroupDiscovery:
                 if category not in ("rate_limit", "unauthorized", "timeout", "unavailable"):
                     category = "failed"
                 add_event(db, current, category)
-                current.counters = {**current.counters, "errors": current.counters.get("errors", 0) + 1}
+                outcomes = dict(current.counters.get("candidate_outcomes", {}))
+                if direct:
+                    outcomes[str(position)] = {"outcome": "verification_error", "reason": "telegram_" + category}
+                current.counters = {**current.counters, "errors": current.counters.get("errors", 0) + 1,
+                                    **({"candidate_outcomes": outcomes} if direct else {})}
             await db.commit()
             raise
         await write_transaction(db)
@@ -269,6 +279,19 @@ class GroupDiscovery:
                 continue
             if expected and group is None:
                 continue
+            if direct and snapshot["kind"] in ("group", "supergroup"):
+                state = snapshot["status"]
+                diagnose("open" if state == "limited" else state, {
+                    "open": "telegram_public_text_allowed", "limited": "telegram_public_text_allowed",
+                    "closed": "telegram_default_text_restricted", "review": "telegram_text_rights_unknown",
+                    "unavailable": "telegram_group_unavailable",
+                }[state])
+                if state != "unavailable":
+                    entry["snapshot"] = {
+                        "telegram_id": snapshot["id"], "username": snapshot["username"], "title": snapshot["title"],
+                        "description": snapshot["description"], "kind": snapshot["kind"], "members": snapshot["members"],
+                        "language": language, "country": geography,
+                    }
             if snapshot["username"]:
                 aliases = await db.scalars(select(DiscoveredGroup).where(
                     func.lower(DiscoveredGroup.username) == snapshot["username"].lower(),
@@ -308,6 +331,10 @@ class GroupDiscovery:
                     group_id=snapshot["id"], query=normalized(keyword),
                 ).on_conflict_do_nothing())
         add_event(db, run, "query_completed")
+        if direct:
+            if not entry:
+                diagnose("unavailable", "telegram_no_public_group")
+            counts["candidate_outcomes"] = {**counts.get("candidate_outcomes", {}), str(position): entry}
         run.counters, run.position = counts, position + 1
         run.task_id = None
         if run.position == len(run.queries):

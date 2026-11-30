@@ -3,7 +3,7 @@ import re
 from telethon.errors import ChannelInvalidError, ChannelPrivateError, UsernameInvalidError, UsernameNotOccupiedError
 from telethon.tl.functions.channels import GetFullChannelRequest
 from telethon.tl.functions.contacts import SearchRequest
-from telethon.tl.types import Channel
+from telethon.tl.types import Channel, ChannelForbidden, User
 from telethon.utils import get_peer_id
 
 from telegram_service import (
@@ -100,7 +100,7 @@ async def inspect_channel(client, entity, check_rights):
 @guarded_telegram_read
 async def discover_public_groups(
     phone, *, query=None, username=None, limit=20, kinds=("supergroup",), check_rights=True, can_continue=None,
-    catalog_usernames=(),
+    catalog_usernames=(), diagnose=None,
 ):
     client = TelegramClient(
         str(get_session_path(phone)), TELEGRAM_API_ID, TELEGRAM_API_HASH,
@@ -117,8 +117,25 @@ async def discover_public_groups(
                 raise ValueError("Invalid public username")
             try:
                 entity = await client.get_entity("@" + username)
-            except (UsernameInvalidError, UsernameNotOccupiedError, ValueError):
+            except (UsernameInvalidError, UsernameNotOccupiedError, ChannelPrivateError, ChannelInvalidError, ValueError) as error:
+                if diagnose:
+                    reason = {
+                        UsernameInvalidError: "telegram_username_invalid",
+                        UsernameNotOccupiedError: "telegram_username_not_occupied",
+                        ChannelPrivateError: "telegram_private_group",
+                        ChannelInvalidError: "telegram_group_invalid",
+                    }.get(type(error), "telegram_username_unavailable")
+                    diagnose("unavailable", reason)
                 return []
+            if diagnose:
+                if isinstance(entity, User):
+                    diagnose("bot_profile", "telegram_bot" if entity.bot else "telegram_profile")
+                elif isinstance(entity, ChannelForbidden):
+                    diagnose("unavailable", "telegram_private_group")
+                elif isinstance(entity, Channel) and entity.broadcast and not entity.megagroup:
+                    diagnose("channel", "telegram_broadcast_channel")
+                elif not isinstance(entity, Channel) or not active_username(entity):
+                    diagnose("unavailable", "telegram_no_public_group")
             entities = [entity]
         else:
             result = await client(SearchRequest(q=query, limit=limit))

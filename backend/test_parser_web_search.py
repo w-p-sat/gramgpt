@@ -12,7 +12,7 @@ from fastapi.testclient import TestClient
 from parser_catalog import import_rows, source_details, statistics
 from parser_web_api import apply_checks, router
 from parser_web_providers import QuotaError, query_urls, tavily_available, username
-from parser_web_search import configure, connect, control, engine_config, history, init, now, queries, retry_time, status, tick
+from parser_web_search import configure, connect, control, diagnostics, engine_config, history, init, now, queries, retry_time, status, tick
 
 
 class WebSearchTests(unittest.TestCase):
@@ -159,6 +159,39 @@ class WebSearchTests(unittest.TestCase):
         with patch("parser_web_search.now", return_value=instant + timedelta(hours=1)):
             tick(self.db, self.catalog, urls=urls, archive=lambda: "CC-MAIN-2026-47")
             self.assertEqual(urls.call_args.args[1], "CC-MAIN-2026-47 second")
+
+    def test_candidate_audit_tracks_rejections_and_import(self):
+        import_rows(self.catalog, [{"username": "known_group", "type": "group"}], source_details("tgsonar"))
+        configure({"keywords": "fixture"}, self.db)
+        engine_config("wikimedia", True, 100, None, False, False, self.db)
+        control("running", self.db)
+        tick(self.db, self.catalog, urls=lambda *args: [
+            "https://t.me/new_group", "https://t.me/new_group/1", "https://t.me/known_group",
+            "https://t.me/examplebot", "https://t.me/closed_group", "https://t.me/+private",
+        ])
+        self.assertEqual(diagnostics(self.db)["found_links"], 6)
+        self.assertEqual(diagnostics(self.db)["duplicates"], 2)
+        self.assertEqual(diagnostics(self.db)["unique_candidates"], 4)
+        with closing(connect(self.db)) as db, db:
+            db.execute("UPDATE pending SET run_id=2")
+        verified = {
+            "new_group": {"username": "new_group", "telegram_id": -1000000000123, "kind": "supergroup"},
+            "closed_group": {"username": "closed_group", "telegram_id": -1000000000124, "kind": "supergroup"},
+        }
+        outcomes = {
+            "new_group": {"outcome": "open", "reason": "telegram_public_text_allowed"},
+            "closed_group": {"outcome": "closed", "reason": "telegram_default_text_restricted"},
+            "examplebot": {"outcome": "bot_profile", "reason": "telegram_bot"},
+        }
+        apply_checks(self.db, self.catalog, 2, verified, outcomes)
+        apply_checks(self.db, self.catalog, 2, verified, outcomes)
+        audit = diagnostics(self.db, history(self.db)[0]["id"])
+        self.assertEqual(audit["added"], 2)
+        self.assertEqual(audit["outcomes"]["closed"], 1)
+        self.assertEqual(audit["outcomes"]["open"], 1)
+        bot = next(item for item in audit["items"] if item["outcome"] == "bot_profile")
+        self.assertIsNone(bot["name"])
+        self.assertEqual(bot["reason"], "telegram_bot")
 
     def test_key_management_does_not_return_secret(self):
         app = FastAPI()

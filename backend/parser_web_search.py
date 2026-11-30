@@ -1,5 +1,6 @@
 import ctypes
 import csv
+import hashlib
 import itertools
 import json
 import re
@@ -42,6 +43,15 @@ CREATE TABLE IF NOT EXISTS scan_work (
     state TEXT NOT NULL, request_id INTEGER,
     PRIMARY KEY(scan_id, provider, position)
 );
+CREATE TABLE IF NOT EXISTS web_link_count (
+    request_id INTEGER PRIMARY KEY, found INTEGER NOT NULL, repeated INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS web_candidate (
+    request_id INTEGER NOT NULL, fingerprint TEXT NOT NULL, name TEXT, outcome TEXT NOT NULL,
+    reason TEXT NOT NULL, duplicate INTEGER NOT NULL DEFAULT 0, added INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY(request_id,fingerprint)
+);
+CREATE INDEX IF NOT EXISTS web_candidate_identity ON web_candidate(fingerprint);
 """
 
 
@@ -84,6 +94,12 @@ def init(path=WEB_DB):
             # A reservation may have reached the upstream before a restart. Do not send it again in this cycle.
             db.execute("UPDATE request SET status='interrupted' WHERE status='reserved'")
             db.execute("UPDATE scan_work SET state='interrupted' WHERE state='sending'")
+            for request_id, name in db.execute("SELECT request_id,username FROM pending").fetchall():
+                db.execute("INSERT OR IGNORE INTO web_candidate VALUES(?,?,?,'pending','legacy_pending',0,0)",
+                           (request_id, fingerprint(name), name))
+            db.execute("""UPDATE web_candidate AS candidate SET duplicate=1
+                WHERE reason='legacy_pending' AND EXISTS(SELECT 1 FROM web_candidate AS older
+                WHERE older.fingerprint=candidate.fingerprint AND older.request_id<candidate.request_id)""")
             if (not db.execute("SELECT 1 FROM scan").fetchone()
                     and db.execute("SELECT 1 FROM engine WHERE enabled=1 LIMIT 1").fetchone()):
                 options = json.loads(db.execute("SELECT options FROM config").fetchone()[0])
@@ -209,6 +225,52 @@ def history(path=WEB_DB, offset=0):
         return [dict(row) for row in db.execute("SELECT * FROM request ORDER BY id DESC LIMIT 25 OFFSET ?", (offset,))]
 
 
+def fingerprint(value):
+    return hashlib.sha256(value.encode("utf-8", errors="replace")).hexdigest()
+
+
+def capture(db, request_id, links, known):
+    names = set()
+    repeats = 0
+    for link in links:
+        name = username(link, allow_bot=True)
+        identity = fingerprint(name or str(link))
+        if name:
+            outcome, reason = ("duplicate", "username_already_in_catalog") if name in known else ("pending", "awaiting_telegram")
+            repeated = bool(db.execute("""SELECT 1 FROM web_candidate WHERE fingerprint=? AND outcome!='invalid_link'
+                                          LIMIT 1""", (identity,)).fetchone())
+        else:
+            outcome, reason, repeated = "invalid_link", "url_not_public_telegram_username", False
+        result = db.execute("INSERT OR IGNORE INTO web_candidate VALUES(?,?,?,?,?,?,0)",
+                            (request_id, identity, name, outcome, reason, int(repeated or outcome == "duplicate")))
+        if name and not result.rowcount:
+            repeats += 1
+        if name and outcome == "pending":
+            names.add(name)
+    db.execute("INSERT INTO web_link_count VALUES(?,?,?)", (request_id, len(links), repeats))
+    return names
+
+
+def diagnostics(path=WEB_DB, request_id=None, offset=0):
+    with closing(connect(path)) as db:
+        where = " WHERE request_id=?" if request_id is not None else ""
+        args = (request_id,) if request_id is not None else ()
+        found, repeated = db.execute("SELECT sum(found),coalesce(sum(repeated),0) FROM web_link_count" + where, args).fetchone()
+        totals = dict(db.execute("SELECT outcome,count(DISTINCT fingerprint) FROM web_candidate" + where +
+                                 " GROUP BY outcome", args))
+        unique, duplicates = db.execute("""SELECT count(DISTINCT CASE WHEN outcome!='invalid_link' THEN fingerprint END),
+            coalesce(sum(duplicate),0) FROM web_candidate""" + where, args).fetchone()
+        details = [dict(row) for row in db.execute("""SELECT name, substr(fingerprint,1,12) AS ref,
+                    outcome, reason, duplicate, added FROM web_candidate WHERE request_id=?
+                    ORDER BY rowid LIMIT 100 OFFSET ?""", (request_id, offset))] if args else []
+        added = db.execute("SELECT coalesce(sum(new_groups),0) FROM request" + (" WHERE id=?" if args else ""), args).fetchone()[0]
+        historical = db.execute("""SELECT count(*) AS requests,coalesce(sum(count),0) AS observations FROM request
+            WHERE status='ok' AND NOT EXISTS (SELECT 1 FROM web_link_count WHERE request_id=request.id)""" +
+                                (" AND id=?" if args else ""), args).fetchone()
+        return {"found_links": found, "unique_candidates": unique, "duplicates": duplicates + repeated,
+                "outcomes": totals, "added": added, "items": details, "historical": dict(historical)}
+
+
 def update_engine(db, provider, outcome, *, hours=24, remaining=None, until=None):
     db.execute("UPDATE engine SET status=?,retry_after=?,remaining_remote=? WHERE id=?",
                (outcome, until or (now() + timedelta(hours=hours)).isoformat(), remaining, provider))
@@ -302,6 +364,10 @@ def tick(path=WEB_DB, catalog=CATALOG, *, urls=query_urls, archive=current_archi
                 return
             options = json.loads(config["options"])
             scan_id = scan["id"] if scan and not scan["completed_at"] else start_scan(db, options, at)
+            db.execute("""UPDATE web_candidate SET outcome='verification_error',reason='verification_expired',name=NULL
+                WHERE outcome='pending' AND EXISTS (SELECT 1 FROM pending p JOIN request r ON r.id=p.request_id
+                WHERE p.request_id=web_candidate.request_id AND p.username=web_candidate.name AND p.run_id IS NULL AND r.at<?)""",
+                       ((at - timedelta(days=30)).isoformat(),))
             db.execute("DELETE FROM pending WHERE run_id IS NULL AND request_id IN (SELECT id FROM request WHERE at<?)",
                        ((at - timedelta(days=30)).isoformat(),))
         for row in db.execute("SELECT * FROM engine WHERE enabled=1 ORDER BY id").fetchall():
@@ -337,13 +403,14 @@ def tick(path=WEB_DB, catalog=CATALOG, *, urls=query_urls, archive=current_archi
                     db.execute("UPDATE scan_work SET request_id=? WHERE scan_id=? AND provider=? AND position=?",
                                (request_id, scan_id, provider, work["position"]))
                 links = urls(provider, query, key)
-                names = set(filter(None, map(username, links)))
+                names = set(filter(None, (username(link, allow_bot=True) for link in links)))
                 existing = lookup_usernames(catalog, names)
                 with db:
                     db.execute("UPDATE request SET status='ok',count=? WHERE id=?", (len(names), request_id))
                     db.execute("UPDATE scan_work SET state='done' WHERE request_id=?", (request_id,))
+                    candidates = capture(db, request_id, links, existing)
                     db.executemany("INSERT OR IGNORE INTO pending(request_id,username) VALUES(?,?)",
-                                   ((request_id, name) for name in sorted(names - existing.keys())))
+                                   ((request_id, name) for name in sorted(candidates)))
                     db.execute("UPDATE engine SET status='ready',retry_after=NULL,remaining_remote=? WHERE id=? AND secret IS ?",
                                (remaining - 1 if remaining is not None else None, provider, row["secret"]))
             except Exception as error:
