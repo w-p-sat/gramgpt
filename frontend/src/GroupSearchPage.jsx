@@ -598,7 +598,25 @@ export default function GroupSearchPage({ apiUrl }) {
         onChange={event => setBotPages(event.target.value)} /></Field>
       {bot.data && <p>{displayStatus(bot.data.state)} · Запити {bot.data.position}/{bot.data.queries} ·
         Знайдено унікальних імен {bot.data.found} · Нових груп {bot.data.new_groups} · Повторів {bot.data.duplicates}</p>}
-      {bot.data?.uncertain && <p role="status">Відповідь на останню дію не підтверджено. Повтор заблоковано.</p>}
+      {bot.data?.keyword && <p>Поточне слово: {bot.data.keyword} · Сторінка {bot.data.page}/{bot.data.total_pages ?? 'невідомо'}
+        {' · '}Ліміт {bot.data.page_limit}</p>}
+      {bot.data?.uncertain && <p role="status">Очікується підтвердження останньої дії. Повторне надсилання заблоковано.</p>}
+      {bot.data?.error && <p role="status">{{
+        unconfirmed_action: 'Немає даних для безпечного відновлення попередньої дії.',
+        group_filter_missing: 'Бот не повернув однозначну кнопку фільтра груп.',
+        group_filter_unconfirmed: 'Бот не підтвердив застосування фільтра груп.',
+        legacy_unfiltered_page: 'Попередню сторінку збережено без підтвердження фільтра груп.',
+        message_changed: 'Збережена сторінка змінилася.',
+        pagination_changed: 'На сторінці більше немає однозначної кнопки переходу.',
+        pagination_missing: 'Бот показує наступну сторінку, але кнопку переходу не розпізнано.',
+        service_limit: 'Бот повідомив про обмеження доступу.',
+        telegram_flood_wait: 'Telegram вимагає зачекати.',
+        reply_timeout: 'Час очікування відповіді минув.',
+      }[bot.data.error] ?? `Помилка Telegram · ${bot.data.error}`}</p>}
+      {bot.data?.page_limit != null && bot.data.state === 'paused' && (bot.data.uncertain || bot.data.error) &&
+        <button type="button" disabled={busy} onClick={() => perform(async () => {
+          await send('web/bot/skip'); return 'Поточне слово пропущено. Запуск залишається на паузі.'
+        })}>Пропустити поточне слово</button>}
       {bot.error && <p role="status">Статус бота недоступний. {bot.error}</p>}
       <button type="button" disabled={busy || !bot.data?.found} onClick={() => perform(async () => {
         const response = await rawRequest(`${root}/web/bot/usernames`)

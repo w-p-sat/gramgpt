@@ -49,22 +49,51 @@ def snapshot(group_id, name, rights):
 
 
 class GroupDiscoveryTests(unittest.IsolatedAsyncioTestCase):
+    async def test_bot_skip_preserves_legacy_checkpoint_and_next_keyword(self):
+        from group_discovery_models import SEARCH_BOT
+        from parser_web_api import bot_cursor, bot_token
+
+        web = self.db_path.with_name("web_search.db")
+        app = FastAPI()
+        app.include_router(web_router(web, self.sessions))
+        async with self.backend(automation_on=False), fixtures.AsyncClient(
+            transport=fixtures.ASGITransport(app=app), base_url="http://test",
+        ) as client:
+            await self.seed()
+            async with self.sessions() as db:
+                run = GroupSearchRun(account_id=1, queries=["first", "second"], position=0,
+                                     status="paused", filters={SEARCH_BOT: 10}, started_at=now().isoformat())
+                db.add(run)
+                await db.commit()
+                token = bot_token(run)
+            bot_cursor(web, token, {"inflight": True})
+            state = (await self.api(client, "GET", "/web/bot")).json()
+            self.assertEqual((state["keyword"], state["error"]), ("first", "unconfirmed_action"))
+            await self.api(client, "POST", "/web/bot/skip")
+            state = (await self.api(client, "GET", "/web/bot")).json()
+            self.assertEqual((state["state"], state["position"], state["keyword"]), ("paused", 1, "second"))
+            self.assertEqual(bot_cursor(web, token), {"inflight": True})
+
     async def test_search_bot_persists_pages_deduplicates_and_exports(self):
         from parser_search_bot import BOT_PROVIDER
 
         web = self.db_path.with_name("web_search.db")
         app = FastAPI()
         app.include_router(web_router(web, self.sessions))
-        next_page = SimpleNamespace(text="Next", button=SimpleNamespace(type=InlineButtonTypeCallback(b"next")),
+        group_filter = SimpleNamespace(text="👥", button=SimpleNamespace(type=InlineButtonTypeCallback(b"group")),
+                                       data=b"group", url=None, click=AsyncMock())
+        next_page = SimpleNamespace(text="➡️", button=SimpleNamespace(type=InlineButtonTypeCallback(b"next")),
                                     data=b"next", url=None, click=AsyncMock())
-        first = SimpleNamespace(id=22, out=False, raw_text="Astronomy · @sky_group",
+        menu = SimpleNamespace(id=22, out=False, raw_text="Search · @unfiltered_name",
+                               buttons=[[group_filter]], get_entities_text=lambda _: [])
+        first = SimpleNamespace(id=22, out=False, raw_text="Группы\nСтраница 1/2\nAstronomy · @sky_group\nКанал: @sky_channel",
                                 buttons=[[next_page]], get_entities_text=lambda _: [])
-        second = SimpleNamespace(id=22, out=False, raw_text="Astronomy · @sky_group\nStars · @stars_group",
+        second = SimpleNamespace(id=22, out=False, raw_text="Группы\nСтраница 2/2\nAstronomy · @sky_group\nStars · @stars_group",
                                  buttons=[], get_entities_text=lambda _: [])
         fake = AsyncMock()
         fake.is_user_authorized.return_value = True
         fake.send_message.return_value = SimpleNamespace(id=21)
-        fake.get_messages.side_effect = [[first], first, [second]]
+        fake.get_messages.side_effect = [[menu], menu, [first], first, [second]]
 
         async with self.backend() as (client, _), fixtures.AsyncClient(
             transport=fixtures.ASGITransport(app=app), base_url="http://test",
@@ -88,6 +117,7 @@ class GroupDiscoveryTests(unittest.IsolatedAsyncioTestCase):
                         await asyncio.sleep(.1)
             fake.send_message.assert_awaited_once()
             self.assertEqual(fake.send_message.await_args.args[1], "astronomy")
+            group_filter.click.assert_awaited_once()
             next_page.click.assert_awaited_once()
             await self.api(web_client, "GET", "/web/bot/usernames", 204)
             state = (await self.api(web_client, "GET", "/web/bot")).json()
@@ -495,6 +525,31 @@ class MetadataTests(unittest.TestCase):
 
 
 class TelegramAdapterTests(unittest.IsolatedAsyncioTestCase):
+    async def test_bot_recovery_polls_without_repeating_filter_action(self):
+        from parser_search_bot import BotProtocolError, NEXT_PAGE, callback, search_page
+
+        fake = AsyncMock()
+        fake.is_user_authorized.return_value = True
+        fake.get_messages.return_value = [
+            SimpleNamespace(id=32, out=False, raw_text="Группы\n1/1\nAstronomy · @sky_group",
+                            buttons=[], get_entities_text=lambda _: []),
+        ]
+        reserve = AsyncMock()
+        checkpoint = {"phase": "filter", "pages": 0, "inflight": True,
+                      "pending": {"action": "filter", "threshold": 31}}
+        with patch("parser_search_bot.TelegramClient", return_value=fake):
+            links, next_state = await search_page("000971", "fixture", checkpoint, reserve, AsyncMock(return_value=True))
+            fake.get_messages.return_value[0].raw_text = "Channels\n@not_a_group"
+            with self.assertRaisesRegex(BotProtocolError, "group_filter_unconfirmed"):
+                await search_page("000971", "fixture", checkpoint, reserve, AsyncMock(return_value=True))
+        fake.send_message.assert_not_awaited()
+        reserve.assert_not_awaited()
+        self.assertEqual([link["url"] for link in links], ["https://t.me/sky_group"])
+        self.assertEqual((next_state["pages"], next_state["total_pages"]), (1, 1))
+        for variant in ("➡️", "➡︎", "→", "➜"):
+            button = SimpleNamespace(text=variant, button=SimpleNamespace(type=InlineButtonTypeCallback(b"next")))
+            self.assertIs(callback(SimpleNamespace(buttons=[[button]]), NEXT_PAGE), button)
+
     async def test_bot_floodwait_and_uncertain_action_never_repost(self):
         from parser_search_bot import search_page
 
@@ -504,13 +559,13 @@ class TelegramAdapterTests(unittest.IsolatedAsyncioTestCase):
         reserve = AsyncMock()
         can_continue = AsyncMock(return_value=True)
         with patch("parser_search_bot.TelegramClient", return_value=fake), patch("parser_search_bot.ACTION_DELAY", 0):
-            with self.assertRaises(ValueError):
+            with self.assertRaisesRegex(ValueError, "unconfirmed_action"):
                 await search_page("000777", "fixture", {"inflight": True}, reserve, can_continue)
             fake.send_message.assert_not_awaited()
             with self.assertRaises(DialogSyncError) as caught:
                 await search_page("000777", "fixture", {}, reserve, can_continue)
         self.assertEqual((caught.exception.category, caught.exception.retry_after), ("rate_limit", 13))
-        self.assertEqual([call.args[0] for call in reserve.await_args_list], [{"inflight": True}, {}])
+        self.assertEqual([call.args[0] for call in reserve.await_args_list], [{"inflight": True, "pending": {"action": "query"}}, {}])
         fake.send_message.assert_awaited_once()
 
     async def test_global_search_sets_groups_only(self):
