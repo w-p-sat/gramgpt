@@ -657,12 +657,53 @@ async def exercise_target_presets(page, base, fixture, web, catalog, downloads):
     print("Chrome: save, CSV, two web topics, triage, Telegram search and verification, edit, copy, delete, reload, mobile.", flush=True)
 
 
+async def exercise_bot_export(page, base, fixture, web, downloads):
+    from group_discovery_models import DiscoveredGroup
+    from parser_search_bot import BOT_PROVIDER, HISTORY_PROVIDER
+    from parser_targets import TargetCriteria
+    from parser_web_search import capture, configure, connect, init, now
+
+    await page.call("Browser.setDownloadBehavior", behavior="allow", downloadPath=str(downloads))
+    init(web)
+    configure({"target": TargetCriteria(keywords=["astronomy"]).model_dump()}, web)
+    with closing(connect(web)) as db, db:
+        for provider in (BOT_PROVIDER, HISTORY_PROVIDER):
+            request_id = db.execute("""INSERT INTO request(provider,query,at,cycle,status,count)
+                VALUES(?,?,?,?,'ok',3)""", (provider, "astronomy", now().isoformat(), "fixture")).lastrowid
+            capture(db, request_id, ["https://t.me/sky_group", "https://t.me/stars_group",
+                                     "https://t.me/pending_group"], {})
+    await page.call("Page.navigate", url=base + "/index.html")
+    await page.click("Парсер")
+    await page.click("03. Пошук через Telegram-ботів")
+    button = "Вивантажити підтверджені групи бота (.txt)"
+    await page.click(button)
+    await page.contains("Немає підтверджених груп бота за активним пресетом.")
+    assert not list(downloads.iterdir())
+    async with fixture.sessions() as db:
+        for group_id, name in ((-1000001, "sky_group"), (-1000002, "stars_group"), (-1000003, "other_group")):
+            stamp = now().isoformat()
+            db.add(DiscoveredGroup(id=group_id, title="Astronomy", search_title="astronomy", username=name,
+                                   kind="supergroup", status="open", metadata_json={"public_access": True},
+                                   first_seen_at=stamp, checked_at=stamp))
+        await db.commit()
+    await page.click(button)
+    file = downloads / "en-searchbot-groups.txt"
+    async with asyncio.timeout(10):
+        while not file.is_file():
+            await asyncio.sleep(.1)
+    assert file.read_bytes() == "@sky_group\n@stars_group\n".encode("utf-8")
+    content_type = await page.evaluate("""fetch('/api/group-search/web/bot/usernames')
+        .then(response => response.headers.get('content-type'))""")
+    assert content_type == "text/plain; charset=utf-8"
+    print("Chrome 03: empty result feedback and actual TXT download with two unique, confirmed usernames.", flush=True)
+
+
 async def run(dist, fixture):
     async with asyncio.timeout(240):
         base = "http://127.0.0.1:18783"
         if not any(base in asset.read_text(encoding="utf-8") for asset in (dist / "assets").glob("index-*.js")):
             raise RuntimeError(f"Build frontend with VITE_API_URL={base} for the isolated browser test")
-        if "--candidate-verification" in sys.argv or "--target-presets" in sys.argv:
+        if {"--candidate-verification", "--target-presets", "--bot-export"}.intersection(sys.argv):
             from parser_web_api import router as web_router
             web = fixture.db_path.with_name("web_search.db")
             catalog = fixture.db_path.with_name("source_catalog.db")
@@ -717,7 +758,10 @@ async def run(dist, fixture):
                     page = ChromePage(socket)
                     try:
                         await page.call("Emulation.setTimezoneOverride", timezoneId="UTC")
-                        if "--target-presets" in sys.argv:
+                        if "--bot-export" in sys.argv:
+                            await exercise_bot_export(page, base, fixture, web, downloads)
+                            fixture.sender.assert_not_awaited()
+                        elif "--target-presets" in sys.argv:
                             await exercise_target_presets(page, base, fixture, web, catalog, downloads)
                             fixture.sender.assert_not_awaited()
                             if "--working" in sys.argv:

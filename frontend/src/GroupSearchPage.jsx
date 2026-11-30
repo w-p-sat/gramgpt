@@ -158,6 +158,7 @@ export default function GroupSearchPage({ apiUrl }) {
   const [botEnabled, setBotEnabled] = useState(false)
   const [botHistoryAllowed, setBotHistoryAllowed] = useState(false)
   const [botPages, setBotPages] = useState(10)
+  const [botExportFeedback, setBotExportFeedback] = useState(null)
   const rawRequest = useCallback(async (path, options) => {
     const sourceRequest = path.startsWith(root + '/sources/') || path.startsWith(root + '/web/')
     let response
@@ -232,11 +233,11 @@ export default function GroupSearchPage({ apiUrl }) {
         .map(key => [key, filters[key] === '' || filters[key] == null ? null : Number(filters[key])])),
     } }
   }
-  async function perform(operation) {
+  async function perform(operation, setFeedback = setMessage) {
     if (busy) return
-    setBusy(true); setMessage(null)
-    try { setMessage({ text: await operation() }) }
-    catch (error) { setMessage({ error: true, text: error.message }) }
+    setBusy(true); setFeedback(null)
+    try { setFeedback({ text: await operation() }) }
+    catch (error) { setFeedback({ error: true, text: error.message }) }
     finally { setBusy(false); reload() }
   }
   function send(path, data = {}, method = 'POST') {
@@ -641,10 +642,11 @@ export default function GroupSearchPage({ apiUrl }) {
       {botHistory.data?.error && <p role="status">{botHistory.data.error === 'telegram_flood_wait'
         ? 'Читання історії очікує завершення обмеження Telegram.'
         : `Помилка читання історії · ${botHistory.data.error}`}</p>}
-      <button type="button" disabled={busy || !(bot.data?.found || botHistory.data?.found)} onClick={() => perform(async () => {
+      <button type="button" disabled={busy} onClick={() => perform(async () => {
         const response = await rawRequest(`${root}/web/bot/usernames`)
-        if (response.status === 204) return 'Немає підтверджених груп бота за активним пресетом.'
-        const url = URL.createObjectURL(await response.blob())
+        const file = await response.blob()
+        if (!file.size) return 'Немає підтверджених груп бота за активним пресетом.'
+        const url = URL.createObjectURL(file)
         const link = document.createElement('a')
         link.href = url
         link.download = 'en-searchbot-groups.txt'
@@ -653,7 +655,8 @@ export default function GroupSearchPage({ apiUrl }) {
         link.remove()
         setTimeout(() => URL.revokeObjectURL(url), 1000)
         return 'TXT з іменами груп бота підготовлено.'
-      })}>Вивантажити підтверджені групи бота (.txt)</button>
+      }, setBotExportFeedback)}>Вивантажити підтверджені групи бота (.txt)</button>
+      {botExportFeedback && <p role={botExportFeedback.error ? 'alert' : 'status'}>{botExportFeedback.text}</p>}
     </details>
     <ParserWebSearch request={request} accounts={accounts.data ?? []} presetRevision={revision} />
     <ParserSources request={request} accounts={accounts.data ?? []} canVerify={!busy && !active && canStart}
