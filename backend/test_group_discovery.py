@@ -461,6 +461,60 @@ class GroupDiscoveryTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(data["reasons"], {"target_members": 1, "telegram_group_unavailable": 1})
             self.assertEqual(data["review_reasons"], {"target_missing_evidence": 1})
 
+    async def test_web_verification_resumes_and_web_sources_run_during_floodwait(self):
+        from models import CoordinatorTask
+        from parser_web_search import engine_config, tick
+        from parser_source_registry import ADAPTERS, tick as catalog_tick
+        from unittest.mock import Mock
+
+        web = self.catalog.with_name("verification_web.db")
+        registry = self.catalog.with_name("source_registry.db")
+        init(registry)
+        configure("astronomy", ["github"], 60, path=registry)
+        control("start", registry)
+        init_web(web)
+        configure_web({"verification_account": 1, "topics": "astronomy"}, web)
+        engine_config("wikimedia", True, 2, None, False, False, web)
+        control_web("running", web)
+        with closing(connect(web)) as db, db:
+            db.execute("INSERT INTO request(id,provider,query,at,cycle,status) VALUES(1,'wikimedia','fixture',?,'fixture','ok')",
+                       (now().isoformat(),))
+            names = capture(db, 1, ["https://t.me/group_101"], {})
+            db.executemany("INSERT INTO pending(request_id,username) VALUES(1,?)", ((name,) for name in names))
+        app = FastAPI()
+        app.include_router(web_router(web, self.sessions))
+        async with self.backend() as (client, _), fixtures.AsyncClient(
+                transport=fixtures.ASGITransport(app=app), base_url="http://test") as web_client:
+            await self.seed()
+            self.search.side_effect = [DialogSyncError("rate_limit", 3), [snapshot(-101, "Astronomy", True)]]
+            await self.api(web_client, "POST", "/web/verification/start")
+            await reconcile(self.sessions, web, self.catalog)
+            coordinator = fixtures.main.account_coordinator
+            settings = {**coordinator.get_settings(), "task_max_retries": 0}
+            with patch.object(coordinator, "get_settings", return_value=settings):
+                await client.post("/api/coordinator/start")
+                async with asyncio.timeout(18):
+                    while not (await client.get("/api/coordinator/status")).json()["paused"]:
+                        await asyncio.sleep(.05)
+                    urls = Mock(return_value=[])
+                    await asyncio.to_thread(tick, web, self.catalog, urls=urls)
+                    urls.assert_called_once()
+                    adapter = Mock(return_value=([], ""))
+                    with patch.dict(ADAPTERS, github=adapter):
+                        await asyncio.to_thread(catalog_tick, registry, self.catalog)
+                    adapter.assert_called_once()
+                    self.assertEqual(self.search.await_count, 1)
+                    while (await self.api(client, "GET", "/runs")).json()[0]["status"] != "completed":
+                        await asyncio.sleep(.1)
+            await reconcile(self.sessions, web, self.catalog)
+            self.assertEqual(self.search.await_count, 2)
+            self.assertEqual((await self.api(web_client, "GET", "/web/verification")).json()["confirmed"], 1)
+            async with self.sessions() as db:
+                first, second = list(await db.scalars(select(CoordinatorTask)
+                    .where(CoordinatorTask.task_type == "group_search").order_by(CoordinatorTask.id)))
+            self.assertEqual(first.account_id, second.account_id)
+            self.assertGreaterEqual((second.started_at - first.finished_at).total_seconds(), 4)
+
     async def test_web_candidate_controls_preserve_progress_and_respect_floodwait(self):
         web = self.catalog.with_name("verification_web.db")
         init_web(web)

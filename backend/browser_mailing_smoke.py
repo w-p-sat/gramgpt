@@ -473,6 +473,10 @@ async def exercise_candidate_verification(page, base, client, web, catalog):
         for label in ("Кандидати в черзі", "Опрацьовані кандидати", "Підтверджені групи", "Відхилені кандидати",
                       "Поточна швидкість перевірки", "Орієнтовний час завершення", "Telegram підтвердив канал"):
             await page.contains(label)
+        await page.click("Ефективність джерел")
+        await page.wait(f"[...({panel}).querySelectorAll('tbody tr')].some(row => "
+                        "row.cells[0].textContent === 'wikimedia' && row.cells[1].textContent === '2' && "
+                        "row.cells[3].textContent === '1')")
         for label, state in (("Запустити", "Працює"), ("Призупинити", "На паузі"),
                              ("Відновити", "Працює"), ("Зупинити", "Зупинено")):
             button = f"[...({panel}).querySelectorAll('button')].find(b => b.textContent === {json.dumps(label)})"

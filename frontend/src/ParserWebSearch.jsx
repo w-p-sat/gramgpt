@@ -28,6 +28,7 @@ const reasons = {
   telegram_failed: 'Помилка перевірки Telegram', verification_expired: 'Строк очікування перевірки минув',
   legacy_no_verdict: 'Попередня версія не зберегла причину', legacy_public_group: 'Знайдено збережений результат перевірки',
   candidate_evidence_missing: 'Немає запису джерела',
+  cached_telegram_channel: 'Telegram уже підтвердив, що це канал',
   target_missing_evidence: 'Бракує даних для остаточного підтвердження',
   target_keywords: 'Тематика не відповідає пресету', target_stop_word: 'Виявлено стоп-слово',
   target_language: 'Мова не відповідає пресету', target_country: 'Країна не відповідає пресету',
@@ -47,7 +48,9 @@ export function CandidateVerification({ request, presetRevision }) {
   const [revision, setRevision] = useState(0)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
+  const [sourcesOpen, setSourcesOpen] = useState(false)
   const { data, error: loadError } = useData(request, root + '/verification', `${revision}:${presetRevision}`, 5000)
+  const sources = useData(request, sourcesOpen ? root + '/verification/sources' : null, presetRevision, 30000)
   const format = new Intl.NumberFormat('uk-UA', { maximumFractionDigits: 1 })
 
   async function control(action) {
@@ -101,6 +104,20 @@ export function CandidateVerification({ request, presetRevision }) {
         : <p>Відхилених кандидатів поки немає.</p>}
       {data.unconfirmed > 0 && <ul aria-label="Причини непідтвердження">{Object.entries(data.review_reasons).map(([reason, count]) =>
         <li key={reason}>{reasons[reason] ?? reason} · {format.format(count)}</li>)}</ul>}
+      <details onToggle={event => setSourcesOpen(event.currentTarget.open)}>
+        <summary>Ефективність джерел</summary>
+        {sources.error && <p role="alert">{sources.error}</p>}
+        {sources.data?.length === 0 && <p>Поки немає результатів за джерелами.</p>}
+        {!!sources.data?.length && <div className="group-search-table"><table>
+          <caption>Знайдені імена унікальні в межах джерела. Дублікати рахуються за повторними спостереженнями.</caption>
+          <thead><tr><th>Джерело</th><th>Знайдено</th><th>Підтверджено</th><th>Канали</th><th>Дублікати</th><th>Цільові, %</th></tr></thead>
+          <tbody>{sources.data.map(source => <tr key={source.source}>
+            <th scope="row">{source.source}</th>
+            {['found', 'confirmed', 'channels', 'duplicates', 'target_percent'].map(field =>
+              <td key={field}>{format.format(source[field])}</td>)}
+          </tr>)}</tbody>
+        </table></div>}
+      </details>
     </>}
   </details>
 }

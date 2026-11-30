@@ -13,7 +13,7 @@ from fastapi.testclient import TestClient
 from parser_catalog import import_rows, lookup_usernames, source_details, statistics
 from parser_web_api import apply_checks, pending, router
 from parser_web_providers import QuotaError, query_urls, tavily_available, username
-from parser_web_search import candidate_audit, configure, connect, control, diagnostics, engine_config, history, init, now, queries, recent_verdict, retry_time, status, tick
+from parser_web_search import candidate_audit, capture, configure, connect, control, diagnostics, engine_config, fingerprint, history, init, now, queries, recent_verdict, retry_time, status, tick
 from parser_targets import TargetCriteria, assess
 
 
@@ -22,6 +22,28 @@ class WebSearchTests(unittest.TestCase):
         folder = Path(self.enterContext(TemporaryDirectory()))
         self.db, self.catalog = folder / "web.db", folder / "catalog.db"
         init(self.db)
+
+    def test_metadata_priority_and_channel_cache_preserve_pending(self):
+        target = TargetCriteria(keywords=["astronomy"], languages=["en"])
+        options = {"target": target.model_dump(), "target_filters": {"min_members": 100}}
+        items = ["https://t.me/ambiguous_group", "https://t.me/cached_channel",
+                 {"url": "https://t.me/orbit_club", "title": "Astronomy", "kind": "supergroup",
+                  "description": "Astronomy club", "language": "en", "members": 200},
+                 {"url": "https://t.me/broadcast_only", "title": "Telegram: Channel · Astronomy"}]
+        with closing(connect(self.db)) as db, db:
+            db.execute("INSERT INTO request(id,provider,query,at,cycle,status) VALUES(1,'wikimedia','fixture',?,'fixture','ok')",
+                       (now().isoformat(),))
+            names = capture(db, 1, items, {}, target=target, filters=options["target_filters"], verify_unclassified=True)
+            self.assertNotIn("broadcast_only", names)
+            db.executemany("INSERT INTO pending(request_id,username) VALUES(1,?)", ((name,) for name in names))
+            identity = fingerprint("cached_channel")
+            db.execute("UPDATE web_candidate SET outcome='channel',reason='telegram_broadcast_channel' WHERE fingerprint=?",
+                       (identity,))
+            db.execute("INSERT INTO web_identity VALUES(?,NULL,?)", (identity, (now() - timedelta(days=14)).isoformat()))
+            self.assertEqual(recent_verdict(db, "cached_channel", now()), "cached_telegram_channel")
+        self.assertEqual(pending(self.db, self.catalog, options), ["orbit_club", "ambiguous_group"])
+        with closing(connect(self.db)) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM pending").fetchone()[0], 3)
 
     def test_slow_web_engine_does_not_block_another_engine(self):
         configure({"keywords": "astronomy"}, self.db)

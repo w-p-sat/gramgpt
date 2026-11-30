@@ -141,6 +141,8 @@ async def discover_public_groups(
                     diagnose("channel", "telegram_broadcast_channel")
                 elif not isinstance(entity, Channel) or not active_username(entity):
                     diagnose("unavailable", "telegram_no_public_group")
+                if not isinstance(entity, Channel) or not entity.megagroup or not active_username(entity):
+                    return []
             entities = [entity]
         else:
             if global_groups:

@@ -21,7 +21,7 @@ from models import CoordinatorControl, CoordinatorTask
 from parser_source_api import control_verification
 from parser_web_providers import KEYLESS, PROVIDERS, UNAVAILABLE, username
 from parser_web_search import (
-    WEB_DB, candidate_audit, capture, configure, connect, control, diagnostics, engine_config, fingerprint, history, init,
+    WEB_DB, cached_verdicts, candidate_audit, capture, configure, connect, control, diagnostics, engine_config, fingerprint, history, init,
     known_candidates, now, preset_options, provider_caps, queries, recent_verdict, refresh_tavily, status, tick,
 )
 from parser_targets import TargetCriteria, assess
@@ -58,7 +58,47 @@ def recent_checked_group(group, target, account, instant):
                  or group.metadata_json.get("checked_account_id") == account))
 
 
-def verification_stats(path, catalog=CATALOG, groups=()):
+def source_performance(db, catalog, confirmed_ids, confirmed_names):
+    sources = {}
+
+    def counts(source):
+        return sources.setdefault(source, {"found": set(), "channels": set(), "confirmed": set(), "duplicates": 0})
+
+    for (provider,) in db.execute("SELECT DISTINCT provider FROM request"):
+        counts(provider)
+    for row in db.execute("""SELECT r.provider,c.fingerprint,c.name,c.duplicate,c.outcome,c.reason,i.telegram_id,
+        EXISTS(SELECT 1 FROM web_candidate v WHERE v.fingerprint=c.fingerprint AND v.outcome='channel') AS known_channel
+        FROM web_candidate c JOIN request r ON r.id=c.request_id
+        LEFT JOIN web_identity i ON i.fingerprint=c.fingerprint WHERE c.outcome!='invalid_link'"""):
+        source = counts(row["provider"])
+        ref = row["fingerprint"]
+        source["found"].add(ref)
+        source["duplicates"] += bool(row["duplicate"] or row["outcome"] == "duplicate")
+        if row["known_channel"] or row["reason"] in {"target_kind", "cached_telegram_channel"}:
+            source["channels"].add(ref)
+        if row["telegram_id"] in confirmed_ids or row["name"] in confirmed_names:
+            source["confirmed"].add(row["telegram_id"] or confirmed_names[row["name"]])
+    if catalog:
+        for row in iter_target_catalog(catalog):
+            name, group_id = row["username"], row["telegram_id"]
+            if not name:
+                continue
+            for origin in row["origins"]:
+                if origin["source"].startswith("web-"):
+                    continue
+                source = counts(origin["source"])
+                ref = fingerprint(name)
+                source["found"].add(ref)
+                if group_id in confirmed_ids or name in confirmed_names:
+                    source["confirmed"].add(group_id or confirmed_names[name])
+    return [{"source": name, "found": len(count["found"]), "confirmed": len(count["confirmed"]),
+             "channels": len(count["channels"]), "duplicates": count["duplicates"],
+             "target_percent": round(100 * len(count["confirmed"]) / len(count["found"]), 2)
+             if count["found"] else 0}
+            for name, count in sorted(sources.items())]
+
+
+def verification_stats(path, catalog=CATALOG, groups=(), *, include_sources=False):
     with closing(connect(path)) as db:
         db.execute("BEGIN")
         state = db.execute("SELECT state FROM candidate_verification WHERE id=1").fetchone()[0]
@@ -74,12 +114,14 @@ def verification_stats(path, catalog=CATALOG, groups=()):
         if target is not None:
             names, audit = queue_audit(path, db, target, filters, catalog)
             instant = now()
+            cached = cached_verdicts(db, instant)
             for name in names:
                 item = audit.get(name)
                 group = groups_by_name.get(name)
-                recently_checked = recent_verdict(db, name, instant) or (
-                    group and recent_checked_group(group, target, options.get("verification_account"), instant))
-                reason = "recent_telegram_verification" if recently_checked else (
+                cached_reason = cached.get(fingerprint(name))
+                if not cached_reason and group and recent_checked_group(group, target, options.get("verification_account"), instant):
+                    cached_reason = "recent_telegram_verification"
+                reason = cached_reason or (
                     "candidate_evidence_missing" if item is None else
                     item["audit_reason"] if item["audit_category"] != "candidate" else None)
                 if reason:
@@ -122,10 +164,15 @@ def verification_stats(path, catalog=CATALOG, groups=()):
             reasons[reason] = reasons.get(reason, 0) + 1
         recent = db.execute("SELECT count(*) FROM candidate_completion WHERE checked_at>=?",
                             ((now() - timedelta(minutes=5)).isoformat(),)).fetchone()[0]
+        sources = None
+        if include_sources:
+            matched_names = {group.username.lower(): group.id for group in groups if group.id in confirmed and group.username}
+            sources = source_performance(db, catalog, confirmed, matched_names)
         return {"state": state, "queued": queued, "eligible_queued": ready, "queue_blocked": blocked, "duplicates": duplicates,
                 "processed": processed, "confirmed": len(confirmed),
                 "rejected": sum(reasons.values()), "reasons": reasons, "rate_per_minute": recent / 5,
-                "unconfirmed": sum(review_reasons.values()), "review_reasons": review_reasons}
+                "unconfirmed": sum(review_reasons.values()), "review_reasons": review_reasons,
+                "sources": sources}
 
 
 class Options(BaseModel):
@@ -416,8 +463,7 @@ def router(path=WEB_DB, sessions=None, *, dispatch_ready=None):
             await asyncio.to_thread(control, {"start": "running", "pause": "paused", "stop": "stopped"}[action], path)
         return {"ok": True}
 
-    @api.get("/verification")
-    async def verification():
+    async def read_verification_stats(*, include_sources=False):
         allowed, retry_at = False, None
         groups = []
         if sessions:
@@ -427,10 +473,18 @@ def router(path=WEB_DB, sessions=None, *, dispatch_ready=None):
                 pause = await db.scalar(select(CoordinatorControl).where(coordinator_pause_condition()))
                 if pause and pause.pause_reason == "rate_limit" and pause.paused_until:
                     retry_at = pause.paused_until.replace(tzinfo=timezone.utc)
-        data = await asyncio.to_thread(verification_stats, path, CATALOG, groups)
+        data = await asyncio.to_thread(verification_stats, path, CATALOG, groups, include_sources=include_sources)
         rate = data["rate_per_minute"] if allowed and data["state"] == "running" else 0
         return {**data, "coordinator_ready": bool(allowed), "retry_at": retry_at, "rate_per_minute": rate,
                 "eta_seconds": 0 if not data["eligible_queued"] else ceil(60 * data["eligible_queued"] / rate) if rate else None}
+
+    @api.get("/verification")
+    async def verification():
+        return await read_verification_stats()
+
+    @api.get("/verification/sources")
+    async def verification_sources():
+        return (await read_verification_stats(include_sources=True))["sources"]
 
     @api.post("/verification/{action}")
     async def change_verification(action: VerificationAction):
@@ -587,17 +641,17 @@ def pending(path, catalog=None, options=None, *, checked=()):
     target = TargetCriteria.model_validate(options["target"]) if options and options.get("target") is not None else None
     eligible = None
     with closing(connect(path)) as db, db:
+        cache = cached_verdicts(db, now())
         if target:
             _, audit = queue_audit(path, db, target, options.get("target_filters", {}), catalog)
             eligible = {name: item["request_id"] for name, item in audit.items()
-                        if item["audit_category"] == "candidate" and name not in checked}
-            instant = now()
+                        if item["audit_category"] == "candidate" and name not in checked and fingerprint(name) not in cache}
             # Reconsider stored decisions when the selected preset changes.
             db.executemany("""INSERT OR IGNORE INTO pending(request_id,username)
                 SELECT c.request_id,c.name FROM web_candidate c WHERE c.request_id=? AND c.name=?
                 AND c.outcome IN ('target_review','target_irrelevant')
                 AND NOT EXISTS (SELECT 1 FROM pending p WHERE p.username=c.name COLLATE NOCASE)""",
-                           ((request_id, name) for name, request_id in eligible.items() if not recent_verdict(db, name, instant)))
+                           ((request_id, name) for name, request_id in eligible.items()))
         elif catalog is not None:
             names = [row[0] for row in db.execute("SELECT username FROM pending WHERE run_id IS NULL")]
             instant = now()
@@ -605,7 +659,7 @@ def pending(path, catalog=None, options=None, *, checked=()):
                 batch = names[index:index + 500]
                 known = known_candidates(catalog, batch, instant)
                 for name in batch:
-                    reason = known.get(name) or recent_verdict(db, name, instant)
+                    reason = known.get(name) or cache.get(fingerprint(name))
                     if not reason:
                         continue
                     entry = db.execute("DELETE FROM pending WHERE username=? COLLATE NOCASE AND run_id IS NULL RETURNING request_id",
@@ -613,7 +667,7 @@ def pending(path, catalog=None, options=None, *, checked=()):
                     if entry:
                         db.execute("""UPDATE web_candidate SET outcome='duplicate',reason=?,duplicate=1
                                     WHERE request_id=? AND fingerprint=?""", (reason, entry[0], fingerprint(name)))
-        return [row[0] for row in db.execute("""
+        ordered = [row[0] for row in db.execute("""
             WITH first_seen AS (
                 SELECT p.username,r.provider,min(p.request_id) AS first_id FROM pending p
                 JOIN request r ON r.id=p.request_id WHERE p.run_id IS NULL GROUP BY p.username,r.provider
@@ -621,7 +675,10 @@ def pending(path, catalog=None, options=None, *, checked=()):
                 SELECT username,first_id,row_number() OVER(PARTITION BY provider ORDER BY first_id,username) AS turn
                 FROM first_seen
             ) SELECT username FROM ranked GROUP BY username ORDER BY min(turn),min(first_id),username
-        """) if eligible is None or row[0] in eligible and not recent_verdict(db, row[0], now())][:10]
+        """) if eligible is None or row[0] in eligible]
+        if target:
+            ordered.sort(key=lambda name: -audit[name]["priority_score"])
+        return ordered[:10]
 
 
 def inventory_candidates(catalog, target, filters, checked):

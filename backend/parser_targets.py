@@ -37,12 +37,25 @@ def has_term(text, phrase):
     return bool(keyword and f" {keyword} " in f" {text} ")
 
 
+def explicit_channel(row):
+    kind = (row.get("kind") or "").casefold()
+    if kind in {"group", "supergroup", "chat"}:
+        return False
+    title = row.get("title") or ""
+    description = row.get("description") or ""
+    return (kind in {"channel", "broadcast"}
+            or bool(re.match(r"^\s*(?:telegram\s*[:·–-]?\s*(?:broadcast\s+)?channel|телеграм[-\s]+канал)(?:\s*[:·–|-]|\s*$)", title, re.I))
+            or bool(re.match(r"^\s*[\d\s,.]+\s+(?:subscribers|подписчиков|підписників)\b", description, re.I)))
+
+
 def assess(row, target, filters, *, public=False, checked=False, account_id=None):
     """Return a reversible classification based on the evidence available at this stage."""
     kind = row.get("kind")
     rights = row.get("rights") or {}
     username = row.get("username") or ""
     title = terms(row.get("title"))
+    if public and explicit_channel(row):
+        return "rejected", "target_kind"
     if public and not kind:
         # Treat explicit Telegram page labels as hints. Ambiguous contact pages stay in review.
         kind = next((label for label in ("channel", "bot", "profile")

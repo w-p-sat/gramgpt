@@ -10,7 +10,7 @@ from sqlalchemy.dialects.sqlite import insert
 from automation_control import automation_allowed
 from group_discovery_models import AUTOMATIC_PRESET, SEARCH_BOT, WEB_VERIFICATION, DiscoveredGroup, GroupSearchEvent, GroupSearchMatch, GroupSearchPreset, GroupSearchRun
 from group_discovery_telegram import GroupSearchInterrupted, discover_public_groups
-from models import CoordinatorTask, TelegramAccount, TelegramAccountAvailability
+from models import CoordinatorTask, CoordinatorTaskActivity, TelegramAccount, TelegramAccountAvailability
 from parser_catalog import CATALOG, lookup_usernames, search as search_catalog
 from parser_service import write_transaction
 from parser_targets import TargetCriteria, assess
@@ -18,6 +18,17 @@ from telegram_service import DialogSyncError
 
 ACTIVE = ("running", "paused")
 COUNTERS = ("found", "new", "open", "closed", "review", "unavailable", "duplicates", "errors")
+
+
+async def verification_spacing(db, account_id, instant):
+    since = instant.replace(tzinfo=None) - timedelta(hours=24)
+    waits, last = (await db.execute(select(
+        func.count().filter(CoordinatorTaskActivity.error_category == "rate_limit"),
+        func.max(CoordinatorTaskActivity.occurred_at),
+    ).where(CoordinatorTaskActivity.account_id == account_id,
+            CoordinatorTaskActivity.task_type == "group_search",
+            CoordinatorTaskActivity.occurred_at >= since))).one()
+    return last + timedelta(seconds=min(60, 2 ** (1 + min(waits, 5)))) if last else None
 COUNTRIES = {
     "Україна": ("україна", "україні", "ukraine"), "Польща": ("польща", "польщі", "польше", "poland"),
     "Німеччина": ("німеччина", "німеччині", "германии", "germany", "deutschland"),
@@ -180,7 +191,8 @@ class GroupDiscovery:
             elif task and task.status in ("failed", "completed"):
                 if task.status == "failed":
                     add_event(db, run, task.last_error or "failed")
-                    run.status = "paused"
+                    if not (run.filters.get(WEB_VERIFICATION) and task.last_error == "rate_limit"):
+                        run.status = "paused"
                 run.task_id = None
             elif task is None:
                 try:
@@ -189,6 +201,8 @@ class GroupDiscovery:
                         target_account_id=run.account_id,
                     )
                     run.task_id = task.id
+                    if run.filters.get(WEB_VERIFICATION):
+                        task.available_at = await verification_spacing(db, run.account_id, timestamp)
                     run.counters = {**run.counters, "dispatched_at": timestamp.isoformat()}
                 except CoordinatorQueueFull:
                     pass

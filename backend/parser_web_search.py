@@ -14,7 +14,7 @@ from urllib.error import HTTPError
 from parser_catalog import CATALOG, lookup_usernames
 from parser_source_registry import now
 from parser_web_providers import KEYLESS, PROVIDERS, USERNAME, QuotaError, current_archive, query_results, tavily_available, username
-from parser_targets import TargetCriteria, assess
+from parser_targets import TargetCriteria, assess, explicit_channel
 
 WEB_DB = CATALOG.with_name("parser_v3_web.db")
 SCHEMA = """
@@ -60,6 +60,7 @@ CREATE TABLE IF NOT EXISTS web_candidate (
     PRIMARY KEY(request_id,fingerprint)
 );
 CREATE INDEX IF NOT EXISTS web_candidate_identity ON web_candidate(fingerprint);
+CREATE INDEX IF NOT EXISTS pending_username_nocase ON pending(username COLLATE NOCASE);
 CREATE TABLE IF NOT EXISTS web_identity (
     fingerprint TEXT PRIMARY KEY, telegram_id INTEGER, checked_at TEXT NOT NULL
 );
@@ -350,10 +351,19 @@ def queued_duplicate(db, name, at):
 
 
 def recent_verdict(db, name, at):
-    if db.execute("SELECT 1 FROM web_identity WHERE fingerprint=? AND checked_at>=?",
-                  (fingerprint(name), (at - timedelta(days=7)).isoformat())).fetchone():
-        return "recent_telegram_verification"
-    return None
+    return cached_verdicts(db, at, fingerprint(name)).get(fingerprint(name))
+
+
+def cached_verdicts(db, at, identity=None):
+    where, args = ("AND i.fingerprint=?", (identity,)) if identity else ("", ())
+    return dict(db.execute(f"""SELECT i.fingerprint,
+        CASE WHEN i.telegram_id IS NULL AND EXISTS (
+            SELECT 1 FROM web_candidate c WHERE c.fingerprint=i.fingerprint AND c.outcome='channel'
+              AND c.reason='telegram_broadcast_channel'
+        ) THEN 'cached_telegram_channel'
+        WHEN i.checked_at>=? THEN 'recent_telegram_verification' END AS reason
+        FROM web_identity i WHERE i.checked_at>=? {where} AND reason IS NOT NULL""",
+        ((at - timedelta(days=7)).isoformat(), (at - timedelta(days=30)).isoformat(), *args)))
 
 
 def provider_caps(options):
@@ -403,7 +413,8 @@ def capture(db, request_id, links, known, *, target=None, filters=None, verify_u
         if name:
             duplicate_reason = known.get(name) or queued_duplicate(db, name, now())
             outcome, reason = ("duplicate", duplicate_reason) if duplicate_reason else ("pending", "awaiting_telegram")
-            decision = assess({**row, "username": name}, target, filters, public=True) if target is not None else None
+            decision = (("rejected", "target_kind") if explicit_channel(row) else
+                        assess({**row, "username": name}, target, filters, public=True) if target is not None else None)
             if verify_unclassified and decision == ("review", "target_missing_evidence"):
                 decision = ("candidate", "awaiting_telegram")
             if decision and not duplicate_reason:
@@ -416,7 +427,7 @@ def capture(db, request_id, links, known, *, target=None, filters=None, verify_u
             outcome, reason, repeated = "invalid_link", "url_not_public_telegram_username", False
         result = db.execute("INSERT OR IGNORE INTO web_candidate VALUES(?,?,?,?,?,?,0)",
                             (request_id, identity, name, outcome, reason, int(repeated or outcome == "duplicate")))
-        if name and decision and result.rowcount:
+        if name and decision and result.rowcount and target is not None:
             db.execute("INSERT INTO web_target_decision VALUES(?,?,?,?,?)",
                        (request_id, identity, target_key(target, filters), *decision))
         if name and result.rowcount:
@@ -458,6 +469,7 @@ def candidate_audit(path, target, filters, *, queued_names=None, catalog_evidenc
         order = {"candidate": 0, "review": 1, "irrelevant": 2, "rejected": 3}
         for row in rows:
             item = {"username": row["name"], "fingerprint": row["fingerprint"]}
+            score = 0
             if row["outcome"] in {"channel", "bot_profile", "unavailable"}:
                 category, reason = "rejected", row["reason"]
             elif row["outcome"] == "unknown":
@@ -472,7 +484,10 @@ def candidate_audit(path, target, filters, *, queued_names=None, catalog_evidenc
                 previous = saved.get((row["request_id"], row["fingerprint"]))
                 if previous:
                     decisions_for_name.append(previous)
-                if catalog_row and decisions_for_name[0][0] == "rejected":
+                typed_group = any(meta.get("kind") in {"group", "supergroup", "chat"} for meta in observations)
+                if not typed_group and any(explicit_channel(meta) for meta in observations):
+                    category, reason = "rejected", "target_kind"
+                elif catalog_row and decisions_for_name[0][0] == "rejected":
                     category, reason = decisions_for_name[0]
                 elif decisions_for_name:
                     category, reason = min(decisions_for_name, key=lambda verdict: order[verdict[0]])
@@ -482,7 +497,17 @@ def candidate_audit(path, target, filters, *, queued_names=None, catalog_evidenc
                         and (row["name"] in queued_names or previous == ("review", "target_missing_evidence"))
                         and (category, reason) == ("review", "target_missing_evidence")):
                     category, reason = "candidate", "awaiting_telegram"
-            items.append({**item, "request_id": row["request_id"], "audit_category": category, "audit_reason": reason})
+                if category == "candidate":
+                    score = 3 if reason == "target_match" else 0
+                    for metadata, (verdict, _) in zip(observations, decisions_for_name):
+                        if verdict in {"candidate", "review"}:
+                            score = max(score, (3 if verdict == "candidate" else 0)
+                                        + 4 * (metadata.get("kind") in {"group", "supergroup", "chat"})
+                                        + 2 * bool(metadata.get("language"))
+                                        + int(metadata.get("members") is not None)
+                                        + int(bool(metadata.get("description"))))
+            items.append({**item, "request_id": row["request_id"], "audit_category": category, "audit_reason": reason,
+                          "priority_score": score})
         return items
 
 
