@@ -9,6 +9,7 @@ import os
 import subprocess
 import sys
 import unittest
+from contextlib import closing
 from datetime import date, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -447,11 +448,60 @@ async def exercise_group_search(page, base):
     await page.call("Emulation.setDeviceMetricsOverride", width=1500, height=1100, deviceScaleFactor=1, mobile=False)
 
 
+async def exercise_candidate_verification(page, base, client, web, catalog):
+    from parser_web_api import apply_checks
+    from parser_web_search import capture, configure, connect, control, now
+
+    configure({"verification_account": 1, "minutes": 60}, web)
+    control("paused", web)
+    with closing(connect(web)) as db, db:
+        db.execute("INSERT INTO request(id,provider,query,at,cycle,status) VALUES(1,'wikimedia','fixture',?,'fixture','ok')",
+                   (now().isoformat(),))
+        names = capture(db, 1, ["https://t.me/group_101", "https://t.me/group_102"], {})
+        db.executemany("INSERT INTO pending(request_id,username) VALUES(1,?)", ((name,) for name in names))
+        db.execute("UPDATE pending SET run_id=1 WHERE username='group_101'")
+    apply_checks(web, catalog, 1, {}, {"group_101": {"outcome": "channel", "reason": "telegram_broadcast_channel"}})
+    response = await client.put("/api/coordinator/automation", json={"enabled": True})
+    assert response.status_code == 200
+    try:
+        await page.call("Page.enable")
+        await page.call("Page.navigate", url=base + "/index.html")
+        await page.click("Парсер")
+        await page.click("Перевірка кандидатів")
+        panel = "[...document.querySelectorAll('summary')].find(e => e.textContent === 'Перевірка кандидатів').parentElement"
+        for label in ("Кандидати в черзі", "Опрацьовані кандидати", "Підтверджені групи", "Відхилені кандидати",
+                      "Поточна швидкість перевірки", "Орієнтовний час завершення", "Telegram підтвердив канал"):
+            await page.contains(label)
+        for label, state in (("Запустити", "Працює"), ("Призупинити", "На паузі"),
+                             ("Відновити", "Працює"), ("Зупинити", "Зупинено")):
+            button = f"[...({panel}).querySelectorAll('button')].find(b => b.textContent === {json.dumps(label)})"
+            await page.wait(f"({button})?.disabled === false")
+            await page.evaluate(f"({button}).click()")
+            await page.wait(f"({panel}).querySelector('strong')?.textContent === {json.dumps(state)}")
+        await page.call("Page.reload")
+        await page.click("Перевірка кандидатів")
+        await page.wait(f"({panel}).querySelector('strong')?.textContent === 'Зупинено'")
+        await page.call("Emulation.setDeviceMetricsOverride", width=390, height=844, deviceScaleFactor=1, mobile=True)
+        await page.wait("document.documentElement.scrollWidth <= innerWidth + 1")
+        assert (await page.request("group-search/web/settings"))["state"] == "paused"
+        assert (await page.request("group-search/web/verification"))["queued"] == 1
+        print("Chrome: candidate controls, metrics, rejection, reload, mobile, web search paused.", flush=True)
+    finally:
+        await client.put("/api/coordinator/automation", json={"enabled": False})
+
+
 async def run(dist, fixture):
     async with asyncio.timeout(240):
         base = "http://127.0.0.1:18783"
         if not any(base in asset.read_text(encoding="utf-8") for asset in (dist / "assets").glob("index-*.js")):
             raise RuntimeError(f"Build frontend with VITE_API_URL={base} for the isolated browser test")
+        if "--candidate-verification" in sys.argv:
+            from parser_web_api import router as web_router
+            web = fixture.db_path.with_name("web_search.db")
+            catalog = fixture.db_path.with_name("source_catalog.db")
+            original_routes = main.app.router.routes[:]
+            main.app.include_router(web_router(web, fixture.sessions))
+            main.app.router.routes[:] = main.app.router.routes[len(original_routes):] + original_routes
         main.app.mount("/", StaticFiles(directory=dist, html=True))
         server = uvicorn.Server(uvicorn.Config(main.app, host="127.0.0.1", port=18783, log_level="warning"))
         task = asyncio.create_task(server.serve())
@@ -492,7 +542,13 @@ async def run(dist, fixture):
                     page = ChromePage(socket)
                     try:
                         await page.call("Emulation.setTimezoneOverride", timezoneId="UTC")
-                        if "--locale" in sys.argv:
+                        if "--candidate-verification" in sys.argv:
+                            searches = fixture.enterContext(patch("group_discovery_service.discover_public_groups",
+                                                                  new_callable=AsyncMock))
+                            await exercise_candidate_verification(page, base, client, web, catalog)
+                            searches.assert_not_awaited()
+                            fixture.sender.assert_not_awaited()
+                        elif "--locale" in sys.argv:
                             await check_locale(page, base + "/index.html")
                             if "--working" in sys.argv:
                                 await check_locale(page, "http://127.0.0.1:5173/")

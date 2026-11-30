@@ -1,6 +1,9 @@
 import asyncio
+import json
 import logging
 from contextlib import asynccontextmanager, closing
+from datetime import timedelta, timezone
+from math import ceil
 from typing import Annotated, Literal
 
 from fastapi import APIRouter, HTTPException, Query
@@ -8,10 +11,11 @@ from pydantic import BaseModel, Field, SecretStr
 from sqlalchemy import func, select
 
 from automation_control import automation_allowed
-from group_discovery_models import DiscoveredGroup, GroupSearchRun
+from group_discovery_models import WEB_VERIFICATION, DiscoveredGroup, GroupSearchRun
 from group_discovery_service import ACTIVE, SearchFilters, SearchOptions, eligible_account, new_run
 from parser_catalog import CATALOG, import_rows
 from parser_service import write_transaction
+from models import CoordinatorControl
 from parser_source_api import control_verification
 from parser_web_providers import KEYLESS, PROVIDERS, UNAVAILABLE
 from parser_web_search import (
@@ -20,6 +24,48 @@ from parser_web_search import (
 )
 
 Provider = Literal["commoncrawl", "tavily", "serper", "exa", "wikimedia"]
+VerificationAction = Literal["start", "pause", "resume", "stop"]
+verification_lock = asyncio.Lock()
+
+
+def verification_state(path, state=None):
+    with closing(connect(path)) as db, db:
+        if state is not None:
+            db.execute("UPDATE candidate_verification SET state=? WHERE id=1", (state,))
+        return db.execute("""SELECT v.state,v.run_started_at,c.run_id,c.options FROM candidate_verification v
+                             JOIN config c ON c.id=v.id WHERE v.id=1""").fetchone()
+
+
+def verification_stats(path):
+    with closing(connect(path)) as db:
+        db.execute("BEGIN")
+        state = db.execute("SELECT state FROM candidate_verification WHERE id=1").fetchone()[0]
+        queued = db.execute("SELECT count(*) FROM pending").fetchone()[0]
+        reasons = {}
+        processed = 0
+        confirmed = set()
+        for row in db.execute("""
+            WITH latest AS (
+                SELECT c.*,row_number() OVER(PARTITION BY c.fingerprint ORDER BY c.request_id DESC) AS rank
+                FROM web_candidate c
+                WHERE c.outcome NOT IN ('pending','duplicate','invalid_link')
+                  AND NOT EXISTS(SELECT 1 FROM pending p
+                      WHERE p.request_id=c.request_id AND p.username=c.name COLLATE NOCASE)
+            )
+            SELECT l.fingerprint,l.outcome,l.reason,i.telegram_id FROM latest l
+            LEFT JOIN web_identity i ON i.fingerprint=l.fingerprint WHERE l.rank=1
+        """):
+            processed += 1
+            if row["outcome"] in {"open", "closed", "review"} and row["reason"] not in {
+                    "catalog_identity_conflict", "catalog_invalid_group"}:
+                confirmed.add(row["telegram_id"] or row["fingerprint"])
+            else:
+                reason = row["reason"]
+                reasons[reason] = reasons.get(reason, 0) + 1
+        recent = db.execute("SELECT count(*) FROM candidate_completion WHERE checked_at>=?",
+                            ((now() - timedelta(minutes=5)).isoformat(),)).fetchone()[0]
+        return {"state": state, "queued": queued, "processed": processed, "confirmed": len(confirmed),
+                "rejected": sum(reasons.values()), "reasons": reasons, "rate_per_minute": recent / 5}
 
 
 class Options(BaseModel):
@@ -40,7 +86,7 @@ class Engine(BaseModel):
     free_account: bool = False
 
 
-def router(path=WEB_DB, sessions=None):
+def router(path=WEB_DB, sessions=None, *, dispatch_ready=None):
     api = APIRouter(prefix="/api/group-search/web", tags=["Parser V3"])
 
     @api.get("/settings")
@@ -93,8 +139,51 @@ def router(path=WEB_DB, sessions=None):
         if action == "start" and not any(engine["enabled"] for engine in current["engines"]):
             raise HTTPException(409, "Увімкніть хоча б одну пошукову систему")
         await asyncio.to_thread(control, {"start": "running", "pause": "paused", "stop": "stopped"}[action], path)
+        return {"ok": True}
+
+    @api.get("/verification")
+    async def verification():
+        data = await asyncio.to_thread(verification_stats, path)
+        allowed, retry_at = False, None
         if sessions:
-            await control_verification(sessions, current["run_id"], action)
+            async with sessions() as db:
+                allowed = await db.scalar(select(automation_allowed())) and (dispatch_ready is None or dispatch_ready())
+                pause = await db.get(CoordinatorControl, 1)
+                if pause and pause.pause_reason == "rate_limit" and pause.paused_until:
+                    retry_at = pause.paused_until.replace(tzinfo=timezone.utc)
+        rate = data["rate_per_minute"] if allowed and data["state"] == "running" else 0
+        return {**data, "coordinator_ready": bool(allowed), "retry_at": retry_at, "rate_per_minute": rate,
+                "eta_seconds": 0 if not data["queued"] else ceil(60 * data["queued"] / rate) if rate else None}
+
+    @api.post("/verification/{action}")
+    async def change_verification(action: VerificationAction):
+        async with verification_lock:
+            current = await asyncio.to_thread(verification_state, path)
+            run_id = current["run_id"]
+            run = None
+            if sessions and run_id:
+                async with sessions() as db:
+                    run = await db.get(GroupSearchRun, run_id)
+                if not run or current["run_started_at"] and run.started_at != current["run_started_at"]:
+                    run_id, run = None, None
+            source, target = {
+                "start": ("stopped", "running"), "resume": ("paused", "running"),
+                "pause": ("running", "paused"), "stop": (current["state"], "stopped"),
+            }[action]
+            if current["state"] != source:
+                raise HTTPException(409, "Дія недоступна в поточному стані перевірки")
+            if target == "running":
+                if sessions is None:
+                    raise HTTPException(503, "Координатор недоступний")
+                async with sessions() as db:
+                    if not await db.scalar(select(automation_allowed(allow_paused=True))):
+                        raise HTTPException(409, "Увімкніть загальну автоматизацію для перевірки кандидатів")
+                    account = run.account_id if run and run.status in ACTIVE else json.loads(current["options"]).get("verification_account")
+                    if not account or not await eligible_account(db, account):
+                        raise HTTPException(409, "Виберіть доступний акаунт для підтвердження груп у налаштуваннях вебпошуку")
+            if sessions:
+                await control_verification(sessions, run_id, "start" if action == "resume" else action)
+            await asyncio.to_thread(verification_state, path, target)
         return {"ok": True}
 
     return api
@@ -135,12 +224,20 @@ def record_active_errors(path, run_id, failures):
                        ((reason, fingerprint(name), run_id, name) for name, reason in failures.items()))
 
 
-def apply_checks(path, catalog, run_id, verified, outcomes=None):
+def release_batch(db, run_id):
+    db.execute("UPDATE pending SET run_id=NULL WHERE run_id=?", (run_id,))
+    db.execute("UPDATE candidate_verification SET run_started_at=NULL WHERE id=1")
+    db.execute("UPDATE config SET run_id=NULL WHERE run_id=?", (run_id,))
+
+
+def apply_checks(path, catalog, run_id, verified, outcomes=None, *, finished=True, partial=False):
     with closing(connect(path)) as db:
         rows = db.execute("""SELECT pending.*, request.provider, request.at FROM pending
                              JOIN request ON request.id=pending.request_id WHERE pending.run_id=? ORDER BY request.id""",
                           (run_id,)).fetchall()
         for row in rows:
+            if partial and row["username"] not in outcomes:
+                continue
             snapshot = verified.get(row["username"])
             outcome = (outcomes or {}).get(row["username"], {})
             classification = outcome.get("outcome", "review" if snapshot else "unknown")
@@ -183,17 +280,24 @@ def apply_checks(path, catalog, run_id, verified, outcomes=None):
                     WHERE request_id=? AND fingerprint=?""",
                            (classification, reason, imported["new"], int(duplicate), classification,
                             row["request_id"], fingerprint(row["username"])))
-        with db:
-            db.execute("UPDATE config SET run_id=NULL WHERE run_id=?", (run_id,))
+                db.execute("INSERT OR IGNORE INTO candidate_completion VALUES(?,?,?)",
+                           (row["request_id"], fingerprint(row["username"]), now().isoformat()))
+        if finished:
+            with db:
+                release_batch(db, run_id)
 
 
 async def reconcile(sessions, path, catalog):
-    config = await asyncio.to_thread(status, path)
+    config = await asyncio.to_thread(verification_state, path)
     run_id = config["run_id"]
     if run_id:
         async with sessions() as db:
             run = await db.get(GroupSearchRun, run_id)
-            if run and run.status in ACTIVE:
+            if not run or config["run_started_at"] and run.started_at != config["run_started_at"]:
+                with closing(connect(path)) as local, local:
+                    release_batch(local, run_id)
+                return
+            if run.status in ACTIVE:
                 failures = {}
                 for position, candidate in enumerate(run.queries):
                     result = run.counters.get("candidate_outcomes", {}).get(str(position), {})
@@ -201,27 +305,18 @@ async def reconcile(sessions, path, catalog):
                         failures[candidate.removeprefix("@").lower()] = result["reason"]
                 if failures:
                     await asyncio.to_thread(record_active_errors, path, run_id, failures)
-            if run and run.status == "paused":
-                # Recover a verification paused by the coordinator during an application restart.
-                if config["state"] == "running" and await db.scalar(select(automation_allowed())):
-                    await control_verification(sessions, run_id, "start")
-                return
-            if run and run.status in ACTIVE:
-                return
-            if not run or run.status != "completed":
-                if config["state"] != "running":
-                    return
-                with closing(connect(path)) as local, local:
-                    local.execute("UPDATE pending SET run_id=NULL WHERE run_id=?", (run_id,))
-                    local.execute("UPDATE config SET run_id=NULL WHERE run_id=?", (run_id,))
-                return
-            names = [name.removeprefix("@").lower() for name in run.queries]
+            if run.status == "paused" and config["state"] == "running":
+                await asyncio.to_thread(verification_state, path, "paused")
+            completed = run.status == "completed"
+            finished = run.status not in ACTIVE
+            names = [name.removeprefix("@").lower() for name in (run.queries if completed else run.queries[:run.position])]
             raw_outcomes = run.counters.get("candidate_outcomes", {})
             outcomes = {name: raw_outcomes[str(pos)] for pos, name in enumerate(names) if str(pos) in raw_outcomes}
+            legacy_names = [name for name in names if name not in outcomes]
             matches = await db.scalars(select(DiscoveredGroup).where(
-                func.lower(DiscoveredGroup.username).in_(names),
+                func.lower(DiscoveredGroup.username).in_(legacy_names),
                 DiscoveredGroup.checked_at >= run.started_at,
-                DiscoveredGroup.checked_at <= run.finished_at,
+                DiscoveredGroup.checked_at <= (run.finished_at or now().isoformat()),
                 DiscoveredGroup.kind.in_(("group", "supergroup")), DiscoveredGroup.status != "unavailable",
                 func.json_extract(DiscoveredGroup.metadata_json, "$.checked_account_id") == run.account_id,
             ))
@@ -239,53 +334,75 @@ async def reconcile(sessions, path, catalog):
             for name, result in outcomes.items():
                 if result.get("snapshot") and result["outcome"] in {"open", "closed", "review"}:
                     verified[name] = result["snapshot"]
-        await asyncio.to_thread(apply_checks, path, catalog, run_id, verified, outcomes)
+        await asyncio.to_thread(apply_checks, path, catalog, run_id, verified, outcomes,
+                                finished=finished, partial=not completed)
         return
     if config["state"] != "running":
         return
-    account = config["options"].get("verification_account")
-    names = await asyncio.to_thread(pending, path, catalog)
-    if not account or not names:
+    account = json.loads(config["options"]).get("verification_account")
+    if not account:
         return
     async with sessions() as db:
         await write_transaction(db)
         if (not await db.scalar(select(automation_allowed())) or not await eligible_account(db, account)
                 or await db.scalar(select(GroupSearchRun.id).where(GroupSearchRun.status.in_(ACTIVE)).limit(1))):
             return
+        names = await asyncio.to_thread(pending, path, catalog)
+        if not names:
+            return
         run = await new_run(db, SearchOptions(account_id=account, queries=["@" + name for name in names],
                             filters=SearchFilters(kinds=["group", "supergroup"], check_rights=True,
                                                   open_only=False, available_only=False)))
-        run_id = run.id
+        run.filters = {**run.filters, WEB_VERIFICATION: True}
+        with closing(connect(path)) as local, local:
+            local.executemany("UPDATE pending SET run_id=? WHERE username=? AND run_id IS NULL",
+                              ((run.id, name) for name in names))
+            local.execute("UPDATE config SET run_id=? WHERE id=1", (run.id,))
+            local.execute("UPDATE candidate_verification SET run_started_at=? WHERE id=1", (run.started_at,))
         await db.commit()
-    with closing(connect(path)) as local, local:
-        local.executemany("UPDATE pending SET run_id=? WHERE username=? AND run_id IS NULL", ((run_id, name) for name in names))
-        local.execute("UPDATE config SET run_id=? WHERE id=1", (run_id,))
-    current = await asyncio.to_thread(status, path)
-    if current["state"] != "running":
-        await control_verification(sessions, run_id, "pause" if current["state"] == "paused" else "stop")
 
 
 @asynccontextmanager
 async def worker(sessions, path=WEB_DB, catalog=CATALOG):
     await asyncio.to_thread(init, path)
+    current = await asyncio.to_thread(verification_state, path)
+    if current["state"] == "running":
+        await asyncio.to_thread(verification_state, path, "paused")
+    if current["run_id"]:
+        async with sessions() as db:
+            run = await db.get(GroupSearchRun, current["run_id"])
+            legacy = run and not current["run_started_at"]
+            if legacy:
+                run.filters = {**run.filters, WEB_VERIFICATION: True}
+                await db.commit()
+        if run and (legacy or run.started_at == current["run_started_at"]):
+            await control_verification(sessions, current["run_id"], "pause")
+            if legacy and run.status in ACTIVE:
+                await asyncio.to_thread(verification_state, path, "paused")
     stop = asyncio.Event()
 
-    async def loop():
+    async def search():
+        await asyncio.to_thread(tick, path, catalog)
+
+    async def verify():
+        async with verification_lock:
+            await reconcile(sessions, path, catalog)
+
+    async def loop(operation):
         while not stop.is_set():
             try:
-                await asyncio.to_thread(tick, path, catalog)
-                if not stop.is_set():
-                    await reconcile(sessions, path, catalog)
+                await operation()
             except Exception as error:
-                logging.getLogger(__name__).error("Помилка циклу вебпошуку Parser V3 (%s)", type(error).__name__)
+                logging.getLogger(__name__).error("Помилка фонового циклу Parser V3 %s (%s)",
+                                                  operation.__name__, type(error).__name__)
             try:
                 await asyncio.wait_for(stop.wait(), 10)
             except TimeoutError:
                 continue
 
-    task = asyncio.create_task(loop())
+    tasks = (asyncio.create_task(loop(search)), asyncio.create_task(loop(verify)))
     try:
         yield
     finally:
         stop.set()
-        await task
+        await asyncio.gather(*tasks)

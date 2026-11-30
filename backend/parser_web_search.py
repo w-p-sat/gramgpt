@@ -55,6 +55,14 @@ CREATE INDEX IF NOT EXISTS web_candidate_identity ON web_candidate(fingerprint);
 CREATE TABLE IF NOT EXISTS web_identity (
     fingerprint TEXT PRIMARY KEY, telegram_id INTEGER, checked_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS candidate_verification (
+    id INTEGER PRIMARY KEY CHECK(id=1), state TEXT NOT NULL DEFAULT 'stopped', run_started_at TEXT
+);
+INSERT OR IGNORE INTO candidate_verification(id) VALUES (1);
+CREATE TABLE IF NOT EXISTS candidate_completion (
+    request_id INTEGER NOT NULL, fingerprint TEXT NOT NULL, checked_at TEXT NOT NULL,
+    PRIMARY KEY(request_id,fingerprint)
+);
 """
 
 
@@ -424,12 +432,6 @@ def tick(path=WEB_DB, catalog=CATALOG, *, urls=query_urls, archive=current_archi
                 return
             options = json.loads(config["options"])
             scan_id = scan["id"] if scan and not scan["completed_at"] else start_scan(db, options, at)
-            db.execute("""UPDATE web_candidate SET outcome='verification_error',reason='verification_expired',name=NULL
-                WHERE outcome='pending' AND EXISTS (SELECT 1 FROM pending p JOIN request r ON r.id=p.request_id
-                WHERE p.request_id=web_candidate.request_id AND p.username=web_candidate.name AND p.run_id IS NULL AND r.at<?)""",
-                       ((at - timedelta(days=30)).isoformat(),))
-            db.execute("DELETE FROM pending WHERE run_id IS NULL AND request_id IN (SELECT id FROM request WHERE at<?)",
-                       ((at - timedelta(days=30)).isoformat(),))
         for row in db.execute("SELECT * FROM engine WHERE enabled=1 ORDER BY id").fetchall():
             provider = row["id"]
             if db.execute("SELECT state FROM config").fetchone()[0] != "running":

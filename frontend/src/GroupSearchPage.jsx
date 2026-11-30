@@ -2,7 +2,7 @@ import { useCallback, useState } from 'react'
 import { dateLabel, json, route, useData } from './mailingData'
 import './groupSearch.css'
 import ParserSources from './ParserSources'
-import ParserWebSearch from './ParserWebSearch'
+import ParserWebSearch, { CandidateVerification } from './ParserWebSearch'
 
 const root = 'group-search'
 const pageSize = 25
@@ -261,6 +261,7 @@ export default function GroupSearchPage({ apiUrl }) {
     {showAccounts && <AccountPicker accounts={accounts.data ?? []} request={request} selected={account}
       choose={chooseAccount} reload={reload} onClose={() => setShowAccounts(false)} />}
     <ParserWebSearch request={request} accounts={accounts.data ?? []} />
+    <CandidateVerification request={request} />
     <ParserSources request={request} accounts={accounts.data ?? []} canVerify={!busy && !active && canStart}
       onVerify={username => perform(async () => {
         await send('runs', { account_id: account, queries: ['@' + username],
@@ -359,7 +360,7 @@ export default function GroupSearchPage({ apiUrl }) {
           })}>Почати пошук</button>
         {[['pause', 'Пауза', running], ['resume', 'Відновити', run?.status === 'paused'],
           ['stop', 'Зупинити', active], ['repeat', 'Повторити пошук', run && !active]].map(([action, label, enabled]) =>
-          <button key={action} type="button" disabled={busy || !enabled} onClick={() => perform(async () => {
+          <button key={action} type="button" disabled={busy || !enabled || run?.candidate_verification} onClick={() => perform(async () => {
             await send(`runs/${run.id}/${action}`); return 'Стан пошуку оновлено.'
           })}>{label}</button>)}
         <button type="button" disabled={busy || active || !selected || !canStart} onClick={() => batch('recheck')}>Перевірити вибрані групи</button>

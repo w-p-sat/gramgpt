@@ -9,7 +9,7 @@ from sqlalchemy import delete, func, or_, select
 from sqlalchemy.dialects.sqlite import insert
 from starlette.responses import StreamingResponse
 
-from group_discovery_models import DiscoveredGroup, GroupSearchEvent, GroupSearchMatch, GroupSearchPreset, GroupSearchRun
+from group_discovery_models import WEB_VERIFICATION, DiscoveredGroup, GroupSearchEvent, GroupSearchMatch, GroupSearchPreset, GroupSearchRun
 from group_discovery_service import ACTIVE, SearchFilters, SearchOptions, add_event, eligible_account, new_run, normalized, now
 from models import CoordinatorTask, TelegramChat
 from parser_catalog import CATALOG, search as search_catalog, statistics as catalog_statistics
@@ -78,7 +78,7 @@ def run_data(row):
     return {
         "id": row.id, "account_id": row.account_id, "queries": row.queries, "filters": row.filters, "status": row.status,
         "position": row.position, "started_at": row.started_at, "finished_at": row.finished_at, "counters": row.counters,
-        "recheck": row.recheck,
+        "recheck": row.recheck, "candidate_verification": bool(row.filters.get(WEB_VERIFICATION)),
         "elapsed_seconds": max(0, int(((datetime.fromisoformat(row.finished_at) if row.finished_at else now())
                                       - datetime.fromisoformat(row.started_at)).total_seconds())),
     }
@@ -176,6 +176,8 @@ def group_discovery_router(get_db):
     async def control(run_id: int, action: Literal["pause", "resume", "stop", "repeat"], db: DB):
         await write_transaction(db)
         row = await lookup(db, GroupSearchRun, run_id)
+        if row.filters.get(WEB_VERIFICATION):
+            raise HTTPException(409, "Керуйте цим запуском у блоці «Перевірка кандидатів»")
         if action == "repeat":
             await require_idle(db)
             await require_account(db, row.account_id)

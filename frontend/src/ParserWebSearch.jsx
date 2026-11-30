@@ -29,6 +29,63 @@ const reasons = {
   legacy_no_verdict: 'Попередня версія не зберегла причину', legacy_public_group: 'Знайдено збережений результат перевірки',
 }
 
+const verificationActions = [
+  ['start', 'Запустити', 'stopped'],
+  ['pause', 'Призупинити', 'running'],
+  ['resume', 'Відновити', 'paused'],
+  ['stop', 'Зупинити', null],
+]
+
+export function CandidateVerification({ request }) {
+  const [revision, setRevision] = useState(0)
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+  const { data, error: loadError } = useData(request, root + '/verification', revision, 5000)
+  const format = new Intl.NumberFormat('uk-UA', { maximumFractionDigits: 1 })
+
+  async function control(action) {
+    setBusy(true)
+    setError('')
+    try {
+      await request(root + '/verification/' + action, json('POST', {}))
+      setRevision(value => value + 1)
+    } catch (failure) {
+      setError(failure.message)
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return <details>
+    <summary>Перевірка кандидатів</summary>
+    {(error || loadError) && <p role="alert">{error || loadError}</p>}
+    {data && <>
+      <strong>{labels[data.state]}</strong>
+      <div className="group-search-row">
+        {verificationActions.map(([action, label, state]) => <button key={action} type="button"
+          disabled={busy || (state ? data.state !== state : data.state === 'stopped')}
+          onClick={() => control(action)}>{label}</button>)}
+      </div>
+      {data.retry_at ? <p>Обмеження Telegram до {dateLabel(data.retry_at)}</p>
+        : !data.coordinator_ready && <p>Для перевірки потрібен активний координатор.</p>}
+      <dl className="group-search-metrics">
+        <div><dt>Кандидати в черзі</dt><dd>{format.format(data.queued)}</dd></div>
+        <div><dt>Опрацьовані кандидати</dt><dd>{format.format(data.processed)}</dd></div>
+        <div><dt>Підтверджені групи</dt><dd>{format.format(data.confirmed)}</dd></div>
+        <div><dt>Відхилені кандидати</dt><dd>{format.format(data.rejected)}</dd></div>
+        <div><dt>Поточна швидкість перевірки</dt><dd>{format.format(data.rate_per_minute)} / хв</dd></div>
+        <div><dt>Орієнтовний час завершення</dt>
+          <dd>{data.eta_seconds == null ? 'Ще не розраховано' : data.eta_seconds === 0 ? 'Черга порожня'
+            : `Приблизно ${format.format(Math.ceil(data.eta_seconds / 60))} хв`}</dd></div>
+      </dl>
+      <h3>Причини відхилення</h3>
+      {data.rejected ? <ul>{Object.entries(data.reasons).sort((a, b) => b[1] - a[1]).map(([reason, count]) =>
+        <li key={reason}>{reasons[reason] ?? 'Інша причина'} · {format.format(count)}</li>)}</ul>
+        : <p>Відхилених кандидатів поки немає.</p>}
+    </>}
+  </details>
+}
+
 function EngineForm({ engine, save, busy, accountRequired, progress, checkUsage }) {
   const [enabled, setEnabled] = useState(engine.enabled)
   const [cap, setCap] = useState(engine.cap)

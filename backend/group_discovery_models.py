@@ -3,6 +3,8 @@ from sqlalchemy.orm import Mapped, mapped_column
 
 from database import Base
 
+WEB_VERIFICATION = "_web_candidate_verification"
+
 
 class GroupSearchRun(Base):
     __tablename__ = "group_search_runs"

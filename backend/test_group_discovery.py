@@ -5,8 +5,10 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 from zipfile import ZipFile
 from io import BytesIO
+from contextlib import closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from fastapi import FastAPI
 
 from telethon.tl.functions.channels import GetFullChannelRequest
 from telethon.tl.functions.contacts import SearchRequest
@@ -20,6 +22,8 @@ from group_discovery_service import normalized, now
 from parser_catalog import import_rows, source_details
 from parser_source_api import control_verification, queue_checks
 from parser_source_registry import configure, control, init, state
+from parser_web_api import reconcile, router as web_router, verification_stats, worker as web_worker
+from parser_web_search import capture, configure as configure_web, connect, control as control_web, init as init_web
 from models import TelegramAccount, TelegramAccountChat, TelegramSourcePermission
 from sqlalchemy import event, func, insert, select, update
 from telegram_service import DialogSyncError
@@ -209,6 +213,67 @@ class GroupDiscoveryTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(self.search.await_args.args[0], "000001")
             self.assertEqual((await self.api(client, "GET", "/runs")).json()[0]["position"], 0)
             await self.api(client, "POST", f"/runs/{run['id']}/stop")
+
+    async def test_web_candidate_controls_preserve_progress_and_respect_floodwait(self):
+        web = self.catalog.with_name("verification_web.db")
+        init_web(web)
+        configure_web({"verification_account": 1, "minutes": 60}, web)
+        control_web("paused", web)
+        with closing(connect(web)) as db, db:
+            db.execute("INSERT INTO request(id,provider,query,at,cycle,status) VALUES(1,'wikimedia','fixture',?,'fixture','ok')",
+                       (now().isoformat(),))
+            names = capture(db, 1, ["https://t.me/group_101", "https://t.me/group_102", "https://t.me/group_103"], {})
+            db.executemany("INSERT INTO pending(request_id,username) VALUES(1,?)", ((name,) for name in names))
+        app = FastAPI()
+        app.include_router(web_router(web, self.sessions))
+
+        async with self.backend(automation_on=False) as (client, _), fixtures.AsyncClient(
+                transport=fixtures.ASGITransport(app=app), base_url="http://test") as web_client:
+            await self.seed()
+            await self.api(web_client, "POST", "/web/verification/start", 409)
+            await client.put("/api/coordinator/automation", json={"enabled": True})
+            await self.api(web_client, "POST", "/web/verification/start")
+            await reconcile(self.sessions, web, self.catalog)
+            run = (await self.api(client, "GET", "/runs")).json()[0]
+            await self.api(client, "POST", f"/runs/{run['id']}/pause", 409)
+
+            async def lookup(_phone, *, username, diagnose, **kwargs):
+                if username == "group_101":
+                    diagnose("open", "telegram_public_text_allowed")
+                    return [snapshot(-101, "Група", True)]
+                if username == "group_102":
+                    diagnose("channel", "telegram_broadcast_channel")
+                    return []
+                raise DialogSyncError("rate_limit", 60)
+
+            self.search.side_effect = lookup
+            await client.post("/api/coordinator/start")
+            async with asyncio.timeout(18):
+                while not (await client.get("/api/coordinator/status")).json()["paused"]:
+                    await asyncio.sleep(.1)
+            await reconcile(self.sessions, web, self.catalog)
+            data = (await self.api(web_client, "GET", "/web/verification")).json()
+            self.assertEqual((data["queued"], data["processed"], data["confirmed"], data["rejected"]), (1, 2, 1, 1))
+            self.assertEqual(data["reasons"], {"telegram_broadcast_channel": 1})
+            self.assertIsNotNone(data["retry_at"])
+            self.assertEqual(data["rate_per_minute"], 0)
+            self.assertIsNone(data["eta_seconds"])
+            self.assertEqual(verification_stats(web)["rate_per_minute"], .4)
+            await self.api(web_client, "POST", "/web/verification/pause")
+            await self.api(web_client, "POST", "/web/verification/resume")
+
+            async with web_worker(self.sessions, web, self.catalog):
+                state_after_restart = (await self.api(web_client, "GET", "/web/verification")).json()
+                self.assertEqual(state_after_restart["state"], "paused")
+                self.assertEqual(state_after_restart["processed"], 2)
+            self.assertEqual(self.search.await_count, 3)
+
+            await self.api(web_client, "POST", "/web/verification/stop")
+            await reconcile(self.sessions, web, self.catalog)
+            with closing(connect(web)) as db:
+                self.assertEqual(tuple(db.execute("SELECT state,run_id FROM config").fetchone()), ("paused", None))
+                self.assertEqual(tuple(db.execute("SELECT username,run_id FROM pending").fetchone()), ("group_103", None))
+                self.assertEqual(db.execute("SELECT count(*) FROM request").fetchone()[0], 1)
 
     async def test_presets_and_explicit_schedule(self):
         async with self.backend() as (client, _):
