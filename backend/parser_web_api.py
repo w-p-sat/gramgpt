@@ -17,9 +17,9 @@ from parser_catalog import CATALOG, import_rows, iter_target_catalog
 from parser_service import write_transaction
 from models import CoordinatorControl
 from parser_source_api import control_verification
-from parser_web_providers import KEYLESS, PROVIDERS, UNAVAILABLE
+from parser_web_providers import KEYLESS, PROVIDERS, UNAVAILABLE, username
 from parser_web_search import (
-    WEB_DB, candidate_audit, configure, connect, control, diagnostics, engine_config, fingerprint, history, init,
+    WEB_DB, candidate_audit, capture, configure, connect, control, diagnostics, engine_config, fingerprint, history, init,
     known_candidates, now, preset_options, provider_caps, queries, recent_verdict, refresh_tavily, status, tick,
 )
 from parser_targets import TargetCriteria, assess
@@ -42,6 +42,7 @@ def verification_stats(path):
         db.execute("BEGIN")
         state = db.execute("SELECT state FROM candidate_verification WHERE id=1").fetchone()[0]
         queued = db.execute("SELECT count(*) FROM pending").fetchone()[0]
+        duplicates = db.execute("SELECT count(*) FROM web_candidate WHERE duplicate=1 OR outcome='duplicate'").fetchone()[0]
         options = json.loads(db.execute("SELECT options FROM config WHERE id=1").fetchone()[0])
         ready = queued
         if options.get("target") is not None:
@@ -71,7 +72,8 @@ def verification_stats(path):
                 reasons[reason] = reasons.get(reason, 0) + 1
         recent = db.execute("SELECT count(*) FROM candidate_completion WHERE checked_at>=?",
                             ((now() - timedelta(minutes=5)).isoformat(),)).fetchone()[0]
-        return {"state": state, "queued": queued, "eligible_queued": ready, "processed": processed, "confirmed": len(confirmed),
+        return {"state": state, "queued": queued, "eligible_queued": ready, "duplicates": duplicates,
+                "processed": processed, "confirmed": len(confirmed),
                 "rejected": sum(reasons.values()), "reasons": reasons, "rate_per_minute": recent / 5}
 
 
@@ -91,6 +93,11 @@ class Engine(BaseModel):
     key: SecretStr | None = None
     remove: bool = False
     free_account: bool = False
+
+
+class ManualResults(BaseModel):
+    source: Literal["teleseeker", "en_searchbot", "manual"]
+    links: str = Field(max_length=1_000_000)
 
 
 def router(path=WEB_DB, sessions=None, *, dispatch_ready=None):
@@ -145,6 +152,27 @@ def router(path=WEB_DB, sessions=None, *, dispatch_ready=None):
     @api.get("/history")
     def requests(offset: Annotated[int, Query(ge=0)] = 0):
         return {"items": history(path, offset)}
+
+    @api.post("/manual-results")
+    def manual_results(data: ManualResults):
+        links = []
+        for value in data.links.split():
+            link = "https://t.me/" + value[1:] if value.startswith("@") else value
+            if username(link, allow_bot=True):
+                links.append(link)
+        if not links:
+            raise HTTPException(422, "Додайте публічні посилання або @username")
+        current = status(path)["options"]
+        target = TargetCriteria.model_validate(current["target"]) if current.get("target") else None
+        if not target:
+            raise HTTPException(409, "Виберіть пресет перед імпортом")
+        with closing(connect(path)) as db, db:
+            request_id = db.execute("""INSERT INTO request(provider,query,at,cycle,status,count)
+                VALUES(?,?,?,'manual','ok',?)""", (data.source, "", now().isoformat(), len(links))).lastrowid
+            names = capture(db, request_id, links, {}, target=target, filters=current.get("target_filters", {}))
+            db.executemany("INSERT OR IGNORE INTO pending(request_id,username) VALUES(?,?)",
+                           ((request_id, name) for name in names))
+        return {"found": len(links), "queued": len(names)}
 
     @api.get("/diagnostics")
     def audit(request_id: Annotated[int | None, Query(gt=0)] = None, offset: Annotated[int, Query(ge=0)] = 0):
@@ -291,8 +319,9 @@ def apply_checks(path, catalog, run_id, verified, outcomes=None, *, finished=Tru
             reason = outcome.get("reason", "legacy_public_group" if snapshot else "legacy_no_verdict")
             duplicate = False
             if snapshot:
-                name, _, _, terms = PROVIDERS[row["provider"]]
-                details = ("web-" + row["provider"], terms, "provider-terms", name)
+                name, _, _, terms = PROVIDERS.get(row["provider"], (row["provider"], None, None, "https://t.me/"))
+                details = ("web-" + row["provider"], terms,
+                           "provider-terms" if row["provider"] in PROVIDERS else "manual", name)
                 try:
                     receipt = fingerprint(f"{row['provider']}:{row['request_id']}:{row['at']}:{row['username']}")
                     imported = import_rows(catalog, [{**snapshot, "observed_at": row["at"]}], details,

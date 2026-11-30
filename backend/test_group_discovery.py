@@ -12,12 +12,14 @@ from fastapi import FastAPI
 
 from telethon.tl.functions.channels import GetFullChannelRequest
 from telethon.tl.functions.contacts import SearchRequest
+from telethon.tl.functions.messages import SearchGlobalRequest
 from telethon.tl.types import Channel, ChatBannedRights
 
 import test_classification_queue_api as fixtures
 from group_discovery_telegram import GroupSearchInterrupted, channel_snapshot, discover_public_groups
 from database import enable_foreign_keys
 from group_discovery_models import DiscoveredGroup, GroupSearchPreset, GroupSearchRun
+from group_discovery_api import group_discovery_router
 from group_discovery_service import normalized, now
 from parser_catalog import import_rows, source_details
 from parser_source_api import control_verification, queue_checks
@@ -45,6 +47,39 @@ def snapshot(group_id, name, rights):
 
 
 class GroupDiscoveryTests(unittest.IsolatedAsyncioTestCase):
+    async def test_username_export_500_1000_10000(self):
+        app = FastAPI()
+
+        async def db_dependency():
+            async with self.sessions() as db:
+                yield db
+
+        app.include_router(group_discovery_router(db_dependency, self.catalog.with_name("empty-web.db")))
+        stamp = now().isoformat()
+        async with self.backend(automation_on=False):
+            async with self.sessions() as db:
+                preset = GroupSearchPreset(name="Synthetic export", options={"queries": ["astronomy"]})
+                db.add(preset)
+                await db.execute(insert(DiscoveredGroup), [
+                    {"id": -n, "username": f"scope_{n}", "title": "Astronomy group",
+                     "search_title": "astronomy group", "kind": "supergroup", "status": "open",
+                     "metadata_json": {"rights": {"text": True}}, "first_seen_at": stamp, "checked_at": stamp}
+                    for n in range(1, 10001)
+                ])
+                await db.commit()
+            base = f"{ROOT}/presets/{preset.id}/usernames"
+            async with fixtures.AsyncClient(transport=fixtures.ASGITransport(app=app), base_url="http://test") as client:
+                for total in (500, 1000, 10000):
+                    data = ({"scope": "selected", "selected": [f"id:{-n}" for n in range(1, total + 1)]}
+                            if total != 10000 else {"scope": "preset"})
+                    preview = await client.post(base, json={**data, "preview": True})
+                    self.assertEqual(preview.json(), {"count": total})
+                    result = await client.post(base, json=data)
+                    self.assertEqual(result.status_code, 200)
+                    self.assertIn("attachment", result.headers["Content-Disposition"])
+                    self.assertEqual(set(result.text.splitlines()), {f"@scope_{n}" for n in range(1, total + 1)})
+                    self.assertEqual(result.text.count("\n"), total)
+
     backend = fixtures.ClassificationQueueAPITests.backend
     make_queue = fixtures.ClassificationQueueAPITests.make_queue
 
@@ -362,6 +397,14 @@ class MetadataTests(unittest.TestCase):
 
 
 class TelegramAdapterTests(unittest.IsolatedAsyncioTestCase):
+    async def test_global_search_sets_groups_only(self):
+        client = AsyncMock(return_value=SimpleNamespace(chats=[]))
+        client.is_user_authorized.return_value = True
+        with patch("group_discovery_telegram.TelegramClient", return_value=client):
+            self.assertEqual(await discover_public_groups("000001", query="Synthetic topic", global_groups=True), [])
+        self.assertIsInstance(client.await_args.args[0], SearchGlobalRequest)
+        self.assertTrue(client.await_args.args[0].groups_only)
+
     async def test_search_uses_public_metadata_only(self):
         entity = Channel(123, "Synthetic", None, now(), megagroup=True, left=True, access_hash=42, username="synthetic",
                          default_banned_rights=ChatBannedRights(until_date=None, send_docs=True))

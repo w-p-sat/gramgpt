@@ -65,7 +65,7 @@ class SearchFilters(BaseModel):
 
 class SearchOptions(BaseModel):
     account_id: int = Field(gt=0)
-    queries: list[str] = Field(min_length=1, max_length=100)
+    queries: list[str] = Field(min_length=1)
     filters: SearchFilters = Field(default_factory=SearchFilters)
     target: TargetCriteria | None = None
 
@@ -230,6 +230,7 @@ class GroupDiscovery:
                     username=keyword.removeprefix("@") if expected or direct else None,
                     limit=filters.limit, kinds=filters.kinds, check_rights=filters.check_rights, can_continue=can_continue,
                     **({"diagnose": diagnose} if direct else {}),
+                    **({"global_groups": True} if target and target.telegram_search == "global" and not direct and not expected else {}),
                     **({"catalog_usernames": [row["username"] for row in candidates]} if candidates and not direct else {}),
                 )
                 catalog_matches = await asyncio.to_thread(lookup_usernames, CATALOG, [row["username"] for row in results])

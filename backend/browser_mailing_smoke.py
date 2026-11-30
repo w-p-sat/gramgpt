@@ -419,6 +419,7 @@ async def exercise_group_search(page, base):
     await page.call("Page.navigate", url=base + "/index.html")
     await page.click("Парсер")
     await page.contains("Парсер Telegram-груп")
+    await page.click("02. Внутрішній пошук Telegram")
     await page.click("Вибрати акаунти")
     await page.fill("Номер телефону, ID або username", "Recruiter 2")
     await page.fill("Recruiter 2 · #2", True)
@@ -467,8 +468,8 @@ async def exercise_candidate_verification(page, base, client, web, catalog):
         await page.call("Page.enable")
         await page.call("Page.navigate", url=base + "/index.html")
         await page.click("Парсер")
-        await page.click("Перевірка кандидатів")
-        panel = "[...document.querySelectorAll('summary')].find(e => e.textContent === 'Перевірка кандидатів').parentElement"
+        await page.click("06. Перевірка та фільтрація")
+        panel = "[...document.querySelectorAll('summary')].find(e => e.textContent === '06. Перевірка та фільтрація').parentElement"
         for label in ("Кандидати в черзі", "Опрацьовані кандидати", "Підтверджені групи", "Відхилені кандидати",
                       "Поточна швидкість перевірки", "Орієнтовний час завершення", "Telegram підтвердив канал"):
             await page.contains(label)
@@ -479,7 +480,7 @@ async def exercise_candidate_verification(page, base, client, web, catalog):
             await page.evaluate(f"({button}).click()")
             await page.wait(f"({panel}).querySelector('strong')?.textContent === {json.dumps(state)}")
         await page.call("Page.reload")
-        await page.click("Перевірка кандидатів")
+        await page.click("06. Перевірка та фільтрація")
         await page.wait(f"({panel}).querySelector('strong')?.textContent === 'Зупинено'")
         await page.call("Emulation.setDeviceMetricsOverride", width=390, height=844, deviceScaleFactor=1, mobile=True)
         await page.wait("document.documentElement.scrollWidth <= innerWidth + 1")
@@ -490,7 +491,7 @@ async def exercise_candidate_verification(page, base, client, web, catalog):
         await client.put("/api/coordinator/automation", json={"enabled": False})
 
 
-async def exercise_target_presets(page, base, fixture, web, catalog):
+async def exercise_target_presets(page, base, fixture, web, catalog, downloads):
     from parser_catalog import import_rows, source_details
     from parser_web_search import engine_config, tick
     from group_discovery_models import DiscoveredGroup
@@ -526,8 +527,20 @@ async def exercise_target_presets(page, base, fixture, web, catalog):
     await page.call("Emulation.setDeviceMetricsOverride", width=1500, height=1100, deviceScaleFactor=1, mobile=False)
     await page.call("Page.navigate", url=base + "/index.html")
     await page.click("Парсер")
+    for number in range(1, 8):
+        await page.wait(f"[...document.querySelectorAll('summary')].some(e=>e.textContent.startsWith('{number:02}.'))")
+    for section in ("03. Пошук через Telegram-ботів", "05. Готові каталоги груп"):
+        await page.click(section)
+        await page.click(section)
     await page.click("Пошукові пресети")
+
+    async def control(section, button):
+        selector = f"[...document.querySelectorAll('summary')].find(e=>e.textContent.startsWith('{section}.')).parentElement"
+        expression = f"[...({selector}).querySelectorAll('button')].find(e=>!e.disabled && e.textContent==={json.dumps(button)})"
+        await page.wait(f"Boolean({expression})")
+        await page.evaluate(f"void setTimeout(()=>({expression}).click(),0)")
     await page.fill("Назва пресету", "Астрономія")
+    await page.fill("Механізм Telegram", "disabled")
     await page.fill("Категорії та синоніми", "Спостереження | телескоп")
     await page.fill("Стоп-слова", "продаж")
     await page.fill("Мін. учасників", "20")
@@ -550,19 +563,47 @@ async def exercise_target_presets(page, base, fixture, web, catalog):
     await page.click("Застосувати пресет")
     await page.contains("Цільовий каталог · Астрономія")
     assert (await page.request("group-search/web/settings"))["options"]["minutes"] == 75
+    await page.click("03. Пошук через Telegram-ботів")
+    await page.fill("Публічні посилання або @username", "@synthetic_manual_group")
+    await page.click("Імпортувати результати")
+    await page.contains("Імпортовано посилань · 1")
+    await page.click("03. Пошук через Telegram-ботів")
+    await page.click("05. Готові каталоги груп")
+    file = fixture.db_path.parent / "catalog-import.txt"
+    file.write_text("@synthetic_catalog_group\n", encoding="utf-8")
+    node = await page.call("Runtime.evaluate", expression="document.querySelector('input[accept=\".txt,.csv,.json,.xlsx\"]')")
+    await page.call("DOM.setFileInputFiles", objectId=node["result"]["objectId"], files=[str(file)])
+    await page.fill("HTTPS-адреса джерела", "https://example.org/groups.txt")
+    await page.fill("Ліцензія", "CC-BY-4.0")
+    await page.fill("Атрибуція", "Synthetic source")
+    await page.click("Імпортувати каталог")
+    await page.contains("Нових записів · 1")
+    await page.click("05. Готові каталоги груп")
     await page.contains("Клуб телескопів")
     await page.contains("Не погоджено")
-    await page.click("Вебпошук Telegram-груп")
-    await page.click("Запустити")
-    await page.wait("fetch('/api/group-search/web/history').then(r=>r.json()).then(x=>x.items.some(i=>i.status==='ok'))")
-    await page.click("Пауза")
+    await page.call("Browser.setDownloadBehavior", behavior="allow", downloadPath=str(downloads))
+    await page.click("Вивантажити всі username (.txt)")
+    async with asyncio.timeout(15):
+        while not (downloads / "telegram-usernames.txt").exists():
+            await asyncio.sleep(.1)
+    assert (downloads / "telegram-usernames.txt").read_bytes() == b"@sky_confirmed\n"
+    await page.click("04. Пошук через інтернет")
+    await control("01", "Почати пошук")
+    await page.wait("fetch('/api/group-search/web/history').then(r=>r.json()).then(x=>x.items.some(i=>i.status==='ok'&&i.provider==='wikimedia'))")
+    await control("01", "Пауза")
+    await page.wait("fetch('/api/group-search/web/settings').then(r=>r.json()).then(x=>x.state==='paused')")
+    await control("01", "Продовжити")
+    await page.wait("fetch('/api/group-search/web/settings').then(r=>r.json()).then(x=>x.state==='running')")
+    await control("01", "Зупинити")
+    await page.wait("fetch('/api/group-search/web/settings').then(r=>r.json()).then(x=>x.state==='stopped')")
     await page.fill("Категорія записів", "irrelevant")
     await page.contains("@sky_store")
     await page.fill("Категорія записів", "review")
     await page.contains("@sky_not_sure")
-    await page.click("Вебпошук Telegram-груп")
+    await page.click("04. Пошук через інтернет")
 
     await page.fill("Редагувати пресет", "0")
+    await page.click("02. Внутрішній пошук Telegram")
     await page.click("Вибрати акаунти")
     await page.fill("Номер телефону, ID або username", "Recruiter 2")
     await page.fill("Recruiter 2 · #2", True)
@@ -576,12 +617,12 @@ async def exercise_target_presets(page, base, fixture, web, catalog):
     await page.click("Застосувати пресет")
     await page.contains("Цільовий каталог · Кулінарія")
     await page.contains("Рецепти")
-    await page.click("Вебпошук Telegram-груп")
+    await page.click("04. Пошук через інтернет")
     await page.click("Запустити")
     await page.wait("""fetch('/api/group-search/web/history').then(r=>r.json())
-        .then(x=>x.items.filter(i=>i.status==='ok').length === 2)""")
-    await page.click("Зупинити")
-    await page.click("Вебпошук Telegram-груп")
+        .then(x=>x.items.filter(i=>i.status==='ok'&&i.provider==='wikimedia').length === 2)""")
+    await control("04", "Зупинити")
+    await page.click("04. Пошук через інтернет")
     assert searches.call_count == 2 and "рецепти" in searches.call_args.args[1]
     async def telegram(_phone, *, username, query, **kwargs):
         if query:
@@ -595,12 +636,12 @@ async def exercise_target_presets(page, base, fixture, web, catalog):
     await page.click("Увімкнути координатор")
     await page.click("Запустити пошук Telegram")
     await page.wait("fetch('/api/group-search/runs?limit=1').then(r=>r.json()).then(x=>x[0]?.status==='completed')")
-    await page.click("Перевірка кандидатів")
+    await page.click("06. Перевірка та фільтрація")
     await page.click("Запустити")
     await page.contains("Рецепти · нова перевірена група")
-    await page.click("Зупинити")
+    await control("06", "Зупинити")
     await page.wait("fetch('/api/group-search/web/settings').then(r=>r.json()).then(x=>x.run_id===null)")
-    await page.click("Перевірка кандидатів")
+    await page.click("06. Перевірка та фільтрація")
     await page.evaluate("""fetch('/api/coordinator/automation', {method:'PUT',
         headers:{'Content-Type':'application/json'},body:'{"enabled":false}'}).then(r=>r.ok)""")
     assert telegram_search.await_count == 2
@@ -631,9 +672,12 @@ async def run(dist, fixture):
             main.app.include_router(web_router(web, fixture.sessions))
             if "--target-presets" in sys.argv:
                 from group_discovery_api import group_discovery_router
+                from parser_source_api import router as source_router
                 from unittest.mock import patch
                 fixture.enterContext(patch("group_discovery_api.CATALOG", catalog))
                 main.app.include_router(group_discovery_router(main.get_db, web))
+                main.app.include_router(source_router(fixture.db_path.with_name("source_registry.db"),
+                                                       catalog, fixture.sessions))
             main.app.router.routes[:] = main.app.router.routes[len(original_routes):] + original_routes
         main.app.mount("/", StaticFiles(directory=dist, html=True))
         server = uvicorn.Server(uvicorn.Config(main.app, host="127.0.0.1", port=18783, log_level="warning"))
@@ -676,7 +720,7 @@ async def run(dist, fixture):
                     try:
                         await page.call("Emulation.setTimezoneOverride", timezoneId="UTC")
                         if "--target-presets" in sys.argv:
-                            await exercise_target_presets(page, base, fixture, web, catalog)
+                            await exercise_target_presets(page, base, fixture, web, catalog, downloads)
                             fixture.sender.assert_not_awaited()
                             if "--working" in sys.argv:
                                 await page.call("Emulation.clearDeviceMetricsOverride")

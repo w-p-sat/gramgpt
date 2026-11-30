@@ -10,7 +10,7 @@ Term = Annotated[str, Field(min_length=1, max_length=160, pattern=r"\w")]
 
 class TargetCriteria(BaseModel):
     categories: dict[Term, Annotated[list[Term], Field(min_length=1, max_length=60)]] = Field(default_factory=dict, max_length=50)
-    keywords: list[Term] = Field(default_factory=list, max_length=1500)
+    keywords: list[Term] = Field(default_factory=list)
     stop_words: list[Term] = Field(default_factory=list, max_length=150)
     languages: list[Term] = Field(default_factory=list, max_length=30)
     countries: list[Term] = Field(default_factory=list, max_length=60)
@@ -19,6 +19,8 @@ class TargetCriteria(BaseModel):
     minimum_matches: int = Field(1, ge=1, le=20)
     rights: list[Literal["text", "photo", "video", "document", "link_previews"]] = Field(default_factory=list, max_length=5)
     account_rights: bool = False
+    telegram_search: Literal["contacts", "global", "disabled"] = "contacts"
+    catalog_search: bool = False
     providers: dict[Literal["exa", "serper", "tavily", "wikimedia", "commoncrawl"], int] = Field(
         default_factory=dict, max_length=5,
     )
@@ -96,7 +98,7 @@ def assess(row, target, filters, *, public=False, checked=False, account_id=None
             return "review", "target_missing_evidence"
         if bound is not None and compare(row[field], bound):
             return "irrelevant", "target_activity"
-    required_rights = set(target.rights) | ({"text"} if filters.get("open_only") or target.account_rights and not target.rights else set())
+    required_rights = set(target.rights) | {"text"}
     account = (row.get("account_rights") or {}) if account_id is not None and row.get("checked_account_id") == account_id else {}
     if any(rights.get(right) is False or target.account_rights and account.get(right) is False for right in required_rights):
         return "rejected", "target_rights"
@@ -113,4 +115,4 @@ EMPLOYMENT = TargetCriteria(categories={
     "Пошук роботи": ["ищу работу", "поиск работы", "пошук роботи", "job search"],
     "Вакансії": ["вакансии", "вакансії", "job vacancies"],
     "Професійні чати працевлаштування": ["трудоустройство", "працевлаштування", "job opportunities"],
-}, rights=["text"])
+}, rights=["text"], languages=["ru"])

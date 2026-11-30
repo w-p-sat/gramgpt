@@ -140,10 +140,9 @@ def queries(options):
     if options.get("target") is not None:
         target = TargetCriteria.model_validate(options["target"])
         subjects = [*target.keywords, *(word for words in target.categories.values() for word in words)]
-        qualifiers = (target.countries, target.cities, target.professions)
-        return list(dict.fromkeys("site:t.me " + text for values in itertools.islice(
-            itertools.product(subjects, *(values or [""] for values in qualifiers)), 1500,
-        ) if (text := " ".join(" ".join(values).split())[:320])))
+        qualifiers = ["", *target.countries, *target.cities, *target.professions]
+        return list(dict.fromkeys("site:t.me " + text for qualifier, subject in itertools.product(qualifiers, subjects)
+                                  if (text := " ".join(f"{subject} {qualifier}".split())[:320])))
 
     def items(key):
         values = options.get(key, "").removeprefix("\ufeff").splitlines()
@@ -210,9 +209,15 @@ def status(path=WEB_DB):
             elif row["id"] == "tavily" and row["remaining_remote"] is not None:
                 remaining = min(remaining, max(0, row["remaining_remote"]))
             new = db.execute("SELECT coalesce(sum(new_groups),0) FROM request WHERE provider=?", (row["id"],)).fetchone()[0]
+            found, duplicates, verified = db.execute("""SELECT count(*),
+                coalesce(sum(c.duplicate=1 OR c.outcome='duplicate'),0),
+                count(DISTINCT CASE WHEN c.outcome IN ('open','closed','review') THEN c.fingerprint END)
+                FROM web_candidate c JOIN request r ON r.id=c.request_id
+                WHERE r.provider=? AND c.outcome!='invalid_link'""", (row["id"],)).fetchone()
             engines.append({"id": row["id"], "name": name, "maximum": maximum, "period": period, "terms": terms,
                             "enabled": bool(row["enabled"]), "has_key": row["secret"] is not None, "cap": row["cap"],
-                            "used": used, "remaining": remaining, "status": row["status"], "new_groups": new})
+                            "used": used, "remaining": remaining, "status": row["status"], "new_groups": new,
+                            "found_candidates": found, "duplicates": duplicates, "verified_groups": verified})
         scan = current_scan(db, config["options"])
         progress = {}
         for engine in engines:
@@ -431,6 +436,16 @@ def candidate_audit(path, target, filters):
                 category, reason = assess(item, target, filters, public=True)
             items.append({**item, "request_id": row["request_id"], "audit_category": category, "audit_reason": reason})
         return items
+
+
+def observed_sources(path):
+    sources = {}
+    if path.exists():
+        with closing(connect(path)) as db:
+            for name, provider in db.execute("""SELECT DISTINCT lower(c.name),r.provider
+                FROM web_candidate c JOIN request r ON r.id=c.request_id WHERE c.name IS NOT NULL"""):
+                sources.setdefault(name, set()).add(provider)
+    return sources
 
 
 def diagnostics(path=WEB_DB, request_id=None, offset=0):

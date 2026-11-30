@@ -14,6 +14,7 @@ PROVIDERS = {
 }
 KEYLESS = {"commoncrawl", "wikimedia"}
 UNAVAILABLE = {
+    "Bing": "Попередній Bing Search API припинено.",
     "Google": "Custom Search JSON API закрито для нових клієнтів.",
     "Яндекс": "Пошукові запити Cloud Search API тарифікуються.",
     "Brave Search": "Для тривалого збереження результатів потрібні окремі права.",

@@ -212,7 +212,7 @@ def source_import(row, catalog, may_continue):
         return import_rows(catalog, file_rows(file), details, may_continue=may_continue)
 
 
-def tick(path=REGISTRY, catalog=CATALOG, get=get_json, load=source_import, stopping=lambda: False):
+def tick(path=REGISTRY, catalog=CATALOG, get=get_json, load=source_import, stopping=lambda: False, planned=None):
     instant = now()
     at = instant.isoformat()
     with closing(connect(path)) as db:
@@ -238,8 +238,25 @@ def tick(path=REGISTRY, catalog=CATALOG, get=get_json, load=source_import, stopp
                 info = db.execute("SELECT * FROM provider WHERE id=?", (name,)).fetchone()
                 if any(value and value > at for value in (info["next_at"], info["blocked_until"])):
                     continue
+                entry = None
+                if planned is not None:
+                    scope, descriptions = planned
+                    with db:
+                        db.execute("""CREATE TABLE IF NOT EXISTS preset_source_query(
+                            scope TEXT NOT NULL, provider TEXT NOT NULL, position INTEGER NOT NULL, query TEXT NOT NULL,
+                            cursor TEXT NOT NULL DEFAULT '', done INTEGER NOT NULL DEFAULT 0,
+                            PRIMARY KEY(scope,provider,position))""")
+                        if not db.execute("SELECT 1 FROM preset_source_query WHERE scope=? AND provider=? LIMIT 1",
+                                          (scope, name)).fetchone():
+                            db.executemany("INSERT INTO preset_source_query(scope,provider,position,query) VALUES(?,?,?,?)",
+                                           ((scope, name, i, query) for i, query in enumerate(descriptions)))
+                    entry = db.execute("""SELECT * FROM preset_source_query WHERE scope=? AND provider=? AND done=0
+                                          ORDER BY position LIMIT 1""", (scope, name)).fetchone()
+                    if entry is None:
+                        continue
                 try:
-                    findings, cursor = ADAPTERS[name](current["query"], info["cursor"], permitted_get)
+                    findings, cursor = ADAPTERS[name](entry["query"] if entry else current["query"],
+                                                      entry["cursor"] if entry else info["cursor"], permitted_get)
                 except InterruptedError:
                     return
                 except Exception as error:
@@ -255,9 +272,13 @@ def tick(path=REGISTRY, catalog=CATALOG, get=get_json, load=source_import, stopp
                             return
                         automatic = db.execute("SELECT auto_licensed FROM settings WHERE id=1").fetchone()[0]
                         save_findings(db, name, findings, automatic)
+                        if entry:
+                            db.execute("""UPDATE preset_source_query SET cursor=?,done=?
+                                WHERE scope=? AND provider=? AND position=?""",
+                                       (cursor, int(not cursor), scope, name, entry["position"]))
                         due = now() + (timedelta(minutes=5) if cursor else interval)
                         db.execute("UPDATE provider SET status='ok',cursor=?,next_at=?,blocked_until=NULL WHERE id=?",
-                                   (cursor, due.isoformat(), name))
+                                   (info["cursor"] if entry else cursor, due.isoformat(), name))
             sources = db.execute("""SELECT * FROM source WHERE state='approved' AND (next_at IS NULL OR next_at<=?)
                                    AND (automatic=0 OR (SELECT auto_licensed FROM settings WHERE id=1)=1)
                                    ORDER BY next_at,id LIMIT 5""", (at,)).fetchall()

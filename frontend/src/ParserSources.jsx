@@ -22,6 +22,7 @@ export default function ParserSources({ request, accounts, onVerify, canVerify }
   const [offset, setOffset] = useState(0)
   const [logOffset, setLogOffset] = useState(0)
   const [approval, setApproval] = useState(null)
+  const [manual, setManual] = useState({ file: null, url: '', license: '', attribution: '' })
   const settings = useData(request, open ? root + '/settings' : null, revision, 5000)
   const registry = useData(request, open ? route(root + '/registry', { status, offset }) : null, revision, 5000)
   const stats = useData(request, open ? root + '/stats' : null, revision, 5000)
@@ -52,7 +53,34 @@ export default function ParserSources({ request, accounts, onVerify, canVerify }
   }
 
   return <details onToggle={event => setOpen(event.currentTarget.open)}>
-    <summary>Автоматичний пошук джерел</summary>
+    <summary>05. Готові каталоги груп</summary>
+    <p>Імпорт доступних готових баз Telegram-груп та пошук нових каталогів.</p>
+    <p>TGStat і Telemetr · пошук каталогу за безкоштовним доступом не підтверджено.
+      TeraGram · повний набір очікує перевірки доступності. Pixel Parser · відкритий API не підтверджено.</p>
+    <form onSubmit={async event => {
+      event.preventDefault()
+      if (!manual.file) return
+      setBusy(true)
+      try {
+        const { file, ...details } = manual
+        const result = await request(route(root + '/import-file', { ...details, extension: file.name.split('.').at(-1).toLowerCase() }), {
+          method: 'POST', headers: { 'Content-Type': 'application/octet-stream' }, body: file,
+        })
+        setMessage(`Нових записів · ${result.new}. Повторів · ${result.duplicates ?? 0}.`)
+        setRevision(value => value + 1)
+      } catch (error) { setMessage(error.message) }
+      finally { setBusy(false) }
+    }}>
+      {field('Файл каталогу', <input type="file" required accept=".txt,.csv,.json,.xlsx"
+        onChange={event => setManual({ ...manual, file: event.target.files[0] })} />)}
+      {field('HTTPS-адреса джерела', <input type="url" required value={manual.url}
+        onChange={event => setManual({ ...manual, url: event.target.value })} />)}
+      {field('Ліцензія', <input required placeholder="CC-BY-4.0" value={manual.license}
+        onChange={event => setManual({ ...manual, license: event.target.value })} />)}
+      {field('Атрибуція', <input required value={manual.attribution}
+        onChange={event => setManual({ ...manual, attribution: event.target.value })} />)}
+      <button disabled={busy || !manual.file}>Імпортувати каталог</button>
+    </form>
     {(message || settings.error || registry.error || events.error || stats.error) && <p role="alert">
       {message || settings.error || registry.error || events.error || stats.error}</p>}
     {form && config && <form onSubmit={event => {

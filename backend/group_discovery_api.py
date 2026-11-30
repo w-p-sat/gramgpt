@@ -1,13 +1,13 @@
 import asyncio
 import json
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field, model_validator
 from sqlalchemy import delete, func, or_, select
 from sqlalchemy.dialects.sqlite import insert
-from starlette.responses import StreamingResponse
+from starlette.responses import Response, StreamingResponse
 
 from group_discovery_models import WEB_VERIFICATION, DiscoveredGroup, GroupSearchEvent, GroupSearchMatch, GroupSearchPreset, GroupSearchRun
 from group_discovery_service import ACTIVE, SearchFilters, SearchOptions, add_event, eligible_account, new_run, normalized, now
@@ -17,7 +17,7 @@ from parser_exports import MEDIA_TYPES, csv_line, stream_xlsx
 from parser_service import write_transaction
 from parser_targets import TargetCriteria, assess
 from parser_web_providers import PROVIDERS
-from parser_web_search import WEB_DB, candidate_audit, configure as configure_web, preset_options, queries as web_queries, status as web_status
+from parser_web_search import WEB_DB, candidate_audit, configure as configure_web, observed_sources, preset_options, queries as web_queries, status as web_status
 from parser_web_providers import USERNAME
 
 GroupView = Literal["open", "all", "closed", "review", "unavailable"]
@@ -62,6 +62,15 @@ class PresetData(SearchOptions):
 class TargetVerification(BaseModel):
     username: str = Field(min_length=5, max_length=32)
     account_id: int | None = Field(None, gt=0)
+
+
+class UsernameExport(BaseModel):
+    scope: Literal["all", "preset", "filter", "selected", "period"] = "preset"
+    q: str = Field("", max_length=160)
+    selected: list[str] = Field(default_factory=list)
+    since: datetime | None = None
+    until: datetime | None = None
+    preview: bool = False
 
 
 def criteria(view, q):
@@ -177,12 +186,7 @@ def group_discovery_router(get_db, web_path=None):
     async def catalog_stats():
         return await asyncio.to_thread(catalog_statistics, CATALOG)
 
-    @router.get("/presets/{preset_id}/catalog")
-    async def target_catalog(preset_id: int, db: DB,
-                             view: Literal["confirmed", "candidate", "review", "irrelevant", "rejected"] = "confirmed",
-                             q: Annotated[str, Query(max_length=160)] = "",
-                             offset: Annotated[int, Query(ge=0)] = 0,
-                             limit: Annotated[int, Query(ge=1, le=100)] = 25):
+    async def target_inventory(preset_id, db, view, q):
         preset = await lookup(db, GroupSearchPreset, preset_id)
         target = TargetCriteria.model_validate(preset.options.get("target") or {"keywords": preset.options["queries"]})
         filters, account = preset.options.get("filters", {}), preset.options.get("account_id")
@@ -197,6 +201,7 @@ def group_discovery_router(get_db, web_path=None):
             & (TelegramSourcePermission.operation == "recruiting_publication"),
         ).where(TelegramSourcePermission.allowed.is_(True))))
         accumulated = await asyncio.to_thread(target_rows, CATALOG, web_database(), target, filters)
+        sources = await asyncio.to_thread(observed_sources, web_database())
         names = {item.get("username") for item in accumulated}
         accumulated.extend({"username": name, "telegram_id": group.id} for name, group in groups.items() if name not in names)
         counts = dict.fromkeys(("confirmed", "candidate", "review", "irrelevant", "rejected"), 0)
@@ -212,7 +217,7 @@ def group_discovery_router(get_db, web_path=None):
                                 "language": group.language or item.get("language"), "country": group.geography or item.get("country"),
                                 "status": group.status, "title": group.title, "description": group.description or item.get("description"),
                                 "members": group.members if group.members is not None else item.get("members")}
-                    item.update(evidence, telegram_id=group.id, checked_at=group.checked_at)
+                    item.update(evidence, telegram_id=group.id, checked_at=group.checked_at, first_seen_at=group.first_seen_at)
             identity = ("id", group.id) if group else ("name", username or item["fingerprint"])
             if identity in identities:
                 continue
@@ -228,8 +233,58 @@ def group_discovery_router(get_db, web_path=None):
                 items.append({"key": ":".join(map(str, identity)), "username": item.get("username"),
                               "title": item.get("title"), "members": item.get("members"),
                               "kind": item.get("kind"), "reason": reason, "checked_at": item.get("checked_at"),
+                              "first_seen_at": item.get("first_seen_at"), "language": item.get("language"),
+                              "country": item.get("country"), "topic": item.get("topic"),
+                              "sources": sorted({origin["source"] for origin in item.get("origins", []) if origin.get("source")}
+                                                | sources.get(username, set())),
                               "text": (item.get("rights") or {}).get("text"), "publication": bool(group and group.id in allowed)})
-        return {"items": items[offset:offset + limit], "total": len(items), "counts": counts}
+        return items, counts
+
+    @router.get("/presets/{preset_id}/catalog")
+    async def target_catalog(preset_id: int, db: DB,
+                             view: Literal["confirmed", "candidate", "review", "irrelevant", "rejected"] = "confirmed",
+                             q: Annotated[str, Query(max_length=160)] = "",
+                             offset: Annotated[int, Query(ge=0)] = 0,
+                             limit: Annotated[int, Query(ge=1, le=100)] = 25,
+                             sort: Literal["recent", "title", "members"] = "recent"):
+        items, counts = await target_inventory(preset_id, db, view, q)
+        items.sort(key={"recent": lambda item: item["checked_at"] or "",
+                        "title": lambda item: normalized(item["title"] or item["username"] or ""),
+                        "members": lambda item: item["members"] if item["members"] is not None else -1}[sort],
+                   reverse=sort != "title")
+        instant = now()
+        since = instant - timedelta(days=1)
+        today = instant.replace(hour=0, minute=0, second=0, microsecond=0)
+        created = [utc_value(datetime.fromisoformat(item["first_seen_at"])) for item in items
+                   if view == "confirmed" and item["first_seen_at"]]
+        per_source = {}
+        if view == "confirmed":
+            for item in items:
+                for source in item["sources"]:
+                    per_source[source] = per_source.get(source, 0) + 1
+        return {"items": items[offset:offset + limit], "total": len(items), "counts": counts,
+                "new_today_utc": sum(value >= today for value in created),
+                "new_24h": sum(value >= since for value in created), "by_source": per_source}
+
+    @router.post("/presets/{preset_id}/usernames")
+    async def export_usernames(preset_id: int, data: UsernameExport, db: DB):
+        if data.scope == "period" and (not data.since or not data.until or
+                                       utc_value(data.since) >= utc_value(data.until)):
+            raise HTTPException(422, "Вкажіть початок і кінець періоду")
+        preset_ids = list(await db.scalars(select(GroupSearchPreset.id).order_by(GroupSearchPreset.id))) if data.scope == "all" else [preset_id]
+        selected = set(data.selected)
+        rows = []
+        for identifier in preset_ids:
+            inventory, _ = await target_inventory(identifier, db, "confirmed", data.q if data.scope == "filter" else "")
+            rows.extend(item for item in inventory if
+                        (data.scope != "selected" or item["key"] in selected) and
+                        (data.scope != "period" or item["first_seen_at"] and
+                         utc_value(data.since) <= utc_value(datetime.fromisoformat(item["first_seen_at"])) < utc_value(data.until)))
+        names = export_names(rows)
+        if data.preview:
+            return {"count": len(names)}
+        return Response("".join(f"@{name}\n" for name in names), media_type="text/plain",
+                        headers={"Content-Disposition": 'attachment; filename="telegram-usernames.txt"'})
 
     @router.get("/runs")
     async def runs(db: DB, offset: Annotated[int, Query(ge=0)] = 0, limit: Annotated[int, Query(ge=1, le=50)] = 15):
@@ -384,7 +439,7 @@ def group_discovery_router(get_db, web_path=None):
             row.options["filters"]["check_rights"] = True
             generated = [value.removeprefix("site:t.me ")[:160].strip() for value in web_queries(
                 {"target": data.target.model_dump()})]
-            row.options["queries"] = list(dict.fromkeys(value for value in generated if len(value) >= 2))[:100] or data.queries
+            row.options["queries"] = list(dict.fromkeys(value for value in generated if len(value) >= 2)) or data.queries
         row.interval_minutes = data.interval_minutes
         row.next_at = (now() + timedelta(minutes=data.interval_minutes)).isoformat() if data.interval_minutes else None
         path = web_database()
@@ -410,6 +465,8 @@ def group_discovery_router(get_db, web_path=None):
     async def run_preset(preset_id: int, db: DB):
         await write_transaction(db)
         preset = await lookup(db, GroupSearchPreset, preset_id)
+        if (preset.options.get("target") or {}).get("telegram_search") == "disabled":
+            raise HTTPException(409, "Внутрішній пошук Telegram вимкнено у пресеті")
         await require_idle(db)
         await require_account(db, preset.options.get("account_id"))
         run = await new_run(db, SearchOptions.model_validate(preset.options))
@@ -477,3 +534,17 @@ async def target_rejections(db):
             if result.get("outcome") in {"channel", "bot_profile", "unavailable"}:
                 rejected[name.removeprefix("@").lower()] = result["reason"]
     return rejected
+
+
+def utc_value(value):
+    return value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value.astimezone(timezone.utc)
+
+
+def export_names(rows):
+    identities, names = set(), set()
+    for item in rows:
+        name = (item["username"] or "").lower()
+        if USERNAME.fullmatch(name) and item["key"] not in identities and name not in names:
+            identities.add(item["key"])
+            names.add(name)
+    return sorted(names)

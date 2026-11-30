@@ -57,7 +57,8 @@ export function CandidateVerification({ request }) {
   }
 
   return <details>
-    <summary>Перевірка кандидатів</summary>
+    <summary>06. Перевірка та фільтрація</summary>
+    <p>Спільна перевірка результатів, отриманих з усіх джерел.</p>
     {(error || loadError) && <p role="alert">{error || loadError}</p>}
     {data && <>
       <strong>{labels[data.state]}</strong>
@@ -75,6 +76,7 @@ export function CandidateVerification({ request }) {
         <div><dt>Опрацьовані кандидати</dt><dd>{format.format(data.processed)}</dd></div>
         <div><dt>Підтверджені групи</dt><dd>{format.format(data.confirmed)}</dd></div>
         <div><dt>Відхилені кандидати</dt><dd>{format.format(data.rejected)}</dd></div>
+        <div><dt>Дублікати</dt><dd>{format.format(data.duplicates ?? 0)}</dd></div>
         <div><dt>Поточна швидкість перевірки</dt><dd>{format.format(data.rate_per_minute)} / хв</dd></div>
         <div><dt>Орієнтовний час завершення</dt>
           <dd>{data.eta_seconds == null ? 'Ще не розраховано' : data.eta_seconds === 0 ? 'Немає записів до перевірки'
@@ -98,6 +100,9 @@ function EngineForm({ engine, save, busy, accountRequired, progress, checkUsage 
     save(engine.id, { enabled, cap: Number(cap), key: key.trim() || null, free_account: freeAccount }, () => setKey(''))
   }}>
     <h3><a href={engine.terms} target="_blank" rel="noreferrer">{engine.name}</a></h3>
+    <p>{engine.enabled ? 'Підключено' : accountRequired && !engine.has_key ? 'Потрібен API-ключ' : 'Вимкнено'} ·
+      Кандидатів в історії {engine.found_candidates ?? 0} · Перевірених імен груп {engine.verified_groups ?? 0} ·
+      Повторів {engine.duplicates ?? 0}</p>
     <p>{labels[engine.status]} · Використано тут: {engine.used} · Залишок ліміту: {engine.remaining}
       {' · '}Вперше додано в каталог: {engine.new_groups} · {engine.period === 'month' ? 'місячний ліміт' : 'загальний ліміт'}</p>
     {progress && <p>Опрацьовано: {progress.processed} · Уже виконані раніше: {progress.cached}
@@ -154,7 +159,8 @@ export default function ParserWebSearch({ request, accounts, presetRevision }) {
   }
 
   return <details onToggle={event => setOpen(event.currentTarget.open)}>
-    <summary>Вебпошук Telegram-груп</summary>
+    <summary>04. Пошук через інтернет</summary>
+    <p>Пошук Telegram-груп, проіндексованих пошуковими системами.</p>
     {(error || settings.error || history.error) && <p role="alert">{error || settings.error || history.error}</p>}
     {config && form && <>
       <strong>{labels[config.state]}</strong>

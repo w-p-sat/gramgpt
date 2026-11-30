@@ -1,10 +1,15 @@
 import asyncio
+import json
 import logging
 from contextlib import asynccontextmanager, closing
 from datetime import timedelta
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Annotated, Literal
+from zipfile import BadZipFile
 
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, Body, HTTPException, Query
+from ijson import JSONError
 from pydantic import BaseModel, Field
 from sqlalchemy import func, select
 
@@ -12,10 +17,10 @@ from automation_control import automation_allowed
 from group_discovery_models import DiscoveredGroup, GroupSearchRun
 from group_discovery_service import ACTIVE, SearchFilters, SearchOptions, add_event, eligible_account, new_run
 from models import CoordinatorTask
-from parser_catalog import search
+from parser_catalog import file_rows, import_rows, search, source_details
 from parser_service import write_transaction
 from parser_targets import assess
-from parser_web_search import active_target
+from parser_web_search import active_target, fingerprint, queries
 from parser_source_providers import PROVIDERS, TERMS
 from parser_source_registry import (
     CATALOG, REGISTRY, configure, connect, control, decision, init, list_rows, log, metrics, now, state, tick,
@@ -63,6 +68,26 @@ async def control_verification(sessions, run_id, action):
 
 def router(path=REGISTRY, catalog=CATALOG, sessions=None):
     api = APIRouter(prefix="/api/group-search/sources", tags=["Parser V3"])
+
+    @api.post("/import-file")
+    def import_file(
+        content: Annotated[bytes, Body(media_type="application/octet-stream", max_length=10_000_000)],
+        extension: Literal["txt", "csv", "json", "xlsx"],
+        url: Annotated[str, Query(max_length=400)],
+        license: Annotated[str, Query(max_length=40)],
+        attribution: Annotated[str, Query(max_length=160)],
+    ):
+        try:
+            details = source_details("manual-catalog", url, license, attribution)
+            with TemporaryDirectory() as directory:
+                source = Path(directory) / f"catalog.{extension}"
+                source.write_bytes(content)
+                counts = import_rows(catalog, file_rows(source), details, only_new=True)
+        except (ValueError, BadZipFile, JSONError) as error:
+            raise HTTPException(422, str(error)) from None
+        with closing(connect(path)) as db, db:
+            log(db, "imported", details=counts)
+        return counts
     limit_type = Annotated[int, Query(ge=1, le=100)]
     offset_type = Annotated[int, Query(ge=0)]
 
@@ -169,9 +194,14 @@ async def worker(sessions, path=REGISTRY, catalog=CATALOG):
     async def loop():
         while not stop.is_set():
             try:
-                await asyncio.to_thread(tick, path, catalog, stopping=stop.is_set)
+                target, filters = await asyncio.to_thread(active_target) if path == REGISTRY else (None, {})
+                plan = None
+                if target is not None and (await asyncio.to_thread(state, path))["state"] == "running":
+                    options = {"target": target.model_dump()}
+                    terms = [word.removeprefix("site:t.me ") for word in queries(options)]
+                    plan = (fingerprint(json.dumps(terms)), terms)
+                await asyncio.to_thread(tick, path, catalog, stopping=stop.is_set, planned=plan)
                 if not stop.is_set():
-                    target, filters = await asyncio.to_thread(active_target) if path == REGISTRY else (None, {})
                     await queue_checks(sessions, path, catalog, target=target, filters=filters)
             except Exception:
                 logging.getLogger(__name__).exception("Помилка циклу пошуку джерел Parser V3")

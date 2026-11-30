@@ -3,7 +3,8 @@ import re
 from telethon.errors import ChannelInvalidError, ChannelPrivateError, UsernameInvalidError, UsernameNotOccupiedError
 from telethon.tl.functions.channels import GetFullChannelRequest
 from telethon.tl.functions.contacts import SearchRequest
-from telethon.tl.types import Channel, ChannelForbidden, User
+from telethon.tl.functions.messages import SearchGlobalRequest
+from telethon.tl.types import Channel, ChannelForbidden, InputMessagesFilterEmpty, InputPeerEmpty, User
 from telethon.utils import get_peer_id
 
 from telegram_service import (
@@ -100,7 +101,7 @@ async def inspect_channel(client, entity, check_rights):
 @guarded_telegram_read
 async def discover_public_groups(
     phone, *, query=None, username=None, limit=20, kinds=("supergroup",), check_rights=True, can_continue=None,
-    catalog_usernames=(), diagnose=None,
+    catalog_usernames=(), diagnose=None, global_groups=False,
 ):
     client = TelegramClient(
         str(get_session_path(phone)), TELEGRAM_API_ID, TELEGRAM_API_HASH,
@@ -138,7 +139,12 @@ async def discover_public_groups(
                     diagnose("unavailable", "telegram_no_public_group")
             entities = [entity]
         else:
-            result = await client(SearchRequest(q=query, limit=limit))
+            if global_groups:
+                result = await client(SearchGlobalRequest(q=query, filter=InputMessagesFilterEmpty(), groups_only=True,
+                                                           min_date=None, max_date=None, offset_rate=0,
+                                                           offset_peer=InputPeerEmpty(), offset_id=0, limit=limit))
+            else:
+                result = await client(SearchRequest(q=query, limit=limit))
             candidates = []
             for name in catalog_usernames:
                 if can_continue and not await can_continue():

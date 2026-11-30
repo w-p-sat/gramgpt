@@ -205,6 +205,8 @@ def import_rows(path, rows, details, *, may_continue=None, receipt=None, only_ne
                     counts["conflicts"] += 1
                     continue
                 if only_new and (by_id or by_name):
+                    db.execute("INSERT OR IGNORE INTO origin VALUES (?, ?, ?, ?, ?, ?, ?)",
+                               ((by_id or by_name)["id"], *details, value["observed_at"], imported))
                     counts["duplicates"] = counts.get("duplicates", 0) + 1
                     continue
                 if by_name and by_id and by_name["id"] != by_id["id"]:
@@ -289,7 +291,11 @@ def with_origins(db, row):
 def iter_target_catalog(path):
     if path.exists():
         with closing(connect(path)) as db:
-            yield from map(dict, db.execute("SELECT * FROM candidate ORDER BY id DESC"))
+            for row in db.execute("""SELECT c.*, (SELECT json_group_array(json_object('source',source))
+                FROM origin WHERE candidate_id=c.id) AS sources_json FROM candidate c ORDER BY c.id DESC"""):
+                item = dict(row)
+                item["origins"] = json.loads(item.pop("sources_json"))
+                yield item
 
 
 def lookup_usernames(path, usernames):

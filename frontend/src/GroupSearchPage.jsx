@@ -5,7 +5,8 @@ import ParserSources from './ParserSources'
 import ParserWebSearch, { CandidateVerification } from './ParserWebSearch'
 
 const targetDefaults = { categories: '', keywords: '', stop_words: '', languages: '', countries: '', cities: '',
-  professions: '', minimum_matches: 1, rights: [], account_rights: false, providers: {}, minutes: 60 }
+  professions: '', minimum_matches: 1, rights: [], account_rights: false, providers: {}, minutes: 60,
+  telegram_search: 'contacts', catalog_search: false }
 const targetLists = [['keywords', 'Ключові слова'], ['stop_words', 'Стоп-слова'], ['languages', 'Коди мов'],
   ['countries', 'Країни'], ['cities', 'Міста'], ['professions', 'Професії']]
 const targetViews = { confirmed: 'Підтверджені цільові групи', candidate: 'Кандидати на перевірку',
@@ -150,6 +151,11 @@ export default function GroupSearchPage({ apiUrl }) {
   const [targetView, setTargetView] = useState('confirmed')
   const [targetQuery, setTargetQuery] = useState('')
   const [targetOffset, setTargetOffset] = useState(0)
+  const [targetSort, setTargetSort] = useState('recent')
+  const [usernameScope, setUsernameScope] = useState('preset')
+  const [targetSelection, setTargetSelection] = useState([])
+  const [period, setPeriod] = useState({ since: '', until: '' })
+  const [botImport, setBotImport] = useState({ source: 'teleseeker', links: '' })
   const rawRequest = useCallback(async (path, options) => {
     const sourceRequest = path.startsWith(root + '/sources/') || path.startsWith(root + '/web/')
     let response
@@ -183,7 +189,7 @@ export default function GroupSearchPage({ apiUrl }) {
   const webSettings = useData(request, root + '/web/settings', revision, 5000)
   const activePreset = webSettings.data?.options?.preset_id
   const targetCatalog = useData(request, activePreset ? route(`${root}/presets/${activePreset}/catalog`, {
-    view: targetView, q: targetQuery, offset: targetOffset, limit: pageSize,
+    view: targetView, q: targetQuery, offset: targetOffset, limit: pageSize, sort: targetSort,
   }) : null, revision, 5000)
   const latest = useData(request, root + '/runs?limit=1', revision, 1500)
   const run = latest.data?.[0]
@@ -230,6 +236,29 @@ export default function GroupSearchPage({ apiUrl }) {
   }
   function send(path, data = {}, method = 'POST') {
     return request(root + '/' + path, json(method, data))
+  }
+  function controlSearch(action) {
+    perform(async () => {
+      const cfg = webSettings.data
+      const target = cfg?.options?.target
+      if (!activePreset || !target) throw new Error('Застосуйте пошуковий пресет.')
+      const webEnabled = cfg.engines.some(engine => engine.enabled && engine.id in target.providers)
+      const native = target.telegram_search !== 'disabled'
+      const operations = []
+      if (action === 'start' && native && !active) operations.push(send(`presets/${activePreset}/run`))
+      if (run && !run.candidate_verification && ((action === 'pause' && running) ||
+          (action === 'resume' && run.status === 'paused') || (action === 'stop' && active))) {
+        operations.push(send(`runs/${run.id}/${action}`))
+      }
+      if ((action === 'start' || action === 'resume') ? webEnabled : cfg.state !== 'stopped') {
+        operations.push(send(`web/control/${action === 'resume' ? 'start' : action}`))
+      }
+      if (target.catalog_search) operations.push(send(`sources/control/${action === 'resume' ? 'start' : action}`))
+      if (action === 'start' && !operations.length) throw new Error('Увімкніть джерело пошуку в активному пресеті.')
+      const failures = (await Promise.allSettled(operations)).filter(result => result.status === 'rejected')
+      if (failures.length) throw new Error(failures.map(result => result.reason.message).join(' · '))
+      return 'Стан пошуку оновлено.'
+    })
   }
   function enableCoordinator() {
     const enable = !coordinator.data.automation.enabled
@@ -291,9 +320,26 @@ export default function GroupSearchPage({ apiUrl }) {
         if (!file.name.toLowerCase().endsWith('.csv')) return line
         return line.match(/^"((?:[^"]|"")*)"|^([^,;]+)/)?.slice(1).find(value => value != null)?.replaceAll('""', '"').trim() ?? ''
       }).filter(word => word && !/^(keywords?|ключове слово|ключові слова)$/i.test(word))
-      setTargetDraft(current => ({ ...current, keywords: [...new Set([...lines(current.keywords), ...imported])].slice(0, 1500).join('\n') }))
+      setTargetDraft(current => ({ ...current, keywords: [...new Set([...lines(current.keywords), ...imported])].join('\n') }))
     } catch (error) { setMessage({ error: true, text: error.message }) }
     finally { event.target.value = '' }
+  }
+  function downloadUsernames() {
+    perform(async () => {
+      const path = `${root}/presets/${activePreset}/usernames`
+      const data = { scope: usernameScope, q: targetQuery, selected: targetSelection,
+        since: period.since ? new Date(period.since).toISOString() : null,
+        until: period.until ? new Date(period.until).toISOString() : null }
+      const { count } = await request(path, json('POST', { ...data, preview: true }))
+      if (!count) return 'Немає username для вивантаження.'
+      if (!window.confirm(`Вивантажити username для ${count} груп?`)) return 'Вивантаження скасовано.'
+      const response = await rawRequest(path, json('POST', data))
+      const url = URL.createObjectURL(await response.blob())
+      const link = document.createElement('a')
+      link.href = url; link.download = 'telegram-usernames.txt'; link.click()
+      setTimeout(() => URL.revokeObjectURL(url), 1000)
+      return `Вивантажено username · ${count}`
+    })
   }
   function savePreset(copy = false) {
     if (interval && !window.confirm('Увімкнути пошук за розкладом для цього акаунта?')) return
@@ -316,6 +362,105 @@ export default function GroupSearchPage({ apiUrl }) {
     ['stop_words', 'Стоп-слова через кому'], ['limit', 'Результатів на запит'], ['max_slow_mode', 'Макс. Slow Mode, с'],
     ['min_online', 'Мін. учасників онлайн']]
   return <div className="group-search">
+    <details open><summary>01. Загальні налаштування пошуку</summary>
+      <p>Спільні налаштування для всіх джерел пошуку.</p>
+      {activePreset && <div className="group-search-row">
+        {[['start', 'Почати пошук'], ['pause', 'Пауза'], ['resume', 'Продовжити'], ['stop', 'Зупинити']].map(([action, label]) =>
+          <button type="button" key={action} disabled={busy} onClick={() => controlSearch(action)}>{label}</button>)}
+      </div>}
+      {message?.text && <p role={message.error ? 'alert' : 'status'}>{message.text}</p>}
+    <details><summary>Пошукові пресети</summary><div className="group-search-row">
+      <Field label="Редагувати пресет"><select value={preset} onChange={event => selectPreset(Number(event.target.value))}>
+        <option value={0}>Новий пресет</option>
+        {presets.data?.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}
+      </select></Field>
+      <Field label="Назва пресету"><input value={presetName} maxLength={120} onChange={event => setPresetName(event.target.value)} /></Field>
+      <Field label="Розклад пошуку Telegram у хвилинах"><input type="number" min={60} max={43200}
+        value={interval} onChange={event => setInterval(event.target.value)} /></Field>
+      <button type="button" disabled={busy || !presetName.trim() || !(queryList.length || targetDraft.keywords.trim() || targetDraft.categories.trim())}
+        onClick={() => savePreset()}>Зберегти пресет</button>
+      <button type="button" disabled={busy || !preset || !presetName.trim()} onClick={() => savePreset(true)}>Копіювати під новою назвою</button>
+      <button type="button" disabled={busy || !preset} onClick={() => perform(async () => {
+        await send(`web/preset/${preset}`); setTargetView('confirmed'); setTargetOffset(0); setTargetSelection([]); return 'Пресет застосовано.'
+      })}>Застосувати пресет</button>
+      <button type="button" disabled={busy || !preset} onClick={() => {
+        if (window.confirm('Видалити пресет?')) perform(async () => {
+          await send(`presets/${preset}`, {}, 'DELETE'); selectPreset(0); return 'Пресет видалено.'
+        })
+      }}>Видалити пресет</button>
+    </div>
+      <div className="group-search-filters">
+        <Field label="Категорії та синоніми"><textarea rows={5} value={targetDraft.categories}
+          placeholder="Категорія | фраза | інша фраза" onChange={event => updateTarget('categories', event.target.value)} /></Field>
+        {targetLists.map(([key, label]) => <Field key={key} label={label}>
+          <textarea rows={3} value={targetDraft[key]} onChange={event => updateTarget(key, event.target.value)} />
+        </Field>)}
+        <Field label="Імпортувати ключові слова"><input type="file" accept=".csv,.txt" onChange={importKeywords} /></Field>
+        <Field label="Мінімум збігів фраз"><input type="number" min={1} max={20} value={targetDraft.minimum_matches}
+          onChange={event => updateTarget('minimum_matches', event.target.value)} /></Field>
+        <Field label="Інтервал вебпошуку у хвилинах"><input type="number" min={15} max={43200} value={targetDraft.minutes}
+          onChange={event => updateTarget('minutes', event.target.value)} /></Field>
+        <Field label="Механізм Telegram"><select value={targetDraft.telegram_search}
+          onChange={event => updateTarget('telegram_search', event.target.value)}>
+          <option value="contacts">Пошук Telegram</option><option value="global">Глобальний пошук груп</option>
+          <option value="disabled">Вимкнено</option>
+        </select></Field>
+      </div>
+      <p>Додавайте значення з нового рядка. У категорії відокремлюйте назву й пошукові фрази знаком |. Кількість учасників і типи спільнот задаються у фільтрах пошуку.</p>
+      <div className="group-search-row">
+        {Object.entries({ text: 'Текст', photo: 'Фото', video: 'Відео', document: 'Документи',
+          link_previews: 'Попередній перегляд посилань' }).map(([key, label]) =>
+          <Check key={key} label={`Вимагати право · ${label}`} checked={targetDraft.rights.includes(key)}
+            onChange={on => updateTarget('rights', on ? [...targetDraft.rights, key] : targetDraft.rights.filter(value => value !== key))} />)}
+        <Check label="Підтвердити права вибраного акаунта" checked={targetDraft.account_rights}
+          onChange={on => updateTarget('account_rights', on)} />
+        <Check label="Пошук ліцензованих каталогів" checked={targetDraft.catalog_search}
+          onChange={on => updateTarget('catalog_search', on)} />
+      </div>
+      <div className="group-search-row">
+        {webSettings.data?.engines.map(engine => <div key={engine.id}>
+          <Check label={engine.name} checked={engine.id in targetDraft.providers} onChange={on => {
+            const providers = { ...targetDraft.providers }
+            if (on) providers[engine.id] = engine.cap
+            else delete providers[engine.id]
+            updateTarget('providers', providers)
+          }} />
+          {engine.id in targetDraft.providers && <Field label={`Квота пресету · ${engine.name}`}>
+            <input type="number" min={1} max={engine.maximum} value={targetDraft.providers[engine.id]}
+              onChange={event => updateTarget('providers', { ...targetDraft.providers, [engine.id]: event.target.value })} />
+          </Field>}
+        </div>)}
+      </div>
+    </details>
+    <div className="group-search-columns">
+      <Card title="Пошукові запити">
+        <Field label="Один запит на рядок"><textarea rows={12} value={queries} maxLength={16100}
+          placeholder={'Робота за кордоном\nВакансії у Швейцарії'} onChange={event => setQueries(event.target.value)} /></Field>
+        <p>Запитів: {new Set(queryList.map(value => value.replace(/\s+/g, ' ').toLocaleLowerCase('uk'))).size}</p>
+      </Card>
+      <Card title="Фільтри й перевірка прав">
+        <div className="group-search-row">{['group', 'supergroup', 'channel'].map(kind =>
+          <Check key={kind} label={displayStatus(kind)} checked={filters.kinds.includes(kind)}
+            onChange={yes => updateFilter('kinds', yes ? [...filters.kinds, kind] : filters.kinds.filter(value => value !== kind))} />)}</div>
+        <div className="group-search-filters">{fields.map(([key, label]) => <Field key={key} label={label}>
+          {key === 'language' ? <select value={filters.language ?? ''} onChange={event => updateFilter(key, event.target.value)}>
+            <option value="">Усі</option><option value="uk">Українська</option><option value="ru">Російська</option>
+          </select> : <input type={numericFilters.includes(key) ? 'number' : 'text'}
+            value={filters[key] ?? ''} onChange={event => updateFilter(key, event.target.value)} />}
+        </Field>)}</div>
+        <div className="group-search-row">
+          <Check label="Тільки відкриті чати" checked={filters.open_only} onChange={value => {
+            setFilters(current => ({ ...current, open_only: value, check_rights: value || current.check_rights }))
+            setView(value ? 'open' : 'all'); resetSelection()
+          }} />
+          <Check label="Перевіряти права" disabled={filters.open_only} checked={filters.check_rights} onChange={value => updateFilter('check_rights', value)} />
+          <Check label="Тільки доступні" checked={filters.available_only} onChange={value => updateFilter('available_only', value)} />
+        </div>
+      </Card>
+    </div>
+    </details>
+    <details><summary>02. Внутрішній пошук Telegram</summary>
+      <p>Пошук груп безпосередньо через внутрішні механізми Telegram.</p>
     <Card title="Акаунт для пошуку">
       <div className="group-search-row">
         <button type="button" onClick={() => setShowAccounts(true)}>Вибрати акаунти</button>
@@ -329,14 +474,80 @@ export default function GroupSearchPage({ apiUrl }) {
     </Card>
     {showAccounts && <AccountPicker accounts={accounts.data ?? []} request={request} selected={account}
       choose={chooseAccount} reload={reload} onClose={() => setShowAccounts(false)} />}
+    <Card title="Керування пошуком">
+      <div className="group-search-row">
+        <button type="button" className="group-search-primary" disabled={busy || active || (!activePreset && (!canStart || !queryList.length || !filters.kinds.length))}
+          onClick={() => perform(async () => {
+            if (activePreset) await send(`presets/${activePreset}/run`)
+            else await send('runs', options())
+            return 'Запит на пошук збережено.'
+          })}>{activePreset ? 'Запустити пошук Telegram' : 'Почати пошук'}</button>
+        {[['pause', 'Пауза', running], ['resume', 'Відновити', run?.status === 'paused'],
+          ['stop', 'Зупинити', active], ['repeat', 'Повторити пошук', run && !active]].map(([action, label, enabled]) =>
+          <button key={action} type="button" disabled={busy || !enabled || run?.candidate_verification} onClick={() => perform(async () => {
+            await send(`runs/${run.id}/${action}`); return 'Стан пошуку оновлено.'
+          })}>{label}</button>)}
+        <button type="button" disabled={busy || active || !selected || !canStart} onClick={() => batch('recheck')}>Перевірити вибрані групи</button>
+        <button type="button" disabled={busy || active} onClick={() => batch('clear')}>Очистити базу</button>
+        <button type="button" disabled={busy || !coordinator.data?.automation?.enabled} onClick={() => {
+          if (window.confirm('Аварійно зупинити автоматизацію всього GramGPT?')) perform(async () => {
+            await request('coordinator/emergency-stop', { method: 'POST' }); return 'Спільну автоматизацію зупинено.'
+          })
+        }}>Аварійна зупинка</button>
+      </div>
+      {[accounts, coordinator, latest, groups, events, presets, history, detail].map((result, index) =>
+        result.error && <p key={index} role="alert">{result.error}</p>)}
+      {run && <>
+        <p>{displayStatus(run.status)} · {run.position}/{run.queries.length}
+          {running && ` · ${run.queries[run.position] ?? ''}`}
+          {` · ${run.elapsed_seconds} с`}</p>
+        <progress aria-label="Прогрес пошуку" value={run.position} max={run.queries.length} />
+      </>}
+      <dl className="group-search-metrics">{counts.map(([key, label]) => <div key={key}><dt>{label}</dt><dd>{run?.counters[key] ?? 0}</dd></div>)}</dl>
+    </Card>
+    <details><summary>Журнал пошуку</summary><ul>{events.data?.map((event, index) => <li key={index}>
+      {dateLabel(event.at)} · {displayStatus(event.category)} · запит №{event.position + 1}
+    </li>)}</ul></details>
+    <details><summary>Історія запусків</summary>
+      {history.data?.map(row => <details key={row.id}><summary>№{row.id} · {dateLabel(row.started_at)} · {displayStatus(row.status)}</summary>
+        <p>Акаунт №{row.account_id ?? '—'} · Завершення: {dateLabel(row.finished_at)}</p><p>{row.queries.join(' · ')}</p>
+        <p>{counts.map(([key, label]) => `${label}: ${row.counters[key] ?? 0}`).join(' · ')}</p>
+        <p>Типи: {row.filters.kinds.map(displayStatus).join(', ')}</p>
+        <ul>{fields.filter(([key]) => row.filters[key] != null && row.filters[key] !== '').map(([key, label]) =>
+          <li key={key}>{label}: {key === 'language' ? displayStatus(row.filters[key]) : row.filters[key]}</li>)}
+          <li>Тільки відкриті чати: {row.filters.open_only ? 'Так' : 'Ні'}</li>
+          <li>Тільки доступні: {row.filters.available_only ? 'Так' : 'Ні'}</li>
+          <li>Перевірка прав: {row.filters.check_rights ? 'Так' : 'Ні'}</li>
+        </ul>
+      </details>)}
+      <Pager offset={historyOffset} total={historyOffset + (history.data?.length ?? 0) + (history.data?.length === pageSize ? 1 : 0)}
+        setOffset={setHistoryOffset} />
+    </details>
+    </details>
+    <details><summary>03. Пошук через Telegram-ботів</summary>
+      <p>Отримання груп із каталогів пошукових Telegram-ботів через дозволені інтеграції.</p>
+      <p>TeleSeeker та @en_SearchBot · дозвіл на автоматизований доступ не підтверджено.</p>
+      <Field label="Джерело результатів"><select value={botImport.source}
+        onChange={event => setBotImport({ ...botImport, source: event.target.value })}>
+        <option value="teleseeker">TeleSeeker</option><option value="en_searchbot">@en_SearchBot</option>
+        <option value="manual">Інше погоджене джерело</option></select></Field>
+      <Field label="Публічні посилання або @username"><textarea rows={5} value={botImport.links}
+        onChange={event => setBotImport({ ...botImport, links: event.target.value })} /></Field>
+      <button type="button" disabled={busy || !activePreset || !botImport.links.trim()} onClick={() => perform(async () => {
+        const result = await send('web/manual-results', botImport)
+        return `Імпортовано посилань · ${result.found}. До перевірки · ${result.queued}.`
+      })}>Імпортувати результати</button>
+    </details>
     <ParserWebSearch request={request} accounts={accounts.data ?? []} presetRevision={revision} />
-    <CandidateVerification request={request} />
     <ParserSources request={request} accounts={accounts.data ?? []} canVerify={!busy && !active && canStart}
       onVerify={username => perform(async () => {
         await send('runs', { account_id: account, queries: ['@' + username],
           filters: { open_only: false, available_only: false, check_rights: true } })
         return 'Перевірку групи додано до черги.'
       })} />
+    <CandidateVerification request={request} />
+    <details open><summary>07. Готова база груп та експорт</summary>
+      <p>Підтверджені цільові групи, які відповідають вибраному пресету.</p>
     {activePreset ? <details open>
       <summary>Цільовий каталог · {webSettings.data.options.preset_name}</summary>
       <div className="group-search-row">
@@ -346,19 +557,44 @@ export default function GroupSearchPage({ apiUrl }) {
         <Field label="Фільтр записів"><input value={targetQuery} maxLength={160} onChange={event => {
           setTargetQuery(event.target.value); setTargetOffset(0)
         }} /></Field>
+        <Field label="Сортування каталогу"><select value={targetSort} onChange={event => {
+          setTargetSort(event.target.value); setTargetOffset(0)
+        }}><option value="recent">Дата перевірки</option><option value="title">Назва</option>
+          <option value="members">Учасники</option></select></Field>
+        <Field label="Обсяг TXT"><select value={usernameScope} onChange={event => setUsernameScope(event.target.value)}>
+          <option value="all">Усі підтверджені за збереженими пресетами</option><option value="preset">Активний пресет</option>
+          <option value="filter">Поточний текстовий фільтр</option><option value="selected">Вибрані групи</option>
+          <option value="period">Нові за період</option>
+        </select></Field>
+        {usernameScope === 'period' && [['since', 'З дати'], ['until', 'До дати']].map(([key, label]) =>
+          <Field label={label} key={key}><input type="datetime-local" value={period[key]}
+            onChange={event => setPeriod({ ...period, [key]: event.target.value })} /></Field>)}
+        <button type="button" disabled={busy} onClick={downloadUsernames}>Вивантажити всі username (.txt)</button>
       </div>
       {targetCatalog.error && <p role="alert">{targetCatalog.error}</p>}
       {targetCatalog.data && <>
         <dl className="group-search-metrics">{Object.entries(targetViews).map(([key, label]) =>
           <div key={key}><dt>{label}</dt><dd>{targetCatalog.data.counts[key]}</dd></div>)}</dl>
+        {targetView === 'confirmed' && <p>Уперше знайдено сьогодні (UTC) · {targetCatalog.data.new_today_utc}.
+          За 24 години · {targetCatalog.data.new_24h} із цілі 500.</p>}
+        {targetView === 'confirmed' && Object.keys(targetCatalog.data.by_source ?? {}).length > 0 && <p>
+          {Object.entries(targetCatalog.data.by_source).map(([source, count]) => `${source} · ${count}`).join(' · ')}
+        </p>}
         <div className="group-search-table"><table>
-          <thead><tr><th>Група або публічне ім’я</th><th>Учасники</th><th>Надсилання тексту</th><th>Дозвіл на вакансії</th><th>Результат</th><th>Дії</th></tr></thead>
+          <thead><tr><th>Назва</th><th>Username</th><th>Тематика</th><th>Мова</th><th>Країна</th><th>Учасники</th>
+            <th>Джерела</th><th>Надсилання тексту</th><th>Дозвіл на вакансії</th><th>Перевірено</th><th>Результат</th><th>Дії</th></tr></thead>
           <tbody>{targetCatalog.data.items.map(item => <tr key={item.key}>
             <td>{item.username ? <a href={`https://t.me/${encodeURIComponent(item.username)}`} target="_blank" rel="noreferrer">
-              {item.title || '@' + item.username}</a> : 'Знеособлений запис'}</td><td>{item.members ?? '—'}</td>
+              {item.title || '@' + item.username}</a> : 'Знеособлений запис'}</td>
+            <td>{item.username ? '@' + item.username : '—'}</td><td>{known(item.topic)}</td><td>{known(item.language)}</td>
+            <td>{known(item.country)}</td><td>{item.members ?? '—'}</td><td>{known(item.sources?.join(', '))}</td>
             <td>{right(item.text)}</td><td>{item.publication ? 'Підтверджено' : 'Не погоджено'}</td>
+            <td>{item.checked_at ? dateLabel(item.checked_at) : 'Невідомо'}</td>
             <td>{targetReasons[item.reason] ?? 'Історичний результат'}</td>
-            <td>{item.username && ['candidate', 'review'].includes(targetView) && <button type="button" disabled={busy || active}
+            <td>{targetView === 'confirmed' && <input type="checkbox" aria-label={`Вибрати @${item.username}`}
+              checked={targetSelection.includes(item.key)} onChange={event => setTargetSelection(event.target.checked
+                ? [...targetSelection, item.key] : targetSelection.filter(key => key !== item.key))} />}
+            {item.username && ['candidate', 'review'].includes(targetView) && <button type="button" disabled={busy || active}
               onClick={() => perform(async () => {
                 await send(`presets/${activePreset}/verify`, { username: item.username, account_id: account || null })
                 return 'Запис додано до перевірки Telegram.'
@@ -410,123 +646,6 @@ export default function GroupSearchPage({ apiUrl }) {
           onClick={() => setCatalogOffset(value => value + pageSize)}>Далі</button>
       </div>
     </details>}
-    <details><summary>Пошукові пресети</summary><div className="group-search-row">
-      <Field label="Редагувати пресет"><select value={preset} onChange={event => selectPreset(Number(event.target.value))}>
-        <option value={0}>Новий пресет</option>
-        {presets.data?.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}
-      </select></Field>
-      <Field label="Назва пресету"><input value={presetName} maxLength={120} onChange={event => setPresetName(event.target.value)} /></Field>
-      <Field label="Розклад пошуку Telegram у хвилинах"><input type="number" min={60} max={43200}
-        value={interval} onChange={event => setInterval(event.target.value)} /></Field>
-      <button type="button" disabled={busy || !presetName.trim() || !(queryList.length || targetDraft.keywords.trim() || targetDraft.categories.trim())}
-        onClick={() => savePreset()}>Зберегти пресет</button>
-      <button type="button" disabled={busy || !preset || !presetName.trim()} onClick={() => savePreset(true)}>Копіювати під новою назвою</button>
-      <button type="button" disabled={busy || !preset} onClick={() => perform(async () => {
-        await send(`web/preset/${preset}`); setTargetView('confirmed'); setTargetOffset(0); return 'Пресет застосовано.'
-      })}>Застосувати пресет</button>
-      <button type="button" disabled={busy || !preset || active} onClick={() => perform(async () => {
-        await send(`presets/${preset}/run`); return 'Пошук Telegram додано до черги.'
-      })}>Запустити пошук Telegram</button>
-      <button type="button" disabled={busy || !preset} onClick={() => {
-        if (window.confirm('Видалити пресет?')) perform(async () => {
-          await send(`presets/${preset}`, {}, 'DELETE'); selectPreset(0); return 'Пресет видалено.'
-        })
-      }}>Видалити пресет</button>
-    </div>
-      <div className="group-search-filters">
-        <Field label="Категорії та синоніми"><textarea rows={5} value={targetDraft.categories}
-          placeholder="Категорія | фраза | інша фраза" onChange={event => updateTarget('categories', event.target.value)} /></Field>
-        {targetLists.map(([key, label]) => <Field key={key} label={label}>
-          <textarea rows={3} value={targetDraft[key]} onChange={event => updateTarget(key, event.target.value)} />
-        </Field>)}
-        <Field label="Імпортувати ключові слова"><input type="file" accept=".csv,.txt" onChange={importKeywords} /></Field>
-        <Field label="Мінімум збігів фраз"><input type="number" min={1} max={20} value={targetDraft.minimum_matches}
-          onChange={event => updateTarget('minimum_matches', event.target.value)} /></Field>
-        <Field label="Інтервал вебпошуку у хвилинах"><input type="number" min={15} max={43200} value={targetDraft.minutes}
-          onChange={event => updateTarget('minutes', event.target.value)} /></Field>
-      </div>
-      <p>Додавайте значення з нового рядка. У категорії відокремлюйте назву й пошукові фрази знаком |. Кількість учасників і типи спільнот задаються у фільтрах пошуку.</p>
-      <div className="group-search-row">
-        {Object.entries({ text: 'Текст', photo: 'Фото', video: 'Відео', document: 'Документи',
-          link_previews: 'Попередній перегляд посилань' }).map(([key, label]) =>
-          <Check key={key} label={`Вимагати право · ${label}`} checked={targetDraft.rights.includes(key)}
-            onChange={on => updateTarget('rights', on ? [...targetDraft.rights, key] : targetDraft.rights.filter(value => value !== key))} />)}
-        <Check label="Підтвердити права вибраного акаунта" checked={targetDraft.account_rights}
-          onChange={on => updateTarget('account_rights', on)} />
-      </div>
-      <div className="group-search-row">
-        {webSettings.data?.engines.map(engine => <div key={engine.id}>
-          <Check label={engine.name} checked={engine.id in targetDraft.providers} onChange={on => {
-            const providers = { ...targetDraft.providers }
-            if (on) providers[engine.id] = engine.cap
-            else delete providers[engine.id]
-            updateTarget('providers', providers)
-          }} />
-          {engine.id in targetDraft.providers && <Field label={`Квота пресету · ${engine.name}`}>
-            <input type="number" min={1} max={engine.maximum} value={targetDraft.providers[engine.id]}
-              onChange={event => updateTarget('providers', { ...targetDraft.providers, [engine.id]: event.target.value })} />
-          </Field>}
-        </div>)}
-      </div>
-    </details>
-    <div className="group-search-columns">
-      <Card title="Пошукові запити">
-        <Field label="Один запит на рядок"><textarea rows={12} value={queries} maxLength={16100}
-          placeholder={'Робота за кордоном\nВакансії у Швейцарії'} onChange={event => setQueries(event.target.value)} /></Field>
-        <p>Запитів: {new Set(queryList.map(value => value.replace(/\s+/g, ' ').toLocaleLowerCase('uk'))).size}</p>
-      </Card>
-      <Card title="Фільтри й перевірка прав">
-        <div className="group-search-row">{['group', 'supergroup', 'channel'].map(kind =>
-          <Check key={kind} label={displayStatus(kind)} checked={filters.kinds.includes(kind)}
-            onChange={yes => updateFilter('kinds', yes ? [...filters.kinds, kind] : filters.kinds.filter(value => value !== kind))} />)}</div>
-        <div className="group-search-filters">{fields.map(([key, label]) => <Field key={key} label={label}>
-          {key === 'language' ? <select value={filters.language ?? ''} onChange={event => updateFilter(key, event.target.value)}>
-            <option value="">Усі</option><option value="uk">Українська</option><option value="ru">Російська</option>
-          </select> : <input type={numericFilters.includes(key) ? 'number' : 'text'}
-            value={filters[key] ?? ''} onChange={event => updateFilter(key, event.target.value)} />}
-        </Field>)}</div>
-        <div className="group-search-row">
-          <Check label="Тільки відкриті чати" checked={filters.open_only} onChange={value => {
-            setFilters(current => ({ ...current, open_only: value, check_rights: value || current.check_rights }))
-            setView(value ? 'open' : 'all'); resetSelection()
-          }} />
-          <Check label="Перевіряти права" disabled={filters.open_only} checked={filters.check_rights} onChange={value => updateFilter('check_rights', value)} />
-          <Check label="Тільки доступні" checked={filters.available_only} onChange={value => updateFilter('available_only', value)} />
-        </div>
-      </Card>
-    </div>
-    <Card title="Керування пошуком">
-      <div className="group-search-row">
-        <button type="button" className="group-search-primary" disabled={busy || active || (!activePreset && (!canStart || !queryList.length || !filters.kinds.length))}
-          onClick={() => perform(async () => {
-            if (activePreset) await send(`presets/${activePreset}/run`)
-            else await send('runs', options())
-            return 'Запит на пошук збережено.'
-          })}>Почати пошук</button>
-        {[['pause', 'Пауза', running], ['resume', 'Відновити', run?.status === 'paused'],
-          ['stop', 'Зупинити', active], ['repeat', 'Повторити пошук', run && !active]].map(([action, label, enabled]) =>
-          <button key={action} type="button" disabled={busy || !enabled || run?.candidate_verification} onClick={() => perform(async () => {
-            await send(`runs/${run.id}/${action}`); return 'Стан пошуку оновлено.'
-          })}>{label}</button>)}
-        <button type="button" disabled={busy || active || !selected || !canStart} onClick={() => batch('recheck')}>Перевірити вибрані групи</button>
-        <button type="button" disabled={busy || active} onClick={() => batch('clear')}>Очистити базу</button>
-        <button type="button" disabled={busy || !coordinator.data?.automation?.enabled} onClick={() => {
-          if (window.confirm('Аварійно зупинити автоматизацію всього GramGPT?')) perform(async () => {
-            await request('coordinator/emergency-stop', { method: 'POST' }); return 'Спільну автоматизацію зупинено.'
-          })
-        }}>Аварійна зупинка</button>
-      </div>
-      {message?.text && <p role={message.error ? 'alert' : 'status'}>{message.text}</p>}
-      {[accounts, coordinator, latest, groups, events, presets, history, detail].map((result, index) =>
-        result.error && <p key={index} role="alert">{result.error}</p>)}
-      {run && <>
-        <p>{displayStatus(run.status)} · {run.position}/{run.queries.length}
-          {running && ` · ${run.queries[run.position] ?? ''}`}
-          {` · ${run.elapsed_seconds} с`}</p>
-        <progress aria-label="Прогрес пошуку" value={run.position} max={run.queries.length} />
-      </>}
-      <dl className="group-search-metrics">{counts.map(([key, label]) => <div key={key}><dt>{label}</dt><dd>{run?.counters[key] ?? 0}</dd></div>)}</dl>
-    </Card>
     <details open={!activePreset}><summary>Журнал знайдених спільнот і експорт</summary>
     <Card title="Знайдені групи">
       <div className="group-search-row">
@@ -581,23 +700,6 @@ export default function GroupSearchPage({ apiUrl }) {
         Учасників онлайн: {known(detail.data.online_count)}</p>
       <p>Пишуть лише адміністратори: {detail.data.admins_only == null ? 'Невідомо' : detail.data.admins_only ? 'Так' : 'Ні'}</p>
     </>}</Modal>}
-    <details><summary>Журнал пошуку</summary><ul>{events.data?.map((event, index) => <li key={index}>
-      {dateLabel(event.at)} · {displayStatus(event.category)} · запит №{event.position + 1}
-    </li>)}</ul></details>
-    <details><summary>Історія запусків</summary>
-      {history.data?.map(row => <details key={row.id}><summary>№{row.id} · {dateLabel(row.started_at)} · {displayStatus(row.status)}</summary>
-        <p>Акаунт №{row.account_id ?? '—'} · Завершення: {dateLabel(row.finished_at)}</p><p>{row.queries.join(' · ')}</p>
-        <p>{counts.map(([key, label]) => `${label}: ${row.counters[key] ?? 0}`).join(' · ')}</p>
-        <p>Типи: {row.filters.kinds.map(displayStatus).join(', ')}</p>
-        <ul>{fields.filter(([key]) => row.filters[key] != null && row.filters[key] !== '').map(([key, label]) =>
-          <li key={key}>{label}: {key === 'language' ? displayStatus(row.filters[key]) : row.filters[key]}</li>)}
-          <li>Тільки відкриті чати: {row.filters.open_only ? 'Так' : 'Ні'}</li>
-          <li>Тільки доступні: {row.filters.available_only ? 'Так' : 'Ні'}</li>
-          <li>Перевірка прав: {row.filters.check_rights ? 'Так' : 'Ні'}</li>
-        </ul>
-      </details>)}
-      <Pager offset={historyOffset} total={historyOffset + (history.data?.length ?? 0) + (history.data?.length === pageSize ? 1 : 0)}
-        setOffset={setHistoryOffset} />
     </details>
   </div>
 }

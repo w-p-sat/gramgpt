@@ -35,6 +35,29 @@ class SourceRegistryTests(unittest.TestCase):
             "query": "Telegram groups", "providers": ["zenodo"], "minutes": 60, "auto_licensed": auto,
         })
 
+    def test_catalog_upload_and_preset_source_cursor(self):
+        query = {"extension": "txt", "url": "https://example.org/groups.txt",
+                 "license": "CC-BY-4.0", "attribution": "Synthetic"}
+        for expected in (1, 0):
+            outcome = self.request("POST", "/import-file", params=query, content=b"@sample_group\n",
+                                   headers={"Content-Type": "application/octet-stream"})
+            self.assertEqual(outcome["new"], expected)
+        self.configure()
+        self.request("POST", "/control/start")
+        called = []
+
+        def discover(phrase, cursor, get):
+            called.append((phrase, cursor))
+            return [], "next" if phrase == "astronomy" and not cursor else ""
+
+        with patch.dict(ADAPTERS, zenodo=discover):
+            for _ in range(3):
+                self.due()
+                init(self.registry)
+                tick(self.registry, self.catalog, load=lambda *args: {"new": 0},
+                     planned=("fixture", ["astronomy", "recipes"]))
+        self.assertEqual(called, [("astronomy", ""), ("astronomy", "next"), ("recipes", "")])
+
     def due(self):
         with closing(connect(self.registry)) as db, db:
             db.execute("UPDATE settings SET next_at=NULL")

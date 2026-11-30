@@ -255,7 +255,7 @@ class WebSearchTests(unittest.TestCase):
         self.assertEqual(statistics(self.catalog)["unique"], 1)
         record = lookup_usernames(self.catalog, ["first_alias"])["first_alias"]
         self.assertEqual(record["title"], "Original")
-        self.assertEqual(len(record["origins"]), 1)
+        self.assertEqual({origin["source"] for origin in record["origins"]}, {"tgsonar", "web-wikimedia"})
         self.assertEqual(diagnostics(self.db, history(self.db)[0]["id"])["items"][0]["reason"],
                          "telegram_id_or_username_already_in_catalog")
         tick(self.db, self.catalog, urls=lambda *args: ["https://t.me/second_alias"])
