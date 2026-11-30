@@ -6,6 +6,7 @@ from database import Base
 WEB_VERIFICATION = "_web_candidate_verification"
 AUTOMATIC_PRESET = "_automatic_preset_id"
 SEARCH_BOT = "_en_searchbot"
+BOT_HISTORY = "_en_searchbot_history"
 
 
 class GroupSearchRun(Base):

@@ -49,6 +49,63 @@ def snapshot(group_id, name, rights):
 
 
 class GroupDiscoveryTests(unittest.IsolatedAsyncioTestCase):
+    async def test_bot_history_reads_existing_messages_and_queues_unique_groups(self):
+        from parser_search_bot import HISTORY_BATCH, HISTORY_PROVIDER
+
+        def message(message_id, body, *, outgoing=False, buttons=None):
+            return SimpleNamespace(id=message_id, out=outgoing, raw_text=body, buttons=buttons,
+                                   get_entities_text=lambda _: [])
+
+        web = self.db_path.with_name("web_search.db")
+        app = FastAPI()
+        app.include_router(web_router(web, self.sessions))
+        click = AsyncMock()
+        next_button = SimpleNamespace(text="➡️", button=SimpleNamespace(type=InlineButtonTypeCallback(b"next")),
+                                      click=click)
+        fake = AsyncMock()
+        fake.get_messages.side_effect = [
+            [message(40, "Группы\nAstronomy · @sky_group\nКанал: @sky_channel\n@helper_bot",
+                     buttons=[[next_button]])]
+            + [message(index, "Группы\nAstronomy · @outgoing_name", outgoing=True)
+               for index in range(39, 40 - HISTORY_BATCH, -1)],
+            [message(10, "Каналы\nAstronomy · @other_channel"),
+             message(9, "Группы\nAstronomy · @sky_group\nAstronomy · @stars_group")],
+        ]
+        async with self.backend() as (client, _), fixtures.AsyncClient(
+            transport=fixtures.ASGITransport(app=app), base_url="http://test",
+        ) as web_client:
+            await self.seed()
+            body = {"name": "History fixture", "account_id": 1, "queries": ["astronomy"],
+                    "target": {"keywords": ["astronomy"]}}
+            preset = (await self.api(client, "POST", "/presets", 201, json=body)).json()
+            await self.api(web_client, "POST", f"/web/preset/{preset['id']}")
+            with (
+                patch("parser_web_api.WEB_DB", web),
+                patch("parser_web_api.CATALOG", self.catalog),
+                patch("parser_search_bot.TelegramClient", return_value=fake),
+                patch("parser_search_bot.ACTION_DELAY", 0),
+            ):
+                await self.api(web_client, "POST", "/web/bot/history/start", json={"authorized": True})
+                await client.post("/api/coordinator/start")
+                async with asyncio.timeout(24):
+                    while True:
+                        result = (await self.api(web_client, "GET", "/web/bot/history")).json()
+                        if result["state"] == "completed":
+                            break
+                        await asyncio.sleep(.1)
+            self.assertEqual((result["messages"], result["found"], result["duplicates"], result["queued"]),
+                             (HISTORY_BATCH + 2, 2, 1, 2))
+            self.assertEqual([call.kwargs["offset_id"] for call in fake.get_messages.await_args_list],
+                             [0, 41 - HISTORY_BATCH])
+            self.assertIsNone((await self.api(web_client, "GET", "/web/bot")).json()["id"])
+            fake.send_message.assert_not_awaited()
+            click.assert_not_awaited()
+            with closing(connect(web)) as db:
+                self.assertEqual(db.execute("SELECT count(*) FROM request WHERE provider=?",
+                                            (HISTORY_PROVIDER,)).fetchone()[0], 2)
+                self.assertEqual({row[0] for row in db.execute("SELECT username FROM pending")},
+                                 {"sky_group", "stars_group"})
+
     async def test_bot_skip_preserves_legacy_checkpoint_and_next_keyword(self):
         from group_discovery_models import SEARCH_BOT
         from parser_web_api import bot_cursor, bot_token

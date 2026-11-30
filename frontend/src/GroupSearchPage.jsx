@@ -156,6 +156,7 @@ export default function GroupSearchPage({ apiUrl }) {
   const [targetSelection, setTargetSelection] = useState([])
   const [period, setPeriod] = useState({ since: '', until: '' })
   const [botEnabled, setBotEnabled] = useState(false)
+  const [botHistoryAllowed, setBotHistoryAllowed] = useState(false)
   const [botPages, setBotPages] = useState(10)
   const rawRequest = useCallback(async (path, options) => {
     const sourceRequest = path.startsWith(root + '/sources/') || path.startsWith(root + '/web/')
@@ -194,6 +195,7 @@ export default function GroupSearchPage({ apiUrl }) {
   }) : null, revision, 5000)
   const latest = useData(request, root + '/runs?limit=1', revision, 1500)
   const bot = useData(request, root + '/web/bot', revision, 5000)
+  const botHistory = useData(request, root + '/web/bot/history', revision, 5000)
   const coordinated = useData(request, activePreset ? route(root + '/runs', { preset_id: activePreset, limit: 1 }) : null, revision, 1500)
   const run = latest.data?.[0]
   const running = run?.status === 'running'
@@ -618,7 +620,23 @@ export default function GroupSearchPage({ apiUrl }) {
           await send('web/bot/skip'); return 'Поточне слово пропущено. Запуск залишається на паузі.'
         })}>Пропустити поточне слово</button>}
       {bot.error && <p role="status">Статус бота недоступний. {bot.error}</p>}
-      <button type="button" disabled={busy || !bot.data?.found} onClick={() => perform(async () => {
+      <Check label="Дозволено автоматичне читання історії @en_SearchBot" checked={botHistoryAllowed} onChange={setBotHistoryAllowed} />
+      <button type="button" disabled={busy || !botHistoryAllowed || botHistory.data?.state === 'running'}
+        onClick={() => perform(async () => {
+          await send('web/bot/history/start', { authorized: true })
+          return 'Обробку історії запущено.'
+        })}>{botHistory.data?.state === 'paused' ? 'Відновити обробку історії' : 'Обробити історію бота'}</button>
+      {['running', 'paused'].includes(botHistory.data?.state) &&
+        <button type="button" disabled={busy} onClick={() => perform(async () => {
+          await send('web/bot/history/stop')
+          return 'Обробку історії зупинено.'
+        })}>Зупинити обробку історії</button>}
+      {botHistory.data?.id && <p>Історія · {displayStatus(botHistory.data.state)} · Повідомлень {botHistory.data.messages} ·
+        Унікальних імен {botHistory.data.found} · У черзі {botHistory.data.queued} · Повторів {botHistory.data.duplicates}</p>}
+      {botHistory.data?.error && <p role="status">{botHistory.data.error === 'telegram_flood_wait'
+        ? 'Читання історії очікує завершення обмеження Telegram.'
+        : `Помилка читання історії · ${botHistory.data.error}`}</p>}
+      <button type="button" disabled={busy || !(bot.data?.found || botHistory.data?.found)} onClick={() => perform(async () => {
         const response = await rawRequest(`${root}/web/bot/usernames`)
         if (response.status === 204) return 'Немає підтверджених груп бота за активним пресетом.'
         const url = URL.createObjectURL(await response.blob())

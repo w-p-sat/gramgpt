@@ -14,6 +14,8 @@ from telegram_service import (
 
 BOT = "@en_SearchBot"
 BOT_PROVIDER = "en_searchbot_auto"
+HISTORY_PROVIDER = "en_searchbot_history"
+HISTORY_BATCH = 30
 ACTION_DELAY = 5
 NEXT_PAGE = {"next", "next page", "далее", "следующая", "следующая страница", "вперёд", "вперед",
              "→", "➡", "➜", "➝", "➔", "⟶", "⟹", "»", "›", "▶", "⏩", "⏭"}
@@ -98,6 +100,28 @@ async def connected_client(phone):
         yield client
     finally:
         await client.disconnect()
+
+
+@guarded_telegram_read
+async def read_history_batch(phone, cursor, can_continue):
+    from group_discovery_telegram import GroupSearchInterrupted
+
+    await asyncio.sleep(ACTION_DELAY)
+    if not await can_continue():
+        raise GroupSearchInterrupted()
+    async with connected_client(phone) as client:
+        peer = await client.get_input_entity(BOT)
+        messages = await client.get_messages(peer, limit=HISTORY_BATCH, offset_id=cursor.get("before", 0))
+    links = [
+        item for message in messages if not message.out and groups_applied(message)
+        for item in extract(message)
+    ]
+    return links, {
+        "before": min((message.id for message in messages), default=cursor.get("before", 0)),
+        "pages": cursor.get("pages", 0) + bool(messages),
+        "messages": cursor.get("messages", 0) + len(messages),
+        "done": len(messages) < HISTORY_BATCH,
+    }
 
 
 @guarded_telegram_read
