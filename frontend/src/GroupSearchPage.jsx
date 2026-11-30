@@ -307,15 +307,43 @@ export default function GroupSearchPage({ apiUrl }) {
   }
   function exportData(format, scope) {
     perform(async () => {
+      if (format === 'txt' || format === 'copy') {
+        const exportView = scope === 'filtered' || scope === 'chosen' ? view : scope
+        const q = scope === 'all' ? '' : search
+        const names = new Set()
+        const picked = scope === 'chosen' && !all ? new Set(ids) : null
+        const limit = 100
+        let offset = 0
+        while (true) {
+          const page = await request(route(root + '/groups', { view: exportView, q, sort, limit, offset }))
+          for (const row of page.items) {
+            const name = row.username?.toLowerCase()
+            if (name && /^[a-z0-9_]{1,32}$/.test(name) && (!picked || picked.has(row.id))) names.add(name)
+          }
+          offset += page.items.length
+          if (offset >= page.total || page.items.length < limit) break
+        }
+        if (!names.size) return 'Немає публічних імен для експорту.'
+        const content = Array.from(names, name => `@${name}\n`).join('')
+        if (format === 'copy') {
+          await navigator.clipboard.writeText(content)
+          return `Скопійовано публічних імен · ${names.size}`
+        }
+        const url = URL.createObjectURL(new Blob([content], { type: 'text/plain;charset=utf-8' }))
+        const link = document.createElement('a')
+        link.href = url
+        link.download = 'telegram-groups.txt'
+        document.body.appendChild(link)
+        link.click()
+        link.remove()
+        setTimeout(() => URL.revokeObjectURL(url), 1000)
+        return `Експортовано публічних імен · ${names.size}`
+      }
       const selection = scope === 'chosen' ? chosen : {
         ...chosen, all_filtered: true, view: scope === 'filtered' ? view : scope, q: scope === 'filtered' ? search : '',
       }
       if (selection.view === 'open') selection.confirmed_only = true
-      const response = await rawRequest(`${root}/export/${format === 'copy' ? 'txt' : format}`, json('POST', selection))
-      if (format === 'copy') {
-        await navigator.clipboard.writeText(await response.text())
-        return 'Список посилань скопійовано.'
-      }
+      const response = await rawRequest(`${root}/export/${format}`, json('POST', selection))
       const url = URL.createObjectURL(await response.blob())
       const anchor = document.createElement('a')
       anchor.href = url; anchor.download = `telegram-groups.${format}`; anchor.click()
