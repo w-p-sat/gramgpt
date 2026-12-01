@@ -7,7 +7,7 @@ const labels = { running: 'Працює', stopped: 'Зупинено', paused: '
   rate_limited: 'Обмеження частоти запитів', interrupted: 'Перервано під час перезапуску' }
 const fields = { topics: 'Теми', countries: 'Країни', cities: 'Міста', professions: 'Професії', keywords: 'Ключові слова' }
 const checks = { pending: 'Очікують перевірки', channel: 'Канали', bot_profile: 'Боти та особисті профілі',
-  unavailable: 'Недоступні групи', closed: 'Закриті групи', open: 'Відкриті групи', verification_error: 'Помилки перевірки',
+  unavailable: 'Недоступні групи', closed: 'Публікацію обмежено', open: 'Типові права дозволяють текст', verification_error: 'Помилки перевірки',
   review: 'Права невідомі', unknown: 'Історичний результат без категорії',
   invalid_link: 'Непридатні посилання', duplicate: 'Дублікат' }
 const reasons = {
@@ -34,7 +34,7 @@ const reasons = {
   target_language: 'Мова не відповідає пресету', target_country: 'Країна не відповідає пресету',
   target_members: 'Кількість учасників поза межами пресету', target_kind: 'Тип спільноти не відповідає пресету',
   target_not_group: 'Запис не є групою', target_unavailable: 'Група недоступна', target_activity: 'Активність поза межами пресету',
-  target_rights: 'Права не відповідають пресету', target_rights_unknown: 'Права не підтверджено',
+  target_rights: 'Публікацію обмежено', target_rights_unknown: 'Права не підтверджено',
 }
 
 const verificationActions = [
@@ -84,7 +84,8 @@ export function CandidateVerification({ request, presetRevision }) {
         {data.eligible_queued != null &&
           <div><dt>Допущені до перевірки</dt><dd>{format.format(data.eligible_queued)}</dd></div>}
         <div><dt>Опрацьовані кандидати</dt><dd>{format.format(data.processed)}</dd></div>
-        <div><dt>Підтверджені групи</dt><dd>{format.format(data.confirmed)}</dd></div>
+        <div><dt>Підтверджені цільові групи</dt><dd>{format.format(data.confirmed)}</dd></div>
+        <div><dt>Потребують ручної перевірки доступу</dt><dd>{format.format(data.manual_access ?? 0)}</dd></div>
         <div><dt>Відхилені кандидати</dt><dd>{format.format(data.rejected)}</dd></div>
         {data.unconfirmed > 0 && <div><dt>Потребують даних</dt><dd>{format.format(data.unconfirmed)}</dd></div>}
         <div><dt>Дублікати</dt><dd>{format.format(data.duplicates ?? 0)}</dd></div>
@@ -110,7 +111,7 @@ export function CandidateVerification({ request, presetRevision }) {
         {sources.data?.length === 0 && <p>Поки немає результатів за джерелами.</p>}
         {!!sources.data?.length && <div className="group-search-table"><table>
           <caption>Знайдені імена унікальні в межах джерела. Дублікати рахуються за повторними спостереженнями.</caption>
-          <thead><tr><th>Джерело</th><th>Знайдено</th><th>Підтверджено</th><th>Канали</th><th>Дублікати</th><th>Цільові, %</th></tr></thead>
+          <thead><tr><th>Джерело</th><th>Знайдено</th><th>Цільові групи</th><th>Канали</th><th>Дублікати</th><th>Цільові, %</th></tr></thead>
           <tbody>{sources.data.map(source => <tr key={source.source}>
             <th scope="row">{source.source}</th>
             {['found', 'confirmed', 'channels', 'duplicates', 'target_percent'].map(field =>
@@ -255,7 +256,7 @@ export default function ParserWebSearch({ request, accounts, presetRevision }) {
           'Знайдено посилань': audit.data.found_links ?? 'Невідомо',
           'Унікальні кандидати': audit.data.unique_candidates,
           'Дублікати': audit.data.duplicates,
-          ...Object.fromEntries(Object.entries(checks).filter(([key]) => key !== 'duplicate')
+          ...Object.fromEntries(Object.entries(checks).filter(([key]) => !['duplicate', 'open', 'closed', 'review'].includes(key))
             .map(([key, label]) => [label, audit.data.outcomes[key] ?? 0])),
           'Успішно додано до бази': audit.data.added,
         }).map(([label, value]) => <div key={label}><dt>{label}</dt><dd>{value}</dd></div>)}

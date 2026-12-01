@@ -333,9 +333,9 @@ class GroupDiscovery:
             if expected and group is None:
                 continue
             if direct and snapshot["kind"] in ("group", "supergroup"):
-                if verify_target and snapshot.get("public_access") is False:
-                    snapshot = {**snapshot, "status": "unavailable"}
                 state = snapshot["status"]
+                if target and state == "unavailable" and snapshot.get("username") and snapshot.get("public_access") is False:
+                    state = "review"
                 diagnose("open" if state == "limited" else state, {
                     "open": "telegram_public_text_allowed", "limited": "telegram_public_text_allowed",
                     "closed": "telegram_default_text_restricted", "review": "telegram_text_rights_unknown",
@@ -394,8 +394,8 @@ class GroupDiscovery:
                     group_id=snapshot["id"], query=normalized(keyword),
                 ).on_conflict_do_nothing())
             if target:
-                category, _ = assess({**snapshot, "language": language, "country": geography,
-                                      "checked_account_id": task.account_id}, target, filters.model_dump(),
+                category, _ = assess({**evidence, "language": language, "country": geography},
+                                     target, filters.model_dump(),
                                      checked=True, account_id=task.account_id)
                 counts["target_" + category] = counts.get("target_" + category, 0) + 1
         add_event(db, run, "query_completed")

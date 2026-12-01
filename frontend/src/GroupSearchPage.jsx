@@ -10,13 +10,16 @@ const targetDefaults = { categories: '', keywords: '', stop_words: '', languages
 const targetLists = [['keywords', 'Ключові слова'], ['stop_words', 'Стоп-слова'], ['languages', 'Коди мов'],
   ['countries', 'Країни'], ['cities', 'Міста'], ['professions', 'Професії']]
 const targetViews = { confirmed: 'Підтверджені цільові групи', candidate: 'Кандидати на перевірку',
+  manual_access: 'Потребують ручної перевірки доступу',
   review: 'Потребують уточнення', irrelevant: 'Нерелевантні записи', rejected: 'Відхилені кандидати' }
+const targetGroupViews = ['target', 'confirmed', 'manual_access']
 const targetReasons = { target_match: 'Відповідає критеріям', target_kind: 'Інший тип спільноти',
   target_not_group: 'Бот або профіль', target_unavailable: 'Група недоступна', target_stop_word: 'Стоп-слово',
   target_language: 'Інша мова', target_country: 'Інша країна', target_members: 'Кількість поза діапазоном',
   target_keywords: 'Замало збігів', target_missing_evidence: 'Недостатньо даних',
   target_activity: 'Поза межами активності',
-  target_rights: 'Потрібне право обмежено', target_rights_unknown: 'Право не підтверджено',
+  target_rights: 'Публікацію обмежено', target_rights_unknown: 'Право не підтверджено',
+  target_access_required: 'Потрібна ручна перевірка умов доступу',
   telegram_bot: 'Бот', telegram_profile: 'Особистий профіль', telegram_broadcast_channel: 'Канал',
   legacy_no_verdict: 'Причина історичної перевірки невідома' }
 const lines = text => text.split(/\r?\n/).map(value => value.trim()).filter(Boolean)
@@ -47,8 +50,8 @@ const defaults = {
   language: '', geography: '', title: '', description: '', stop_words: '', min_members: '', max_members: '', max_slow_mode: '', min_online: '',
 }
 const labels = {
-  group: 'Група', supergroup: 'Супергрупа', channel: 'Канал', open: 'Відкритий чат', limited: 'Частково обмежений',
-  closed: 'Закритий чат', review: 'Потребує перевірки', unavailable: 'Недоступний', running: 'Виконується',
+  group: 'Група', supergroup: 'Супергрупа', channel: 'Канал', open: 'Типові права дозволяють текст', limited: 'Частково обмежений',
+  closed: 'Публікацію обмежено', review: 'Потребує перевірки', unavailable: 'Недоступний', running: 'Виконується',
   paused: 'На паузі', stopped: 'Зупинено', completed: 'Завершено', started: 'Пошук створено',
   query_completed: 'Запит завершено', account_unavailable: 'Акаунт недоступний', rate_limit: 'Telegram обмежив запити',
   catalog_not_found: 'Публічне ім’я групи не знайдено',
@@ -62,7 +65,7 @@ const right = value => value == null ? 'Невідомо' : value ? 'Дозво�
 const displayStatus = key => labels[key] ?? 'Невідомо'
 const canUseAccount = account => account?.enabled && account.status === 'connected'
   && ['available', 'unknown', undefined].includes(account.availability?.state)
-const counts = [['found', 'Знайдено'], ['new', 'Нові'], ['open', 'Відкриті'], ['closed', 'Закриті'],
+const counts = [['found', 'Знайдено'], ['new', 'Нові'], ['open', 'Типові права дозволяють текст'], ['closed', 'Публікацію обмежено'],
   ['review', 'На перевірку'], ['duplicates', 'Дублікати'], ['errors', 'Помилки']]
 const numericFilters = ['min_members', 'max_members', 'max_slow_mode', 'min_online', 'limit']
 
@@ -148,7 +151,7 @@ export default function GroupSearchPage({ apiUrl }) {
   const [catalogFilters, setCatalogFilters] = useState({ q: '', topic: '' })
   const [catalogOffset, setCatalogOffset] = useState(0)
   const [targetDraft, setTargetDraft] = useState(targetDefaults)
-  const [targetView, setTargetView] = useState('confirmed')
+  const [targetView, setTargetView] = useState('target')
   const [targetQuery, setTargetQuery] = useState('')
   const [targetOffset, setTargetOffset] = useState(0)
   const [targetSort, setTargetSort] = useState('recent')
@@ -393,9 +396,9 @@ export default function GroupSearchPage({ apiUrl }) {
         since: scope === 'period' && period.since ? new Date(period.since).toISOString() : null,
         until: scope === 'period' && period.until ? new Date(period.until).toISOString() : null }
       const response = await rawRequest(path, json('POST', data))
-      if (response.status === 204) return 'Немає підтверджених груп для цього обсягу експорту.'
+      if (response.status === 204) return 'Немає цільових груп для цього обсягу експорту.'
       const file = await response.blob()
-      if (!file.size) return 'Немає підтверджених груп для цього обсягу експорту.'
+      if (!file.size) return 'Немає цільових груп для цього обсягу експорту.'
       const url = URL.createObjectURL(file)
       const link = document.createElement('a')
       link.href = url; link.download = 'telegram-usernames.txt'
@@ -446,7 +449,7 @@ export default function GroupSearchPage({ apiUrl }) {
         onClick={() => savePreset()}>Зберегти пресет</button>
       <button type="button" disabled={busy || !preset || !presetName.trim()} onClick={() => savePreset(true)}>Копіювати під новою назвою</button>
       <button type="button" disabled={busy || !preset} onClick={() => perform(async () => {
-        await send(`web/preset/${preset}`); setTargetView('confirmed'); setTargetOffset(0); setTargetSelection([]); return 'Пресет застосовано.'
+        await send(`web/preset/${preset}`); setTargetView('target'); setTargetOffset(0); setTargetSelection([]); return 'Пресет застосовано.'
       })}>Застосувати пресет</button>
       <button type="button" disabled={busy || !preset} onClick={() => {
         if (window.confirm('Видалити пресет?')) perform(async () => {
@@ -478,7 +481,7 @@ export default function GroupSearchPage({ apiUrl }) {
           <Check key={key} label={`Вимагати право · ${label}`} checked={targetDraft.rights.includes(key)}
             disabled={!targetDraft.verify_writing}
             onChange={on => updateTarget('rights', on ? [...targetDraft.rights, key] : targetDraft.rights.filter(value => value !== key))} />)}
-        <Check label="Перевіряти право писати для цільового каталогу" checked={targetDraft.verify_writing}
+        <Check label="Збирати відомості про права на публікацію" checked={targetDraft.verify_writing}
           onChange={on => updateTarget('verify_writing', on)} />
         <Check label="Підтвердити права вибраного акаунта" checked={targetDraft.account_rights}
           disabled={!targetDraft.verify_writing}
@@ -645,7 +648,7 @@ export default function GroupSearchPage({ apiUrl }) {
       <button type="button" disabled={busy} onClick={() => perform(async () => {
         const response = await rawRequest(`${root}/web/bot/usernames`)
         const file = await response.blob()
-        if (!file.size) return 'Немає підтверджених груп бота за активним пресетом.'
+        if (!file.size) return 'Немає цільових груп бота за активним пресетом.'
         const url = URL.createObjectURL(file)
         const link = document.createElement('a')
         link.href = url
@@ -655,7 +658,7 @@ export default function GroupSearchPage({ apiUrl }) {
         link.remove()
         setTimeout(() => URL.revokeObjectURL(url), 30000)
         return 'TXT з іменами груп бота підготовлено.'
-      }, setBotExportFeedback)}>Вивантажити підтверджені групи бота (.txt)</button>
+      }, setBotExportFeedback)}>Вивантажити цільові групи бота (.txt)</button>
       {botExportFeedback && <p role={botExportFeedback.error ? 'alert' : 'status'}>{botExportFeedback.text}</p>}
     </details>
     <ParserWebSearch request={request} accounts={accounts.data ?? []} presetRevision={revision} />
@@ -673,7 +676,8 @@ export default function GroupSearchPage({ apiUrl }) {
       <div className="group-search-row">
         <Field label="Категорія записів"><select value={targetView} onChange={event => {
           setTargetView(event.target.value); setTargetOffset(0)
-        }}>{Object.entries(targetViews).map(([key, label]) => <option key={key} value={key}>{label}</option>)}</select></Field>
+        }}><option value="target">Усі цільові групи</option>
+          {Object.entries(targetViews).map(([key, label]) => <option key={key} value={key}>{label}</option>)}</select></Field>
         <Field label="Фільтр записів"><input value={targetQuery} maxLength={160} onChange={event => {
           setTargetQuery(event.target.value); setTargetOffset(0)
         }} /></Field>
@@ -682,7 +686,7 @@ export default function GroupSearchPage({ apiUrl }) {
         }}><option value="recent">Дата перевірки</option><option value="title">Назва</option>
           <option value="members">Учасники</option></select></Field>
         <Field label="Обсяг TXT"><select value={usernameScope} onChange={event => setUsernameScope(event.target.value)}>
-          <option value="all">Усі підтверджені за збереженими пресетами</option><option value="preset">Активний пресет</option>
+          <option value="all">Усі цільові за збереженими пресетами</option><option value="preset">Активний пресет</option>
           <option value="filter">Поточний текстовий фільтр</option><option value="selected">Вибрані групи</option>
           <option value="period">Нові за період</option>
         </select></Field>
@@ -697,9 +701,9 @@ export default function GroupSearchPage({ apiUrl }) {
       {targetCatalog.data && <>
         <dl className="group-search-metrics">{Object.entries(targetViews).map(([key, label]) =>
           <div key={key}><dt>{label}</dt><dd>{targetCatalog.data.counts[key]}</dd></div>)}</dl>
-        {targetView === 'confirmed' && <p>Уперше знайдено сьогодні (UTC) · {targetCatalog.data.new_today_utc}.
+        {targetGroupViews.includes(targetView) && <p>Уперше знайдено сьогодні (UTC) · {targetCatalog.data.new_today_utc}.
           За 24 години · {targetCatalog.data.new_24h} із цілі 500.</p>}
-        {targetView === 'confirmed' && Object.keys(targetCatalog.data.by_source ?? {}).length > 0 && <p>
+        {targetGroupViews.includes(targetView) && Object.keys(targetCatalog.data.by_source ?? {}).length > 0 && <p>
           {Object.entries(targetCatalog.data.by_source).map(([source, count]) => `${source} · ${count}`).join(' · ')}
         </p>}
         <div className="group-search-table"><table>
@@ -713,7 +717,7 @@ export default function GroupSearchPage({ apiUrl }) {
             <td>{right(item.text)}</td><td>{item.publication ? 'Підтверджено' : 'Не погоджено'}</td>
             <td>{item.checked_at ? dateLabel(item.checked_at) : 'Невідомо'}</td>
             <td>{targetReasons[item.reason] ?? 'Історичний результат'}</td>
-            <td>{targetView === 'confirmed' && <input type="checkbox" aria-label={`Вибрати @${item.username}`}
+            <td>{targetGroupViews.includes(targetView) && <input type="checkbox" aria-label={`Вибрати @${item.username}`}
               checked={targetSelection.includes(item.key)} onChange={event => setTargetSelection(event.target.checked
                 ? [...targetSelection, item.key] : targetSelection.filter(key => key !== item.key))} />}
             {item.username && ['candidate', 'review'].includes(targetView) && <button type="button" disabled={busy || active}
@@ -773,7 +777,7 @@ export default function GroupSearchPage({ apiUrl }) {
       <div className="group-search-row">
         <Field label="Назва, username, посилання або ID"><input value={search} maxLength={120} onChange={event => { setSearch(event.target.value); resetSelection() }} /></Field>
         <Field label="Показати"><select value={view} onChange={event => { setView(event.target.value); resetSelection() }}>
-          {[['open', 'Підтверджені відкриті'], ['all', 'Усі результати'], ['closed', 'Закриті'], ['review', 'Потребують перевірки'],
+          {[['open', 'Типові права дозволяють текст'], ['all', 'Усі результати'], ['closed', 'Публікацію обмежено'], ['review', 'Потребують перевірки'],
             ['unavailable', 'Недоступні']].map(([key, label]) => <option key={key} value={key}>{label}</option>)}
         </select></Field>
         <Field label="Сортувати"><select value={sort} onChange={event => { setSort(event.target.value); setOffset(0) }}>
@@ -806,7 +810,7 @@ export default function GroupSearchPage({ apiUrl }) {
       <Pager offset={offset} total={groups.data?.total ?? 0} setOffset={setOffset} />
       <div className="group-search-row">
         <Field label="Обсяг експорту"><select value={exportScope} onChange={event => setExportScope(event.target.value)}>
-          <option value="open">Підтверджені відкриті</option><option value="all">Усі групи</option>
+          <option value="open">З підтвердженим правом на текст</option><option value="all">Усі групи</option>
           <option value="filtered">Після фільтрації</option><option value="chosen">Вибрані</option>
         </select></Field>
         {['txt', 'csv', 'xlsx', 'copy'].map(format => <button key={format} type="button" disabled={busy || (exportScope === 'chosen' && !selected)}

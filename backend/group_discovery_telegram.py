@@ -82,7 +82,8 @@ def channel_snapshot(entity, full=None, *, unavailable=False, check_rights=True)
         "members": members if members is not None else entity.participants_count,
         "status": status, "rights": rights, "account_rights": account_rights,
         "public_access": bool(username and not restricted and not entity.min and entity.access_hash is not None),
-        "membership_required": bool(entity.left), "online_count": getattr(full, "online_count", None),
+        "membership_required": bool(entity.left or entity.join_to_send),
+        "join_request": bool(entity.join_request), "online_count": getattr(full, "online_count", None),
         "slow_mode": slow_mode, "admins_only": True if channel else None if public_rules is None else bool(public_rules.send_messages),
         "advertising_allowed": None,
     }

@@ -125,11 +125,16 @@ class WebSearchTests(unittest.TestCase):
         row = {"username": "sky_club", "kind": "group", "title": "Телескоп", "rights": {"text": True}}
         self.assertEqual(assess(row, astronomy, {})[0], "candidate")
         self.assertEqual(assess(row, astronomy, {}, checked=True)[0], "confirmed")
-        self.assertEqual(assess({**row, "rights": {}}, astronomy, {}, checked=True)[0], "confirmed")
         writing = astronomy.model_copy(update={"verify_writing": True})
-        self.assertEqual(assess({**row, "rights": {}}, writing, {}, checked=True)[0], "review")
-        self.assertEqual(assess({**row, "status": "closed", "rights": {"text": False}}, astronomy, {}, checked=True)[0], "confirmed")
-        self.assertEqual(assess({**row, "public_access": False}, astronomy, {}, checked=True)[0], "review")
+        for conditions in ({"rights": {}}, {"status": "closed", "rights": {"text": False}},
+                           {"public_access": False}, {"status": "unavailable", "public_access": False},
+                           {"membership_required": True},
+                           {"join_request": True}, {"captcha_required": True}):
+            for preset in (astronomy, writing):
+                with self.subTest(conditions=conditions, verify_writing=preset.verify_writing):
+                    self.assertEqual(assess({**row, **conditions}, preset, {}, checked=True)[0], "manual_access")
+                    self.assertEqual(assess({**row, **conditions, "title": "Unrelated"}, preset, {}, checked=True)[0],
+                                     "irrelevant")
 
     def test_urls_and_query_generation(self):
         self.assertEqual(username("https://t.me/s/Public_Chat/123"), "public_chat")

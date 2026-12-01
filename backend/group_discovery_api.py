@@ -15,7 +15,7 @@ from models import CoordinatorTask, RecruitingSourcePolicy, TelegramChat, Telegr
 from parser_catalog import CATALOG, iter_target_catalog, search as search_catalog, statistics as catalog_statistics
 from parser_exports import MEDIA_TYPES, csv_line, stream_xlsx
 from parser_service import write_transaction
-from parser_targets import TargetCriteria, assess
+from parser_targets import TARGET_GROUPS, TargetCriteria, assess
 from parser_web_providers import PROVIDERS
 from parser_web_search import WEB_DB, candidate_audit, configure as configure_web, observed_sources, preset_options, queries as web_queries, status as web_status
 from parser_web_providers import USERNAME
@@ -204,7 +204,7 @@ def group_discovery_router(get_db, web_path=None):
         sources = await asyncio.to_thread(observed_sources, web_database())
         names = {item.get("username") for item in accumulated}
         accumulated.extend({"username": name, "telegram_id": group.id} for name, group in groups.items() if name not in names)
-        counts = dict.fromkeys(("confirmed", "candidate", "review", "irrelevant", "rejected"), 0)
+        counts = dict.fromkeys(("confirmed", "manual_access", "candidate", "review", "irrelevant", "rejected"), 0)
         items, identities = [], set()
         for item in accumulated:
             username = item.get("username")
@@ -229,7 +229,8 @@ def group_discovery_router(get_db, web_path=None):
             else:
                 category, reason = item["audit_category"], item["audit_reason"]
             counts[category] += 1
-            if category == view and normalized(q) in normalized(f"{item.get('username') or ''} {item.get('title') or ''} {item.get('description') or ''}"):
+            matches_view = category in TARGET_GROUPS if view == "target" else category == view
+            if matches_view and normalized(q) in normalized(f"{item.get('username') or ''} {item.get('title') or ''} {item.get('description') or ''}"):
                 items.append({"key": ":".join(map(str, identity)), "username": item.get("username"),
                               "title": item.get("title"), "members": item.get("members"),
                               "kind": item.get("kind"), "reason": reason, "checked_at": item.get("checked_at"),
@@ -242,7 +243,7 @@ def group_discovery_router(get_db, web_path=None):
 
     @router.get("/presets/{preset_id}/catalog")
     async def target_catalog(preset_id: int, db: DB,
-                             view: Literal["confirmed", "candidate", "review", "irrelevant", "rejected"] = "confirmed",
+                             view: Literal["target", "confirmed", "manual_access", "candidate", "review", "irrelevant", "rejected"] = "target",
                              q: Annotated[str, Query(max_length=160)] = "",
                              offset: Annotated[int, Query(ge=0)] = 0,
                              limit: Annotated[int, Query(ge=1, le=100)] = 25,
@@ -256,9 +257,9 @@ def group_discovery_router(get_db, web_path=None):
         since = instant - timedelta(days=1)
         today = instant.replace(hour=0, minute=0, second=0, microsecond=0)
         created = [utc_value(datetime.fromisoformat(item["first_seen_at"])) for item in items
-                   if view == "confirmed" and item["first_seen_at"]]
+                   if view in {"target", *TARGET_GROUPS} and item["first_seen_at"]]
         per_source = {}
-        if view == "confirmed":
+        if view in {"target", *TARGET_GROUPS}:
             for item in items:
                 for source in item["sources"]:
                     per_source[source] = per_source.get(source, 0) + 1
@@ -275,7 +276,7 @@ def group_discovery_router(get_db, web_path=None):
         selected = set(data.selected)
         rows = []
         for identifier in preset_ids:
-            inventory, _ = await target_inventory(identifier, db, "confirmed", data.q if data.scope == "filter" else "")
+            inventory, _ = await target_inventory(identifier, db, "target", data.q if data.scope == "filter" else "")
             rows.extend(item for item in inventory if
                         (data.scope != "selected" or item["key"] in selected) and
                         (data.scope != "period" or item["first_seen_at"] and

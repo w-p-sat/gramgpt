@@ -24,7 +24,7 @@ from parser_web_search import (
     WEB_DB, cached_verdicts, candidate_audit, capture, configure, connect, control, diagnostics, engine_config, fingerprint, history, init,
     known_candidates, now, preset_options, provider_caps, queries, recent_verdict, refresh_tavily, status, tick,
 )
-from parser_targets import TargetCriteria, assess
+from parser_targets import TARGET_GROUPS, TargetCriteria, assess
 
 Provider = Literal["commoncrawl", "tavily", "serper", "exa", "wikimedia", "telediscover"]
 VerificationAction = Literal["start", "pause", "resume", "stop"]
@@ -111,6 +111,7 @@ def verification_stats(path, catalog=CATALOG, groups=(), *, include_sources=Fals
         blocked = {}
         groups_by_id = {group.id: group for group in groups}
         groups_by_name = {group.username.lower(): group for group in groups if group.username}
+        groups_by_fingerprint = {fingerprint(name): group for name, group in groups_by_name.items()}
         if target is not None:
             names, audit = queue_audit(path, db, target, filters, catalog)
             instant = now()
@@ -131,6 +132,7 @@ def verification_stats(path, catalog=CATALOG, groups=(), *, include_sources=Fals
         review_reasons = {}
         processed = 0
         confirmed = set()
+        manual_access = set()
         for row in db.execute("""
             WITH latest AS (
                 SELECT c.*,row_number() OVER(PARTITION BY c.fingerprint ORDER BY c.request_id DESC) AS rank
@@ -144,17 +146,24 @@ def verification_stats(path, catalog=CATALOG, groups=(), *, include_sources=Fals
         """):
             processed += 1
             reason = row["reason"]
-            if row["outcome"] in {"open", "closed", "review"} and reason not in {
+            # Older checks could mark a resolved public group unavailable and omit its name from the web audit.
+            historical_group = groups_by_fingerprint.get(row["fingerprint"]) if reason == "telegram_group_unavailable" else None
+            if (row["outcome"] in {"open", "closed", "review"} or historical_group) and reason not in {
                     "catalog_identity_conflict", "catalog_invalid_group"}:
                 if target is None:
-                    confirmed.add(row["telegram_id"] or row["fingerprint"])
+                    bucket = confirmed if row["outcome"] == "open" else manual_access
+                    bucket.add(row["telegram_id"] or row["fingerprint"])
                     continue
-                group = groups_by_id.get(row["telegram_id"]) if row["telegram_id"] else groups_by_name.get(row["name"])
+                group = historical_group or (groups_by_id.get(row["telegram_id"]) if row["telegram_id"]
+                                             else groups_by_name.get(row["name"]))
                 if group and group.username:
                     category, reason = assess(checked_evidence(group), target, filters, checked=True,
                                               account_id=options.get("verification_account"))
                     if category == "confirmed":
                         confirmed.add(group.id)
+                        continue
+                    if category == "manual_access":
+                        manual_access.add(group.id)
                         continue
                 else:
                     category, reason = "review", "target_missing_evidence"
@@ -166,10 +175,12 @@ def verification_stats(path, catalog=CATALOG, groups=(), *, include_sources=Fals
                             ((now() - timedelta(minutes=5)).isoformat(),)).fetchone()[0]
         sources = None
         if include_sources:
-            matched_names = {group.username.lower(): group.id for group in groups if group.id in confirmed and group.username}
-            sources = source_performance(db, catalog, confirmed, matched_names)
+            targets = confirmed | manual_access
+            matched_names = {group.username.lower(): group.id for group in groups if group.id in targets and group.username}
+            sources = source_performance(db, catalog, targets, matched_names)
         return {"state": state, "queued": queued, "eligible_queued": ready, "queue_blocked": blocked, "duplicates": duplicates,
                 "processed": processed, "confirmed": len(confirmed),
+                "manual_access": len(manual_access - confirmed),
                 "rejected": sum(reasons.values()), "reasons": reasons, "rate_per_minute": recent / 5,
                 "unconfirmed": sum(review_reasons.values()), "review_reasons": review_reasons,
                 "sources": sources}
@@ -252,23 +263,22 @@ def router(path=WEB_DB, sessions=None, *, dispatch_ready=None):
 
         if sessions is None:
             raise HTTPException(503, "Координатор недоступний")
-        names, ids = await asyncio.to_thread(bot_identifiers, path)
+        names, ids, historical = await asyncio.to_thread(bot_identifiers, path)
         options = (await asyncio.to_thread(status, path))["options"]
-        if not options.get("target") or not (names or ids):
+        if not options.get("target") or not (names or ids or historical):
             return Response(status_code=204)
         target = TargetCriteria.model_validate(options["target"])
         filters = options.get("target_filters", {})
         async with sessions() as db:
-            rows = await db.scalars(select(DiscoveredGroup).where(
-                DiscoveredGroup.username.is_not(None), DiscoveredGroup.status != "unavailable",
-            ))
+            rows = await db.scalars(select(DiscoveredGroup).where(DiscoveredGroup.username.is_not(None)))
             output = set()
             for row in rows:
                 name = row.username.lower()
-                if (name not in names and row.id not in ids) or username("https://t.me/" + name) != name:
+                if (name not in names and row.id not in ids and fingerprint(name) not in historical
+                        or username("https://t.me/" + name) != name):
                     continue
                 if assess(checked_evidence(row), target, filters, checked=True,
-                          account_id=options.get("verification_account"))[0] == "confirmed":
+                          account_id=options.get("verification_account"))[0] in TARGET_GROUPS:
                     output.add(name)
         if not output:
             return Response(status_code=204)
@@ -541,10 +551,12 @@ def bot_stats(path, run_id, provider=BOT_PROVIDER):
 
 def bot_identifiers(path):
     with closing(connect(path)) as db:
-        rows = db.execute("""SELECT c.name,i.telegram_id FROM request r JOIN web_candidate c ON c.request_id=r.id
+        rows = db.execute("""SELECT c.name,i.telegram_id,c.fingerprint,c.reason FROM request r JOIN web_candidate c ON c.request_id=r.id
             LEFT JOIN web_identity i ON i.fingerprint=c.fingerprint WHERE r.provider IN (?,?)""",
                           (BOT_PROVIDER, HISTORY_PROVIDER)).fetchall()
-    return ({row[0] for row in rows if row[0]}, {row[1] for row in rows if row[1] is not None})
+    return ({row["name"] for row in rows if row["name"]},
+            {row["telegram_id"] for row in rows if row["telegram_id"] is not None},
+            {row["fingerprint"] for row in rows if row["reason"] == "telegram_group_unavailable"})
 
 
 def bot_cursor(path, token, state=None):

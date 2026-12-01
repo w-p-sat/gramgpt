@@ -6,6 +6,7 @@ from pydantic import BaseModel, Field
 
 
 Term = Annotated[str, Field(min_length=1, max_length=160, pattern=r"\w")]
+TARGET_GROUPS = {"confirmed", "manual_access"}
 
 
 class TargetCriteria(BaseModel):
@@ -68,7 +69,9 @@ def assess(row, target, filters, *, public=False, checked=False, account_id=None
         return "rejected", "target_not_group"
     if kind == "channel" or kind and kind not in filters.get("kinds", ["group", "supergroup"]):
         return "rejected", "target_kind"
-    if row.get("status") == "unavailable":
+    if row.get("status") == "unavailable" and not (
+        checked and username and kind in {"group", "supergroup"} and row.get("public_access") is False
+    ):
         return "rejected", "target_unavailable"
     if any(has_term(text, word) for word in [*target.stop_words, *filters.get("stop_words", "").split(",")]):
         return "irrelevant", "target_stop_word"
@@ -112,16 +115,21 @@ def assess(row, target, filters, *, public=False, checked=False, account_id=None
             return "review", "target_missing_evidence"
         if bound is not None and compare(row[field], bound):
             return "irrelevant", "target_activity"
-    if row.get("public_access") is False:
-        return "review", "target_missing_evidence"
-    if not target.verify_writing:
-        return "confirmed", "target_match"
-    required_rights = set(target.rights) | {"text"}
-    account = (row.get("account_rights") or {}) if account_id is not None and row.get("checked_account_id") == account_id else {}
-    if any(rights.get(right) is False or target.account_rights and account.get(right) is False for right in required_rights):
-        return "rejected", "target_rights"
-    if any(rights.get(right) is not True or target.account_rights and account.get(right) is not True for right in required_rights):
-        return "review", "target_rights_unknown"
+    if any(row.get(flag) for flag in ("captcha_required", "membership_required", "join_request")):
+        return "manual_access", "target_access_required"
+    required_rights = {"text", *target.rights} if target.verify_writing else {"text"}
+    rights_checks = [rights]
+    if target.verify_writing and target.account_rights:
+        rights_checks.append((row.get("account_rights") or {}) if account_id is not None
+                             and row.get("checked_account_id") == account_id else {})
+    if row.get("status") == "closed" or False in rights.values() or any(
+        values.get(right) is False for values in rights_checks for right in required_rights
+    ):
+        return "manual_access", "target_rights"
+    if row.get("public_access") is False or row.get("status") in {"review", "unavailable"} or any(
+        values.get(right) is not True for values in rights_checks for right in required_rights
+    ):
+        return "manual_access", "target_rights_unknown"
     return "confirmed", "target_match"
 
 

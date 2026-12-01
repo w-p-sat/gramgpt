@@ -205,9 +205,14 @@ class GroupDiscoveryTests(unittest.IsolatedAsyncioTestCase):
             async with self.sessions() as db:
                 stamp = now().isoformat()
                 db.add(DiscoveredGroup(id=-1000001, title="Astronomy", search_title="astronomy", username="sky_group",
-                                       kind="supergroup", status="open", metadata_json={"rights": {"text": True}},
+                                       kind="supergroup", status="closed", metadata_json={"rights": {"text": False}},
                                        first_seen_at=stamp, checked_at=stamp))
                 await db.commit()
+            response = await self.api(web_client, "GET", "/web/bot/usernames")
+            self.assertEqual(response.content, b"@sky_group\n")
+            with closing(connect(web)) as db, db:
+                db.execute("UPDATE web_candidate SET outcome='unavailable', reason='telegram_group_unavailable', name=NULL "
+                           "WHERE name='sky_group'")
             response = await self.api(web_client, "GET", "/web/bot/usernames")
             self.assertEqual(response.content, b"@sky_group\n")
 
@@ -227,12 +232,16 @@ class GroupDiscoveryTests(unittest.IsolatedAsyncioTestCase):
                 await db.execute(insert(DiscoveredGroup), [
                     {"id": -n, "username": f"scope_{n}", "title": "Astronomy group",
                      "search_title": "astronomy group", "kind": "supergroup", "status": "open",
-                     "metadata_json": {"rights": {"text": True}}, "first_seen_at": stamp, "checked_at": stamp}
+                     "metadata_json": {"rights": {"text": True}, "join_request": n == 1},
+                     "first_seen_at": stamp, "checked_at": stamp}
                     for n in range(1, 10001)
                 ])
                 await db.commit()
             base = f"{ROOT}/presets/{preset.id}/usernames"
             async with fixtures.AsyncClient(transport=fixtures.ASGITransport(app=app), base_url="http://test") as client:
+                listing = (await client.get(f"{ROOT}/presets/{preset.id}/catalog?view=manual_access")).json()
+                self.assertEqual((listing["counts"]["confirmed"], listing["counts"]["manual_access"]), (9999, 1))
+                self.assertEqual([item["username"] for item in listing["items"]], ["scope_1"])
                 empty = await client.post(base, json={"scope": "selected"})
                 self.assertEqual(empty.status_code, 204)
                 self.assertNotIn("Content-Disposition", empty.headers)
@@ -447,6 +456,8 @@ class GroupDiscoveryTests(unittest.IsolatedAsyncioTestCase):
                 row = snapshot(-identifier, title, False)
                 row.update(description="", members=99 if identifier == 102 else 150,
                            public_access=identifier != 104)
+                if identifier == 104:
+                    row["status"] = "unavailable"
                 return [row]
 
             self.search.side_effect = lookup
@@ -456,10 +467,17 @@ class GroupDiscoveryTests(unittest.IsolatedAsyncioTestCase):
                     await asyncio.sleep(.1)
             await reconcile(self.sessions, web, self.catalog)
             data = (await self.api(web_client, "GET", "/web/verification")).json()
-            self.assertEqual((data["queued"], data["processed"], data["confirmed"], data["rejected"], data["unconfirmed"]),
-                             (0, 4, 1, 2, 1))
-            self.assertEqual(data["reasons"], {"target_members": 1, "telegram_group_unavailable": 1})
+            self.assertEqual((data["queued"], data["processed"], data["confirmed"], data["manual_access"],
+                              data["rejected"], data["unconfirmed"]), (0, 4, 0, 2, 1, 1))
+            self.assertEqual(data["reasons"], {"target_members": 1})
             self.assertEqual(data["review_reasons"], {"target_missing_evidence": 1})
+            with closing(connect(web)) as db, db:
+                # Simulate the records persisted by the previous unavailable classification.
+                db.execute("UPDATE web_candidate SET outcome='unavailable', reason='telegram_group_unavailable', name=NULL "
+                           "WHERE name='group_104'")
+                db.execute("UPDATE web_identity SET telegram_id=NULL WHERE telegram_id=-104")
+            historical = (await self.api(web_client, "GET", "/web/verification")).json()
+            self.assertEqual((historical["manual_access"], historical["rejected"]), (2, 1))
 
     async def test_web_verification_resumes_and_web_sources_run_during_floodwait(self):
         from models import CoordinatorTask
