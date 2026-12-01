@@ -247,14 +247,15 @@ export default function ParserWebSearch({ request, accounts, presetRevision }) {
             }} /></label>
           <label className="group-search-field">Інтервал у хвилинах<input type="number" min={15} max={43200} required
             value={form.minutes} onChange={event => update('minutes', event.target.value)} /></label></>}
-          <label className="group-search-field">Акаунт для підтвердження груп<select value={form.verification_account ?? ''}
+          {form.verification_accounts == null && <label className="group-search-field">Акаунт для підтвердження груп<select value={form.verification_account ?? ''}
             onChange={event => update('verification_account', event.target.value)}>
             <option value="">Перевірку вимкнено</option>
             {accounts.filter(account => account.enabled).map(account => <option key={account.id} value={account.id}>
               {account.name || '#' + account.id}</option>)}
-          </select></label>
+          </select></label>}
         </div>
-        <button disabled={busy || !edit}>{config.options.target ? 'Зберегти акаунт' : 'Зберегти розклад і запити'}</button>
+        {(!config.options.target || form.verification_accounts == null) &&
+          <button disabled={busy || !edit}>{config.options.target ? 'Зберегти акаунт' : 'Зберегти розклад і запити'}</button>}
       </form>
       <p>Common Crawl шукає точні URL у вебархіві. Для додавання груп потрібен акаунт і дозвіл на перевірку через координатор.
         {' · '}Очікують підтвердження: {config.pending}</p>

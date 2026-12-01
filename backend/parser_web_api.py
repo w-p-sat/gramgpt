@@ -7,7 +7,7 @@ from math import ceil
 from typing import Annotated, Literal
 
 from fastapi import APIRouter, HTTPException, Query
-from pydantic import BaseModel, Field, SecretStr
+from pydantic import BaseModel, Field, PositiveInt, SecretStr, field_validator
 from sqlalchemy import func, select
 
 from automation_control import automation_allowed, coordinator_pause_condition
@@ -17,13 +17,13 @@ from group_discovery_telegram import GroupSearchInterrupted
 from parser_search_bot import BOT_PROVIDER, HISTORY_PROVIDER, BotProtocolError, read_history_batch, search_page
 from parser_catalog import CATALOG, import_rows, iter_target_catalog, lookup_usernames
 from parser_service import write_transaction
-from models import CoordinatorControl, CoordinatorTask
+from models import CoordinatorControl, CoordinatorTask, CoordinatorTaskActivity, TelegramAccount
 from parser_source_api import control_verification
 from parser_web_providers import KEYLESS, PROVIDERS, UNAVAILABLE, username
 from parser_web_search import (
     WEB_DB, cached_verdicts, candidate_audit, capture, configure, connect, control, diagnostics, engine_config, fingerprint, history, init,
     known_candidates, now, preset_options, provider_caps, queries, read_web_findings, recent_verdict,
-    record_web_checks, refresh_tavily, status, target_key, tick, web_findings,
+    record_web_checks, refresh_tavily, status, target_key, tick, verification_accounts, verification_owners, web_findings,
 )
 from parser_targets import TARGET_GROUPS, TargetCriteria, assess
 
@@ -225,6 +225,14 @@ class Options(BaseModel):
     keywords: str = Field("", max_length=500000)
     minutes: int = Field(60, ge=15, le=43200)
     verification_account: int | None = Field(None, gt=0)
+    verification_accounts: list[PositiveInt] | None = Field(None, max_length=10)
+
+    @field_validator("verification_accounts")
+    @classmethod
+    def distinct_accounts(cls, values):
+        if values is not None and len(set(values)) != len(values):
+            raise ValueError("Акаунти мають бути унікальними")
+        return values
 
 
 class Engine(BaseModel):
@@ -411,12 +419,23 @@ def router(path=WEB_DB, sessions=None, *, dispatch_ready=None):
                 "keyless": sorted(KEYLESS)}
 
     @api.put("/settings")
-    def save(data: Options):
-        current = status(path)["options"]
-        options = data.model_dump() if current.get("preset_id") is None else {
-            **current, "verification_account": data.verification_account,
-        }
-        configure(options, path)
+    async def save(data: Options):
+        async with verification_lock:
+            current = (await asyncio.to_thread(status, path))["options"]
+            options = data.model_dump() if current.get("preset_id") is None else dict(current)
+            pool = data.verification_accounts
+            options.update(verification_accounts=pool, verification_account=(pool[0] if pool else None)
+                           if pool is not None else data.verification_account)
+            if sessions and verification_accounts(options):
+                async with sessions() as db:
+                    identifiers = verification_accounts(options)
+                    existing = set(await db.scalars(select(TelegramAccount.id).where(TelegramAccount.id.in_(identifiers))))
+                    if existing != set(identifiers):
+                        raise HTTPException(422, "Один або кілька акаунтів не знайдено")
+            try:
+                await asyncio.to_thread(configure, options, path)
+            except ValueError as error:
+                raise HTTPException(409, str(error)) from error
         return {"queries": len(queries(options))}
 
     @api.post("/preset/{preset_id}")
@@ -526,6 +545,47 @@ def router(path=WEB_DB, sessions=None, *, dispatch_ready=None):
     async def verification():
         return await read_verification_stats()
 
+    @api.get("/verification/accounts")
+    async def verification_account_stats():
+        config = await asyncio.to_thread(verification_state, path)
+        identifiers = verification_accounts(json.loads(config["options"]))
+        if not sessions or not identifiers:
+            return []
+        at = now().replace(tzinfo=None)
+        async with sessions() as db:
+            runs = list(await db.scalars(select(GroupSearchRun).where(
+                GroupSearchRun.account_id.in_(identifiers), GroupSearchRun.status.in_(ACTIVE),
+            )))
+            retry_tasks = dict((await db.execute(select(CoordinatorTask.account_id, func.max(CoordinatorTask.available_at))
+                         .where(CoordinatorTask.account_id.in_(identifiers), CoordinatorTask.task_type == "group_search",
+                                CoordinatorTask.last_error == "rate_limit", CoordinatorTask.available_at > at)
+                         .group_by(CoordinatorTask.account_id))).all())
+            running_ids = set(await db.scalars(select(CoordinatorTask.id).where(
+                CoordinatorTask.account_id.in_(identifiers), CoordinatorTask.task_type == "group_search",
+                CoordinatorTask.status == "running",
+            )))
+            stats = {row.account_id: row for row in (await db.execute(select(
+                CoordinatorTaskActivity.account_id,
+                func.count().filter(CoordinatorTaskActivity.status == "completed").label("completed"),
+                func.count().filter(CoordinatorTaskActivity.error_category == "rate_limit").label("limits"),
+            ).where(CoordinatorTaskActivity.account_id.in_(identifiers), CoordinatorTaskActivity.task_type == "group_search",
+                    CoordinatorTaskActivity.occurred_at >= at - timedelta(days=1))
+              .group_by(CoordinatorTaskActivity.account_id))).all()}
+            results = []
+            for account in identifiers:
+                assigned = [run for run in runs if run.account_id == account]
+                ready = await eligible_account(db, account)
+                retry = retry_tasks.get(account)
+                counts = stats.get(account)
+                results.append({"id": account, "state": "rate_limit" if retry else "unavailable" if not ready
+                                else "running" if any(run.task_id in running_ids for run in assigned)
+                                else "waiting" if any(run.status == "running" for run in assigned)
+                                else "paused" if assigned else "ready",
+                                "assigned": sum(len(run.queries) - run.position for run in assigned),
+                                "completed": counts.completed if counts else 0, "limits": counts.limits if counts else 0,
+                                "retry_at": retry.replace(tzinfo=timezone.utc) if retry else None})
+            return results
+
     @api.get("/verification/sources")
     async def verification_sources():
         return (await read_verification_stats(include_sources=True))["sources"]
@@ -534,13 +594,7 @@ def router(path=WEB_DB, sessions=None, *, dispatch_ready=None):
     async def change_verification(action: VerificationAction):
         async with verification_lock:
             current = await asyncio.to_thread(verification_state, path)
-            run_id = current["run_id"]
-            run = None
-            if sessions and run_id:
-                async with sessions() as db:
-                    run = await db.get(GroupSearchRun, run_id)
-                if not run or current["run_started_at"] and run.started_at != current["run_started_at"]:
-                    run_id, run = None, None
+            batches = await asyncio.to_thread(verification_batches, path, current)
             source, target = {
                 "start": ("stopped", "running"), "resume": ("paused", "running"),
                 "pause": ("running", "paused"), "stop": (current["state"], "stopped"),
@@ -553,11 +607,18 @@ def router(path=WEB_DB, sessions=None, *, dispatch_ready=None):
                 async with sessions() as db:
                     if not await db.scalar(select(automation_allowed(allow_paused=True))):
                         raise HTTPException(409, "Увімкніть загальну автоматизацію для перевірки кандидатів")
-                    account = run.account_id if run and run.status in ACTIVE else json.loads(current["options"]).get("verification_account")
-                    if not account or not await eligible_account(db, account):
+                    accounts = verification_accounts(json.loads(current["options"]))
+                    if not any([await eligible_account(db, account) for account in accounts]):
                         raise HTTPException(409, "Виберіть доступний акаунт для підтвердження груп у налаштуваннях вебпошуку")
             if sessions:
-                await control_verification(sessions, run_id, "start" if action == "resume" else action)
+                for run_id, started_at in batches:
+                    async with sessions() as db:
+                        run = await db.get(GroupSearchRun, run_id)
+                    if run and (not started_at or run.started_at == started_at):
+                        await control_verification(sessions, run_id, "start" if action == "resume" else action)
+                    if action == "stop" and run and (not started_at or run.started_at == started_at):
+                        await reconcile_batch(sessions, path, CATALOG, run_id, started_at,
+                                              pause_all=False, legacy=run_id == current["run_id"])
             await asyncio.to_thread(verification_state, path, target)
         return {"ok": True}
 
@@ -683,7 +744,7 @@ async def run_bot_page(db, task_id, run, phone, target, filters, *, path=None, c
     await db.commit()
 
 
-def pending(path, catalog=None, options=None, *, checked=()):
+def pending(path, catalog=None, options=None, *, checked=(), limit=10):
     target = TargetCriteria.model_validate(options["target"]) if options and options.get("target") is not None else None
     eligible = None
     with closing(connect(path)) as db, db:
@@ -726,15 +787,15 @@ def pending(path, catalog=None, options=None, *, checked=()):
                 SELECT username,first_id,row_number() OVER(PARTITION BY provider ORDER BY first_id,username) AS turn
                 FROM first_seen
             ) SELECT username FROM ranked GROUP BY username ORDER BY min(turn),min(first_id),username
-        """) if eligible is None or row[0] in eligible]
+        """) if row[0] not in checked and (eligible is None or row[0] in eligible)]
         if target:
             ordered.sort(key=lambda name: -audit[name]["priority_score"])
-        return ordered[:10]
+        return ordered[:limit]
 
 
-def inventory_candidates(catalog, target, filters, checked):
+def inventory_candidates(catalog, target, filters, checked, limit=10):
     return [row["username"] for row in iter_target_catalog(catalog)
-            if row["username"] not in checked and assess(row, target, filters)[0] == "candidate"][:10]
+            if row["username"] not in checked and assess(row, target, filters)[0] == "candidate"][:limit]
 
 
 def record_active_errors(path, run_id, failures):
@@ -746,8 +807,9 @@ def record_active_errors(path, run_id, failures):
 
 def release_batch(db, run_id):
     db.execute("UPDATE pending SET run_id=NULL WHERE run_id=?", (run_id,))
-    db.execute("UPDATE candidate_verification SET run_started_at=NULL WHERE id=1")
-    db.execute("UPDATE config SET run_id=NULL WHERE run_id=?", (run_id,))
+    db.execute("DELETE FROM verification_batch WHERE run_id=?", (run_id,))
+    if db.execute("UPDATE config SET run_id=NULL WHERE run_id=?", (run_id,)).rowcount:
+        db.execute("UPDATE candidate_verification SET run_started_at=NULL WHERE id=1")
 
 
 def apply_checks(path, catalog, run_id, verified, outcomes=None, *, finished=True, partial=False):
@@ -810,109 +872,154 @@ def apply_checks(path, catalog, run_id, verified, outcomes=None, *, finished=Tru
                 release_batch(db, run_id)
 
 
+def verification_batches(path, config):
+    with closing(connect(path)) as db:
+        batches = [(row["run_id"], row["started_at"]) for row in db.execute("SELECT * FROM verification_batch")]
+    if config["run_id"]:
+        batches.insert(0, (config["run_id"], config["run_started_at"]))
+    return batches
+
+
+async def reconcile_batch(sessions, path, catalog, run_id, started_at, *, pause_all, legacy):
+    async with sessions() as db:
+        run = await db.get(GroupSearchRun, run_id)
+        if not run or started_at and run.started_at != started_at:
+            with closing(connect(path)) as local, local:
+                release_batch(local, run_id)
+            return
+        if run.account_id and legacy:
+            with closing(connect(path)) as local, local:
+                local.executemany("INSERT OR IGNORE INTO verification_owner VALUES(?,?)",
+                                  ((query[1:].lower(), run.account_id) for query in run.queries if query.startswith("@")))
+        if run.status in ACTIVE:
+            failures = {}
+            for position, candidate in enumerate(run.queries):
+                result = run.counters.get("candidate_outcomes", {}).get(str(position), {})
+                if result.get("outcome") == "verification_error":
+                    failures[candidate.removeprefix("@").lower()] = result["reason"]
+            if failures:
+                await asyncio.to_thread(record_active_errors, path, run_id, failures)
+        if run.status == "paused" and pause_all:
+            await asyncio.to_thread(verification_state, path, "paused")
+        completed = run.status == "completed"
+        finished = run.status not in ACTIVE
+        names = [name.removeprefix("@").lower() for name in (run.queries if completed else run.queries[:run.position])]
+        if not names and not finished:
+            return
+        raw_outcomes = run.counters.get("candidate_outcomes", {})
+        outcomes = {name: raw_outcomes[str(pos)] for pos, name in enumerate(names) if str(pos) in raw_outcomes}
+        legacy_names = [name for name in names if name not in outcomes]
+        matches = await db.scalars(select(DiscoveredGroup).where(
+            func.lower(DiscoveredGroup.username).in_(legacy_names),
+            DiscoveredGroup.checked_at >= run.started_at,
+            DiscoveredGroup.checked_at <= (run.finished_at or now().isoformat()),
+            DiscoveredGroup.kind.in_(("group", "supergroup")), DiscoveredGroup.status != "unavailable",
+            func.json_extract(DiscoveredGroup.metadata_json, "$.checked_account_id") == run.account_id,
+        )) if legacy_names else ()
+        verified = {}
+        for row in matches:
+            name = row.username.lower()
+            if name in outcomes:
+                continue
+            verified[name] = {
+                "telegram_id": row.id, "username": row.username, "title": row.title, "description": row.description,
+                "kind": row.kind, "language": row.language, "country": row.geography, "members": row.members,
+            }
+            outcomes[name] = {"outcome": "open" if row.status == "limited" else row.status,
+                              "reason": "legacy_public_group"}
+        for name, result in outcomes.items():
+            if result.get("snapshot") and result["outcome"] in {"open", "closed", "review"}:
+                verified[name] = result["snapshot"]
+    await asyncio.to_thread(apply_checks, path, catalog, run_id, verified, outcomes,
+                            finished=finished, partial=not completed)
+
+
 async def reconcile(sessions, path, catalog):
     config = await asyncio.to_thread(verification_state, path)
-    run_id = config["run_id"]
-    if run_id:
-        async with sessions() as db:
-            run = await db.get(GroupSearchRun, run_id)
-            if not run or config["run_started_at"] and run.started_at != config["run_started_at"]:
-                with closing(connect(path)) as local, local:
-                    release_batch(local, run_id)
-                return
-            if run.status in ACTIVE:
-                failures = {}
-                for position, candidate in enumerate(run.queries):
-                    result = run.counters.get("candidate_outcomes", {}).get(str(position), {})
-                    if result.get("outcome") == "verification_error":
-                        failures[candidate.removeprefix("@").lower()] = result["reason"]
-                if failures:
-                    await asyncio.to_thread(record_active_errors, path, run_id, failures)
-            if run.status == "paused" and config["state"] == "running":
-                await asyncio.to_thread(verification_state, path, "paused")
-            completed = run.status == "completed"
-            finished = run.status not in ACTIVE
-            names = [name.removeprefix("@").lower() for name in (run.queries if completed else run.queries[:run.position])]
-            raw_outcomes = run.counters.get("candidate_outcomes", {})
-            outcomes = {name: raw_outcomes[str(pos)] for pos, name in enumerate(names) if str(pos) in raw_outcomes}
-            legacy_names = [name for name in names if name not in outcomes]
-            matches = await db.scalars(select(DiscoveredGroup).where(
-                func.lower(DiscoveredGroup.username).in_(legacy_names),
-                DiscoveredGroup.checked_at >= run.started_at,
-                DiscoveredGroup.checked_at <= (run.finished_at or now().isoformat()),
-                DiscoveredGroup.kind.in_(("group", "supergroup")), DiscoveredGroup.status != "unavailable",
-                func.json_extract(DiscoveredGroup.metadata_json, "$.checked_account_id") == run.account_id,
-            ))
-            verified = {}
-            for row in matches:
-                name = row.username.lower()
-                if name in outcomes:
-                    continue
-                verified[name] = {
-                    "telegram_id": row.id, "username": row.username, "title": row.title, "description": row.description,
-                    "kind": row.kind, "language": row.language, "country": row.geography, "members": row.members,
-                }
-                outcomes[name] = {"outcome": "open" if row.status == "limited" else row.status,
-                                  "reason": "legacy_public_group"}
-            for name, result in outcomes.items():
-                if result.get("snapshot") and result["outcome"] in {"open", "closed", "review"}:
-                    verified[name] = result["snapshot"]
-        await asyncio.to_thread(apply_checks, path, catalog, run_id, verified, outcomes,
-                                finished=finished, partial=not completed)
+    batches = await asyncio.to_thread(verification_batches, path, config)
+    for run_id, started_at in batches:
+        await reconcile_batch(sessions, path, catalog, run_id, started_at,
+                              pause_all=run_id == config["run_id"] and config["state"] == "running",
+                              legacy=run_id == config["run_id"])
+    if config["run_id"]:
         return
     if config["state"] != "running":
         return
     options = json.loads(config["options"])
-    account = options.get("verification_account")
+    accounts = verification_accounts(options)
     target = TargetCriteria.model_validate(options["target"]) if options.get("target") is not None else None
     criteria = options.get("target_filters", {})
     kinds = [kind for kind in criteria.get("kinds", ["group", "supergroup"]) if kind != "channel"]
-    if not account or not kinds:
+    if not accounts or not kinds:
         return
     async with sessions() as db:
         await write_transaction(db)
-        if (not await db.scalar(select(automation_allowed())) or not await eligible_account(db, account)
-                or await db.scalar(select(GroupSearchRun.id).where(
-                    GroupSearchRun.status.in_(ACTIVE),
-                    (func.coalesce(func.json_extract(GroupSearchRun.filters, "$." + AUTOMATIC_PRESET), 0)
-                     != (options.get("preset_id") or -1)) | (GroupSearchRun.account_id != account),
-                ).limit(1))):
+        if not await db.scalar(select(automation_allowed())):
             return
-        recent = set()
+        runs = list(await db.scalars(select(GroupSearchRun).where(GroupSearchRun.status.in_(ACTIVE))))
+        if any(not run.filters.get(WEB_VERIFICATION)
+               and (run.filters.get(AUTOMATIC_PRESET) != (options.get("preset_id") or -1)
+                    or run.account_id not in accounts) for run in runs):
+            return
+        blocked = {run.account_id for run in runs if run.filters.get(WEB_VERIFICATION)}
+        available = [account for account in accounts if account not in blocked and await eligible_account(db, account)]
+        if not available:
+            return
+        checked = {query[1:].lower() for run in runs for query in run.queries if query.startswith("@")}
         if target:
-            cached = select(func.lower(DiscoveredGroup.username)).where(
+            checked.update(await db.scalars(select(func.lower(DiscoveredGroup.username)).where(
                 DiscoveredGroup.username.is_not(None), DiscoveredGroup.checked_at >= (now() - timedelta(days=7)).isoformat(),
-            )
-            if target.verify_writing and target.account_rights:
-                cached = cached.where(func.json_extract(DiscoveredGroup.metadata_json, "$.checked_account_id") == account)
-            recent = set(await db.scalars(cached))
-        names = await asyncio.to_thread(pending, path, catalog, options, checked=recent)
+            )))
+        owners = await asyncio.to_thread(verification_owners, path)
+        excluded = checked | {name for name, owner in owners.items() if owner not in available}
+        names = await asyncio.to_thread(pending, path, catalog, options, checked=excluded, limit=None)
         if target and not names:
-            checked = set(await db.scalars(select(func.lower(DiscoveredGroup.username))
+            excluded.update(await db.scalars(select(func.lower(DiscoveredGroup.username))
                                            .where(DiscoveredGroup.username.is_not(None))))
-            runs = await db.scalars(select(GroupSearchRun).where(
+            historical = await db.scalars(select(GroupSearchRun).where(
                 func.json_extract(GroupSearchRun.filters, "$.target").is_not(None),
             ))
-            checked.update(query.removeprefix("@").lower() for run in runs
-                           for position, query in enumerate(run.queries[:run.position])
-                           if query.startswith("@") and str(position) in run.counters.get("candidate_outcomes", {}))
+            excluded.update(query[1:].lower() for run in historical
+                            for position, query in enumerate(run.queries[:run.position])
+                            if query.startswith("@") and (result := run.counters.get("candidate_outcomes", {}).get(str(position)))
+                            and result.get("outcome") != "web_resolved")
             findings = await asyncio.to_thread(read_web_findings, path, target, criteria)
-            checked.update(name for name, item in findings.items()
-                           if item["category"] in {*TARGET_GROUPS, "irrelevant", "rejected"})
-            names = await asyncio.to_thread(inventory_candidates, catalog, target, criteria, checked)
-        if not names:
-            return
-        filters = SearchFilters.model_validate({**criteria, "kinds": kinds, "check_rights": target.verify_writing
-                                                if target else True})
-        run = await new_run(db, SearchOptions(account_id=account, queries=["@" + name for name in names],
-                                             filters=filters, target=target))
-        run.filters = {**run.filters, WEB_VERIFICATION: True}
-        with closing(connect(path)) as local, local:
-            local.executemany("UPDATE pending SET run_id=? WHERE username=? AND run_id IS NULL",
-                              ((run.id, name) for name in names))
-            local.execute("UPDATE config SET run_id=? WHERE id=1", (run.id,))
-            local.execute("UPDATE candidate_verification SET run_started_at=? WHERE id=1", (run.started_at,))
+            excluded.update(name for name, item in findings.items()
+                            if item["category"] in {*TARGET_GROUPS, "irrelevant", "rejected"})
+            names = await asyncio.to_thread(inventory_candidates, catalog, target, criteria, excluded, None)
+        for account, names in distribute_candidates(available, names, owners).items():
+            if not names:
+                continue
+            filters = SearchFilters.model_validate({**criteria, "kinds": kinds, "check_rights": target.verify_writing
+                                                    if target else True})
+            run = await new_run(db, SearchOptions(account_id=account, queries=["@" + name for name in names],
+                                                 filters=filters, target=target))
+            run.filters = {**run.filters, WEB_VERIFICATION: True}
+            with closing(connect(path)) as local, local:
+                local.executemany("INSERT OR IGNORE INTO verification_owner VALUES(?,?)",
+                                  ((name, account) for name in names))
+                local.executemany("UPDATE pending SET run_id=? WHERE username=? AND run_id IS NULL",
+                                  ((run.id, name) for name in names))
+                if len(accounts) == 1:
+                    local.execute("UPDATE config SET run_id=? WHERE id=1", (run.id,))
+                    local.execute("UPDATE candidate_verification SET run_started_at=? WHERE id=1", (run.started_at,))
+                else:
+                    local.execute("INSERT INTO verification_batch VALUES(?,?)", (run.id, run.started_at))
         await db.commit()
+
+
+def distribute_candidates(accounts, names, owners):
+    assigned = {account: [] for account in accounts}
+    for name in names:
+        owner = owners.get(name)
+        if owner in assigned and len(assigned[owner]) < 10:
+            assigned[owner].append(name)
+    for name in names:
+        if name not in owners:
+            account = min(assigned, key=lambda identifier: len(assigned[identifier]))
+            if len(assigned[account]) < 10:
+                assigned[account].append(name)
+    return assigned
 
 
 @asynccontextmanager
@@ -921,6 +1028,13 @@ async def worker(sessions, path=WEB_DB, catalog=CATALOG):
     current = await asyncio.to_thread(verification_state, path)
     if current["state"] == "running":
         await asyncio.to_thread(verification_state, path, "paused")
+    for run_id, started_at in await asyncio.to_thread(verification_batches, path, current):
+        if run_id == current["run_id"]:
+            continue
+        async with sessions() as db:
+            batch = await db.get(GroupSearchRun, run_id)
+        if batch and batch.started_at == started_at:
+            await control_verification(sessions, run_id, "pause")
     if current["run_id"]:
         async with sessions() as db:
             run = await db.get(GroupSearchRun, current["run_id"])

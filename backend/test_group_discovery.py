@@ -608,6 +608,131 @@ class GroupDiscoveryTests(unittest.IsolatedAsyncioTestCase):
             self.assertIsNone(db.execute("SELECT run_id FROM pending WHERE username='late_evidence'").fetchone()[0])
             self.assertEqual(db.execute("SELECT count(*) FROM candidate_completion").fetchone()[0], 0)
 
+    async def test_verification_pool_throughput_and_candidate_ownership(self):
+        from time import perf_counter
+        from group_discovery_service import GroupDiscovery
+        from parser_web_api import verification_state
+        coordinator = fixtures.main.account_coordinator
+        discovery = GroupDiscovery(coordinator)
+        settings = {**coordinator.get_settings(), "task_concurrency": 8}
+        async with self.backend():
+            async with self.sessions() as db:
+                db.add_all(TelegramAccount(id=i, name=f"Fixture {i}", phone=f"{i:06}", status="connected")
+                           for i in range(1, 11))
+                await db.commit()
+            for count in (1, 5, 10):
+                with self.subTest(accounts=count):
+                    web = self.catalog.with_name(f"pool_{count}.db")
+                    init_web(web)
+                    configure_web({"verification_accounts": list(range(1, count + 1))}, web)
+                    verification_state(web, "running")
+                    seen = {}
+                    active = peak = claimed = 0
+
+                    async def lookup(phone, *, username, **kwargs):
+                        nonlocal active, peak
+                        self.assertNotIn(username, seen)
+                        seen[username] = int(phone)
+                        active += 1
+                        peak = max(peak, active)
+                        await asyncio.sleep(.075)
+                        active -= 1
+                        return [snapshot(-int(username.split("_")[-1]), "Astronomy group", True)]
+
+                    self.search.side_effect = lookup
+                    links = [f"https://t.me/group_{count * 100 + i}" for i in range(20)]
+                    with closing(connect(web)) as local, local:
+                        for request in (1, 2):
+                            local.execute("""INSERT INTO request(id,provider,query,at,cycle,status)
+                                VALUES(?,'wikimedia','fixture',?,'fixture','ok')""", (request, now().isoformat()))
+                            names = capture(local, request, links, {})
+                            local.executemany("INSERT INTO pending(request_id,username) VALUES(?,?)",
+                                              ((request, name) for name in names))
+
+                    async def execute(task):
+                        async with self.sessions() as db:
+                            await discovery.search_task(db, task)
+                            await coordinator.finish_task(db, task.id, attempt=task.attempts, success=True)
+
+                    start = perf_counter()
+                    async with asyncio.timeout(75):
+                        while len(seen) < 20:
+                            await reconcile(self.sessions, web, self.catalog)
+                            tasks = []
+                            async with self.sessions() as db:
+                                await discovery.prepare(db, settings, count)
+                                for _ in range(min(count, settings["task_concurrency"])):
+                                    task = await coordinator.claim_task(db, ("group_search",), settings=settings)
+                                    if task is None:
+                                        break
+                                    tasks.append(task)
+                            if not tasks:
+                                continue
+                            claimed = max(claimed, len(tasks))
+                            await asyncio.gather(*(execute(task) for task in tasks))
+                    await reconcile(self.sessions, web, self.catalog)
+                    elapsed = perf_counter() - start
+                    self.assertEqual(claimed, min(count, settings["task_concurrency"]))
+                    self.assertGreaterEqual(peak, min(count, 2))
+                    self.assertLessEqual(peak, claimed)
+                    self.assertEqual(len(set(seen.values())), count)
+                    with closing(connect(web)) as local:
+                        self.assertEqual(dict(local.execute("SELECT * FROM verification_owner")), seen)
+                        self.assertEqual(local.execute("SELECT count(*) FROM candidate_completion").fetchone()[0], 20)
+                        self.assertEqual(local.execute("SELECT count(*) FROM pending").fetchone()[0], 0)
+                    print(f"POOL {count}: 20 unique checks in {elapsed:.3f}s, {20 / elapsed:.2f} checks/s, "
+                          f"claimed {claimed}, simulated lookup peak {peak}", flush=True)
+
+    async def test_verification_pool_preserves_floodwait_owner(self):
+        from group_discovery_service import GroupDiscovery
+        from parser_web_api import verification_state
+        coordinator = fixtures.main.account_coordinator
+        discovery = GroupDiscovery(coordinator)
+        settings = {**coordinator.get_settings(), "task_max_retries": 0}
+        web = self.catalog.with_name("pool_wait.db")
+        init_web(web)
+        app = FastAPI()
+        app.include_router(web_router(web, self.sessions))
+        async with self.backend(), fixtures.AsyncClient(transport=fixtures.ASGITransport(app=app),
+                                                        base_url="http://test") as client:
+            await self.seed()
+            async with self.sessions() as db:
+                db.add(TelegramAccount(id=2, name="Fixture 2", phone="000002", status="connected"))
+                await db.commit()
+            await self.api(client, "PUT", "/web/settings", 422, json={"verification_accounts": [1] * 11})
+            await self.api(client, "PUT", "/web/settings", 422, json={"verification_accounts": [1, 1]})
+            await self.api(client, "PUT", "/web/settings", json={"verification_accounts": [1, 2]})
+            verification_state(web, "running")
+            with closing(connect(web)) as local, local:
+                local.execute("""INSERT INTO request(id,provider,query,at,cycle,status)
+                    VALUES(1,'wikimedia','fixture',?,'fixture','ok')""", (now().isoformat(),))
+                names = capture(local, 1, ["https://t.me/group_101", "https://t.me/group_102"], {})
+                local.executemany("INSERT INTO pending(request_id,username) VALUES(1,?)", ((name,) for name in names))
+            await reconcile(self.sessions, web, self.catalog)
+            async with self.sessions() as db:
+                await discovery.prepare(db, settings, 2)
+                task = await coordinator.claim_task(db, ("group_search",), settings=settings)
+                self.assertEqual(task.account_id, 1)
+                with patch.object(coordinator, "get_settings", return_value=settings):
+                    await coordinator.fail_task(db, task.id, attempt=task.attempts, error=DialogSyncError("rate_limit", 60))
+                self.assertIsNone(await coordinator.claim_task(db, ("group_search",), settings=settings))
+            statuses = (await self.api(client, "GET", "/web/verification/accounts")).json()
+            self.assertEqual([(row["state"], row["assigned"]) for row in statuses], [("rate_limit", 1), ("waiting", 1)])
+            self.assertIsNotNone(statuses[0]["retry_at"])
+            await self.api(client, "PUT", "/web/settings", 409, json={"verification_accounts": [2]})
+            async with web_worker(self.sessions, web, self.catalog):
+                current = (await self.api(client, "GET", "/web/verification")).json()
+                self.assertEqual(current["state"], "paused")
+                async with self.sessions() as db:
+                    self.assertEqual(list(await db.scalars(select(GroupSearchRun.status).order_by(GroupSearchRun.id))),
+                                     ["paused", "paused"])
+            await self.api(client, "POST", "/web/verification/stop")
+            await self.api(client, "PUT", "/web/settings", json={"verification_accounts": [2]})
+            with closing(connect(web)) as local:
+                self.assertEqual(dict(local.execute("SELECT * FROM verification_owner")), {"group_101": 1, "group_102": 2})
+                self.assertEqual(local.execute("SELECT count(*) FROM pending WHERE run_id IS NULL").fetchone()[0], 2)
+        self.search.assert_not_awaited()
+
     async def test_web_candidate_controls_preserve_progress_and_respect_floodwait(self):
         web = self.catalog.with_name("verification_web.db")
         init_web(web)

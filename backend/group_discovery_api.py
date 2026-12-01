@@ -17,7 +17,7 @@ from parser_exports import MEDIA_TYPES, csv_line, stream_xlsx
 from parser_service import write_transaction
 from parser_targets import TARGET_GROUPS, TargetCriteria, assess
 from parser_web_providers import PROVIDERS
-from parser_web_search import WEB_DB, candidate_audit, configure as configure_web, observed_sources, preset_options, queries as web_queries, read_web_findings, status as web_status
+from parser_web_search import WEB_DB, candidate_audit, configure as configure_web, observed_sources, preset_options, queries as web_queries, read_web_findings, status as web_status, verification_owners
 from parser_web_providers import USERNAME
 
 GroupView = Literal["open", "all", "closed", "review", "unavailable"]
@@ -490,11 +490,18 @@ def group_discovery_router(get_db, web_path=None):
             for existing in active:
                 if existing.filters.get(AUTOMATIC_PRESET) == preset_id and not existing.filters.get(SEARCH_BOT):
                     return run_data(existing)
-            account = account or current.get("verification_account")
-            if any(row.account_id != account or not (row.filters.get(WEB_VERIFICATION) or
-                   (row.filters.get(SEARCH_BOT) and row.filters.get(AUTOMATIC_PRESET) == preset_id)) for row in active):
+            pool = current.get("verification_accounts")
+            account = (next(iter(pool), None) if pool is not None
+                       else account or current.get("verification_account"))
+            if any(not (row.filters.get(WEB_VERIFICATION) and row.account_id in (pool or [account]) or
+                   (row.account_id == account and row.filters.get(SEARCH_BOT)
+                    and row.filters.get(AUTOMATIC_PRESET) == preset_id)) for row in active):
                 raise HTTPException(409, "Завершіть попередній пошук перед запуском пресету")
         else:
+            path = web_database()
+            current = (await asyncio.to_thread(web_status, path))["options"] if path.exists() else {}
+            if current.get("preset_id") == preset_id and current.get("verification_accounts") is not None:
+                account = next(iter(current["verification_accounts"]), None)
             await require_idle(db)
         await require_account(db, account)
         run = await new_run(db, SearchOptions.model_validate({**options, "account_id": account}))
@@ -519,7 +526,13 @@ def group_discovery_router(get_db, web_path=None):
         if category not in {"candidate", "review"} or name in await target_rejections(db):
             raise HTTPException(409, "Запис не очікує перевірки за цим пресетом")
         await require_idle(db)
-        account = preset.options.get("account_id") or data.account_id
+        path = web_database()
+        owner = (await asyncio.to_thread(verification_owners, path)).get(name)
+        if owner and path.exists():
+            pool = (await asyncio.to_thread(web_status, path))["options"].get("verification_accounts")
+            if pool is not None and owner not in pool:
+                raise HTTPException(409, "Кандидата закріплено за акаунтом, якого немає у вибраному списку")
+        account = owner or data.account_id or preset.options.get("account_id")
         await require_account(db, account)
         run = await new_run(db, SearchOptions(account_id=account, queries=["@" + name], target=target,
                             filters=SearchFilters(kinds=["group", "supergroup"], check_rights=True,

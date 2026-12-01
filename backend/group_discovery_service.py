@@ -14,7 +14,7 @@ from models import CoordinatorTask, CoordinatorTaskActivity, TelegramAccount, Te
 from parser_catalog import CATALOG, lookup_usernames, search as search_catalog
 from parser_service import write_transaction
 from parser_targets import TARGET_GROUPS, TargetCriteria, assess
-from parser_web_search import WEB_DB, read_web_findings
+from parser_web_search import WEB_DB, read_web_findings, verification_owners
 from telegram_service import DialogSyncError
 
 ACTIVE = ("running", "paused")
@@ -29,7 +29,12 @@ async def verification_spacing(db, account_id, instant):
     ).where(CoordinatorTaskActivity.account_id == account_id,
             CoordinatorTaskActivity.task_type == "group_search",
             CoordinatorTaskActivity.occurred_at >= since))).one()
-    return last + timedelta(seconds=min(60, 2 ** (1 + min(waits, 5)))) if last else None
+    deadline = await db.scalar(select(func.max(CoordinatorTask.available_at)).where(
+        CoordinatorTask.account_id == account_id, CoordinatorTask.task_type == "group_search",
+        CoordinatorTask.last_error == "rate_limit", CoordinatorTask.available_at > instant.replace(tzinfo=None),
+    ))
+    adaptive = last + timedelta(seconds=min(60, 2 ** (1 + min(waits, 5)))) if last else None
+    return max((stamp for stamp in (deadline, adaptive) if stamp is not None), default=None)
 COUNTRIES = {
     "Україна": ("україна", "україні", "ukraine"), "Польща": ("польща", "польщі", "польше", "poland"),
     "Німеччина": ("німеччина", "німеччині", "германии", "germany", "deutschland"),
@@ -180,11 +185,13 @@ class GroupDiscovery:
                 options = SearchOptions.model_validate(preset.options)
                 if await eligible_account(db, options.account_id):
                     await new_run(db, options)
-        run = await db.scalar(select(GroupSearchRun).where(GroupSearchRun.status == "running").order_by(
+        runs = await db.scalars(select(GroupSearchRun).outerjoin(CoordinatorTask, GroupSearchRun.task_id == CoordinatorTask.id)
+            .where(GroupSearchRun.status == "running",
+                   (GroupSearchRun.task_id.is_(None)) | CoordinatorTask.status.in_(("failed", "completed"))).order_by(
             func.coalesce(func.json_extract(GroupSearchRun.counters, "$.dispatched_at"), GroupSearchRun.started_at),
             GroupSearchRun.id,
-        ).limit(1))
-        if run is not None:
+        ).limit(slots))
+        for run in runs:
             task = await db.get(CoordinatorTask, run.task_id) if run.task_id is not None else None
             if not await eligible_account(db, run.account_id):
                 run.status = "paused"
@@ -202,11 +209,10 @@ class GroupDiscovery:
                         target_account_id=run.account_id,
                     )
                     run.task_id = task.id
-                    if run.filters.get(WEB_VERIFICATION):
-                        task.available_at = await verification_spacing(db, run.account_id, timestamp)
+                    task.available_at = await verification_spacing(db, run.account_id, timestamp)
                     run.counters = {**run.counters, "dispatched_at": timestamp.isoformat()}
                 except CoordinatorQueueFull:
-                    pass
+                    break
         await db.commit()
 
     async def search_task(self, db, task):
@@ -229,6 +235,7 @@ class GroupDiscovery:
         coordinated = bool(run.filters.get(AUTOMATIC_PRESET)) and not keyword.startswith("@")
         verify_target = bool(run.filters.get(WEB_VERIFICATION) and target)
         recent = set()
+        owners = {}
         if coordinated:
             cached = select(DiscoveredGroup.id).where(DiscoveredGroup.checked_at >= (now() - timedelta(days=7)).isoformat())
             if target and target.verify_writing and target.account_rights:
@@ -237,7 +244,7 @@ class GroupDiscovery:
         criteria = filters.model_dump()
 
         def inspect_candidate(peer_id, title, name, kind):
-            if peer_id in recent:
+            if peer_id in recent or owners.get(name.lower(), task.account_id) != task.account_id:
                 return False
             outcome, _ = assess({"title": title, "username": name, "kind": kind}, target, criteria, public=True)
             return outcome not in {"irrelevant", "rejected"}
@@ -257,6 +264,8 @@ class GroupDiscovery:
 
         await db.rollback()
 
+        if coordinated and target:
+            owners = await asyncio.to_thread(verification_owners, CATALOG.with_name(WEB_DB.name))
         if verify_target and not expected and keyword.startswith("@"):
             findings = await asyncio.to_thread(read_web_findings, CATALOG.with_name(WEB_DB.name), target, criteria)
             finding = findings.get(keyword[1:].lower())

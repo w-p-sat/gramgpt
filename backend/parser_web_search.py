@@ -69,6 +69,12 @@ CREATE TABLE IF NOT EXISTS candidate_verification (
     id INTEGER PRIMARY KEY CHECK(id=1), state TEXT NOT NULL DEFAULT 'stopped', run_started_at TEXT
 );
 INSERT OR IGNORE INTO candidate_verification(id) VALUES (1);
+CREATE TABLE IF NOT EXISTS verification_batch (
+    run_id INTEGER PRIMARY KEY, started_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS verification_owner (
+    username TEXT PRIMARY KEY COLLATE NOCASE, account_id INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS candidate_completion (
     request_id INTEGER NOT NULL, fingerprint TEXT NOT NULL, checked_at TEXT NOT NULL,
     PRIMARY KEY(request_id,fingerprint)
@@ -274,8 +280,9 @@ def configure(options, path=WEB_DB, *, selection=False):
         if selection and (config["state"] == "running" or db.execute(
                 "SELECT 1 FROM candidate_verification WHERE state='running'").fetchone()):
             raise ValueError("Призупиніть вебпошук і перевірку перед зміною пресету")
-        if selection and config["run_id"] and any(prior.get(key) != options.get(key) for key in
-                ("preset_id", "target", "target_filters", "verification_account")):
+        active_batch = config["run_id"] or db.execute("SELECT 1 FROM verification_batch LIMIT 1").fetchone()
+        if active_batch and any(prior.get(key) != options.get(key) for key in
+                ("preset_id", "target", "target_filters", "verification_account", "verification_accounts")):
             raise ValueError("Зупиніть поточну партію перевірки перед зміною пресету")
         db.execute("UPDATE config SET options=? WHERE id=1", (json.dumps(options, ensure_ascii=False),))
         refresh_schedule(db, options)
@@ -386,12 +393,30 @@ def active_target(path=WEB_DB):
             options.get("target_filters", {}))
 
 
+def verification_accounts(options):
+    pool = options.get("verification_accounts")
+    if pool is not None:
+        return pool
+    return [options["verification_account"]] if options.get("verification_account") else []
+
+
+def verification_owners(path):
+    if not path.exists():
+        return {}
+    with closing(connect(path)) as db:
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE name='verification_owner'").fetchone():
+            return {}
+        return dict(db.execute("SELECT username,account_id FROM verification_owner"))
+
+
 def preset_options(current, preset):
     options = preset.options
     target = TargetCriteria.model_validate(options.get("target") or {"keywords": options["queries"]})
     return {**current, "preset_id": preset.id, "preset_name": preset.name, "target": target.model_dump(),
             "target_filters": {**options.get("filters", {}), "check_rights": target.verify_writing},
-            "verification_account": options.get("account_id") or current.get("verification_account"),
+            "verification_account": (next(iter(verification_accounts(current)), None)
+                                     if current.get("verification_accounts") is not None
+                                     else options.get("account_id") or current.get("verification_account")),
             "minutes": target.minutes}
 
 

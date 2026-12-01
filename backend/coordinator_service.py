@@ -431,7 +431,9 @@ class AccountCoordinator:
             )
             .values(
                 status=case((can_retry, "pending"), else_="failed"), last_error=category,
-                available_at=case((can_retry, available_at)), finished_at=case((~can_retry, now)),
+                available_at=case((can_retry, available_at),
+                                  (and_(literal(category == "rate_limit"), CoordinatorTask.task_type == "group_search"),
+                                   available_at)), finished_at=case((~can_retry, now)),
             )
             .returning(CoordinatorTask)
         )

@@ -55,6 +55,7 @@ const labels = {
   group: 'Група', supergroup: 'Супергрупа', channel: 'Канал', open: 'Типові права дозволяють текст', limited: 'Частково обмежений',
   closed: 'Публікацію обмежено', review: 'Потребує перевірки', unavailable: 'Недоступний', running: 'Виконується',
   paused: 'На паузі', stopped: 'Зупинено', completed: 'Завершено', started: 'Пошук створено',
+  ready: 'Готовий', waiting: 'Очікує виконання',
   query_completed: 'Запит завершено', account_unavailable: 'Акаунт недоступний', rate_limit: 'Telegram обмежив запити',
   web_resolved: 'Перевірено через веб',
   catalog_not_found: 'Публічне ім’я групи не знайдено',
@@ -87,21 +88,23 @@ function Modal({ title, children, onClose }) {
 }
 
 function AccountPicker({ accounts, request, selected, choose, reload, onClose }) {
+  const [picked, setPicked] = useState(selected)
   const [query, setQuery] = useState('')
   const [message, setMessage] = useState('')
   const [busy, setBusy] = useState(false)
   const [offset, setOffset] = useState(0)
   const filtered = accounts.filter(account => [account.id, account.name, account.phone, account.username]
     .some(value => String(value ?? '').toLocaleLowerCase('uk').includes(query.trim().toLocaleLowerCase('uk'))))
-  return <Modal title="Вибір акаунта" onClose={onClose}>
+  return <Modal title="Вибір акаунтів парсера" onClose={onClose}>
+    <p>Вибрано {picked.length} із 10. Перший акаунт використовується для внутрішнього пошуку за ключовими словами.</p>
     <Field label="Номер телефону, ID або username"><input value={query} onChange={event => {
       setQuery(event.target.value); setOffset(0)
     }} /></Field>
     {message && <p role="status">{message}</p>}
     {filtered.slice(offset, offset + 25).map(account => <div className="group-search-account" key={account.id}>
-      <Check label={`${account.name || account.phone} · #${account.id}`} checked={selected === account.id}
-        disabled={!canUseAccount(account)}
-        onChange={checked => choose(checked ? account.id : 0)} />
+      <Check label={`${account.name || account.phone} · #${account.id}`} checked={picked.includes(account.id)}
+        disabled={!picked.includes(account.id) && (!canUseAccount(account) || picked.length >= 10)}
+        onChange={checked => setPicked(current => checked ? [...current, account.id] : current.filter(id => id !== account.id))} />
       <small>{account.status === 'connected' ? 'Підключено' : 'Не підключено'} · {displayStatus(account.availability?.state)}
         {account.availability?.last_success_at && ` · ${dateLabel(account.availability.last_success_at)}`}</small>
       <button type="button" disabled={busy} onClick={async () => {
@@ -116,6 +119,11 @@ function AccountPicker({ accounts, request, selected, choose, reload, onClose })
     </div>)}
     {!filtered.length && <p>Акаунтів не знайдено.</p>}
     <Pager offset={offset} total={filtered.length} setOffset={setOffset} />
+    <button type="button" className="group-search-primary" disabled={busy} onClick={async () => {
+      setBusy(true)
+      try { await choose(picked); onClose() }
+      catch (error) { setMessage(error.message); setBusy(false) }
+    }}>Зберегти акаунти</button>
   </Modal>
 }
 
@@ -133,7 +141,7 @@ function Rights({ rights }) {
 }
 
 export default function GroupSearchPage({ apiUrl }) {
-  const [account, setAccount] = useState(() => Number(localStorage.getItem('gramgpt.groupSearch.account')) || 0)
+  const [legacyAccount, setLegacyAccount] = useState(() => Number(localStorage.getItem('gramgpt.groupSearch.account')) || 0)
   const [showAccounts, setShowAccounts] = useState(false)
   const [queries, setQueries] = useState('')
   const [filters, setFilters] = useState(defaults)
@@ -196,6 +204,10 @@ export default function GroupSearchPage({ apiUrl }) {
   const accounts = useData(request, 'accounts', revision)
   const coordinator = useData(request, 'coordinator/status', revision, 3000)
   const webSettings = useData(request, root + '/web/settings', revision, 5000)
+  const accountStats = useData(request, root + '/web/verification/accounts', revision, 5000)
+  const fallbackAccount = legacyAccount || webSettings.data?.options?.verification_account
+  const selectedAccounts = webSettings.data?.options?.verification_accounts ?? (fallbackAccount ? [fallbackAccount] : [])
+  const account = selectedAccounts[0] ?? 0
   const activePreset = webSettings.data?.options?.preset_id
   const targetCatalog = useData(request, activePreset ? route(`${root}/presets/${activePreset}/catalog`, {
     view: targetView, q: targetQuery, offset: targetOffset, limit: pageSize, sort: targetSort,
@@ -231,7 +243,13 @@ export default function GroupSearchPage({ apiUrl }) {
     setCatalogOffset(0)
   }
   const resetSelection = () => { setIds([]); setAll(false); setOffset(0) }
-  const chooseAccount = id => { setAccount(id); localStorage.setItem('gramgpt.groupSearch.account', String(id)) }
+  const chooseAccounts = async ids => {
+    await request(root + '/web/settings', json('PUT', { ...webSettings.data.options, verification_accounts: ids }))
+    const primary = ids[0] ?? 0
+    setLegacyAccount(primary)
+    localStorage.setItem('gramgpt.groupSearch.account', String(primary))
+    reload()
+  }
 
   function options() {
     return { account_id: account, queries: queryList, filters: {
@@ -370,7 +388,10 @@ export default function GroupSearchPage({ apiUrl }) {
     setPreset(id); setPresetName(value?.name ?? ''); setInterval(value?.interval_minutes ?? '')
     setTargetDraft(editTarget(value?.target))
     if (value) {
-      if (value.account_id) chooseAccount(value.account_id)
+      if (value.account_id && webSettings.data?.options?.verification_accounts == null) {
+        setLegacyAccount(value.account_id)
+        localStorage.setItem('gramgpt.groupSearch.account', String(value.account_id))
+      }
       setQueries(value.queries.join('\n')); setFilters({ ...defaults, ...value.filters })
       setView(value.filters.open_only ? 'open' : 'all'); resetSelection()
     } else {
@@ -536,10 +557,10 @@ export default function GroupSearchPage({ apiUrl }) {
     </details>
     <details><summary>02. Внутрішній пошук Telegram</summary>
       <p>Пошук груп безпосередньо через внутрішні механізми Telegram.</p>
-    <Card title="Акаунт для пошуку">
+    <Card title="Акаунти парсера">
       <div className="group-search-row">
-        <button type="button" onClick={() => setShowAccounts(true)}>Вибрати акаунти</button>
-        <span>{accountInfo ? `1 вибрано · ${accountInfo.name || '#' + account}` : '0 вибрано'}</span>
+        <button type="button" disabled={!webSettings.data} onClick={() => setShowAccounts(true)}>Вибрати акаунти</button>
+        <span>Вибрано {selectedAccounts.length} із 10</span>
         <span>{serverReady ? 'Координатор працює' : coordinator.data?.running && coordinator.data?.automation?.enabled
           ? 'Координатор на паузі' : 'Для виконання потрібен увімкнений координатор'}</span>
         {coordinator.data && !coordinator.data.automation.emergency_stopped
@@ -547,9 +568,20 @@ export default function GroupSearchPage({ apiUrl }) {
           && <button type="button" disabled={busy} onClick={enableCoordinator}>Увімкнути координатор</button>}
         {coordinator.data?.paused_until && <span>Обмеження до {dateLabel(coordinator.data.paused_until)}</span>}
       </div>
+      {accountStats.error && <p role="alert">{accountStats.error}</p>}
+      {!!accountStats.data?.length && <div className="group-search-table"><table>
+        <thead><tr><th>Акаунт</th><th>Стан</th><th>Призначено</th><th>Виконано за 24 год</th>
+          <th>Обмежень за 24 год</th><th>Обмеження до</th></tr></thead>
+        <tbody>{accountStats.data.map(row => <tr key={row.id}>
+          <td>{accounts.data?.find(item => item.id === row.id)?.name || `#${row.id}`}</td>
+          <td>{displayStatus(row.state)}</td>
+          <td>{row.assigned}</td><td>{row.completed}</td><td>{row.limits}</td>
+          <td>{row.retry_at ? dateLabel(row.retry_at) : '—'}</td>
+        </tr>)}</tbody>
+      </table></div>}
     </Card>
-    {showAccounts && <AccountPicker accounts={accounts.data ?? []} request={request} selected={account}
-      choose={chooseAccount} reload={reload} onClose={() => setShowAccounts(false)} />}
+    {showAccounts && <AccountPicker accounts={accounts.data ?? []} request={request} selected={selectedAccounts}
+      choose={chooseAccounts} reload={reload} onClose={() => setShowAccounts(false)} />}
     <Card title="Керування пошуком">
       <div className="group-search-row">
         <button type="button" className="group-search-primary" disabled={busy || active || (!activePreset && (!canStart || !queryList.length || !filters.kinds.length))}
