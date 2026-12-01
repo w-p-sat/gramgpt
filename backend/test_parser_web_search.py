@@ -11,9 +11,10 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from parser_catalog import import_rows, lookup_usernames, source_details, statistics
-from parser_web_api import apply_checks, pending, router
+from parser_web_api import apply_checks, pending, router, verification_stats
+from group_discovery_api import export_names, target_rows
 from parser_web_providers import QuotaError, query_urls, tavily_available, username
-from parser_web_search import candidate_audit, capture, configure, connect, control, diagnostics, engine_config, fingerprint, history, init, now, queries, recent_verdict, retry_time, status, tick
+from parser_web_search import candidate_audit, capture, configure, connect, control, diagnostics, engine_config, fingerprint, history, init, now, queries, read_web_findings, recent_verdict, record_web_checks, retry_time, status, tick
 from parser_targets import TargetCriteria, assess
 
 
@@ -22,6 +23,65 @@ class WebSearchTests(unittest.TestCase):
         folder = Path(self.enterContext(TemporaryDirectory()))
         self.db, self.catalog = folder / "web.db", folder / "catalog.db"
         init(self.db)
+
+    def test_web_first_uses_complete_current_evidence_and_preserves_fallback(self):
+        target = TargetCriteria(keywords=["astronomy"], languages=["en"], verify_writing=True)
+        filters = {"min_members": 100}
+        options = {"target": target.model_dump(), "target_filters": filters}
+        configure(options, self.db)
+        control("running", self.db)
+
+        def metadata(name, **changes):
+            return {"url": "https://t.me/" + name, "title": "Astronomy group", "description": "Astronomy and telescopes",
+                    "kind": "supergroup", "members": 200, "language": "en", **changes}
+
+        def save(provider, rows, at):
+            with closing(connect(self.db)) as db, db:
+                request = db.execute("INSERT INTO request(provider,query,at,cycle,status) VALUES(?,'fixture',?,'fixture','ok')",
+                                     (provider, at.isoformat())).lastrowid
+                names = capture(db, request, rows, {}, target=target, filters=filters)
+                db.executemany("INSERT INTO pending(request_id,username) VALUES(?,?)", ((request, name) for name in names))
+
+        at = now()
+        save("telediscover", [metadata("verified_group"), metadata("conflicting_group"),
+                              metadata("missing_group", language=None), metadata("small_group", members=10),
+                              metadata("news_channel", kind="channel"),
+                              metadata("astronomy_unrelated", title="Cooking", description="Recipes"),
+                              metadata("duplicated_group"), metadata("duplicated_group", kind="channel")], at)
+        first_seen = at - timedelta(hours=25)
+        save("telediscover", [metadata("expired_group"), metadata("verified_group")], first_seen)
+        save("tavily", [metadata("search_only"), metadata("conflicting_group", kind="channel")], at)
+        web = read_web_findings(self.db, target, filters)
+        self.assertEqual(web["verified_group"]["category"], "manual_access")
+        self.assertEqual(web["verified_group"]["source"], "telediscover")
+        self.assertEqual(web["verified_group"]["first_seen_at"], first_seen.isoformat())
+        self.assertEqual(web["verified_group"]["checked_at"], at.isoformat())
+        self.assertEqual(web["conflicting_group"]["reason"], "web_evidence_conflict")
+        self.assertEqual(web["duplicated_group"]["reason"], "web_evidence_conflict")
+        self.assertEqual(web["astronomy_unrelated"]["reason"], "target_keywords")
+        self.assertEqual(web["news_channel"]["category"], "rejected")
+        self.assertEqual(web["small_group"]["reason"], "target_members")
+        self.assertNotIn("expired_group", web)
+        self.assertEqual(set(pending(self.db, self.catalog, options)),
+                         {"missing_group", "conflicting_group", "search_only", "expired_group", "duplicated_group"})
+        items = [dict(row, key=row["username"]) for row in target_rows(self.catalog, self.db, target, filters)
+                 if row.get("web_source")]
+        self.assertEqual(export_names(items), ["verified_group"])
+        # A stopped Telegram coordinator is unnecessary for the persistent web cycle.
+        record_web_checks(self.db)
+        record_web_checks(self.db)
+        stats = verification_stats(self.db, self.catalog, include_sources=True)
+        result = stats["web"]
+        self.assertEqual((result["checked"], result["confirmed"], result["telegram_pending"], result["saved"]), (8, 1, 5, 1))
+        self.assertEqual(result["rate_per_minute"], 1.6)
+        self.assertEqual(result["reasons"], {"target_kind": 1, "target_members": 1, "target_keywords": 1})
+        directory = next(row for row in stats["sources"] if row["source"] == "telediscover")
+        self.assertEqual(directory["confirmed"], 1)
+        switched = target.model_copy(update={"keywords": ["cooking"]})
+        self.assertEqual(read_web_findings(self.db, switched, filters)["verified_group"]["category"], "irrelevant")
+        with closing(connect(self.db)) as db, db:
+            db.execute("INSERT INTO web_identity VALUES(?,NULL,?)", (fingerprint("verified_group"), now().isoformat()))
+        self.assertNotIn("verified_group", read_web_findings(self.db, target, filters))
 
     def test_metadata_priority_and_channel_cache_preserve_pending(self):
         target = TargetCriteria(keywords=["astronomy"], languages=["en"])
@@ -41,9 +101,9 @@ class WebSearchTests(unittest.TestCase):
                        (identity,))
             db.execute("INSERT INTO web_identity VALUES(?,NULL,?)", (identity, (now() - timedelta(days=14)).isoformat()))
             self.assertEqual(recent_verdict(db, "cached_channel", now()), "cached_telegram_channel")
-        self.assertEqual(pending(self.db, self.catalog, options), ["orbit_club", "ambiguous_group"])
+        self.assertEqual(pending(self.db, self.catalog, options), ["orbit_club", "ambiguous_group", "broadcast_only"])
         with closing(connect(self.db)) as db:
-            self.assertEqual(db.execute("SELECT count(*) FROM pending").fetchone()[0], 3)
+            self.assertEqual(db.execute("SELECT count(*) FROM pending").fetchone()[0], 4)
 
     def test_slow_web_engine_does_not_block_another_engine(self):
         configure({"keywords": "astronomy"}, self.db)
@@ -85,12 +145,12 @@ class WebSearchTests(unittest.TestCase):
         tick(self.db, self.catalog, urls=search)
         tick(self.db, self.catalog, urls=search)
         search.assert_called_once()
-        self.assertEqual(pending(self.db, self.catalog, options), ["orbit_club"])
+        self.assertEqual(pending(self.db, self.catalog, options), [])
         self.assertEqual({item["username"]: item["audit_category"] for item in candidate_audit(self.db, target, {})},
                          {"orbit_club": "candidate", "orbit_channel": "rejected"})
         self.assertEqual(pending(self.db, self.catalog, options, checked={"orbit_club"}), [])
         self.assertEqual(diagnostics(self.db)["duplicates"], 0)
-        self.assertEqual(pending(self.db, self.catalog, options), ["orbit_club"])
+        self.assertEqual(pending(self.db, self.catalog, options), [])
 
     def test_target_preset_queries_quota_and_triage(self):
         astronomy = TargetCriteria(categories={"Астрономія": ["телескоп", "зорі"]},
@@ -111,14 +171,15 @@ class WebSearchTests(unittest.TestCase):
         tick(self.db, self.catalog, urls=urls)
         tick(self.db, self.catalog, urls=urls)
         urls.assert_called_once_with("wikimedia", "site:t.me телескоп", "")
-        self.assertEqual(pending(self.db, self.catalog, options), ["sky_club", "unknown_kind"])
+        self.assertEqual(pending(self.db, self.catalog, options),
+                         ["sky_club", "recipes_forum", "sky_channel", "sky_sales", "unknown_kind"])
         outcomes = {row["username"]: row["audit_category"] for row in candidate_audit(self.db, astronomy, {})}
         self.assertEqual(outcomes, {"sky_club": "candidate", "sky_channel": "rejected", "sky_robotbot": "rejected",
                                     "sky_sales": "irrelevant", "recipes_forum": "irrelevant", "unknown_kind": "review"})
         cooking = TargetCriteria(keywords=["рецепти"], providers={"wikimedia": 1})
         configure({"preset_id": 2, "target": cooking.model_dump()}, self.db)
         self.assertIn("recipes_forum", pending(self.db, self.catalog, {"target": cooking.model_dump()}))
-        self.assertNotIn("sky_club", pending(self.db, self.catalog, {"target": cooking.model_dump()}))
+        self.assertEqual(pending(self.db, self.catalog, {"target": cooking.model_dump()})[0], "recipes_forum")
         tick(self.db, self.catalog, urls=urls)
         self.assertEqual(urls.call_args.args[1], "site:t.me рецепти")
         self.assertEqual(len(history(self.db)), 2)

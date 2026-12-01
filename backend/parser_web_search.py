@@ -14,7 +14,7 @@ from urllib.error import HTTPError
 from parser_catalog import CATALOG, lookup_usernames
 from parser_source_registry import now
 from parser_web_providers import KEYLESS, PROVIDERS, USERNAME, QuotaError, current_archive, query_results, tavily_available, username
-from parser_targets import TargetCriteria, assess, explicit_channel
+from parser_targets import TARGET_GROUPS, TargetCriteria, assess, explicit_channel, terms
 
 WEB_DB = CATALOG.with_name("parser_v3_web.db")
 SCHEMA = """
@@ -33,6 +33,7 @@ CREATE TABLE IF NOT EXISTS request (
 );
 CREATE INDEX IF NOT EXISTS request_cycle ON request(provider,cycle);
 CREATE INDEX IF NOT EXISTS request_query ON request(provider,query,at);
+CREATE INDEX IF NOT EXISTS request_at ON request(at);
 CREATE TABLE IF NOT EXISTS pending (
     request_id INTEGER NOT NULL, username TEXT NOT NULL, run_id INTEGER,
     PRIMARY KEY(request_id, username)
@@ -85,6 +86,11 @@ CREATE TABLE IF NOT EXISTS web_request_preset (
     request_id INTEGER PRIMARY KEY, preset_id INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS request_by_preset ON web_request_preset(preset_id,request_id);
+CREATE TABLE IF NOT EXISTS web_verification_check (
+    criteria TEXT NOT NULL, fingerprint TEXT NOT NULL, revision TEXT NOT NULL,
+    checked_at TEXT NOT NULL, category TEXT NOT NULL, reason TEXT NOT NULL, source TEXT,
+    PRIMARY KEY(criteria,fingerprint)
+);
 """
 
 
@@ -399,11 +405,109 @@ def target_key(target, filters):
 
 
 EVIDENCE_FIELDS = ("title", "description", "kind", "language", "country", "members", "status")
+WEB_EVIDENCE_TTL = timedelta(hours=24)
+
+
+def web_findings(db, target, filters, *, at=None):
+    """Evaluate the same persisted provider observations used by discovery and the fallback queue."""
+    at = at or now()
+    since = (at - WEB_EVIDENCE_TTL).isoformat()
+    observations = {}
+    identities = {}
+    for row in db.execute("""SELECT e.fingerprint,e.metadata,r.provider,r.at,c.name,r.id
+        FROM web_candidate_evidence e JOIN request r ON r.id=e.request_id
+        JOIN web_candidate c ON c.request_id=e.request_id AND c.fingerprint=e.fingerprint
+        WHERE r.status='ok' AND r.at BETWEEN ? AND ? AND c.name IS NOT NULL
+        ORDER BY r.at DESC,r.id DESC""", (since, at.isoformat())):
+        name = row["name"]
+        if username("https://t.me/" + name) != name:
+            continue
+        identities.setdefault(row["fingerprint"], (name, row["id"]))
+        observations.setdefault(row["fingerprint"], []).append(
+            (row["provider"], row["at"], json.loads(row["metadata"])))
+    telegram = cached_verdicts(db, at)
+    findings = {}
+    for identity, rows in observations.items():
+        if identity in telegram:
+            continue
+        name, request_id = identities[identity]
+        # Search snippets can contradict a type claim. They cannot establish a group or supply missing fields.
+        directory = [(stamp, item) for provider, stamp, item in rows if provider == "telediscover"]
+        group_hint = any(item.get("kind") in {"group", "supergroup", "chat"} for _, _, item in rows)
+        channel_hint = any(explicit_channel(item) for _, _, item in rows)
+        result = {"username": name, "fingerprint": identity, "request_id": request_id, "category": "review",
+                  "reason": "web_evidence_insufficient", "revision": fingerprint(json.dumps(rows, sort_keys=True))}
+        if (group_hint and channel_hint) or any(item.get("conflicting_metadata") for _, _, item in rows):
+            result["reason"] = "web_evidence_conflict"
+        elif directory:
+            verdicts = []
+            for stamp, item in directory:
+                evidence = {**item, "username": name, "public_access": True}
+                if item.get("kind") == "channel":
+                    verdicts.append(("rejected", "target_kind", stamp, evidence))
+                    continue
+                if (item.get("kind") not in {"group", "supergroup"} or
+                        not all(isinstance(item.get(key), str) and terms(item[key]) for key in ("title", "description", "language"))
+                        or type(item.get("members")) is not int or item["members"] < 0):
+                    verdicts.append(("review", "web_evidence_insufficient", stamp, evidence))
+                    continue
+                verdicts.append((*assess(evidence, target, filters, checked=True, include_username=False), stamp, evidence))
+            category, reason, stamp, evidence = verdicts[0]
+            compared_fields = ("kind", "language", "country", "title")
+            disagreements = any(len({terms(item[3][field]) for item in verdicts
+                                     if isinstance(item[3].get(field), str) and terms(item[3][field])}) > 1
+                                for field in compared_fields)
+            if len({item[0] for item in verdicts}) > 1 or disagreements:
+                result["reason"] = "web_evidence_conflict"
+            else:
+                result.update(category=category, reason=reason, evidence=evidence, checked_at=stamp,
+                              source="telediscover",
+                              source_url=f"https://telediscover.com/{evidence['kind']}/{name}")
+                if category in TARGET_GROUPS:
+                    result["first_seen_at"] = db.execute("""SELECT min(r.at) FROM web_candidate c
+                        JOIN request r ON r.id=c.request_id WHERE c.fingerprint=? AND r.status='ok'""",
+                        (identity,)).fetchone()[0]
+        findings[name] = result
+    return findings
+
+
+def read_web_findings(path, target, filters):
+    if not path.exists():
+        return {}
+    with closing(connect(path)) as db:
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE name='web_candidate_evidence'").fetchone():
+            return {}
+        return web_findings(db, target, filters)
+
+
+def record_web_checks(path):
+    at = now()
+    with closing(connect(path)) as db, db:
+        row = db.execute("""SELECT options FROM config WHERE state='running'
+            OR (SELECT state FROM candidate_verification WHERE id=1)='running'""").fetchone()
+        if row is None:
+            return
+        options = json.loads(row["options"])
+        if options.get("target") is None:
+            return
+        target = TargetCriteria.model_validate(options["target"])
+        filters = options.get("target_filters", {})
+        criteria = target_key(target, filters)
+        findings = web_findings(db, target, filters, at=at)
+        revisions = dict(db.execute("SELECT fingerprint,revision FROM web_verification_check WHERE criteria=?", (criteria,)))
+        db.executemany("""INSERT INTO web_verification_check VALUES(?,?,?,?,?,?,?)
+            ON CONFLICT(criteria,fingerprint) DO UPDATE SET revision=excluded.revision,checked_at=excluded.checked_at,
+                category=excluded.category,reason=excluded.reason,source=excluded.source
+            WHERE revision!=excluded.revision""",
+                       ((criteria, item["fingerprint"], item["revision"], at.isoformat(), item["category"], item["reason"],
+                         item.get("source")) for item in findings.values()
+                        if revisions.get(item["fingerprint"]) != item["revision"]))
 
 
 def capture(db, request_id, links, known, *, target=None, filters=None, verify_unclassified=False):
     names = set()
     repeats = 0
+    captured_evidence = {}
     # Prefer rows with metadata when a provider returns both a bare link and a search result.
     for result in sorted(links, key=lambda item: not isinstance(item, dict)):
         row = result if isinstance(result, dict) else {"url": result}
@@ -432,11 +536,19 @@ def capture(db, request_id, links, known, *, target=None, filters=None, verify_u
                        (request_id, identity, target_key(target, filters), *decision))
         if name and result.rowcount:
             evidence = {key: row[key] for key in EVIDENCE_FIELDS if row.get(key) is not None}
+            captured_evidence[identity] = evidence
             if evidence:
                 db.execute("INSERT INTO web_candidate_evidence VALUES(?,?,?)",
                            (request_id, identity, json.dumps(evidence, ensure_ascii=False)))
         if name and not result.rowcount:
             repeats += 1
+            earlier = captured_evidence.get(identity)
+            if earlier and not earlier.get("conflicting_metadata") and any(
+                row.get(key) is not None and earlier[key] != row[key] for key in earlier
+            ):
+                earlier["conflicting_metadata"] = True
+                db.execute("UPDATE web_candidate_evidence SET metadata=? WHERE request_id=? AND fingerprint=?",
+                           (json.dumps(earlier, ensure_ascii=False), request_id, identity))
         if name and outcome == "pending":
             names.add(name)
     db.execute("INSERT INTO web_link_count VALUES(?,?,?)", (request_id, len(links), repeats))

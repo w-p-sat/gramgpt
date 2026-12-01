@@ -20,6 +20,8 @@ const targetReasons = { target_match: 'Відповідає критеріям',
   target_activity: 'Поза межами активності',
   target_rights: 'Публікацію обмежено', target_rights_unknown: 'Право не підтверджено',
   target_access_required: 'Потрібна ручна перевірка умов доступу',
+  web_evidence_conflict: 'Вебджерела суперечать одне одному',
+  web_evidence_insufficient: 'Недостатньо вебданих',
   telegram_bot: 'Бот', telegram_profile: 'Особистий профіль', telegram_broadcast_channel: 'Канал',
   legacy_no_verdict: 'Причина історичної перевірки невідома' }
 const lines = text => text.split(/\r?\n/).map(value => value.trim()).filter(Boolean)
@@ -54,6 +56,7 @@ const labels = {
   closed: 'Публікацію обмежено', review: 'Потребує перевірки', unavailable: 'Недоступний', running: 'Виконується',
   paused: 'На паузі', stopped: 'Зупинено', completed: 'Завершено', started: 'Пошук створено',
   query_completed: 'Запит завершено', account_unavailable: 'Акаунт недоступний', rate_limit: 'Telegram обмежив запити',
+  web_resolved: 'Перевірено через веб',
   catalog_not_found: 'Публічне ім’я групи не знайдено',
   failed: 'Помилка', timeout: 'Час очікування вичерпано', unauthorized: 'Потрібна авторизація',
   available: 'Доступний', connected: 'Підключено', uk: 'Українська', ru: 'Російська',
@@ -716,7 +719,9 @@ export default function GroupSearchPage({ apiUrl }) {
             <td>{known(item.country)}</td><td>{item.members ?? '—'}</td><td>{known(item.sources?.join(', '))}</td>
             <td>{right(item.text)}</td><td>{item.publication ? 'Підтверджено' : 'Не погоджено'}</td>
             <td>{item.checked_at ? dateLabel(item.checked_at) : 'Невідомо'}</td>
-            <td>{targetReasons[item.reason] ?? 'Історичний результат'}</td>
+            <td>{targetReasons[item.reason] ?? 'Історичний результат'}
+              {item.verification_url && <> · <a href={item.verification_url} target="_blank" rel="noreferrer">Telediscover</a></>}
+            </td>
             <td>{targetGroupViews.includes(targetView) && <input type="checkbox" aria-label={`Вибрати @${item.username}`}
               checked={targetSelection.includes(item.key)} onChange={event => setTargetSelection(event.target.checked
                 ? [...targetSelection, item.key] : targetSelection.filter(key => key !== item.key))} />}

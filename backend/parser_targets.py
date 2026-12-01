@@ -49,7 +49,7 @@ def explicit_channel(row):
             or bool(re.match(r"^\s*[\d\s,.]+\s+(?:subscribers|подписчиков|підписників)\b", description, re.I)))
 
 
-def assess(row, target, filters, *, public=False, checked=False, account_id=None):
+def assess(row, target, filters, *, public=False, checked=False, account_id=None, include_username=True):
     """Return a reversible classification based on the evidence available at this stage."""
     kind = row.get("kind")
     rights = row.get("rights") or {}
@@ -64,7 +64,7 @@ def assess(row, target, filters, *, public=False, checked=False, account_id=None
         if not kind and re.match(r"^\s*[\d\s,.]+\s+(?:subscribers|подписчиков|підписників)\b",
                                  row.get("description") or "", re.IGNORECASE):
             kind = "channel"
-    text = terms(f"{row.get('title') or ''} {row.get('description') or ''} {username}")
+    text = terms(f"{row.get('title') or ''} {row.get('description') or ''} {username if include_username else ''}")
     if kind in {"bot", "profile", "user"} or (public and username.lower().endswith("bot")):
         return "rejected", "target_not_group"
     if kind == "channel" or kind and kind not in filters.get("kinds", ["group", "supergroup"]):

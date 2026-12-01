@@ -13,7 +13,8 @@ from group_discovery_telegram import GroupSearchInterrupted, discover_public_gro
 from models import CoordinatorTask, CoordinatorTaskActivity, TelegramAccount, TelegramAccountAvailability
 from parser_catalog import CATALOG, lookup_usernames, search as search_catalog
 from parser_service import write_transaction
-from parser_targets import TargetCriteria, assess
+from parser_targets import TARGET_GROUPS, TargetCriteria, assess
+from parser_web_search import WEB_DB, read_web_findings
 from telegram_service import DialogSyncError
 
 ACTIVE = ("running", "paused")
@@ -255,6 +256,27 @@ class GroupDiscovery:
             entry.update(outcome=outcome, reason=reason)
 
         await db.rollback()
+
+        if verify_target and not expected and keyword.startswith("@"):
+            findings = await asyncio.to_thread(read_web_findings, CATALOG.with_name(WEB_DB.name), target, criteria)
+            finding = findings.get(keyword[1:].lower())
+            if finding and finding["category"] in {*TARGET_GROUPS, "irrelevant", "rejected"}:
+                await write_transaction(db)
+                run = await db.get(GroupSearchRun, run_id)
+                if (run.status != "running" or run.position != position or run.task_id != task.id
+                        or not await db.scalar(select(automation_allowed()))):
+                    await db.rollback()
+                    return
+                outcomes = {**run.counters.get("candidate_outcomes", {}),
+                            str(position): {"outcome": "web_resolved", "reason": finding["reason"]}}
+                run.counters = {**run.counters, "candidate_outcomes": outcomes}
+                add_event(db, run, "web_resolved")
+                run.position += 1
+                run.task_id = None
+                if run.position == len(run.queries):
+                    run.status, run.finished_at = "completed", now().isoformat()
+                await db.commit()
+                return
 
         async def can_continue():
             found = await db.scalar(select(GroupSearchRun.id).where(

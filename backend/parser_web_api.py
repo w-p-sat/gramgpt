@@ -22,7 +22,8 @@ from parser_source_api import control_verification
 from parser_web_providers import KEYLESS, PROVIDERS, UNAVAILABLE, username
 from parser_web_search import (
     WEB_DB, cached_verdicts, candidate_audit, capture, configure, connect, control, diagnostics, engine_config, fingerprint, history, init,
-    known_candidates, now, preset_options, provider_caps, queries, recent_verdict, refresh_tavily, status, tick,
+    known_candidates, now, preset_options, provider_caps, queries, read_web_findings, recent_verdict,
+    record_web_checks, refresh_tavily, status, target_key, tick, web_findings,
 )
 from parser_targets import TARGET_GROUPS, TargetCriteria, assess
 
@@ -39,11 +40,16 @@ def verification_state(path, state=None):
                              JOIN config c ON c.id=v.id WHERE v.id=1""").fetchone()
 
 
-def queue_audit(path, db, target, filters, catalog):
+def queue_audit(path, db, target, filters, catalog, findings):
     names = {row[0].lower() for row in db.execute("SELECT username FROM pending")}
     evidence = lookup_usernames(catalog, names) if catalog else {}
     audit = candidate_audit(path, target, filters, queued_names=names, catalog_evidence=evidence, connection=db)
-    return names, {row["username"]: row for row in audit if row["username"]}
+    by_name = {row["username"]: row for row in audit if row["username"]}
+    for name, result in findings.items():
+        if result["category"] == "review":
+            item = by_name.setdefault(name, {"request_id": result["request_id"], "priority_score": 0})
+            item.update(audit_category="candidate", audit_reason="awaiting_telegram")
+    return names, by_name
 
 
 def checked_evidence(row):
@@ -112,22 +118,45 @@ def verification_stats(path, catalog=CATALOG, groups=(), *, include_sources=Fals
         groups_by_id = {group.id: group for group in groups}
         groups_by_name = {group.username.lower(): group for group in groups if group.username}
         groups_by_fingerprint = {fingerprint(name): group for name, group in groups_by_name.items()}
+        web_stats = {"checked": 0, "confirmed": 0, "telegram_confirmed": 0, "telegram_pending": 0,
+                     "saved": 0, "rate_per_minute": 0, "reasons": {}}
+        web_targets = {}
         if target is not None:
-            names, audit = queue_audit(path, db, target, filters, catalog)
             instant = now()
+            findings = web_findings(db, target, filters, at=instant)
+            names, audit = queue_audit(path, db, target, filters, catalog, findings)
             cached = cached_verdicts(db, instant)
+            web_targets = {name: item for name, item in findings.items() if item["category"] in TARGET_GROUPS
+                           and name not in groups_by_name}
+            unassigned = {row[0] for row in db.execute("SELECT username FROM pending WHERE run_id IS NULL")}
+            web_stats.update(checked=len(findings), confirmed=len(web_targets),
+                             saved=sum(name in unassigned for name in web_targets))
+            for item in findings.values():
+                if item["category"] in {"rejected", "irrelevant"}:
+                    reason = item["reason"]
+                    web_stats["reasons"][reason] = web_stats["reasons"].get(reason, 0) + 1
+            web_stats["rate_per_minute"] = db.execute("""SELECT count(*) FROM web_verification_check
+                WHERE criteria=? AND checked_at>=?""",
+                (target_key(target, filters), (instant - timedelta(minutes=5)).isoformat())).fetchone()[0] / 5
             for name in names:
                 item = audit.get(name)
                 group = groups_by_name.get(name)
                 cached_reason = cached.get(fingerprint(name))
                 if not cached_reason and group and recent_checked_group(group, target, options.get("verification_account"), instant):
                     cached_reason = "recent_telegram_verification"
+                if name in web_targets:
+                    cached_reason = "confirmed_by_web"
+                elif name in findings and findings[name]["category"] in {"rejected", "irrelevant"}:
+                    cached_reason = findings[name]["reason"]
                 reason = cached_reason or (
                     "candidate_evidence_missing" if item is None else
                     item["audit_reason"] if item["audit_category"] != "candidate" else None)
                 if reason:
                     blocked[reason] = blocked.get(reason, 0) + 1
             ready -= sum(blocked.values())
+            web_stats["telegram_pending"] = ready + sum(
+                name not in names and name not in groups_by_name and item["audit_category"] == "candidate"
+                and name in findings and findings[name]["category"] == "review" for name, item in audit.items())
         reasons = {}
         review_reasons = {}
         processed = 0
@@ -173,17 +202,19 @@ def verification_stats(path, catalog=CATALOG, groups=(), *, include_sources=Fals
             reasons[reason] = reasons.get(reason, 0) + 1
         recent = db.execute("SELECT count(*) FROM candidate_completion WHERE checked_at>=?",
                             ((now() - timedelta(minutes=5)).isoformat(),)).fetchone()[0]
+        web_stats["telegram_confirmed"] = len(confirmed | manual_access)
         sources = None
         if include_sources:
             targets = confirmed | manual_access
             matched_names = {group.username.lower(): group.id for group in groups if group.id in targets and group.username}
+            matched_names.update({name: item["fingerprint"] for name, item in web_targets.items()})
             sources = source_performance(db, catalog, targets, matched_names)
         return {"state": state, "queued": queued, "eligible_queued": ready, "queue_blocked": blocked, "duplicates": duplicates,
                 "processed": processed, "confirmed": len(confirmed),
-                "manual_access": len(manual_access - confirmed),
+                "manual_access": len(manual_access - confirmed) + len(web_targets),
                 "rejected": sum(reasons.values()), "reasons": reasons, "rate_per_minute": recent / 5,
                 "unconfirmed": sum(review_reasons.values()), "review_reasons": review_reasons,
-                "sources": sources}
+                "sources": sources, "web": web_stats}
 
 
 class Options(BaseModel):
@@ -269,14 +300,17 @@ def router(path=WEB_DB, sessions=None, *, dispatch_ready=None):
             return Response(status_code=204)
         target = TargetCriteria.model_validate(options["target"])
         filters = options.get("target_filters", {})
+        findings = await asyncio.to_thread(read_web_findings, path, target, filters)
+        output = {name for name, item in findings.items()
+                  if item["category"] in TARGET_GROUPS and (name in names or fingerprint(name) in historical)}
         async with sessions() as db:
             rows = await db.scalars(select(DiscoveredGroup).where(DiscoveredGroup.username.is_not(None)))
-            output = set()
             for row in rows:
                 name = row.username.lower()
                 if (name not in names and row.id not in ids and fingerprint(name) not in historical
                         or username("https://t.me/" + name) != name):
                     continue
+                output.discard(name)
                 if assess(checked_evidence(row), target, filters, checked=True,
                           account_id=options.get("verification_account"))[0] in TARGET_GROUPS:
                     output.add(name)
@@ -655,13 +689,18 @@ def pending(path, catalog=None, options=None, *, checked=()):
     with closing(connect(path)) as db, db:
         cache = cached_verdicts(db, now())
         if target:
-            _, audit = queue_audit(path, db, target, options.get("target_filters", {}), catalog)
+            filters = options.get("target_filters", {})
+            findings = web_findings(db, target, filters)
+            sufficiently_checked = {name for name, item in findings.items()
+                                    if item["category"] in {*TARGET_GROUPS, "irrelevant", "rejected"}}
+            _, audit = queue_audit(path, db, target, filters, catalog, findings)
             eligible = {name: item["request_id"] for name, item in audit.items()
-                        if item["audit_category"] == "candidate" and name not in checked and fingerprint(name) not in cache}
+                        if item["audit_category"] == "candidate" and name not in checked
+                        and name not in sufficiently_checked and fingerprint(name) not in cache}
             # Reconsider stored decisions when the selected preset changes.
             db.executemany("""INSERT OR IGNORE INTO pending(request_id,username)
                 SELECT c.request_id,c.name FROM web_candidate c WHERE c.request_id=? AND c.name=?
-                AND c.outcome IN ('target_review','target_irrelevant')
+                AND c.outcome IN ('target_review','target_irrelevant','target_rejected','duplicate')
                 AND NOT EXISTS (SELECT 1 FROM pending p WHERE p.username=c.name COLLATE NOCASE)""",
                            ((request_id, name) for name, request_id in eligible.items()))
         elif catalog is not None:
@@ -722,6 +761,8 @@ def apply_checks(path, catalog, run_id, verified, outcomes=None, *, finished=Tru
             snapshot = verified.get(row["username"])
             outcome = (outcomes or {}).get(row["username"], {})
             classification = outcome.get("outcome", "review" if snapshot else "unknown")
+            if classification == "web_resolved":
+                continue
             reason = outcome.get("reason", "legacy_public_group" if snapshot else "legacy_no_verdict")
             duplicate = False
             if snapshot:
@@ -855,6 +896,9 @@ async def reconcile(sessions, path, catalog):
             checked.update(query.removeprefix("@").lower() for run in runs
                            for position, query in enumerate(run.queries[:run.position])
                            if query.startswith("@") and str(position) in run.counters.get("candidate_outcomes", {}))
+            findings = await asyncio.to_thread(read_web_findings, path, target, criteria)
+            checked.update(name for name, item in findings.items()
+                           if item["category"] in {*TARGET_GROUPS, "irrelevant", "rejected"})
             names = await asyncio.to_thread(inventory_candidates, catalog, target, criteria, checked)
         if not names:
             return
@@ -909,7 +953,10 @@ async def worker(sessions, path=WEB_DB, catalog=CATALOG):
             except TimeoutError:
                 continue
 
-    tasks = (asyncio.create_task(loop(search)), asyncio.create_task(loop(verify)))
+    async def verify_web():
+        await asyncio.to_thread(record_web_checks, path)
+
+    tasks = tuple(asyncio.create_task(loop(operation)) for operation in (search, verify_web, verify))
     try:
         yield
     finally:

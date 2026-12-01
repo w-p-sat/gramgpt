@@ -17,7 +17,7 @@ from parser_exports import MEDIA_TYPES, csv_line, stream_xlsx
 from parser_service import write_transaction
 from parser_targets import TARGET_GROUPS, TargetCriteria, assess
 from parser_web_providers import PROVIDERS
-from parser_web_search import WEB_DB, candidate_audit, configure as configure_web, observed_sources, preset_options, queries as web_queries, status as web_status
+from parser_web_search import WEB_DB, candidate_audit, configure as configure_web, observed_sources, preset_options, queries as web_queries, read_web_findings, status as web_status
 from parser_web_providers import USERNAME
 
 GroupView = Literal["open", "all", "closed", "review", "unavailable"]
@@ -224,6 +224,8 @@ def group_discovery_router(get_db, web_path=None):
             identities.add(identity)
             if not group and username in terminal:
                 category, reason = "rejected", terminal[username]
+            elif not group and item.get("web_finding"):
+                category, reason = item["web_finding"]["category"], item["web_finding"]["reason"]
             elif group or not item.get("audit_category"):
                 category, reason = assess(item, target, filters, checked=bool(group), account_id=account)
             else:
@@ -236,6 +238,8 @@ def group_discovery_router(get_db, web_path=None):
                               "kind": item.get("kind"), "reason": reason, "checked_at": item.get("checked_at"),
                               "first_seen_at": item.get("first_seen_at"), "language": item.get("language"),
                               "country": item.get("country"), "topic": item.get("topic"),
+                              "verification_source": "telegram" if group else item.get("web_source"),
+                              "verification_url": None if group else item.get("web_source_url"),
                               "sources": sorted({origin["source"] for origin in item.get("origins", []) if origin.get("source")}
                                                 | sources.get(username, set())),
                               "text": (item.get("rights") or {}).get("text"), "publication": bool(group and group.id in allowed)})
@@ -510,7 +514,8 @@ def group_discovery_router(get_db, web_path=None):
         filters = preset.options.get("filters", {})
         rows = await asyncio.to_thread(target_rows, CATALOG, web_database(), target, filters)
         match = next((item for item in rows if item.get("username") == name), None)
-        category = (match.get("audit_category") or assess(match, target, filters)[0]) if match else None
+        category = (match.get("web_finding", {}).get("category") or match.get("audit_category")
+                    or assess(match, target, filters)[0]) if match else None
         if category not in {"candidate", "review"} or name in await target_rejections(db):
             raise HTTPException(409, "Запис не очікує перевірки за цим пресетом")
         await require_idle(db)
@@ -546,6 +551,19 @@ def target_rows(catalog, web_path, target, filters):
     rows = list(iter_target_catalog(catalog))
     names = {row["username"] for row in rows}
     rows.extend(row for row in candidate_audit(web_path, target, filters) if row.get("username") not in names)
+    findings = read_web_findings(web_path, target, filters)
+    by_name = {row["username"]: row for row in rows if row.get("username")}
+    for name, finding in findings.items():
+        item = by_name.get(name)
+        if item is None:
+            item = {"username": name, "fingerprint": finding["fingerprint"]}
+            rows.append(item)
+        item["web_finding"] = finding
+        if finding["category"] in TARGET_GROUPS:
+            # Keep source references and identity, but use the coherent observation for all preset fields.
+            item.update(finding["evidence"], checked_at=finding["checked_at"],
+                        first_seen_at=finding["first_seen_at"], web_source=finding["source"],
+                        web_source_url=finding["source_url"])
     return rows
 
 

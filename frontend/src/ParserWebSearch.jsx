@@ -35,6 +35,7 @@ const reasons = {
   target_members: 'Кількість учасників поза межами пресету', target_kind: 'Тип спільноти не відповідає пресету',
   target_not_group: 'Запис не є групою', target_unavailable: 'Група недоступна', target_activity: 'Активність поза межами пресету',
   target_rights: 'Публікацію обмежено', target_rights_unknown: 'Права не підтверджено',
+  confirmed_by_web: 'Підтверджено публічним вебджерелом',
 }
 
 const verificationActions = [
@@ -94,6 +95,21 @@ export function CandidateVerification({ request, presetRevision }) {
           <dd>{data.eta_seconds == null ? 'Ще не розраховано' : data.eta_seconds === 0 ? 'Немає записів до перевірки'
             : `Приблизно ${format.format(Math.ceil(data.eta_seconds / 60))} хв`}</dd></div>
       </dl>
+      {data.web && <>
+        <h3>Пріоритетна вебперевірка</h3>
+        <dl className="group-search-metrics">
+          <div><dt>Перевірено через веб</dt><dd>{format.format(data.web.checked)}</dd></div>
+          <div><dt>Підтверджено через веб</dt><dd>{format.format(data.web.confirmed)}</dd></div>
+          <div><dt>Підтверджено через Telegram</dt><dd>{format.format(data.web.telegram_confirmed)}</dd></div>
+          <div><dt>Очікують Telegram-перевірки</dt><dd>{format.format(data.web.telegram_pending)}</dd></div>
+          <div><dt>Заощаджено Telegram-запитів</dt><dd>{format.format(data.web.saved)}</dd></div>
+          <div><dt>Швидкість вебперевірки</dt><dd>{format.format(data.web.rate_per_minute)} / хв</dd></div>
+        </dl>
+        <h4>Причини відхилення за вебданими</h4>
+        {Object.keys(data.web.reasons).length ? <ul>{Object.entries(data.web.reasons).map(([reason, count]) =>
+          <li key={reason}>{reasons[reason] ?? 'Інша причина'} · {format.format(count)}</li>)}</ul>
+          : <p>Відхилень за вебданими поки немає.</p>}
+      </>}
       {Object.keys(data.queue_blocked ?? {}).length > 0 && <>
         <h3>Причини недопуску до перевірки</h3>
         <ul>{Object.entries(data.queue_blocked).map(([reason, count]) =>

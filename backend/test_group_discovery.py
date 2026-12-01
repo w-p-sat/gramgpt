@@ -481,7 +481,8 @@ class GroupDiscoveryTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_web_verification_resumes_and_web_sources_run_during_floodwait(self):
         from models import CoordinatorTask
-        from parser_web_search import engine_config, tick
+        from parser_search_bot import HISTORY_PROVIDER
+        from parser_web_search import engine_config, record_web_checks, tick
         from parser_source_registry import ADAPTERS, tick as catalog_tick
         from unittest.mock import Mock
 
@@ -491,7 +492,9 @@ class GroupDiscoveryTests(unittest.IsolatedAsyncioTestCase):
         configure("astronomy", ["github"], 60, path=registry)
         control("start", registry)
         init_web(web)
-        configure_web({"verification_account": 1, "topics": "astronomy"}, web)
+        configure_web({"verification_account": 1, "target": {
+            "keywords": ["astronomy"], "providers": {"wikimedia": 2, "telediscover": 2},
+        }}, web)
         engine_config("wikimedia", True, 2, None, False, False, web)
         control_web("running", web)
         with closing(connect(web)) as db, db:
@@ -501,6 +504,12 @@ class GroupDiscoveryTests(unittest.IsolatedAsyncioTestCase):
             db.executemany("INSERT INTO pending(request_id,username) VALUES(1,?)", ((name,) for name in names))
         app = FastAPI()
         app.include_router(web_router(web, self.sessions))
+
+        async def db_dependency():
+            async with self.sessions() as db:
+                yield db
+
+        app.include_router(group_discovery_router(db_dependency, web))
         async with self.backend() as (client, _), fixtures.AsyncClient(
                 transport=fixtures.ASGITransport(app=app), base_url="http://test") as web_client:
             await self.seed()
@@ -517,6 +526,19 @@ class GroupDiscoveryTests(unittest.IsolatedAsyncioTestCase):
                     urls = Mock(return_value=[])
                     await asyncio.to_thread(tick, web, self.catalog, urls=urls)
                     urls.assert_called_once()
+                    with closing(connect(web)) as db, db:
+                        request = db.execute("""INSERT INTO request(provider,query,at,cycle,status)
+                            VALUES('telediscover','fixture',?,'fixture','ok')""", (now().isoformat(),)).lastrowid
+                        capture(db, request, [{"url": "https://t.me/web_astronomy", "kind": "supergroup",
+                                                "title": "Astronomy", "description": "Astronomy and telescopes",
+                                                "members": 250, "language": "en"}], {})
+                        bot_request = db.execute("""INSERT INTO request(provider,query,at,cycle,status)
+                            VALUES(?,'fixture',?,'fixture','ok')""", (HISTORY_PROVIDER, now().isoformat())).lastrowid
+                        capture(db, bot_request, ["https://t.me/web_astronomy"], {})
+                    await asyncio.to_thread(record_web_checks, web)
+                    during_wait = (await self.api(web_client, "GET", "/web/verification")).json()
+                    self.assertEqual(during_wait["web"]["confirmed"], 1)
+                    self.assertGreater(during_wait["web"]["rate_per_minute"], 0)
                     adapter = Mock(return_value=([], ""))
                     with patch.dict(ADAPTERS, github=adapter):
                         await asyncio.to_thread(catalog_tick, registry, self.catalog)
@@ -526,12 +548,65 @@ class GroupDiscoveryTests(unittest.IsolatedAsyncioTestCase):
                         await asyncio.sleep(.1)
             await reconcile(self.sessions, web, self.catalog)
             self.assertEqual(self.search.await_count, 2)
-            self.assertEqual((await self.api(web_client, "GET", "/web/verification")).json()["confirmed"], 1)
+            self.assertEqual((await self.api(web_client, "GET", "/web/verification")).json()["web"]["telegram_confirmed"], 1)
+            bot_export = await self.api(web_client, "GET", "/web/bot/usernames")
+            self.assertEqual(bot_export.content, b"@web_astronomy\n")
             async with self.sessions() as db:
+                preset = GroupSearchPreset(name="Web-only fixture", options={"queries": ["astronomy"]})
+                db.add(preset)
                 first, second = list(await db.scalars(select(CoordinatorTask)
                     .where(CoordinatorTask.task_type == "group_search").order_by(CoordinatorTask.id)))
+                await db.commit()
+            with patch("group_discovery_api.CATALOG", self.catalog):
+                uri = f"/presets/{preset.id}"
+                target_items = (await self.api(web_client, "GET", uri + "/catalog")).json()["items"]
+                web_group = next(item for item in target_items if item["username"] == "web_astronomy")
+                self.assertEqual(web_group["verification_source"], "telediscover")
+                exported = await self.api(web_client, "POST", uri + "/usernames", json={"scope": "preset"})
+                self.assertIn(b"@web_astronomy\n", exported.content.splitlines(keepends=True))
             self.assertEqual(first.account_id, second.account_id)
             self.assertGreaterEqual((second.started_at - first.finished_at).total_seconds(), 4)
+
+    async def test_web_evidence_arriving_after_dispatch_skips_telegram_lookup(self):
+        from group_discovery_models import WEB_VERIFICATION
+        from group_discovery_service import GroupDiscovery
+        from models import CoordinatorTask
+        from parser_web_search import WEB_DB
+
+        web = self.catalog.with_name(WEB_DB.name)
+        init_web(web)
+        with closing(connect(web)) as db, db:
+            request_id = db.execute("""INSERT INTO request(provider,query,at,cycle,status)
+                VALUES('telediscover','fixture',?,'fixture','ok')""", (now().isoformat(),)).lastrowid
+            capture(db, request_id, [{"url": "https://t.me/late_evidence", "kind": "supergroup",
+                                     "title": "Astronomy", "description": "Astronomy and telescopes",
+                                     "members": 250, "language": "en"}], {})
+        async with self.backend():
+            await self.seed()
+            async with self.sessions() as db:
+                task = CoordinatorTask(task_type="group_search", status="running", priority=0,
+                                       account_id=1, created_at=now().replace(tzinfo=None))
+                db.add(task)
+                await db.flush()
+                run = GroupSearchRun(account_id=1, task_id=task.id, status="running", queries=["@late_evidence"],
+                                     filters={"target": {"keywords": ["astronomy"]}, WEB_VERIFICATION: True},
+                                     started_at=now().isoformat(), counters={})
+                db.add(run)
+                await db.commit()
+                run_id = run.id
+                task_data = SimpleNamespace(id=task.id, account_id=1)
+                with closing(connect(web)) as local, local:
+                    local.execute("INSERT INTO pending VALUES(?,?,?)", (request_id, "late_evidence", run_id))
+                    local.execute("UPDATE config SET run_id=? WHERE id=1", (run_id,))
+                await GroupDiscovery(None).search_task(db, task_data)
+                result = await db.get(GroupSearchRun, run_id)
+                self.assertEqual((result.status, result.position), ("completed", 1))
+                self.assertEqual(result.counters["candidate_outcomes"]["0"]["outcome"], "web_resolved")
+            await reconcile(self.sessions, web, self.catalog)
+        self.search.assert_not_awaited()
+        with closing(connect(web)) as db:
+            self.assertIsNone(db.execute("SELECT run_id FROM pending WHERE username='late_evidence'").fetchone()[0])
+            self.assertEqual(db.execute("SELECT count(*) FROM candidate_completion").fetchone()[0], 0)
 
     async def test_web_candidate_controls_preserve_progress_and_respect_floodwait(self):
         web = self.catalog.with_name("verification_web.db")
