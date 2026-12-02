@@ -10,14 +10,14 @@ from sqlalchemy.dialects.sqlite import insert
 from starlette.responses import Response, StreamingResponse
 
 from group_discovery_models import AUTOMATIC_PRESET, SEARCH_BOT, WEB_VERIFICATION, DiscoveredGroup, GroupSearchEvent, GroupSearchMatch, GroupSearchPreset, GroupSearchRun
-from group_discovery_service import ACTIVE, SearchFilters, SearchOptions, add_event, eligible_account, new_run, normalized, now
-from models import CoordinatorTask, RecruitingSourcePolicy, TelegramChat, TelegramSourcePermission
+from group_discovery_service import ACTIVE, SearchFilters, SearchOptions, add_event, eligible_account, eligible_accounts, new_run, normalized, now
+from models import CoordinatorTask, RecruitingSourcePolicy, TelegramAccount, TelegramChat, TelegramSourcePermission
 from parser_catalog import CATALOG, iter_target_catalog, search as search_catalog, statistics as catalog_statistics
 from parser_exports import MEDIA_TYPES, csv_line, stream_xlsx
 from parser_service import write_transaction
 from parser_targets import TARGET_GROUPS, TargetCriteria, assess
 from parser_web_providers import PROVIDERS
-from parser_web_search import WEB_DB, candidate_audit, configure as configure_web, observed_sources, preset_options, queries as web_queries, read_web_findings, status as web_status, verification_owners
+from parser_web_search import WEB_DB, candidate_audit, configure as configure_web, observed_sources, preset_options, queries as web_queries, read_web_findings, status as web_status, verification_accounts, verification_owners
 from parser_web_providers import USERNAME
 
 GroupView = Literal["open", "all", "closed", "review", "unavailable"]
@@ -65,7 +65,7 @@ class TargetVerification(BaseModel):
 
 
 class UsernameExport(BaseModel):
-    scope: Literal["all", "preset", "filter", "selected", "period"] = "preset"
+    scope: Literal["all", "preset", "filter", "selected", "period", "last_24h", "unconfirmed"] = "preset"
     q: str = Field("", max_length=160)
     selected: list[str] = Field(default_factory=list)
     since: datetime | None = None
@@ -231,7 +231,9 @@ def group_discovery_router(get_db, web_path=None):
             else:
                 category, reason = item["audit_category"], item["audit_reason"]
             counts[category] += 1
-            matches_view = category in TARGET_GROUPS if view == "target" else category == view
+            matches_view = category in {
+                "target": TARGET_GROUPS, "unconfirmed": ("candidate", "review"),
+            }.get(view, (view,))
             if matches_view and normalized(q) in normalized(f"{item.get('username') or ''} {item.get('title') or ''} {item.get('description') or ''}"):
                 items.append({"key": ":".join(map(str, identity)), "username": item.get("username"),
                               "title": item.get("title"), "members": item.get("members"),
@@ -273,25 +275,32 @@ def group_discovery_router(get_db, web_path=None):
 
     @router.post("/presets/{preset_id}/usernames")
     async def export_usernames(preset_id: int, data: UsernameExport, db: DB):
-        if data.scope == "period" and (not data.since or not data.until or
-                                       utc_value(data.since) >= utc_value(data.until)):
-            raise HTTPException(422, "Вкажіть початок і кінець періоду")
+        timeframe = None
+        if data.scope == "period":
+            if not data.since or not data.until or utc_value(data.since) >= utc_value(data.until):
+                raise HTTPException(422, "Вкажіть початок і кінець періоду")
+            timeframe = utc_value(data.since), utc_value(data.until)
+        elif data.scope == "last_24h":
+            end = now()
+            timeframe = end - timedelta(hours=24), end
         preset_ids = list(await db.scalars(select(GroupSearchPreset.id).order_by(GroupSearchPreset.id))) if data.scope == "all" else [preset_id]
         selected = set(data.selected)
         rows = []
+        view = "unconfirmed" if data.scope == "unconfirmed" else "target"
         for identifier in preset_ids:
-            inventory, _ = await target_inventory(identifier, db, "target", data.q if data.scope == "filter" else "")
+            inventory, _ = await target_inventory(identifier, db, view, data.q if data.scope == "filter" else "")
             rows.extend(item for item in inventory if
                         (data.scope != "selected" or item["key"] in selected) and
-                        (data.scope != "period" or item["first_seen_at"] and
-                         utc_value(data.since) <= utc_value(datetime.fromisoformat(item["first_seen_at"])) < utc_value(data.until)))
+                        (timeframe is None or item["first_seen_at"] and
+                         timeframe[0] <= utc_value(datetime.fromisoformat(item["first_seen_at"])) < timeframe[1]))
         names = export_names(rows)
         if data.preview:
             return {"count": len(names)}
         if not names:
             return Response(status_code=204)
+        filename = "telegram-unconfirmed-candidates.txt" if view == "unconfirmed" else "telegram-usernames.txt"
         return Response("".join(f"@{name}\n" for name in names), media_type="text/plain",
-                        headers={"Content-Disposition": 'attachment; filename="telegram-usernames.txt"'})
+                        headers={"Content-Disposition": f'attachment; filename="{filename}"'})
 
     @router.get("/runs")
     async def runs(db: DB, offset: Annotated[int, Query(ge=0)] = 0, limit: Annotated[int, Query(ge=1, le=50)] = 15,
@@ -490,13 +499,22 @@ def group_discovery_router(get_db, web_path=None):
             for existing in active:
                 if existing.filters.get(AUTOMATIC_PRESET) == preset_id and not existing.filters.get(SEARCH_BOT):
                     return run_data(existing)
-            pool = current.get("verification_accounts")
-            account = (next(iter(pool), None) if pool is not None
-                       else account or current.get("verification_account"))
-            if any(not (row.filters.get(WEB_VERIFICATION) and row.account_id in (pool or [account]) or
-                   (row.account_id == account and row.filters.get(SEARCH_BOT)
-                    and row.filters.get(AUTOMATIC_PRESET) == preset_id)) for row in active):
-                raise HTTPException(409, "Завершіть попередній пошук перед запуском пресету")
+            pool = verification_accounts(current)
+            if current.get("verification_accounts") is None and account:
+                pool = [account]
+            blocked = {row.account_id for row in active if row.account_id is not None
+                       and not row.filters.get(WEB_VERIFICATION)
+                       and not (row.filters.get(SEARCH_BOT) and row.filters.get(AUTOMATIC_PRESET) == preset_id)}
+            ready = await db.scalars(eligible_accounts().with_only_columns(TelegramAccount.id)
+                                    .where(TelegramAccount.id.in_(pool), TelegramAccount.id.not_in(blocked)))
+            ready_ids = set(ready)
+            if not ready_ids:
+                raise HTTPException(409, "Немає вільного доступного акаунта для пошуку за пресетом")
+            workload = dict.fromkeys(ready_ids, 0)
+            for row in active:
+                if row.account_id in workload:
+                    workload[row.account_id] += len(row.queries) - row.position
+            account = min((identifier for identifier in pool if identifier in ready_ids), key=workload.get)
         else:
             path = web_database()
             current = (await asyncio.to_thread(web_status, path))["options"] if path.exists() else {}

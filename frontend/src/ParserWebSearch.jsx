@@ -79,6 +79,7 @@ export function CandidateVerification({ request, presetRevision }) {
           onClick={() => control(action)}>{label}</button>)}
       </div>
       {data.retry_at ? <p>Обмеження Telegram до {dateLabel(data.retry_at)}</p>
+        : data.idle_reason ? <p role="status">{data.idle_reason}</p>
         : !data.coordinator_ready && <p>Перевірка очікує готовності координатора.</p>}
       <dl className="group-search-metrics">
         <div><dt>Кандидати в черзі</dt><dd>{format.format(data.queued)}</dd></div>

@@ -3,6 +3,7 @@ import json
 import logging
 from contextlib import asynccontextmanager, closing
 from datetime import timedelta, timezone
+from heapq import heapify, heappop, heappush
 from math import ceil
 from typing import Annotated, Literal
 
@@ -11,8 +12,8 @@ from pydantic import BaseModel, Field, PositiveInt, SecretStr, field_validator
 from sqlalchemy import func, select
 
 from automation_control import automation_allowed, coordinator_pause_condition
-from group_discovery_models import AUTOMATIC_PRESET, BOT_HISTORY, SEARCH_BOT, WEB_VERIFICATION, DiscoveredGroup, GroupSearchPreset, GroupSearchRun
-from group_discovery_service import ACTIVE, SearchFilters, SearchOptions, add_event, eligible_account, new_run
+from group_discovery_models import AUTOMATIC_PRESET, BOT_HISTORY, SEARCH_BOT, WEB_VERIFICATION, DiscoveredGroup, GroupSearchEvent, GroupSearchPreset, GroupSearchRun
+from group_discovery_service import ACTIVE, SearchFilters, SearchOptions, add_event, eligible_account, eligible_accounts, new_run
 from group_discovery_telegram import GroupSearchInterrupted
 from parser_search_bot import BOT_PROVIDER, HISTORY_PROVIDER, BotProtocolError, read_history_batch, search_page
 from parser_catalog import CATALOG, import_rows, iter_target_catalog, lookup_usernames
@@ -38,6 +39,11 @@ def verification_state(path, state=None):
             db.execute("UPDATE candidate_verification SET state=? WHERE id=1", (state,))
         return db.execute("""SELECT v.state,v.run_started_at,c.run_id,c.options FROM candidate_verification v
                              JOIN config c ON c.id=v.id WHERE v.id=1""").fetchone()
+
+
+def verification_busy_accounts(runs, preset_id):
+    return {run.account_id for run in runs if run.filters.get(WEB_VERIFICATION)
+            or run.filters.get(AUTOMATIC_PRESET) != (preset_id or -1)}
 
 
 def queue_audit(path, db, target, filters, catalog, findings):
@@ -225,7 +231,7 @@ class Options(BaseModel):
     keywords: str = Field("", max_length=500000)
     minutes: int = Field(60, ge=15, le=43200)
     verification_account: int | None = Field(None, gt=0)
-    verification_accounts: list[PositiveInt] | None = Field(None, max_length=10)
+    verification_accounts: list[PositiveInt] | None = None
 
     @field_validator("verification_accounts")
     @classmethod
@@ -527,8 +533,10 @@ def router(path=WEB_DB, sessions=None, *, dispatch_ready=None):
         return {"ok": True}
 
     async def read_verification_stats(*, include_sources=False):
-        allowed, retry_at = False, None
+        allowed, retry_at, idle_reason = False, None, None
         groups = []
+        current = await asyncio.to_thread(verification_state, path)
+        options = json.loads(current["options"])
         if sessions:
             async with sessions() as db:
                 groups = list(await db.scalars(select(DiscoveredGroup).where(DiscoveredGroup.username.is_not(None))))
@@ -536,9 +544,28 @@ def router(path=WEB_DB, sessions=None, *, dispatch_ready=None):
                 pause = await db.scalar(select(CoordinatorControl).where(coordinator_pause_condition()))
                 if pause and pause.pause_reason == "rate_limit" and pause.paused_until:
                     retry_at = pause.paused_until.replace(tzinfo=timezone.utc)
+                if current["state"] == "running":
+                    if pause and not retry_at:
+                        idle_reason = "Координатор призупинено без визначеного часу відновлення."
+                    elif not pause and not allowed:
+                        idle_reason = "Увімкніть загальну автоматизацію та диспетчер координатора."
+                    elif allowed:
+                        identifiers = verification_accounts(options)
+                        ready = set(await db.scalars(eligible_accounts().with_only_columns(TelegramAccount.id)
+                                                   .where(TelegramAccount.id.in_(identifiers))))
+                        runs = list(await db.scalars(select(GroupSearchRun).where(
+                            GroupSearchRun.account_id.in_(identifiers), GroupSearchRun.status.in_(ACTIVE))))
+                        if not ready:
+                            idle_reason = "Серед вибраних акаунтів немає готових до перевірки."
+                        elif not any(run.status == "running" and run.filters.get(WEB_VERIFICATION) for run in runs):
+                            if ready <= verification_busy_accounts(runs, options.get("preset_id")):
+                                idle_reason = "Готові акаунти зайняті або мають призупинені пошукові завдання."
+                            else:
+                                idle_reason = "Очікування призначення. Кандидати з попереднім призначенням очікують свого акаунта."
         data = await asyncio.to_thread(verification_stats, path, CATALOG, groups, include_sources=include_sources)
         rate = data["rate_per_minute"] if allowed and data["state"] == "running" else 0
         return {**data, "coordinator_ready": bool(allowed), "retry_at": retry_at, "rate_per_minute": rate,
+                "idle_reason": idle_reason if not rate and data["eligible_queued"] else None,
                 "eta_seconds": 0 if not data["eligible_queued"] else ceil(60 * data["eligible_queued"] / rate) if rate else None}
 
     @api.get("/verification")
@@ -571,19 +598,38 @@ def router(path=WEB_DB, sessions=None, *, dispatch_ready=None):
             ).where(CoordinatorTaskActivity.account_id.in_(identifiers), CoordinatorTaskActivity.task_type == "group_search",
                     CoordinatorTaskActivity.occurred_at >= at - timedelta(days=1))
               .group_by(CoordinatorTaskActivity.account_id))).all()}
+            ready_ids = set(await db.scalars(eligible_accounts().with_only_columns(TelegramAccount.id)
+                                           .where(TelegramAccount.id.in_(identifiers))))
+            runs_by_account = {}
+            for run in runs:
+                runs_by_account.setdefault(run.account_id, []).append(run)
+            paused_ids = [run.id for run in runs if run.status == "paused"]
+            last_event_ids = select(func.max(GroupSearchEvent.id)).where(
+                GroupSearchEvent.run_id.in_(paused_ids)).group_by(GroupSearchEvent.run_id)
+            last_events = {row.run_id: row for row in await db.scalars(
+                select(GroupSearchEvent).where(GroupSearchEvent.id.in_(last_event_ids))
+            )} if paused_ids else {}
             results = []
             for account in identifiers:
-                assigned = [run for run in runs if run.account_id == account]
-                ready = await eligible_account(db, account)
+                assigned = runs_by_account.get(account, ())
+                ready = account in ready_ids
                 retry = retry_tasks.get(account)
                 counts = stats.get(account)
+                paused = assigned and all(run.status == "paused" for run in assigned)
+                event = last_events.get(max(run.id for run in assigned)) if paused else None
+                reason = {
+                    "permanent": "Пошук зупинився через невідновлювану помилку завдання.",
+                    "rate_limit": "Пошук призупинено після обмеження Telegram.",
+                }.get(event.category if event else None, "Пошукове завдання призупинено.")
                 results.append({"id": account, "state": "rate_limit" if retry else "unavailable" if not ready
                                 else "running" if any(run.task_id in running_ids for run in assigned)
                                 else "waiting" if any(run.status == "running" for run in assigned)
                                 else "paused" if assigned else "ready",
                                 "assigned": sum(len(run.queries) - run.position for run in assigned),
                                 "completed": counts.completed if counts else 0, "limits": counts.limits if counts else 0,
-                                "retry_at": retry.replace(tzinfo=timezone.utc) if retry else None})
+                                "retry_at": retry.replace(tzinfo=timezone.utc) if retry else None,
+                                "idle_reason": reason if ready and not retry and paused else None,
+                                "last_event_at": event.at if event else None})
             return results
 
     @api.get("/verification/sources")
@@ -608,7 +654,7 @@ def router(path=WEB_DB, sessions=None, *, dispatch_ready=None):
                     if not await db.scalar(select(automation_allowed(allow_paused=True))):
                         raise HTTPException(409, "Увімкніть загальну автоматизацію для перевірки кандидатів")
                     accounts = verification_accounts(json.loads(current["options"]))
-                    if not any([await eligible_account(db, account) for account in accounts]):
+                    if not await db.scalar(eligible_accounts().where(TelegramAccount.id.in_(accounts)).limit(1)):
                         raise HTTPException(409, "Виберіть доступний акаунт для підтвердження груп у налаштуваннях вебпошуку")
             if sessions:
                 for run_id, started_at in batches:
@@ -934,7 +980,7 @@ async def reconcile_batch(sessions, path, catalog, run_id, started_at, *, pause_
                             finished=finished, partial=not completed)
 
 
-async def reconcile(sessions, path, catalog):
+async def reconcile(sessions, path, catalog, *, batch_limit=10):
     config = await asyncio.to_thread(verification_state, path)
     batches = await asyncio.to_thread(verification_batches, path, config)
     for run_id, started_at in batches:
@@ -957,12 +1003,14 @@ async def reconcile(sessions, path, catalog):
         if not await db.scalar(select(automation_allowed())):
             return
         runs = list(await db.scalars(select(GroupSearchRun).where(GroupSearchRun.status.in_(ACTIVE))))
-        if any(not run.filters.get(WEB_VERIFICATION)
-               and (run.filters.get(AUTOMATIC_PRESET) != (options.get("preset_id") or -1)
-                    or run.account_id not in accounts) for run in runs):
+        verification_runs = [run for run in runs if run.filters.get(WEB_VERIFICATION)]
+        slots = batch_limit - sum(run.status == "running" for run in verification_runs)
+        if slots <= 0:
             return
-        blocked = {run.account_id for run in runs if run.filters.get(WEB_VERIFICATION)}
-        available = [account for account in accounts if account not in blocked and await eligible_account(db, account)]
+        blocked = verification_busy_accounts(runs, options.get("preset_id"))
+        ready = set(await db.scalars(eligible_accounts().with_only_columns(TelegramAccount.id)
+                                     .where(TelegramAccount.id.in_(accounts))))
+        available = [account for account in accounts if account in ready and account not in blocked]
         if not available:
             return
         checked = {query[1:].lower() for run in runs for query in run.queries if query.startswith("@")}
@@ -987,6 +1035,14 @@ async def reconcile(sessions, path, catalog):
             excluded.update(name for name, item in findings.items()
                             if item["category"] in {*TARGET_GROUPS, "irrelevant", "rejected"})
             names = await asyncio.to_thread(inventory_candidates, catalog, target, criteria, excluded, None)
+        if len(available) > slots:
+            last_runs = dict((await db.execute(select(GroupSearchRun.account_id, func.max(GroupSearchRun.id))
+                .where(GroupSearchRun.account_id.in_(available),
+                       func.json_extract(GroupSearchRun.filters, "$." + WEB_VERIFICATION).is_(True))
+                .group_by(GroupSearchRun.account_id))).all())
+            required = {owners[name] for name in names if name in owners}
+            available.sort(key=lambda account: (account not in required, last_runs.get(account, 0)))
+            available = available[:slots]
         for account, names in distribute_candidates(available, names, owners).items():
             if not names:
                 continue
@@ -1010,20 +1066,27 @@ async def reconcile(sessions, path, catalog):
 
 def distribute_candidates(accounts, names, owners):
     assigned = {account: [] for account in accounts}
-    for name in names:
+    unique_names = dict.fromkeys(names)
+    for name in unique_names:
         owner = owners.get(name)
         if owner in assigned and len(assigned[owner]) < 10:
             assigned[owner].append(name)
-    for name in names:
+    queue = [(len(assigned[account]), index, account) for index, account in enumerate(accounts)
+             if len(assigned[account]) < 10]
+    heapify(queue)
+    for name in unique_names:
+        if not queue:
+            break
         if name not in owners:
-            account = min(assigned, key=lambda identifier: len(assigned[identifier]))
-            if len(assigned[account]) < 10:
-                assigned[account].append(name)
+            load, index, account = heappop(queue)
+            assigned[account].append(name)
+            if load + 1 < 10:
+                heappush(queue, (load + 1, index, account))
     return assigned
 
 
 @asynccontextmanager
-async def worker(sessions, path=WEB_DB, catalog=CATALOG):
+async def worker(sessions, path=WEB_DB, catalog=CATALOG, *, get_settings=None):
     await asyncio.to_thread(init, path)
     current = await asyncio.to_thread(verification_state, path)
     if current["state"] == "running":
@@ -1053,7 +1116,8 @@ async def worker(sessions, path=WEB_DB, catalog=CATALOG):
 
     async def verify():
         async with verification_lock:
-            await reconcile(sessions, path, catalog)
+            batch_limit = (await asyncio.to_thread(get_settings))["task_concurrency"] if get_settings else 10
+            await reconcile(sessions, path, catalog, batch_limit=batch_limit)
 
     async def loop(operation):
         while not stop.is_set():

@@ -157,7 +157,9 @@ async def lifespan(app: FastAPI):
         load_monitor_settings()
         await control.load()
         channel_monitor.enqueue_classification = control.enqueue_monitored_post
-        async with auto_refresh(), parser_source_worker(AsyncSessionLocal), parser_web_worker(AsyncSessionLocal), account_coordinator.manage_background_workers(
+        async with auto_refresh(), parser_source_worker(AsyncSessionLocal), parser_web_worker(
+            AsyncSessionLocal, get_settings=account_coordinator.get_settings,
+        ), account_coordinator.manage_background_workers(
             monitoring=BackgroundWorker(start_monitor_worker, stop_monitor_worker),
             classification=BackgroundWorker(control.start, control.stop),
             coordinator=BackgroundWorker(start_dispatch_worker, stop_dispatch_worker),

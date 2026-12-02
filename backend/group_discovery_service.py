@@ -4,7 +4,7 @@ import unicodedata
 from datetime import datetime, timedelta, timezone
 
 from pydantic import BaseModel, Field, field_validator, model_validator
-from sqlalchemy import func, select, update
+from sqlalchemy import func, or_, select, update
 from sqlalchemy.dialects.sqlite import insert
 
 from automation_control import automation_allowed
@@ -126,12 +126,15 @@ def matches_filters(row, language, geography, filters):
     )
 
 
+def eligible_accounts():
+    return select(TelegramAccount).outerjoin(TelegramAccountAvailability).where(
+        TelegramAccount.enabled.is_(True), TelegramAccount.status == "connected",
+        or_(TelegramAccountAvailability.account_id.is_(None), TelegramAccountAvailability.state == "available"),
+    )
+
+
 async def eligible_account(db, account_id):
-    account = await db.get(TelegramAccount, account_id)
-    availability = await db.get(TelegramAccountAvailability, account_id)
-    return account if account and account.enabled and account.status == "connected" and (
-        availability is None or availability.state == "available"
-    ) else None
+    return await db.scalar(eligible_accounts().where(TelegramAccount.id == account_id))
 
 
 def add_event(db, run, category):

@@ -608,6 +608,63 @@ class GroupDiscoveryTests(unittest.IsolatedAsyncioTestCase):
             self.assertIsNone(db.execute("SELECT run_id FROM pending WHERE username='late_evidence'").fetchone()[0])
             self.assertEqual(db.execute("SELECT count(*) FROM candidate_completion").fetchone()[0], 0)
 
+    async def test_verification_dispatch_with_paused_manual_search_and_large_pool(self):
+        from time import process_time
+        from group_discovery_models import WEB_VERIFICATION
+        from group_discovery_service import SearchOptions, new_run
+        from parser_web_api import verification_state
+        from parser_web_search import verification_owners
+
+        async with self.backend():
+            async with self.sessions() as db:
+                await db.execute(insert(TelegramAccount), [
+                    {"id": i, "name": f"Fixture {i}", "phone": f"{i:06}", "status": "connected"}
+                    for i in range(1, 5002)
+                ])
+                manual = await new_run(db, SearchOptions(account_id=5001, queries=["paused keyword"]))
+                manual.status = "paused"
+                await db.commit()
+            app = FastAPI()
+            for count in (1, 6, 10, 50, 100, 500, 5000):
+                with self.subTest(accounts=count):
+                    web = self.catalog.with_name(f"dispatch_{count}.db")
+                    init_web(web)
+                    identifiers = list(range(1, count + 1))
+                    if count > 1:
+                        identifiers[-1] = 5001
+                    if count == 5000:
+                        app.include_router(web_router(web, self.sessions))
+                        async with fixtures.AsyncClient(transport=fixtures.ASGITransport(app=app),
+                                                        base_url="http://test") as client:
+                            await self.api(client, "PUT", "/web/settings", json={"verification_accounts": identifiers})
+                    else:
+                        configure_web({"verification_accounts": identifiers}, web)
+                    verification_state(web, "running")
+                    names = [f"fixture_{count}_{i}" for i in range(60)]
+                    with closing(connect(web)) as local, local:
+                        local.execute("""INSERT INTO request(id,provider,query,at,cycle,status)
+                            VALUES(1,'wikimedia','fixture',?,'fixture','ok')""", (now().isoformat(),))
+                        local.executemany("INSERT INTO pending(request_id,username) VALUES(1,?)",
+                                          ((name,) for name in names))
+                    start, cpu = perf_counter(), process_time()
+                    await reconcile(self.sessions, web, self.catalog, batch_limit=4)
+                    elapsed, cpu_seconds = perf_counter() - start, process_time() - cpu
+                    owners = verification_owners(web)
+                    self.assertEqual(len(owners), 10 * min(4, count))
+                    self.assertEqual(len(set(owners.values())), min(4, count))
+                    self.assertNotIn(5001, owners.values())
+                    await reconcile(self.sessions, web, self.catalog, batch_limit=4)
+                    self.assertEqual(verification_owners(web), owners)
+                    async with self.sessions() as db:
+                        runs = await db.scalars(select(GroupSearchRun).where(GroupSearchRun.status == "running"))
+                        for run in runs:
+                            self.assertTrue(run.filters.get(WEB_VERIFICATION))
+                            run.status = "stopped"
+                        self.assertEqual((await db.get(GroupSearchRun, manual.id)).status, "paused")
+                        await db.commit()
+                    print(f"DISPATCH {count}: {len(owners)} unique candidates, "
+                          f"{elapsed * 1000:.1f} ms wall, {cpu_seconds * 1000:.1f} ms CPU", flush=True)
+
     async def test_verification_pool_throughput_and_candidate_ownership(self):
         from time import perf_counter
         from group_discovery_service import GroupDiscovery
@@ -812,6 +869,8 @@ class GroupDiscoveryTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((await self.api(client, "GET", "/runs")).json()[0]["queries"], ["пошук"])
 
     async def test_coordinated_preset_interleaves_native_and_verification(self):
+        from group_discovery_service import SearchOptions, new_run
+
         web = self.db_path.with_name("web_search.db")
         app = FastAPI()
         app.include_router(web_router(web, self.sessions))
@@ -819,6 +878,12 @@ class GroupDiscoveryTests(unittest.IsolatedAsyncioTestCase):
             transport=fixtures.ASGITransport(app=app), base_url="http://test",
         ) as web_client:
             await self.seed()
+            async with self.sessions() as db:
+                await db.execute(insert(TelegramAccount).values(id=2, name="Paused", phone="000002", status="connected"))
+                manual = await new_run(db, SearchOptions(account_id=2, queries=["paused keyword"]))
+                manual.status = "paused"
+                await db.commit()
+            await self.api(web_client, "PUT", "/web/settings", json={"verification_accounts": [2, 1]})
             body = {"name": "Coordinated", "account_id": 1, "queries": ["astronomy"],
                     "target": {"keywords": ["astronomy", "orbit", "planets"]}}
             preset = (await self.api(client, "POST", "/presets", 201, json=body)).json()
@@ -826,6 +891,7 @@ class GroupDiscoveryTests(unittest.IsolatedAsyncioTestCase):
             import_rows(self.catalog, [{"type": "group", "username": "astronomy_fixture",
                                         "title": "Astronomy group"}], source_details("tgsonar"))
             native = (await self.api(client, "POST", f"/presets/{preset['id']}/run?coordinated=true", 201)).json()
+            self.assertEqual(native["account_id"], 1)
             async with self.sessions() as db:
                 db.add(CoordinatorControl(id=1, pause_reason="rate_limit", paused_until=(now() - timedelta(seconds=1)).replace(tzinfo=None)))
                 await db.commit()

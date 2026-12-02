@@ -495,7 +495,7 @@ async def exercise_candidate_verification(page, base, client, web, catalog):
         await client.put("/api/coordinator/automation", json={"enabled": False})
 
 
-async def exercise_target_presets(page, base, fixture, web, catalog, downloads):
+async def exercise_target_presets(page, base, fixture, web, catalog, downloads, *, exports_only=False):
     from parser_catalog import import_rows, source_details
     from parser_web_search import engine_config, tick
     from group_discovery_models import DiscoveredGroup
@@ -584,11 +584,22 @@ async def exercise_target_presets(page, base, fixture, web, catalog, downloads):
     await page.contains("Клуб телескопів")
     await page.contains("Не погоджено")
     await page.call("Browser.setDownloadBehavior", behavior="allow", downloadPath=str(downloads))
-    await page.click("Вивантажити всі username (.txt)")
+    await page.fill("Обсяг TXT", "last_24h")
+    await page.click("Вивантажити за вибраним обсягом")
     async with asyncio.timeout(15):
         while not (downloads / "telegram-usernames.txt").exists():
             await asyncio.sleep(.1)
     assert (downloads / "telegram-usernames.txt").read_bytes() == b"@sky_confirmed\n"
+    await page.fill("Обсяг TXT", "unconfirmed")
+    await page.click("Вивантажити за вибраним обсягом")
+    async with asyncio.timeout(15):
+        while not (downloads / "telegram-unconfirmed-candidates.txt").exists():
+            await asyncio.sleep(.1)
+    unconfirmed = (downloads / "telegram-unconfirmed-candidates.txt").read_text(encoding="utf-8").splitlines()
+    assert "@synthetic_catalog_group" in unconfirmed and "@sky_confirmed" not in unconfirmed, unconfirmed
+    print("Chrome 07: actual target and unconfirmed TXT downloads.", flush=True)
+    if exports_only:
+        return
     await page.click("04. Пошук через інтернет")
     await control("01", "Почати пошук")
     await page.wait("fetch('/api/group-search/web/history').then(r=>r.json()).then(x=>x.items.some(i=>i.status==='ok'&&i.provider==='wikimedia'))")
@@ -609,7 +620,7 @@ async def exercise_target_presets(page, base, fixture, web, catalog, downloads):
     await page.click("Вибрати акаунти")
     await page.fill("Номер телефону, ID або username", "Recruiter 2")
     await page.fill("Recruiter 2 · #2", True)
-    await page.click("Закрити")
+    await page.click("Зберегти акаунти")
     await page.fill("Назва пресету", "Кулінарія")
     await page.fill("Категорії та синоніми", "Випічка | рецепти")
     await page.fill("Wikimedia", True)
@@ -679,7 +690,7 @@ async def exercise_bot_export(page, base, fixture, web, downloads):
     await page.call("Page.navigate", url=base + "/index.html")
     await page.click("Парсер")
     await page.click("03. Пошук через Telegram-ботів")
-    button = "Вивантажити підтверджені групи бота (.txt)"
+    button = "Вивантажити цільові групи бота (.txt)"
 
     async def click_export():
         point = await page.wait(f"""(() => {{
@@ -695,7 +706,7 @@ async def exercise_bot_export(page, base, fixture, web, downloads):
             await page.call("Input.dispatchMouseEvent", type=event, button="left", clickCount=1, **point)
 
     await click_export()
-    await page.contains("Немає підтверджених груп бота за активним пресетом.")
+    await page.contains("Немає цільових груп бота за активним пресетом.")
     assert not list(downloads.iterdir())
     async with fixture.sessions() as db:
         for group_id, name in ((-1000001, "sky_group"), (-1000002, "stars_group"), (-1000003, "other_group")):
@@ -725,13 +736,14 @@ async def run(dist, fixture):
         base = "http://127.0.0.1:18783"
         if not any(base in asset.read_text(encoding="utf-8") for asset in (dist / "assets").glob("index-*.js")):
             raise RuntimeError(f"Build frontend with VITE_API_URL={base} for the isolated browser test")
-        if {"--candidate-verification", "--target-presets", "--bot-export"}.intersection(sys.argv):
+        target_presets = {"--target-presets", "--target-exports"}.intersection(sys.argv)
+        if target_presets or {"--candidate-verification", "--bot-export"}.intersection(sys.argv):
             from parser_web_api import router as web_router
             web = fixture.db_path.with_name("web_search.db")
             catalog = fixture.db_path.with_name("source_catalog.db")
             original_routes = main.app.router.routes[:]
             main.app.include_router(web_router(web, fixture.sessions))
-            if "--target-presets" in sys.argv:
+            if target_presets:
                 from group_discovery_api import group_discovery_router
                 from parser_source_api import router as source_router
                 from unittest.mock import patch
@@ -783,8 +795,9 @@ async def run(dist, fixture):
                         if "--bot-export" in sys.argv:
                             await exercise_bot_export(page, base, fixture, web, downloads)
                             fixture.sender.assert_not_awaited()
-                        elif "--target-presets" in sys.argv:
-                            await exercise_target_presets(page, base, fixture, web, catalog, downloads)
+                        elif target_presets:
+                            await exercise_target_presets(page, base, fixture, web, catalog, downloads,
+                                                          exports_only="--target-exports" in sys.argv)
                             fixture.sender.assert_not_awaited()
                             if "--working" in sys.argv:
                                 await page.call("Emulation.clearDeviceMetricsOverride")

@@ -90,20 +90,38 @@ function Modal({ title, children, onClose }) {
 function AccountPicker({ accounts, request, selected, choose, reload, onClose }) {
   const [picked, setPicked] = useState(selected)
   const [query, setQuery] = useState('')
+  const [filter, setFilter] = useState('all')
   const [message, setMessage] = useState('')
   const [busy, setBusy] = useState(false)
   const [offset, setOffset] = useState(0)
-  const filtered = accounts.filter(account => [account.id, account.name, account.phone, account.username]
-    .some(value => String(value ?? '').toLocaleLowerCase('uk').includes(query.trim().toLocaleLowerCase('uk'))))
+  const pickedIds = new Set(picked)
+  const term = query.trim().toLocaleLowerCase('uk')
+  const filtered = accounts.filter(account =>
+    (filter === 'all' || (filter === 'available' ? canUseAccount(account) : pickedIds.has(account.id)))
+    && [account.id, account.name, account.phone, account.username]
+      .some(value => String(value ?? '').toLocaleLowerCase('uk').includes(term)))
+  const pageOffset = Math.min(offset, Math.max(0, Math.ceil(filtered.length / pageSize) - 1) * pageSize)
   return <Modal title="Вибір акаунтів парсера" onClose={onClose}>
-    <p>Вибрано {picked.length} із 10. Перший акаунт використовується для внутрішнього пошуку за ключовими словами.</p>
+    <p>Вибрано {picked.length}. Для ручного пошуку використовується перший акаунт у виборі.</p>
     <Field label="Номер телефону, ID або username"><input value={query} onChange={event => {
       setQuery(event.target.value); setOffset(0)
     }} /></Field>
+    <Field label="Показати акаунти"><select value={filter} onChange={event => {
+      setFilter(event.target.value); setOffset(0)
+    }}>
+      <option value="all">Усі</option><option value="available">Доступні</option><option value="selected">Вибрані</option>
+    </select></Field>
+    <div className="group-search-row">
+      <button type="button" disabled={busy} onClick={() =>
+        setPicked([...new Set([...picked, ...accounts.filter(canUseAccount).map(account => account.id)])])}>
+        Вибрати всі доступні
+      </button>
+      <button type="button" disabled={busy || !picked.length} onClick={() => setPicked([])}>Зняти весь вибір</button>
+    </div>
     {message && <p role="status">{message}</p>}
-    {filtered.slice(offset, offset + 25).map(account => <div className="group-search-account" key={account.id}>
-      <Check label={`${account.name || account.phone} · #${account.id}`} checked={picked.includes(account.id)}
-        disabled={!picked.includes(account.id) && (!canUseAccount(account) || picked.length >= 10)}
+    {filtered.slice(pageOffset, pageOffset + pageSize).map(account => <div className="group-search-account" key={account.id}>
+      <Check label={`${account.name || account.phone} · #${account.id}`} checked={pickedIds.has(account.id)}
+        disabled={!pickedIds.has(account.id) && !canUseAccount(account)}
         onChange={checked => setPicked(current => checked ? [...current, account.id] : current.filter(id => id !== account.id))} />
       <small>{account.status === 'connected' ? 'Підключено' : 'Не підключено'} · {displayStatus(account.availability?.state)}
         {account.availability?.last_success_at && ` · ${dateLabel(account.availability.last_success_at)}`}</small>
@@ -118,7 +136,7 @@ function AccountPicker({ accounts, request, selected, choose, reload, onClose })
       }}>Перевірити авторизацію</button>
     </div>)}
     {!filtered.length && <p>Акаунтів не знайдено.</p>}
-    <Pager offset={offset} total={filtered.length} setOffset={setOffset} />
+    <Pager offset={pageOffset} total={filtered.length} setOffset={setOffset} />
     <button type="button" className="group-search-primary" disabled={busy} onClick={async () => {
       setBusy(true)
       try { await choose(picked); onClose() }
@@ -205,6 +223,8 @@ export default function GroupSearchPage({ apiUrl }) {
   const coordinator = useData(request, 'coordinator/status', revision, 3000)
   const webSettings = useData(request, root + '/web/settings', revision, 5000)
   const accountStats = useData(request, root + '/web/verification/accounts', revision, 5000)
+  const [accountStatsOffset, setAccountStatsOffset] = useState(0)
+  const accountPage = Math.min(accountStatsOffset, Math.max(0, Math.ceil((accountStats.data?.length ?? 0) / pageSize) - 1) * pageSize)
   const fallbackAccount = legacyAccount || webSettings.data?.options?.verification_account
   const selectedAccounts = webSettings.data?.options?.verification_accounts ?? (fallbackAccount ? [fallbackAccount] : [])
   const account = selectedAccounts[0] ?? 0
@@ -269,7 +289,7 @@ export default function GroupSearchPage({ apiUrl }) {
   }
   function controlSearch(action) {
     perform(async () => {
-      const cfg = webSettings.data
+      const cfg = await request(root + '/web/settings')
       const target = cfg?.options?.target
       if (!activePreset || !target) throw new Error('Застосуйте пошуковий пресет.')
       const webEnabled = cfg.engines.some(engine => engine.enabled && engine.id in target.providers)
@@ -420,17 +440,20 @@ export default function GroupSearchPage({ apiUrl }) {
         since: scope === 'period' && period.since ? new Date(period.since).toISOString() : null,
         until: scope === 'period' && period.until ? new Date(period.until).toISOString() : null }
       const response = await rawRequest(path, json('POST', data))
-      if (response.status === 204) return 'Немає цільових груп для цього обсягу експорту.'
+      const unconfirmed = scope === 'unconfirmed'
+      const empty = unconfirmed ? 'Немає непідтверджених кандидатів для експорту.' : 'Немає цільових груп для цього обсягу експорту.'
+      if (response.status === 204) return empty
       const file = await response.blob()
-      if (!file.size) return 'Немає цільових груп для цього обсягу експорту.'
+      if (!file.size) return empty
       const url = URL.createObjectURL(file)
       const link = document.createElement('a')
-      link.href = url; link.download = 'telegram-usernames.txt'
+      link.href = url
+      link.download = unconfirmed ? 'telegram-unconfirmed-candidates.txt' : 'telegram-usernames.txt'
       document.body.appendChild(link)
       link.click()
       link.remove()
       setTimeout(() => URL.revokeObjectURL(url), 1000)
-      return 'TXT з іменами груп підготовлено.'
+      return unconfirmed ? 'TXT з іменами непідтверджених кандидатів підготовлено.' : 'TXT з іменами груп підготовлено.'
     })
   }
   function savePreset(copy = false) {
@@ -560,7 +583,8 @@ export default function GroupSearchPage({ apiUrl }) {
     <Card title="Акаунти парсера">
       <div className="group-search-row">
         <button type="button" disabled={!webSettings.data} onClick={() => setShowAccounts(true)}>Вибрати акаунти</button>
-        <span>Вибрано {selectedAccounts.length} із 10</span>
+        <span>Вибрано {selectedAccounts.length} · Підключено {accounts.data?.filter(item => item.status === 'connected').length ?? 0}</span>
+        {accountStats.data && <span>Виконують завдання {accountStats.data.filter(row => row.state === 'running').length}</span>}
         <span>{serverReady ? 'Координатор працює' : coordinator.data?.running && coordinator.data?.automation?.enabled
           ? 'Координатор на паузі' : 'Для виконання потрібен увімкнений координатор'}</span>
         {coordinator.data && !coordinator.data.automation.emergency_stopped
@@ -572,13 +596,16 @@ export default function GroupSearchPage({ apiUrl }) {
       {!!accountStats.data?.length && <div className="group-search-table"><table>
         <thead><tr><th>Акаунт</th><th>Стан</th><th>Призначено</th><th>Виконано за 24 год</th>
           <th>Обмежень за 24 год</th><th>Обмеження до</th></tr></thead>
-        <tbody>{accountStats.data.map(row => <tr key={row.id}>
+        <tbody>{accountStats.data.slice(accountPage, accountPage + pageSize).map(row => <tr key={row.id}>
           <td>{accounts.data?.find(item => item.id === row.id)?.name || `#${row.id}`}</td>
-          <td>{displayStatus(row.state)}</td>
+          <td>{displayStatus(row.state)}{row.idle_reason && <small className="block">
+            {row.idle_reason}{row.last_event_at && ` · ${dateLabel(row.last_event_at)}`}
+          </small>}</td>
           <td>{row.assigned}</td><td>{row.completed}</td><td>{row.limits}</td>
           <td>{row.retry_at ? dateLabel(row.retry_at) : '—'}</td>
         </tr>)}</tbody>
       </table></div>}
+      <Pager offset={accountPage} total={accountStats.data?.length ?? 0} setOffset={setAccountStatsOffset} />
     </Card>
     {showAccounts && <AccountPicker accounts={accounts.data ?? []} request={request} selected={selectedAccounts}
       choose={chooseAccounts} reload={reload} onClose={() => setShowAccounts(false)} />}
@@ -723,7 +750,8 @@ export default function GroupSearchPage({ apiUrl }) {
         <Field label="Обсяг TXT"><select value={usernameScope} onChange={event => setUsernameScope(event.target.value)}>
           <option value="all">Усі цільові за збереженими пресетами</option><option value="preset">Активний пресет</option>
           <option value="filter">Поточний текстовий фільтр</option><option value="selected">Вибрані групи</option>
-          <option value="period">Нові за період</option>
+          <option value="period">Нові за період</option><option value="last_24h">Нові за останні 24 години</option>
+          <option value="unconfirmed">Непідтверджені кандидати</option>
         </select></Field>
         {usernameScope === 'period' && [['since', 'З дати'], ['until', 'До дати']].map(([key, label]) =>
           <Field label={label} key={key}><input type="datetime-local" value={period[key]}
