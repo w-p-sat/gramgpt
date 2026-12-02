@@ -26,6 +26,10 @@ NON_GROUP = re.compile(r"(?:^|[·|\[(])\s*(?:channel|канал|bot|бот|profi
 PAGE = re.compile(r"(?im)^\s*(?:(?:page|страница|сторінка)\s+)?(\d{1,5})\s*(?:/|of|из|із)\s*(\d{1,5})\s*$")
 EMPTY_RESULTS = re.compile(r"(?im)^\s*(?:no (?:groups|results) found|no results|nothing found|ничего не найдено|нет результатов|группы не найдены)\b")
 PUBLIC_LINK = re.compile(r"https?://(?:www\.)?(?:t\.me|telegram\.me)/[A-Za-z0-9_+/]+|(?<![\w/])@[A-Za-z][A-Za-z0-9_]{4,31}\b", re.I)
+SERVICE_LIMIT = re.compile(
+    r"\s*(?:⚠\ufe0f?\s*)?(?:captcha|premium|payment|rate limit|try again later|капча|подписка|оплата|лимит|слишком много)\b",
+    re.I,
+)
 
 
 def buttons(message):
@@ -34,6 +38,47 @@ def buttons(message):
 
 class BotProtocolError(ValueError):
     pass
+
+
+async def prepare_dialog(client, peer, state, save, can_continue, *, permitted):
+    def has_search_prompt(messages):
+        return any(not message.out and (callback(message, GROUP_BUTTONS) is not None or groups_applied(message)
+                   or re.search(r"(?i)\b(?:enter (?:a |your )?query|введіть запит|введите запрос)\b",
+                                message.raw_text or "")) for message in messages)
+
+    messages = await client.get_messages(peer, limit=10)
+    latest = next((message for message in messages if not message.out), None)
+    if latest and any(SERVICE_LIMIT.match(line) for line in (latest.raw_text or "").splitlines()[:2]):
+        raise BotProtocolError("service_limit")
+    if state.get("ready"):
+        return
+    if has_search_prompt(messages):
+        await save({"ready": True})
+        return
+    if state.get("start_reserved"):
+        raise BotProtocolError("bot_start_unconfirmed")
+    if messages:
+        raise BotProtocolError("bot_manual_action")
+    if not permitted:
+        raise BotProtocolError("bot_initialization_permission_required")
+    from group_discovery_telegram import GroupSearchInterrupted
+    await asyncio.sleep(ACTION_DELAY)
+    if not await can_continue():
+        raise GroupSearchInterrupted()
+    await save({"start_reserved": True})
+    try:
+        await client.send_message(peer, "/start", parse_mode=None)
+    except FloodWaitError:
+        await save({})
+        raise
+    for _ in range(3):
+        await asyncio.sleep(ACTION_DELAY)
+        if not await can_continue():
+            raise GroupSearchInterrupted()
+        if has_search_prompt(await client.get_messages(peer, limit=10)):
+            await save({"ready": True})
+            return
+    raise BotProtocolError("bot_start_pending")
 
 
 def label(value):
@@ -135,7 +180,7 @@ async def read_history_batch(phone, cursor, can_continue):
 
 
 @guarded_telegram_read
-async def search_page(phone, keyword, cursor, reserve, can_continue):
+async def search_page(phone, keyword, cursor, reserve, can_continue, *, prepare=None):
     from group_discovery_telegram import GroupSearchInterrupted
 
     pending = cursor.get("pending")
@@ -147,6 +192,8 @@ async def search_page(phone, keyword, cursor, reserve, can_continue):
         if not await client.is_user_authorized():
             raise DialogSyncError("unauthorized")
         peer = await client.get_input_entity(BOT)
+        if prepare and not pending and not cursor.get("phase"):
+            await prepare(client, peer)
         pages = cursor.get("pages", 0)
         seen = cursor.get("seen", [])
         if not pending:
@@ -187,8 +234,7 @@ async def search_page(phone, keyword, cursor, reserve, can_continue):
                     if incoming.id == threshold and (action == "query" or digest == cursor.get("signature")):
                         continue
                     text = (incoming.raw_text or "").casefold()
-                    if any(re.match(r"\s*(?:⚠\ufe0f?\s*)?(?:captcha|premium|payment|rate limit|try again later|капча|подписка|оплата|лимит|слишком много)\b", line)
-                           for line in text.splitlines()[:2]):
+                    if any(SERVICE_LIMIT.match(line) for line in text.splitlines()[:2]):
                         raise BotProtocolError("service_limit")
                     if action == "query":
                         if callback(incoming, GROUP_BUTTONS) is not None:

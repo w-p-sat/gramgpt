@@ -170,7 +170,7 @@ class GroupDiscoveryTests(unittest.IsolatedAsyncioTestCase):
         fake = AsyncMock()
         fake.is_user_authorized.return_value = True
         fake.send_message.return_value = SimpleNamespace(id=21)
-        fake.get_messages.side_effect = [[menu], menu, [first], first, [second]]
+        fake.get_messages.side_effect = [[menu], [menu], menu, [first], first, [second]]
 
         async with self.backend() as (client, _), fixtures.AsyncClient(
             transport=fixtures.ASGITransport(app=app), base_url="http://test",
@@ -867,6 +867,37 @@ class GroupDiscoveryTests(unittest.IsolatedAsyncioTestCase):
             await client.post("/api/coordinator/start")
             await self.wait(client, "completed")
             self.assertEqual((await self.api(client, "GET", "/runs")).json()[0]["queries"], ["пошук"])
+
+    async def test_coordinated_preset_persists_unique_keywords_across_accounts(self):
+        web = self.db_path.with_name("web_search.db")
+        app = FastAPI()
+        app.include_router(web_router(web, self.sessions))
+        async with self.backend(automation_on=False) as (client, _), fixtures.AsyncClient(
+            transport=fixtures.ASGITransport(app=app), base_url="http://test",
+        ) as web_client:
+            await self.seed()
+            async with self.sessions() as db:
+                await db.execute(insert(TelegramAccount).values(id=2, name="Second", phone="000002", status="connected"))
+                await db.commit()
+            await self.api(web_client, "PUT", "/web/settings", json={"verification_accounts": [1, 2]})
+            words = ["astronomy", "stars", "planet"]
+            preset = (await self.api(client, "POST", "/presets", 201, json={
+                "name": "Parallel", "account_id": 1, "queries": words,
+            })).json()
+            await self.api(web_client, "POST", f"/web/preset/{preset['id']}")
+            route = f"/presets/{preset['id']}/run?coordinated=true"
+            await self.api(client, "POST", route, 201)
+            await self.api(client, "POST", route, 201)
+            runs = (await self.api(client, "GET", f"/runs?preset_id={preset['id']}&active_only=true")).json()
+            self.assertEqual(len(runs), 2)
+            self.assertEqual({run["account_id"] for run in runs}, {1, 2})
+            self.assertCountEqual([word for run in runs for word in run["queries"]], words)
+            for period in ("today", "24h", "all"):
+                totals = (await self.api(web_client, "GET", f"/web/verification?period={period}")).json()
+                accounts = (await self.api(web_client, "GET", f"/web/verification/accounts?period={period}")).json()
+                self.assertEqual(totals["accounts"]["connected"], 2)
+                self.assertEqual(sum(row["assigned"] for row in accounts), len(words))
+            self.search.assert_not_awaited()
 
     async def test_coordinated_preset_interleaves_native_and_verification(self):
         from group_discovery_service import SearchOptions, new_run

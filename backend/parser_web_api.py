@@ -6,19 +6,21 @@ from datetime import timedelta, timezone
 from heapq import heapify, heappop, heappush
 from math import ceil
 from typing import Annotated, Literal
+from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, HTTPException, Query
-from pydantic import BaseModel, Field, PositiveInt, SecretStr, field_validator
+from pydantic import BaseModel, Field, HttpUrl, PositiveInt, SecretStr, field_validator
 from sqlalchemy import func, select
 
 from automation_control import automation_allowed, coordinator_pause_condition
 from group_discovery_models import AUTOMATIC_PRESET, BOT_HISTORY, SEARCH_BOT, WEB_VERIFICATION, DiscoveredGroup, GroupSearchEvent, GroupSearchPreset, GroupSearchRun
 from group_discovery_service import ACTIVE, SearchFilters, SearchOptions, add_event, eligible_account, eligible_accounts, new_run
 from group_discovery_telegram import GroupSearchInterrupted
-from parser_search_bot import BOT_PROVIDER, HISTORY_PROVIDER, BotProtocolError, read_history_batch, search_page
+from parser_search_bot import BOT_PROVIDER, HISTORY_PROVIDER, BotProtocolError, prepare_dialog, read_history_batch, search_page
 from parser_catalog import CATALOG, import_rows, iter_target_catalog, lookup_usernames
+from parser_dispatch import run_periodic
 from parser_service import write_transaction
-from models import CoordinatorControl, CoordinatorTask, CoordinatorTaskActivity, TelegramAccount
+from models import CoordinatorControl, CoordinatorTask, CoordinatorTaskActivity, TelegramAccount, TelegramAccountAvailability
 from parser_source_api import control_verification
 from parser_web_providers import KEYLESS, PROVIDERS, UNAVAILABLE, username
 from parser_web_search import (
@@ -30,7 +32,19 @@ from parser_targets import TARGET_GROUPS, TargetCriteria, assess
 
 Provider = Literal["commoncrawl", "tavily", "serper", "exa", "wikimedia", "telediscover"]
 VerificationAction = Literal["start", "pause", "resume", "stop"]
+StatisticsPeriod = Literal["today", "24h", "all"]
 verification_lock = asyncio.Lock()
+
+
+def statistics_since(period: StatisticsPeriod):
+    instant = now()
+    if period == "today":
+        return instant.astimezone(ZoneInfo("Europe/Kyiv")).replace(
+            hour=0, minute=0, second=0, microsecond=0,
+        ).astimezone(timezone.utc)
+    if period == "24h":
+        return instant - timedelta(hours=24)
+    return None
 
 
 def verification_state(path, state=None):
@@ -110,12 +124,16 @@ def source_performance(db, catalog, confirmed_ids, confirmed_names):
             for name, count in sorted(sources.items())]
 
 
-def verification_stats(path, catalog=CATALOG, groups=(), *, include_sources=False):
+def verification_stats(path, catalog=CATALOG, groups=(), *, include_sources=False, since=None):
     with closing(connect(path)) as db:
         db.execute("BEGIN")
         state = db.execute("SELECT state FROM candidate_verification WHERE id=1").fetchone()[0]
         queued = db.execute("SELECT count(*) FROM pending").fetchone()[0]
-        duplicates = db.execute("SELECT count(*) FROM web_candidate WHERE duplicate=1 OR outcome='duplicate'").fetchone()[0]
+        boundary = since.isoformat() if since else None
+        found, duplicates = db.execute("""SELECT count(DISTINCT c.fingerprint),
+            coalesce(sum(c.duplicate=1 OR c.outcome='duplicate'),0)
+            FROM web_candidate c JOIN request r ON r.id=c.request_id
+            WHERE c.outcome!='invalid_link' AND (? IS NULL OR r.at>=?)""", (boundary, boundary)).fetchone()
         options = json.loads(db.execute("SELECT options FROM config WHERE id=1").fetchone()[0])
         target = TargetCriteria.model_validate(options["target"]) if options.get("target") is not None else None
         filters = options.get("target_filters", {})
@@ -136,7 +154,7 @@ def verification_stats(path, catalog=CATALOG, groups=(), *, include_sources=Fals
                            and name not in groups_by_name}
             unassigned = {row[0] for row in db.execute("SELECT username FROM pending WHERE run_id IS NULL")}
             web_stats.update(checked=len(findings), confirmed=len(web_targets),
-                             saved=sum(name in unassigned for name in web_targets))
+                           saved=sum(name in unassigned for name in web_targets))
             for item in findings.values():
                 if item["category"] in {"rejected", "irrelevant"}:
                     reason = item["reason"]
@@ -177,8 +195,10 @@ def verification_stats(path, catalog=CATALOG, groups=(), *, include_sources=Fals
                       WHERE p.request_id=c.request_id AND p.username=c.name COLLATE NOCASE)
             )
             SELECT l.fingerprint,l.name,l.outcome,l.reason,i.telegram_id FROM latest l
-            LEFT JOIN web_identity i ON i.fingerprint=l.fingerprint WHERE l.rank=1
-        """):
+            LEFT JOIN web_identity i ON i.fingerprint=l.fingerprint
+            LEFT JOIN candidate_completion c ON c.request_id=l.request_id AND c.fingerprint=l.fingerprint
+            WHERE l.rank=1 AND (? IS NULL OR c.checked_at>=?)
+        """, (boundary, boundary)):
             processed += 1
             reason = row["reason"]
             # Older checks could mark a resolved public group unavailable and omit its name from the web audit.
@@ -215,9 +235,11 @@ def verification_stats(path, catalog=CATALOG, groups=(), *, include_sources=Fals
             matched_names = {group.username.lower(): group.id for group in groups if group.id in targets and group.username}
             matched_names.update({name: item["fingerprint"] for name, item in web_targets.items()})
             sources = source_performance(db, catalog, targets, matched_names)
-        return {"state": state, "queued": queued, "eligible_queued": ready, "queue_blocked": blocked, "duplicates": duplicates,
+        period_web_targets = sum(not boundary or (item.get("checked_at") or "") >= boundary for item in web_targets.values())
+        return {"state": state, "queued": queued, "eligible_queued": ready, "queue_blocked": blocked,
+                "found": found, "duplicates": duplicates,
                 "processed": processed, "confirmed": len(confirmed),
-                "manual_access": len(manual_access - confirmed) + len(web_targets),
+                "manual_access": len(manual_access - confirmed) + period_web_targets,
                 "rejected": sum(reasons.values()), "reasons": reasons, "rate_per_minute": recent / 5,
                 "unconfirmed": sum(review_reasons.values()), "review_reasons": review_reasons,
                 "sources": sources, "web": web_stats}
@@ -257,6 +279,14 @@ class ManualResults(BaseModel):
 class BotStart(BaseModel):
     authorized: Literal[True]
     pages: int = Field(ge=1, le=50)
+    initialization_evidence: HttpUrl | None = None
+
+    @field_validator("initialization_evidence")
+    @classmethod
+    def https_evidence(cls, value):
+        if value and value.scheme != "https":
+            raise ValueError("Потрібне HTTPS-посилання на підтвердження дозволу сервісу")
+        return value
 
 
 class HistoryStart(BaseModel):
@@ -335,13 +365,13 @@ def router(path=WEB_DB, sessions=None, *, dispatch_ready=None):
 
     @api.post("/bot/start")
     async def start_bot(data: BotStart):
-        return await start_bot_run(data.pages, history=False)
+        return await start_bot_run(data.pages, history=False, evidence=data.initialization_evidence)
 
     @api.post("/bot/history/start")
     async def start_history(data: HistoryStart):
         return await start_bot_run(1, history=True)
 
-    async def start_bot_run(pages, *, history):
+    async def start_bot_run(pages, *, history, evidence=None):
         if sessions is None:
             raise HTTPException(503, "Координатор недоступний")
         if history and dispatch_ready is not None and not dispatch_ready():
@@ -361,7 +391,14 @@ def router(path=WEB_DB, sessions=None, *, dispatch_ready=None):
                     if existing.filters.get(AUTOMATIC_PRESET) != preset_id or existing.account_id != account:
                         raise HTTPException(409, "Завершіть попередній запуск бота")
                     checkpoint = await asyncio.to_thread(bot_cursor, path, bot_token(existing))
-                    if checkpoint.get("blocked") or (checkpoint.get("inflight") and not checkpoint.get("pending", {}).get("threshold")):
+                    manual = {"bot_start_unconfirmed", "bot_start_pending", "bot_manual_action",
+                              "bot_initialization_permission_required"}
+                    if checkpoint.get("error") in manual:
+                        await asyncio.to_thread(bot_cursor, path, bot_token(existing), {})
+                        if evidence:
+                            existing.filters = {**existing.filters, "_bot_initialization_evidence": str(evidence)}
+                            await db.commit()
+                    elif checkpoint.get("blocked") or (checkpoint.get("inflight") and not checkpoint.get("pending", {}).get("threshold")):
                         raise HTTPException(409, "Дію не можна повторити. Пропустіть поточне слово.")
                     run_id = existing.id
                 else:
@@ -374,6 +411,8 @@ def router(path=WEB_DB, sessions=None, *, dispatch_ready=None):
                         filters=SearchFilters.model_validate(options.get("target_filters", {})),
                     ))
                     run.filters = {**run.filters, AUTOMATIC_PRESET: preset_id, SEARCH_BOT: pages}
+                    if evidence and not history:
+                        run.filters = {**run.filters, "_bot_initialization_evidence": str(evidence)}
                     if history:
                         run.filters = {**run.filters, BOT_HISTORY: True}
                     run_id = run.id
@@ -532,8 +571,9 @@ def router(path=WEB_DB, sessions=None, *, dispatch_ready=None):
             await asyncio.to_thread(control, {"start": "running", "pause": "paused", "stop": "stopped"}[action], path)
         return {"ok": True}
 
-    async def read_verification_stats(*, include_sources=False):
+    async def read_verification_stats(*, include_sources=False, period: StatisticsPeriod = "all"):
         allowed, retry_at, idle_reason = False, None, None
+        account_totals = {}
         groups = []
         current = await asyncio.to_thread(verification_state, path)
         options = json.loads(current["options"])
@@ -542,6 +582,18 @@ def router(path=WEB_DB, sessions=None, *, dispatch_ready=None):
                 groups = list(await db.scalars(select(DiscoveredGroup).where(DiscoveredGroup.username.is_not(None))))
                 allowed = await db.scalar(select(automation_allowed())) and (dispatch_ready is None or dispatch_ready())
                 pause = await db.scalar(select(CoordinatorControl).where(coordinator_pause_condition()))
+                totals = (await db.execute(select(
+                    func.count(TelegramAccount.id).filter(TelegramAccount.status == "connected").label("connected"),
+                    func.count(TelegramAccount.id).filter(
+                        TelegramAccountAvailability.state.not_in(("available", "unknown")),
+                    ).label("restricted"),
+                ).select_from(TelegramAccount).outerjoin(TelegramAccountAvailability))).one()
+                activity = dict((await db.execute(select(CoordinatorTask.status, func.count(
+                    func.distinct(CoordinatorTask.account_id),
+                )).where(CoordinatorTask.task_type == "group_search",
+                         CoordinatorTask.status.in_(("pending", "running"))).group_by(CoordinatorTask.status))).all())
+                account_totals = {"connected": totals.connected, "restricted": totals.restricted,
+                                  "active": activity.get("running", 0), "waiting": activity.get("pending", 0)}
                 if pause and pause.pause_reason == "rate_limit" and pause.paused_until:
                     retry_at = pause.paused_until.replace(tzinfo=timezone.utc)
                 if current["state"] == "running":
@@ -562,23 +614,27 @@ def router(path=WEB_DB, sessions=None, *, dispatch_ready=None):
                                 idle_reason = "Готові акаунти зайняті або мають призупинені пошукові завдання."
                             else:
                                 idle_reason = "Очікування призначення. Кандидати з попереднім призначенням очікують свого акаунта."
-        data = await asyncio.to_thread(verification_stats, path, CATALOG, groups, include_sources=include_sources)
+        data = await asyncio.to_thread(verification_stats, path, CATALOG, groups, include_sources=include_sources,
+                                       since=statistics_since(period))
         rate = data["rate_per_minute"] if allowed and data["state"] == "running" else 0
         return {**data, "coordinator_ready": bool(allowed), "retry_at": retry_at, "rate_per_minute": rate,
+                "accounts": account_totals,
                 "idle_reason": idle_reason if not rate and data["eligible_queued"] else None,
                 "eta_seconds": 0 if not data["eligible_queued"] else ceil(60 * data["eligible_queued"] / rate) if rate else None}
 
     @api.get("/verification")
-    async def verification():
-        return await read_verification_stats()
+    async def verification(period: StatisticsPeriod = "all"):
+        return await read_verification_stats(period=period)
 
     @api.get("/verification/accounts")
-    async def verification_account_stats():
+    async def verification_account_stats(period: StatisticsPeriod = "24h"):
         config = await asyncio.to_thread(verification_state, path)
         identifiers = verification_accounts(json.loads(config["options"]))
         if not sessions or not identifiers:
             return []
         at = now().replace(tzinfo=None)
+        since = statistics_since(period)
+        activity_period = () if since is None else (CoordinatorTaskActivity.occurred_at >= since.replace(tzinfo=None),)
         async with sessions() as db:
             runs = list(await db.scalars(select(GroupSearchRun).where(
                 GroupSearchRun.account_id.in_(identifiers), GroupSearchRun.status.in_(ACTIVE),
@@ -595,11 +651,17 @@ def router(path=WEB_DB, sessions=None, *, dispatch_ready=None):
                 CoordinatorTaskActivity.account_id,
                 func.count().filter(CoordinatorTaskActivity.status == "completed").label("completed"),
                 func.count().filter(CoordinatorTaskActivity.error_category == "rate_limit").label("limits"),
+                func.count().filter(CoordinatorTaskActivity.status == "failed").label("errors"),
             ).where(CoordinatorTaskActivity.account_id.in_(identifiers), CoordinatorTaskActivity.task_type == "group_search",
-                    CoordinatorTaskActivity.occurred_at >= at - timedelta(days=1))
+                    *activity_period)
               .group_by(CoordinatorTaskActivity.account_id))).all()}
             ready_ids = set(await db.scalars(eligible_accounts().with_only_columns(TelegramAccount.id)
                                            .where(TelegramAccount.id.in_(identifiers))))
+            states = {row.id: row for row in (await db.execute(select(
+                TelegramAccount.id, TelegramAccount.name, TelegramAccount.status,
+                TelegramAccountAvailability.state, TelegramAccountAvailability.checked_at,
+            ).select_from(TelegramAccount).outerjoin(TelegramAccountAvailability)
+                .where(TelegramAccount.id.in_(identifiers)))).all()}
             runs_by_account = {}
             for run in runs:
                 runs_by_account.setdefault(run.account_id, []).append(run)
@@ -615,6 +677,12 @@ def router(path=WEB_DB, sessions=None, *, dispatch_ready=None):
                 ready = account in ready_ids
                 retry = retry_tasks.get(account)
                 counts = stats.get(account)
+                state = states.get(account)
+                current = next((run for run in assigned if run.task_id in running_ids), None)
+                task_kind = ("bot_history" if current.filters.get(BOT_HISTORY)
+                             else "bot_search" if current.filters.get(SEARCH_BOT)
+                             else "verification" if current.filters.get(WEB_VERIFICATION)
+                             else "native_search") if current else None
                 paused = assigned and all(run.status == "paused" for run in assigned)
                 event = last_events.get(max(run.id for run in assigned)) if paused else None
                 reason = {
@@ -627,6 +695,11 @@ def router(path=WEB_DB, sessions=None, *, dispatch_ready=None):
                                 else "paused" if assigned else "ready",
                                 "assigned": sum(len(run.queries) - run.position for run in assigned),
                                 "completed": counts.completed if counts else 0, "limits": counts.limits if counts else 0,
+                                "errors": counts.errors if counts else 0,
+                                "name": state.name if state else None,
+                                "authorization": state.status if state else None,
+                                "availability": state.state if state else None,
+                                "task_kind": task_kind,
                                 "retry_at": retry.replace(tzinfo=timezone.utc) if retry else None,
                                 "idle_reason": reason if ready and not retry and paused else None,
                                 "last_event_at": event.at if event else None})
@@ -731,6 +804,8 @@ async def run_bot_page(db, task_id, run, phone, target, filters, *, path=None, c
     maximum = run.filters[SEARCH_BOT]
     history = run.filters.get(BOT_HISTORY)
     token = bot_token(run)
+    dialog_token = f"bot-dialog:{run.account_id}"
+    initialization_permitted = bool(run.filters.get("_bot_initialization_evidence"))
     await db.rollback()
 
     async def can_continue():
@@ -744,6 +819,13 @@ async def run_bot_page(db, task_id, run, phone, target, filters, *, path=None, c
     async def reserve(state):
         await asyncio.to_thread(bot_cursor, path, token, state)
 
+    async def prepare(client, peer):
+        async def save(state):
+            await asyncio.to_thread(bot_cursor, path, dialog_token, state)
+
+        state = await asyncio.to_thread(bot_cursor, path, dialog_token)
+        await prepare_dialog(client, peer, state, save, can_continue, permitted=initialization_permitted)
+
     cursor = await asyncio.to_thread(bot_cursor, path, token)
     if not cursor.get("done"):
         history_step = "history_read"
@@ -753,7 +835,7 @@ async def run_bot_page(db, task_id, run, phone, target, filters, *, path=None, c
             if history:
                 links, cursor = await read_history_batch(phone, cursor, can_continue)
             else:
-                links, cursor = await search_page(phone, keyword, cursor, reserve, can_continue)
+                links, cursor = await search_page(phone, keyword, cursor, reserve, can_continue, prepare=prepare)
             if not history and cursor["pages"] >= maximum and not cursor["done"]:
                 cursor.pop("blocked", None)
                 cursor.pop("error", None)
@@ -1119,22 +1201,12 @@ async def worker(sessions, path=WEB_DB, catalog=CATALOG, *, get_settings=None):
             batch_limit = (await asyncio.to_thread(get_settings))["task_concurrency"] if get_settings else 10
             await reconcile(sessions, path, catalog, batch_limit=batch_limit)
 
-    async def loop(operation):
-        while not stop.is_set():
-            try:
-                await operation()
-            except Exception as error:
-                logging.getLogger(__name__).error("Помилка фонового циклу Parser V3 %s (%s)",
-                                                  operation.__name__, type(error).__name__)
-            try:
-                await asyncio.wait_for(stop.wait(), 10)
-            except TimeoutError:
-                continue
-
     async def verify_web():
         await asyncio.to_thread(record_web_checks, path)
 
-    tasks = tuple(asyncio.create_task(loop(operation)) for operation in (search, verify_web, verify))
+    tasks = tuple(asyncio.create_task(run_periodic(path, kind, stop, operation)) for kind, operation in (
+        ("web_search", search), ("web_verification", verify_web), ("telegram_dispatch", verify),
+    ))
     try:
         yield
     finally:

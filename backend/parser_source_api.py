@@ -1,6 +1,5 @@
 import asyncio
 import json
-import logging
 from contextlib import asynccontextmanager, closing
 from datetime import timedelta
 from pathlib import Path
@@ -18,9 +17,10 @@ from group_discovery_models import DiscoveredGroup, GroupSearchRun
 from group_discovery_service import ACTIVE, SearchFilters, SearchOptions, add_event, eligible_account, new_run
 from models import CoordinatorTask
 from parser_catalog import file_rows, import_rows, search, source_details
+from parser_dispatch import run_periodic
 from parser_service import write_transaction
 from parser_targets import assess
-from parser_web_search import active_target, fingerprint, queries
+from parser_web_search import WEB_DB, active_target, fingerprint, queries
 from parser_source_providers import PROVIDERS, TERMS
 from parser_source_registry import (
     CATALOG, REGISTRY, configure, connect, control, decision, init, list_rows, log, metrics, now, state, tick,
@@ -187,30 +187,22 @@ async def queue_checks(sessions, path, catalog, *, target=None, filters=None):
 
 
 @asynccontextmanager
-async def worker(sessions, path=REGISTRY, catalog=CATALOG):
+async def worker(sessions, path=REGISTRY, catalog=CATALOG, *, dispatch_path=WEB_DB):
     await asyncio.to_thread(init, path)
     stop = asyncio.Event()
 
-    async def loop():
-        while not stop.is_set():
-            try:
-                target, filters = await asyncio.to_thread(active_target) if path == REGISTRY else (None, {})
-                plan = None
-                if target is not None and (await asyncio.to_thread(state, path))["state"] == "running":
-                    options = {"target": target.model_dump()}
-                    terms = [word.removeprefix("site:t.me ") for word in queries(options)]
-                    plan = (fingerprint(json.dumps(terms)), terms)
-                await asyncio.to_thread(tick, path, catalog, stopping=stop.is_set, planned=plan)
-                if not stop.is_set() and target is None:
-                    await queue_checks(sessions, path, catalog, target=target, filters=filters)
-            except Exception:
-                logging.getLogger(__name__).exception("Помилка циклу пошуку джерел Parser V3")
-            try:
-                await asyncio.wait_for(stop.wait(), 10)
-            except TimeoutError:
-                continue
+    async def scan_catalogs():
+        target, filters = await asyncio.to_thread(active_target) if path == REGISTRY else (None, {})
+        plan = None
+        if target is not None and (await asyncio.to_thread(state, path))["state"] == "running":
+            options = {"target": target.model_dump()}
+            terms = [word.removeprefix("site:t.me ") for word in queries(options)]
+            plan = (fingerprint(json.dumps(terms)), terms)
+        await asyncio.to_thread(tick, path, catalog, stopping=stop.is_set, planned=plan)
+        if not stop.is_set() and target is None:
+            await queue_checks(sessions, path, catalog, target=target, filters=filters)
 
-    task = asyncio.create_task(loop())
+    task = asyncio.create_task(run_periodic(dispatch_path, "catalog_scan", stop, scan_catalogs))
     try:
         yield
     finally:

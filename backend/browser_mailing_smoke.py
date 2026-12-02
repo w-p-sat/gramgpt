@@ -609,9 +609,17 @@ async def exercise_target_presets(page, base, fixture, web, catalog, downloads, 
     await page.wait("fetch('/api/group-search/web/settings').then(r=>r.json()).then(x=>x.state==='running')")
     await control("01", "Зупинити")
     await page.wait("fetch('/api/group-search/web/settings').then(r=>r.json()).then(x=>x.state==='stopped')")
+    active = (await page.request("group-search/web/settings"))["options"]["preset_id"]
+    classified = {}
+    for view in ("candidate", "review", "irrelevant", "rejected"):
+        page_data = await page.request(f"group-search/presets/{active}/catalog?view={view}")
+        classified.update({item["username"]: (view, item["reason"]) for item in page_data["items"]})
+    assert classified.get("sky_store") == ("review", "web_evidence_insufficient"), classified
+    assert classified.get("cooking_confirmed") == ("irrelevant", "target_keywords"), classified
     await page.fill("Категорія записів", "irrelevant")
-    await page.contains("@sky_store")
+    await page.contains("@cooking_confirmed")
     await page.fill("Категорія записів", "review")
+    await page.contains("@sky_store")
     await page.contains("@sky_not_sure")
     await page.click("04. Пошук через інтернет")
 

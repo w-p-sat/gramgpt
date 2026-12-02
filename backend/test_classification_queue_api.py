@@ -96,6 +96,7 @@ class ClassificationQueueAPITests(unittest.IsolatedAsyncioTestCase):
             ClassificationQueue=self.make_queue,
             parser_source_worker=lambda sessions: parser_source_worker(
                 sessions, Path(directory) / "source_registry.db", Path(directory) / "source_catalog.db",
+                dispatch_path=Path(directory) / "web_search.db",
             ),
             parser_web_worker=lambda sessions, **settings: parser_web_worker(
                 sessions, Path(directory) / "web_search.db", Path(directory) / "source_catalog.db", **settings,

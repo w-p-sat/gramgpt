@@ -144,7 +144,7 @@ EXPORT_FIELDS = (
 )
 
 
-def group_discovery_router(get_db, web_path=None):
+def group_discovery_router(get_db, web_path=None, *, get_settings=None):
     router = APIRouter(prefix="/api/group-search", tags=["Group Search"])
     DB = Annotated[object, Depends(get_db)]
 
@@ -304,11 +304,13 @@ def group_discovery_router(get_db, web_path=None):
 
     @router.get("/runs")
     async def runs(db: DB, offset: Annotated[int, Query(ge=0)] = 0, limit: Annotated[int, Query(ge=1, le=50)] = 15,
-                   preset_id: Annotated[int | None, Query(gt=0)] = None):
+                   preset_id: Annotated[int | None, Query(gt=0)] = None, active_only: bool = False):
         query = select(GroupSearchRun)
         if preset_id is not None:
             query = query.where(func.json_extract(GroupSearchRun.filters, "$." + AUTOMATIC_PRESET) == preset_id,
                                 func.json_extract(GroupSearchRun.filters, "$." + SEARCH_BOT).is_(None))
+        if active_only:
+            query = query.where(GroupSearchRun.status.in_(ACTIVE))
         rows = await db.scalars(query.order_by(GroupSearchRun.id.desc()).offset(offset).limit(limit))
         return [run_data(row) for row in rows]
 
@@ -514,7 +516,19 @@ def group_discovery_router(get_db, web_path=None):
             for row in active:
                 if row.account_id in workload:
                     workload[row.account_id] += len(row.queries) - row.position
-            account = min((identifier for identifier in pool if identifier in ready_ids), key=workload.get)
+            settings = await asyncio.to_thread(get_settings) if get_settings else {"task_concurrency": 2}
+            ordered = sorted((identifier for identifier in pool if identifier in ready_ids), key=workload.get)
+            search = SearchOptions.model_validate({**options, "account_id": ordered[0]})
+            selected = ordered[:min(settings["task_concurrency"], len(search.queries))]
+            jobs = []
+            for index, identifier in enumerate(selected):
+                job = await new_run(db, search.model_copy(update={
+                    "account_id": identifier, "queries": search.queries[index::len(selected)],
+                }))
+                job.filters = {**job.filters, AUTOMATIC_PRESET: preset_id}
+                jobs.append(job)
+            await db.commit()
+            return run_data(jobs[0])
         else:
             path = web_database()
             current = (await asyncio.to_thread(web_status, path))["options"] if path.exists() else {}
@@ -523,8 +537,6 @@ def group_discovery_router(get_db, web_path=None):
             await require_idle(db)
         await require_account(db, account)
         run = await new_run(db, SearchOptions.model_validate({**options, "account_id": account}))
-        if coordinated:
-            run.filters = {**run.filters, AUTOMATIC_PRESET: preset_id}
         await db.commit()
         return run_data(run)
 

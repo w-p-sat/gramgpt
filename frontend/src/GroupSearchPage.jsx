@@ -190,6 +190,7 @@ export default function GroupSearchPage({ apiUrl }) {
   const [botEnabled, setBotEnabled] = useState(false)
   const [botHistoryAllowed, setBotHistoryAllowed] = useState(false)
   const [botPages, setBotPages] = useState(10)
+  const [botInitializationEvidence, setBotInitializationEvidence] = useState('')
   const [botExportFeedback, setBotExportFeedback] = useState(null)
   const rawRequest = useCallback(async (path, options) => {
     const sourceRequest = path.startsWith(root + '/sources/') || path.startsWith(root + '/web/')
@@ -222,7 +223,8 @@ export default function GroupSearchPage({ apiUrl }) {
   const accounts = useData(request, 'accounts', revision)
   const coordinator = useData(request, 'coordinator/status', revision, 3000)
   const webSettings = useData(request, root + '/web/settings', revision, 5000)
-  const accountStats = useData(request, root + '/web/verification/accounts', revision, 5000)
+  const [statisticsPeriod, setStatisticsPeriod] = useState('24h')
+  const accountStats = useData(request, route(root + '/web/verification/accounts', { period: statisticsPeriod }), revision, 5000)
   const [accountStatsOffset, setAccountStatsOffset] = useState(0)
   const accountPage = Math.min(accountStatsOffset, Math.max(0, Math.ceil((accountStats.data?.length ?? 0) / pageSize) - 1) * pageSize)
   const fallbackAccount = legacyAccount || webSettings.data?.options?.verification_account
@@ -235,7 +237,6 @@ export default function GroupSearchPage({ apiUrl }) {
   const latest = useData(request, root + '/runs?limit=1', revision, 1500)
   const bot = useData(request, root + '/web/bot', revision, 5000)
   const botHistory = useData(request, root + '/web/bot/history', revision, 5000)
-  const coordinated = useData(request, activePreset ? route(root + '/runs', { preset_id: activePreset, limit: 1 }) : null, revision, 1500)
   const run = latest.data?.[0]
   const running = run?.status === 'running'
   const active = running || run?.status === 'paused'
@@ -295,7 +296,7 @@ export default function GroupSearchPage({ apiUrl }) {
       const webEnabled = cfg.engines.some(engine => engine.enabled && engine.id in target.providers)
       const native = target.telegram_search !== 'disabled'
       const verifies = Boolean(cfg.options.verification_account)
-      const nativeRun = coordinated.data?.[0]
+      const nativeRuns = await request(route(root + '/runs', { preset_id: activePreset, active_only: true, limit: 50 }))
       const turnOn = action === 'start' || action === 'resume'
       if (turnOn && (native || verifies || botEnabled)) {
         const { automation, running: dispatching } = await request('coordinator/status')
@@ -310,18 +311,22 @@ export default function GroupSearchPage({ apiUrl }) {
       }
       const verification = verifies || !turnOn ? await request(root + '/web/verification') : null
       const operations = []
-      if (action === 'start' && native && !['running', 'paused'].includes(nativeRun?.status)) {
+      if (turnOn && native && !nativeRuns.length) {
         operations.push(send(`presets/${activePreset}/run?coordinated=true`))
       }
-      if (nativeRun && ((action === 'pause' && nativeRun.status === 'running') ||
-          (turnOn && nativeRun.status === 'paused') || (action === 'stop' && ['running', 'paused'].includes(nativeRun.status)))) {
-        operations.push(send(`runs/${nativeRun.id}/${turnOn ? 'resume' : action}`))
+      for (const nativeRun of nativeRuns) {
+        if (action === 'stop' || (action === 'pause' && nativeRun.status === 'running') ||
+            (turnOn && nativeRun.status === 'paused')) {
+          operations.push(send(`runs/${nativeRun.id}/${turnOn ? 'resume' : action}`))
+        }
       }
       if ((action === 'start' || action === 'resume') ? webEnabled : cfg.state !== 'stopped') {
         operations.push(send(`web/control/${action === 'resume' ? 'start' : action}`))
       }
       if (target.catalog_search) operations.push(send(`sources/control/${action === 'resume' ? 'start' : action}`))
-      if (turnOn && botEnabled) operations.push(send('web/bot/start', { authorized: true, pages: Number(botPages) }))
+      if (turnOn && botEnabled) operations.push(send('web/bot/start', {
+        authorized: true, pages: Number(botPages), initialization_evidence: botInitializationEvidence.trim() || null,
+      }))
       if (!turnOn && ['running', 'paused'].includes(bot.data?.state)) operations.push(send(`web/bot/${action}`))
       if (verification) {
         const { state } = verification
@@ -329,7 +334,7 @@ export default function GroupSearchPage({ apiUrl }) {
           : action === 'pause' && state === 'running' || action === 'stop' && state !== 'stopped' ? action : null
         if (next) operations.push(send(`web/verification/${next}`))
       }
-      if (action === 'start' && !operations.length && nativeRun?.status !== 'running') {
+      if (action === 'start' && !operations.length && !nativeRuns.length) {
         throw new Error('Увімкніть джерело пошуку в активному пресеті.')
       }
       const failures = (await Promise.allSettled(operations)).filter(result => result.status === 'rejected')
@@ -479,6 +484,11 @@ export default function GroupSearchPage({ apiUrl }) {
   return <div className="group-search">
     <details open><summary>01. Загальні налаштування пошуку</summary>
       <p>Спільні налаштування для всіх джерел пошуку.</p>
+      <Field label="Період статистики"><select value={statisticsPeriod}
+        onChange={event => setStatisticsPeriod(event.target.value)}>
+        <option value="today">Сьогодні</option><option value="24h">Останні 24 години</option>
+        <option value="all">Увесь період</option>
+      </select></Field>
       {activePreset && <div className="group-search-row">
         {[['start', 'Почати пошук'], ['pause', 'Пауза'], ['resume', 'Продовжити'], ['stop', 'Зупинити']].map(([action, label]) =>
           <button type="button" key={action} disabled={busy} onClick={() => controlSearch(action)}>{label}</button>)}
@@ -594,14 +604,17 @@ export default function GroupSearchPage({ apiUrl }) {
       </div>
       {accountStats.error && <p role="alert">{accountStats.error}</p>}
       {!!accountStats.data?.length && <div className="group-search-table"><table>
-        <thead><tr><th>Акаунт</th><th>Стан</th><th>Призначено</th><th>Виконано за 24 год</th>
-          <th>Обмежень за 24 год</th><th>Обмеження до</th></tr></thead>
+        <thead><tr><th>Акаунт</th><th>Стан</th><th>Призначено</th><th>Виконано</th>
+          <th>Помилки</th><th>Обмеження</th><th>Обмеження до</th></tr></thead>
         <tbody>{accountStats.data.slice(accountPage, accountPage + pageSize).map(row => <tr key={row.id}>
-          <td>{accounts.data?.find(item => item.id === row.id)?.name || `#${row.id}`}</td>
+          <td>{row.name || accounts.data?.find(item => item.id === row.id)?.name || `#${row.id}`}</td>
           <td>{displayStatus(row.state)}{row.idle_reason && <small className="block">
             {row.idle_reason}{row.last_event_at && ` · ${dateLabel(row.last_event_at)}`}
-          </small>}</td>
-          <td>{row.assigned}</td><td>{row.completed}</td><td>{row.limits}</td>
+          </small>}{row.task_kind && <small className="block">{{
+            bot_history: 'Історія бота', bot_search: 'Пошук через бота',
+            verification: 'Перевірка кандидата', native_search: 'Внутрішній пошук',
+          }[row.task_kind]}</small>}</td>
+          <td>{row.assigned}</td><td>{row.completed}</td><td>{row.errors}</td><td>{row.limits}</td>
           <td>{row.retry_at ? dateLabel(row.retry_at) : '—'}</td>
         </tr>)}</tbody>
       </table></div>}
@@ -662,6 +675,9 @@ export default function GroupSearchPage({ apiUrl }) {
     <details><summary>03. Пошук через Telegram-ботів</summary>
       <p>@en_SearchBot використовує запити активного пресету й акаунт перевірки.</p>
       <Check label="Сервіс дозволив автоматизацію · підключити @en_SearchBot до запуску" checked={botEnabled} onChange={setBotEnabled} />
+      {botEnabled && <Field label="HTTPS-підтвердження дозволу сервісу на автоматичний Start">
+        <input type="url" value={botInitializationEvidence} onChange={event => setBotInitializationEvidence(event.target.value)} />
+      </Field>}
       <Field label="Дозволена кількість сторінок на запит"><input type="number" min="1" max="50" value={botPages}
         onChange={event => setBotPages(event.target.value)} /></Field>
       {bot.data && <p>{displayStatus(bot.data.state)} · Запити {bot.data.position}/{bot.data.queries} ·
@@ -678,6 +694,10 @@ export default function GroupSearchPage({ apiUrl }) {
         pagination_changed: 'На сторінці більше немає однозначної кнопки переходу.',
         pagination_missing: 'Бот показує наступну сторінку, але кнопку переходу не розпізнано.',
         service_limit: 'Бот повідомив про обмеження доступу.',
+        bot_initialization_permission_required: 'Для автоматичного Start вкажіть підтвердження дозволу сервісу або запустіть бота вручну.',
+        bot_manual_action: 'Діалог існує, але пошук недоступний. Перевірте його вручну.',
+        bot_start_pending: 'Команду Start надіслано. Відновіть пошук після відповіді бота.',
+        bot_start_unconfirmed: 'Відповідь на Start ще не підтверджено. Перевірте діалог вручну.',
         telegram_flood_wait: 'Telegram вимагає зачекати.',
         reply_timeout: 'Час очікування відповіді минув.',
       }[bot.data.error] ?? `Помилка Telegram · ${bot.data.error}`}</p>}
@@ -730,7 +750,7 @@ export default function GroupSearchPage({ apiUrl }) {
           filters: { open_only: false, available_only: false, check_rights: true } })
         return 'Перевірку групи додано до черги.'
       })} />
-    <CandidateVerification request={request} presetRevision={revision} />
+    <CandidateVerification request={request} presetRevision={revision} period={statisticsPeriod} />
     <details open><summary>07. Готова база груп та експорт</summary>
       <p>Підтверджені цільові групи, які відповідають вибраному пресету.</p>
     {activePreset ? <details open>

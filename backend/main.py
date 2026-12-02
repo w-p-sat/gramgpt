@@ -217,7 +217,7 @@ async def get_db():
 
 app.include_router(vacancy_router(get_db))
 app.include_router(parser_router(get_db))
-app.include_router(group_discovery_router(get_db))
+app.include_router(group_discovery_router(get_db, get_settings=account_coordinator.get_settings))
 app.include_router(parser_source_router(sessions=lambda: AsyncSessionLocal()))
 app.include_router(parser_web_router(sessions=lambda: AsyncSessionLocal(),
                                      dispatch_ready=lambda: account_coordinator.dispatch_running))
