@@ -776,10 +776,14 @@ class GroupDiscoveryTests(unittest.IsolatedAsyncioTestCase):
             statuses = (await self.api(client, "GET", "/web/verification/accounts")).json()
             self.assertEqual([(row["state"], row["assigned"]) for row in statuses], [("rate_limit", 1), ("waiting", 1)])
             self.assertIsNotNone(statuses[0]["retry_at"])
+            self.assertIsNotNone(statuses[0]["last_limited_at"])
+            self.assertIsNone(statuses[1]["last_limited_at"])
             await self.api(client, "PUT", "/web/settings", 409, json={"verification_accounts": [2]})
             async with web_worker(self.sessions, web, self.catalog):
                 current = (await self.api(client, "GET", "/web/verification")).json()
                 self.assertEqual(current["state"], "paused")
+                restored = (await self.api(client, "GET", "/web/verification/accounts")).json()
+                self.assertEqual(restored[0]["last_limited_at"], statuses[0]["last_limited_at"])
                 async with self.sessions() as db:
                     self.assertEqual(list(await db.scalars(select(GroupSearchRun.status).order_by(GroupSearchRun.id))),
                                      ["paused", "paused"])
@@ -892,11 +896,89 @@ class GroupDiscoveryTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(runs), 2)
             self.assertEqual({run["account_id"] for run in runs}, {1, 2})
             self.assertCountEqual([word for run in runs for word in run["queries"]], words)
+            summary = (await self.api(client, "GET", f"/presets/{preset['id']}/search-summary")).json()
+            self.assertEqual((summary["completed"], summary["total"], len(summary["batches"])), (0, 3, 2))
+            self.assertEqual(summary["queued"], 0)
             for period in ("today", "24h", "all"):
                 totals = (await self.api(web_client, "GET", f"/web/verification?period={period}")).json()
                 accounts = (await self.api(web_client, "GET", f"/web/verification/accounts?period={period}")).json()
                 self.assertEqual(totals["accounts"]["connected"], 2)
                 self.assertEqual(sum(row["assigned"] for row in accounts), len(words))
+            self.search.assert_not_awaited()
+
+    async def test_native_summary_and_queue_use_distinct_groups_and_real_admission(self):
+        from group_discovery_service import GroupDiscovery
+        from parser_web_api import verification_state
+        from group_discovery_models import WEB_VERIFICATION
+
+        web = self.db_path.with_name("web_search.db")
+        app = FastAPI()
+        app.include_router(web_router(web, self.sessions))
+        async with self.backend() as (client, _), fixtures.AsyncClient(
+            transport=fixtures.ASGITransport(app=app), base_url="http://test",
+        ) as web_client:
+            await self.seed()
+            preset = (await self.api(client, "POST", "/presets", 201, json={
+                "name": "Native handoff", "account_id": 1, "queries": ["astronomy"],
+                "target": {"keywords": ["astronomy"], "languages": ["en"]},
+            })).json()
+            uri = f"/presets/{preset['id']}"
+            await self.api(web_client, "POST", f"/web/preset/{preset['id']}")
+            result = (await self.api(client, "POST", uri + "/run?coordinated=true", 201)).json()
+            async with self.sessions() as db:
+                run = await db.get(GroupSearchRun, result["id"])
+                stamp = now().isoformat()
+                run.status, run.position, run.finished_at = "completed", 1, stamp
+                run.counters = {**run.counters, "duplicates": 1, "group_observations": {"-101": 2, "-102": 1, "-103": 1}}
+                for identity, name, title, language in (
+                    (-101, "target_group", "Astronomy group", "en"),
+                    (-102, "missing_group", "Astronomy group", None),
+                    (-103, "other_group", "Other group", "en"),
+                ):
+                    db.add(DiscoveredGroup(id=identity, username=name, title=title, search_title=title.lower(),
+                                           kind="supergroup", status="review", language=language, members=50,
+                                           first_seen_at=stamp, checked_at=stamp,
+                                           metadata_json={"checked_account_id": 1, "public_access": True}))
+                await db.commit()
+            with closing(connect(web)) as local, local:
+                req = local.execute("""INSERT INTO request(provider,query,at,cycle,status)
+                    VALUES('wikimedia','astronomy',?,'fixture','ok')""", (stamp,)).lastrowid
+                capture(local, req, ["https://t.me/target_group"], {})
+                local.execute("INSERT INTO pending(request_id,username) VALUES(?,'target_group')", (req,))
+            await reconcile(self.sessions, web, self.catalog)
+            await reconcile(self.sessions, web, self.catalog)
+            summary = (await self.api(client, "GET", uri + "/search-summary")).json()
+            self.assertEqual([summary[key] for key in ("unique", "duplicates", "targets", "rejected", "queued")],
+                             [3, 1, 1, 1, 1])
+            dump = await self.api(client, "POST", uri + "/usernames", json={"scope": "preset"})
+            self.assertEqual(dump.content, b"@target_group\n")
+            with closing(connect(web)) as local:
+                self.assertEqual([row[0] for row in local.execute("SELECT username FROM pending")], ["missing_group"])
+            stats = (await self.api(web_client, "GET", "/web/verification")).json()
+            self.assertEqual((stats["found"], stats["processed"], stats["eligible_queued"]), (3, 2, 1))
+            verification_state(web, "running")
+            await reconcile(self.sessions, web, self.catalog)
+            async with self.sessions() as db:
+                batches = [run for run in await db.scalars(select(GroupSearchRun)) if run.filters.get(WEB_VERIFICATION)]
+                self.assertEqual([run.queries for run in batches], [["@missing_group"]])
+                queued_id = batches[0].id
+                group = await db.get(DiscoveredGroup, -102)
+                group.language = "en"
+                await db.commit()
+            coordinator = fixtures.main.account_coordinator
+            discovery = GroupDiscovery(coordinator)
+            settings = coordinator.get_settings()
+            async with self.sessions() as db:
+                await discovery.prepare(db, settings, 1)
+                task = await coordinator.claim_task(db, ("group_search",), settings=settings)
+                await discovery.search_task(db, task)
+                queued = await db.get(GroupSearchRun, queued_id)
+                self.assertEqual(queued.counters["candidate_outcomes"]["0"]["reason"], "recent_telegram_verification")
+            await reconcile(self.sessions, web, self.catalog)
+            with closing(connect(web)) as local:
+                self.assertEqual(local.execute("SELECT count(*) FROM pending").fetchone()[0], 0)
+            summary = (await self.api(client, "GET", uri + "/search-summary")).json()
+            self.assertEqual(summary["queued"], 1)
             self.search.assert_not_awaited()
 
     async def test_coordinated_preset_interleaves_native_and_verification(self):

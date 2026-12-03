@@ -10,11 +10,11 @@ from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel, Field, HttpUrl, PositiveInt, SecretStr, field_validator
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 
 from automation_control import automation_allowed, coordinator_pause_condition
 from group_discovery_models import AUTOMATIC_PRESET, BOT_HISTORY, SEARCH_BOT, WEB_VERIFICATION, DiscoveredGroup, GroupSearchEvent, GroupSearchPreset, GroupSearchRun
-from group_discovery_service import ACTIVE, SearchFilters, SearchOptions, add_event, eligible_account, eligible_accounts, new_run
+from group_discovery_service import ACTIVE, SearchFilters, SearchOptions, add_event, eligible_account, eligible_accounts, latest_native_batch, native_observations, new_run
 from group_discovery_telegram import GroupSearchInterrupted
 from parser_search_bot import BOT_PROVIDER, HISTORY_PROVIDER, BotProtocolError, prepare_dialog, read_history_batch, search_page
 from parser_catalog import CATALOG, import_rows, iter_target_catalog, lookup_usernames
@@ -34,6 +34,7 @@ Provider = Literal["commoncrawl", "tavily", "serper", "exa", "wikimedia", "teled
 VerificationAction = Literal["start", "pause", "resume", "stop"]
 StatisticsPeriod = Literal["today", "24h", "all"]
 verification_lock = asyncio.Lock()
+NATIVE_PROVIDER = "telegram-native"
 
 
 def statistics_since(period: StatisticsPeriod):
@@ -69,6 +70,10 @@ def queue_audit(path, db, target, filters, catalog, findings):
         if result["category"] == "review":
             item = by_name.setdefault(name, {"request_id": result["request_id"], "priority_score": 0})
             item.update(audit_category="candidate", audit_reason="awaiting_telegram")
+    for row in db.execute("""SELECT p.username,p.request_id FROM pending p JOIN request r ON p.request_id=r.id
+                              WHERE r.provider=?""", (NATIVE_PROVIDER,)):
+        by_name.setdefault(row["username"], {"priority_score": 0}).update(
+            request_id=row["request_id"], audit_category="candidate", audit_reason="awaiting_telegram")
     return names, by_name
 
 
@@ -78,10 +83,84 @@ def checked_evidence(row):
             "description": row.description, "members": row.members}
 
 
-def recent_checked_group(group, target, account, instant):
+def recent_checked_group(group, target, account, instant, filters):
     return (group.checked_at >= (instant - timedelta(days=7)).isoformat()
             and (not target.verify_writing or not target.account_rights
-                 or group.metadata_json.get("checked_account_id") == account))
+                 or group.metadata_json.get("checked_account_id") == account)
+            and assess(checked_evidence(group), target, filters, checked=True, account_id=account)[0] != "review")
+
+
+def store_native_observations(path, runs):
+    with closing(connect(path)) as db, db:
+        db.execute("BEGIN IMMEDIATE")
+        for token, started_at, items in runs:
+            request = db.execute("SELECT id FROM request WHERE provider=? AND cycle=?", (NATIVE_PROVIDER, token)).fetchone()
+            request_id = request[0] if request else db.execute("""INSERT INTO request(provider,query,at,cycle,status)
+                VALUES(?,'',?,?,'ok')""", (NATIVE_PROVIDER, started_at, token)).lastrowid
+            for name, identity, checked_at, category, reason in items:
+                key = fingerprint(name)
+                exists = db.execute("SELECT outcome FROM web_candidate WHERE request_id=? AND fingerprint=?",
+                                    (request_id, key)).fetchone()
+                if exists and (exists["outcome"] != "pending" or category == "review"):
+                    continue
+                known = db.execute("SELECT 1 FROM web_candidate WHERE fingerprint=?", (key,)).fetchone()
+                if category == "review":
+                    if db.execute("INSERT OR IGNORE INTO pending(request_id,username) VALUES(?,?)",
+                                  (request_id, name)).rowcount:
+                        outcome, reason = "pending", "native_missing_evidence"
+                        db.execute("INSERT INTO web_target_decision VALUES(?,?,'native-queue','candidate',?)",
+                                   (request_id, key, reason))
+                    else:
+                        outcome, reason = "duplicate", "already_queued"
+                else:
+                    outcome = "native_resolved"
+                    db.execute("INSERT OR IGNORE INTO candidate_completion VALUES(?,?,?)", (request_id, key, checked_at))
+                    db.execute("DELETE FROM pending WHERE username=?", (name,))
+                    db.execute("INSERT OR IGNORE INTO web_identity VALUES(?,?,?)", (key, identity, checked_at))
+                db.execute("""INSERT INTO web_candidate VALUES(?,?,?,?,?,?,0)
+                    ON CONFLICT(request_id,fingerprint) DO UPDATE SET outcome=excluded.outcome,reason=excluded.reason""",
+                           (request_id, key, name, outcome, reason, int(bool(known))))
+            db.execute("UPDATE request SET count=(SELECT count(*) FROM web_candidate WHERE request_id=?) WHERE id=?",
+                       (request_id, request_id))
+
+
+async def reconcile_native(sessions, path, options, target, filters):
+    completed_position = func.coalesce(func.json_extract(GroupSearchRun.counters, "$.native_synced_position"), -1)
+    async with sessions() as db:
+        runs = {run.id: run for run in await db.scalars(select(GroupSearchRun).where(
+            func.json_extract(GroupSearchRun.filters, "$." + AUTOMATIC_PRESET) == options["preset_id"],
+            func.json_extract(GroupSearchRun.counters, "$.group_observations").is_not(None),
+            completed_position < GroupSearchRun.position,
+        ))}
+        for run in await latest_native_batch(db, options["preset_id"]):
+            if run.counters.get("native_synced_position", -1) < run.position:
+                runs[run.id] = run
+        payload = []
+        positions = {}
+        for run in sorted(runs.values(), key=lambda row: row.id):
+            identities = await native_observations(db, run)
+            groups = await db.scalars(select(DiscoveredGroup).where(
+                DiscoveredGroup.id.in_(identities), DiscoveredGroup.username.is_not(None)))
+            items = []
+            for group in groups:
+                name = group.username.lower()
+                if username("https://t.me/" + name) != name:
+                    continue
+                category, reason = assess(checked_evidence(group), target, filters, checked=True,
+                                          account_id=options.get("verification_account"))
+                items.append((name, group.id, group.checked_at, category, reason))
+            if items:
+                payload.append((f"native:{run.id}:{run.started_at}", run.started_at, items))
+            positions[run.id] = run.position
+    if payload:
+        await asyncio.to_thread(store_native_observations, path, payload)
+    if positions:
+        async with sessions() as db:
+            for run_id, position in positions.items():
+                await db.execute(update(GroupSearchRun).where(
+                    GroupSearchRun.id == run_id, completed_position < position,
+                ).values(counters=func.json_set(GroupSearchRun.counters, "$.native_synced_position", position)))
+            await db.commit()
 
 
 def source_performance(db, catalog, confirmed_ids, confirmed_names):
@@ -130,9 +209,10 @@ def verification_stats(path, catalog=CATALOG, groups=(), *, include_sources=Fals
         state = db.execute("SELECT state FROM candidate_verification WHERE id=1").fetchone()[0]
         queued = db.execute("SELECT count(*) FROM pending").fetchone()[0]
         boundary = since.isoformat() if since else None
-        found, duplicates = db.execute("""SELECT count(DISTINCT c.fingerprint),
+        found, duplicates = db.execute("""SELECT count(DISTINCT coalesce(i.telegram_id,c.fingerprint)),
             coalesce(sum(c.duplicate=1 OR c.outcome='duplicate'),0)
             FROM web_candidate c JOIN request r ON r.id=c.request_id
+            LEFT JOIN web_identity i ON i.fingerprint=c.fingerprint
             WHERE c.outcome!='invalid_link' AND (? IS NULL OR r.at>=?)""", (boundary, boundary)).fetchone()
         options = json.loads(db.execute("SELECT options FROM config WHERE id=1").fetchone()[0])
         target = TargetCriteria.model_validate(options["target"]) if options.get("target") is not None else None
@@ -166,7 +246,7 @@ def verification_stats(path, catalog=CATALOG, groups=(), *, include_sources=Fals
                 item = audit.get(name)
                 group = groups_by_name.get(name)
                 cached_reason = cached.get(fingerprint(name))
-                if not cached_reason and group and recent_checked_group(group, target, options.get("verification_account"), instant):
+                if not cached_reason and group and recent_checked_group(group, target, options.get("verification_account"), instant, filters):
                     cached_reason = "recent_telegram_verification"
                 if name in web_targets:
                     cached_reason = "confirmed_by_web"
@@ -186,6 +266,7 @@ def verification_stats(path, catalog=CATALOG, groups=(), *, include_sources=Fals
         processed = 0
         confirmed = set()
         manual_access = set()
+        processed_ids = set()
         for row in db.execute("""
             WITH latest AS (
                 SELECT c.*,row_number() OVER(PARTITION BY c.fingerprint ORDER BY c.request_id DESC) AS rank
@@ -198,12 +279,18 @@ def verification_stats(path, catalog=CATALOG, groups=(), *, include_sources=Fals
             LEFT JOIN web_identity i ON i.fingerprint=l.fingerprint
             LEFT JOIN candidate_completion c ON c.request_id=l.request_id AND c.fingerprint=l.fingerprint
             WHERE l.rank=1 AND (? IS NULL OR c.checked_at>=?)
+            ORDER BY l.request_id DESC
         """, (boundary, boundary)):
+            group_identity = groups_by_fingerprint.get(row["fingerprint"])
+            identity = row["telegram_id"] or (group_identity.id if group_identity else row["fingerprint"])
+            if identity in processed_ids:
+                continue
+            processed_ids.add(identity)
             processed += 1
             reason = row["reason"]
             # Older checks could mark a resolved public group unavailable and omit its name from the web audit.
             historical_group = groups_by_fingerprint.get(row["fingerprint"]) if reason == "telegram_group_unavailable" else None
-            if (row["outcome"] in {"open", "closed", "review"} or historical_group) and reason not in {
+            if (row["outcome"] in {"open", "closed", "review", "native_resolved"} or historical_group) and reason not in {
                     "catalog_identity_conflict", "catalog_invalid_group"}:
                 if target is None:
                     bucket = confirmed if row["outcome"] == "open" else manual_access
@@ -226,7 +313,9 @@ def verification_stats(path, catalog=CATALOG, groups=(), *, include_sources=Fals
                     review_reasons[reason] = review_reasons.get(reason, 0) + 1
                     continue
             reasons[reason] = reasons.get(reason, 0) + 1
-        recent = db.execute("SELECT count(*) FROM candidate_completion WHERE checked_at>=?",
+        recent = db.execute("""SELECT count(DISTINCT coalesce(i.telegram_id,c.fingerprint))
+                            FROM candidate_completion c LEFT JOIN web_identity i ON i.fingerprint=c.fingerprint
+                            WHERE c.checked_at>=?""",
                             ((now() - timedelta(minutes=5)).isoformat(),)).fetchone()[0]
         web_stats["telegram_confirmed"] = len(confirmed | manual_access)
         sources = None
@@ -655,6 +744,12 @@ def router(path=WEB_DB, sessions=None, *, dispatch_ready=None):
             ).where(CoordinatorTaskActivity.account_id.in_(identifiers), CoordinatorTaskActivity.task_type == "group_search",
                     *activity_period)
               .group_by(CoordinatorTaskActivity.account_id))).all()}
+            last_limits = dict((await db.execute(select(
+                CoordinatorTaskActivity.account_id, func.max(CoordinatorTaskActivity.occurred_at),
+            ).where(CoordinatorTaskActivity.account_id.in_(identifiers),
+                    CoordinatorTaskActivity.task_type == "group_search",
+                    CoordinatorTaskActivity.error_category == "rate_limit")
+              .group_by(CoordinatorTaskActivity.account_id))).all())
             ready_ids = set(await db.scalars(eligible_accounts().with_only_columns(TelegramAccount.id)
                                            .where(TelegramAccount.id.in_(identifiers))))
             states = {row.id: row for row in (await db.execute(select(
@@ -701,6 +796,8 @@ def router(path=WEB_DB, sessions=None, *, dispatch_ready=None):
                                 "availability": state.state if state else None,
                                 "task_kind": task_kind,
                                 "retry_at": retry.replace(tzinfo=timezone.utc) if retry else None,
+                                "last_limited_at": last_limits[account].replace(tzinfo=timezone.utc)
+                                if account in last_limits else None,
                                 "idle_reason": reason if ready and not retry and paused else None,
                                 "last_event_at": event.at if event else None})
             return results
@@ -952,6 +1049,15 @@ def apply_checks(path, catalog, run_id, verified, outcomes=None, *, finished=Tru
             outcome = (outcomes or {}).get(row["username"], {})
             classification = outcome.get("outcome", "review" if snapshot else "unknown")
             if classification == "web_resolved":
+                if outcome.get("reason") == "recent_telegram_verification":
+                    with db:
+                        key = fingerprint(row["username"])
+                        db.execute("DELETE FROM pending WHERE run_id=? AND request_id=? AND username=?",
+                                   (run_id, row["request_id"], row["username"]))
+                        db.execute("""UPDATE web_candidate SET outcome='native_resolved',reason=?
+                            WHERE request_id=? AND fingerprint=?""", (outcome["reason"], row["request_id"], key))
+                        db.execute("INSERT OR IGNORE INTO candidate_completion VALUES(?,?,?)",
+                                   (row["request_id"], key, now().isoformat()))
                 continue
             reason = outcome.get("reason", "legacy_public_group" if snapshot else "legacy_no_verdict")
             duplicate = False
@@ -1069,14 +1175,14 @@ async def reconcile(sessions, path, catalog, *, batch_limit=10):
         await reconcile_batch(sessions, path, catalog, run_id, started_at,
                               pause_all=run_id == config["run_id"] and config["state"] == "running",
                               legacy=run_id == config["run_id"])
-    if config["run_id"]:
-        return
-    if config["state"] != "running":
-        return
     options = json.loads(config["options"])
     accounts = verification_accounts(options)
     target = TargetCriteria.model_validate(options["target"]) if options.get("target") is not None else None
     criteria = options.get("target_filters", {})
+    if target and options.get("preset_id"):
+        await reconcile_native(sessions, path, options, target, criteria)
+    if config["run_id"] or config["state"] != "running":
+        return
     kinds = [kind for kind in criteria.get("kinds", ["group", "supergroup"]) if kind != "channel"]
     if not accounts or not kinds:
         return
@@ -1097,9 +1203,13 @@ async def reconcile(sessions, path, catalog, *, batch_limit=10):
             return
         checked = {query[1:].lower() for run in runs for query in run.queries if query.startswith("@")}
         if target:
-            checked.update(await db.scalars(select(func.lower(DiscoveredGroup.username)).where(
-                DiscoveredGroup.username.is_not(None), DiscoveredGroup.checked_at >= (now() - timedelta(days=7)).isoformat(),
-            )))
+            instant = now()
+            recent = await db.scalars(select(DiscoveredGroup).where(
+                DiscoveredGroup.username.is_not(None), DiscoveredGroup.checked_at >= (instant - timedelta(days=7)).isoformat(),
+            ))
+            checked.update(group.username.lower() for group in recent if recent_checked_group(
+                group, target, options.get("verification_account"), instant, criteria,
+            ))
         owners = await asyncio.to_thread(verification_owners, path)
         excluded = checked | {name for name, owner in owners.items() if owner not in available}
         names = await asyncio.to_thread(pending, path, catalog, options, checked=excluded, limit=None)

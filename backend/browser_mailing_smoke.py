@@ -649,6 +649,8 @@ async def exercise_target_presets(page, base, fixture, web, catalog, downloads, 
         if query:
             assert "рецепти" in query
             return []
+        if username in {"sky_new", "sky_not_sure", "sky_store"}:
+            return []
         assert username == "cooking_new"
         return [{**snapshot(-1002, "Рецепти · нова перевірена група", True), "username": username}]
 
@@ -657,6 +659,8 @@ async def exercise_target_presets(page, base, fixture, web, catalog, downloads, 
     await page.click("Увімкнути координатор")
     await page.click("Запустити пошук Telegram")
     await page.wait("fetch('/api/group-search/runs?limit=1').then(r=>r.json()).then(x=>x[0]?.status==='completed')")
+    await page.contains("Виконано ключових запитів")
+    await page.contains("Передано на перевірку")
     await page.click("06. Перевірка та фільтрація")
     await page.click("Запустити")
     await page.contains("Рецепти · нова перевірена група")
@@ -665,7 +669,13 @@ async def exercise_target_presets(page, base, fixture, web, catalog, downloads, 
     await page.click("06. Перевірка та фільтрація")
     await page.evaluate("""fetch('/api/coordinator/automation', {method:'PUT',
         headers:{'Content-Type':'application/json'},body:'{"enabled":false}'}).then(r=>r.ok)""")
-    assert telegram_search.await_count == 2
+    searches_executed = [(call.kwargs["query"], call.kwargs["username"]) for call in telegram_search.await_args_list]
+    current_preset = (await page.request("group-search/web/settings"))["options"]["preset_id"]
+    summary = await page.request(f"group-search/presets/{current_preset}/search-summary")
+    assert sum(query is not None for query, _ in searches_executed) == summary["completed"], searches_executed
+    names_checked = [name for _, name in searches_executed if name]
+    assert names_checked.count("cooking_new") == 1, searches_executed
+    assert set(names_checked) <= {"cooking_new", "sky_new", "sky_not_sure", "sky_store"}, searches_executed
     await page.fill("Мінімум збігів фраз", "2")
     await page.click("Зберегти пресет")
     await page.contains("У цій категорії немає записів за поточним фільтром.")

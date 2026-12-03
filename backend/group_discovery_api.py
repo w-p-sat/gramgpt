@@ -1,7 +1,9 @@
 import asyncio
 import json
+from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from typing import Annotated, Literal
+from uuid import uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field, model_validator
@@ -9,15 +11,15 @@ from sqlalchemy import delete, func, or_, select
 from sqlalchemy.dialects.sqlite import insert
 from starlette.responses import Response, StreamingResponse
 
-from group_discovery_models import AUTOMATIC_PRESET, SEARCH_BOT, WEB_VERIFICATION, DiscoveredGroup, GroupSearchEvent, GroupSearchMatch, GroupSearchPreset, GroupSearchRun
-from group_discovery_service import ACTIVE, SearchFilters, SearchOptions, add_event, eligible_account, eligible_accounts, new_run, normalized, now
+from group_discovery_models import AUTOMATIC_PRESET, NATIVE_BATCH, SEARCH_BOT, WEB_VERIFICATION, DiscoveredGroup, GroupSearchEvent, GroupSearchMatch, GroupSearchPreset, GroupSearchRun
+from group_discovery_service import ACTIVE, SearchFilters, SearchOptions, add_event, eligible_account, eligible_accounts, latest_native_batch, native_observations, new_run, normalized, now
 from models import CoordinatorTask, RecruitingSourcePolicy, TelegramAccount, TelegramChat, TelegramSourcePermission
 from parser_catalog import CATALOG, iter_target_catalog, search as search_catalog, statistics as catalog_statistics
 from parser_exports import MEDIA_TYPES, csv_line, stream_xlsx
 from parser_service import write_transaction
 from parser_targets import TARGET_GROUPS, TargetCriteria, assess
 from parser_web_providers import PROVIDERS
-from parser_web_search import WEB_DB, candidate_audit, configure as configure_web, observed_sources, preset_options, queries as web_queries, read_web_findings, status as web_status, verification_accounts, verification_owners
+from parser_web_search import WEB_DB, candidate_audit, connect, configure as configure_web, observed_sources, preset_options, queries as web_queries, read_web_findings, status as web_status, verification_accounts, verification_owners
 from parser_web_providers import USERNAME
 
 GroupView = Literal["open", "all", "closed", "review", "unavailable"]
@@ -113,6 +115,16 @@ def run_data(row):
         "elapsed_seconds": max(0, int(((datetime.fromisoformat(row.finished_at) if row.finished_at else now())
                                       - datetime.fromisoformat(row.started_at)).total_seconds())),
     }
+
+
+def native_queue_count(path, tokens):
+    if not path.exists():
+        return 0
+    placeholders = ",".join("?" for _ in tokens)
+    with closing(connect(path)) as db:
+        return db.execute(f"""SELECT count(DISTINCT d.fingerprint) FROM web_target_decision d
+            JOIN request r ON r.id=d.request_id WHERE d.criteria='native-queue'
+            AND r.cycle IN ({placeholders})""", tokens).fetchone()[0]
 
 
 def preset_data(row):
@@ -320,6 +332,38 @@ def group_discovery_router(get_db, web_path=None, *, get_settings=None):
                                 .order_by(GroupSearchEvent.id.desc()).offset(offset).limit(50))
         return [{"position": row.position, "category": row.category, "at": row.at} for row in rows]
 
+    @router.get("/presets/{preset_id}/search-summary")
+    async def search_summary(preset_id: int, db: DB):
+        preset = await lookup(db, GroupSearchPreset, preset_id)
+        runs = await latest_native_batch(db, preset_id)
+        if not runs:
+            return None
+        identities = set()
+        for run in runs:
+            identities.update(await native_observations(db, run))
+        groups = list(await db.scalars(select(DiscoveredGroup).where(DiscoveredGroup.id.in_(identities))))
+        target = TargetCriteria.model_validate(preset.options.get("target") or {"keywords": preset.options["queries"]})
+        filters = preset.options.get("filters", {})
+        verdicts = [assess({**group.metadata_json, "title": group.title, "username": group.username,
+                            "kind": group.kind, "status": group.status, "description": group.description,
+                            "language": group.language, "country": group.geography, "members": group.members},
+                           target, filters, checked=True, account_id=preset.options.get("account_id"))[0]
+                    for group in groups]
+        tokens = [f"native:{run.id}:{run.started_at}" for run in runs]
+        queued = await asyncio.to_thread(native_queue_count, web_database(), tokens)
+        status = next((state for state in ("running", "paused", "stopped")
+                       if any(run.status == state for run in runs)), "completed")
+        end = now() if status in ACTIVE else datetime.fromisoformat(max(
+            (run.finished_at or run.started_at) for run in runs))
+        return {
+            "status": status, "batches": [{"id": run.id, "status": run.status} for run in runs],
+            "completed": sum(run.position for run in runs), "total": sum(len(run.queries) for run in runs),
+            "elapsed_seconds": int((end - datetime.fromisoformat(runs[0].started_at)).total_seconds()),
+            "unique": len(identities), "duplicates": sum(run.counters.get("duplicates", 0) for run in runs),
+            "targets": sum(verdict in TARGET_GROUPS for verdict in verdicts),
+            "rejected": sum(verdict in {"irrelevant", "rejected"} for verdict in verdicts), "queued": queued,
+        }
+
     @router.post("/runs", status_code=201)
     async def start(data: SearchOptions, db: DB):
         await write_transaction(db)
@@ -521,11 +565,12 @@ def group_discovery_router(get_db, web_path=None, *, get_settings=None):
             search = SearchOptions.model_validate({**options, "account_id": ordered[0]})
             selected = ordered[:min(settings["task_concurrency"], len(search.queries))]
             jobs = []
+            batch = uuid4().hex
             for index, identifier in enumerate(selected):
                 job = await new_run(db, search.model_copy(update={
                     "account_id": identifier, "queries": search.queries[index::len(selected)],
                 }))
-                job.filters = {**job.filters, AUTOMATIC_PRESET: preset_id}
+                job.filters = {**job.filters, AUTOMATIC_PRESET: preset_id, NATIVE_BATCH: batch}
                 jobs.append(job)
             await db.commit()
             return run_data(jobs[0])

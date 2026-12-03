@@ -8,7 +8,7 @@ from sqlalchemy import func, or_, select, update
 from sqlalchemy.dialects.sqlite import insert
 
 from automation_control import automation_allowed
-from group_discovery_models import AUTOMATIC_PRESET, SEARCH_BOT, WEB_VERIFICATION, DiscoveredGroup, GroupSearchEvent, GroupSearchMatch, GroupSearchPreset, GroupSearchRun
+from group_discovery_models import AUTOMATIC_PRESET, NATIVE_BATCH, SEARCH_BOT, WEB_VERIFICATION, DiscoveredGroup, GroupSearchEvent, GroupSearchMatch, GroupSearchPreset, GroupSearchRun
 from group_discovery_telegram import GroupSearchInterrupted, discover_public_groups
 from models import CoordinatorTask, CoordinatorTaskActivity, TelegramAccount, TelegramAccountAvailability
 from parser_catalog import CATALOG, lookup_usernames, search as search_catalog
@@ -137,6 +137,55 @@ async def eligible_account(db, account_id):
     return await db.scalar(eligible_accounts().where(TelegramAccount.id == account_id))
 
 
+async def native_observations(db, run):
+    observations = run.counters.get("group_observations")
+    if observations is not None:
+        return {int(identity): count for identity, count in observations.items()}
+    if not run.account_id:
+        return {}
+    # Older runs recorded only a shared keyword index and the first observation time.
+    matches = select(GroupSearchMatch.group_id).where(
+        GroupSearchMatch.group_id == DiscoveredGroup.id,
+        GroupSearchMatch.query.in_([normalized(word) for word in run.queries[:run.position]]),
+    ).exists()
+    ids = await db.scalars(select(DiscoveredGroup.id).where(
+        DiscoveredGroup.first_seen_at.between(run.started_at, run.finished_at or now().isoformat()),
+        func.json_extract(DiscoveredGroup.metadata_json, "$.checked_account_id") == run.account_id,
+        matches,
+    ))
+    return dict.fromkeys(ids, 1)
+
+
+async def latest_native_batch(db, preset_id):
+    query = select(GroupSearchRun).where(
+        func.json_extract(GroupSearchRun.filters, "$." + AUTOMATIC_PRESET) == preset_id,
+        func.json_extract(GroupSearchRun.filters, "$." + SEARCH_BOT).is_(None),
+        func.json_extract(GroupSearchRun.filters, "$." + WEB_VERIFICATION).is_(None),
+    )
+    latest = await db.scalar(query.order_by(GroupSearchRun.id.desc()).limit(1))
+    if latest is None:
+        return []
+    batch = latest.filters.get(NATIVE_BATCH)
+    if batch:
+        return list(await db.scalars(query.where(
+            func.json_extract(GroupSearchRun.filters, "$." + NATIVE_BATCH) == batch,
+        ).order_by(GroupSearchRun.id)))
+    # Legacy sibling batches were created milliseconds apart in one transaction
+    # and their keyword partitions never overlap.
+    earliest = (datetime.fromisoformat(latest.started_at) - timedelta(seconds=1)).isoformat()
+    legacy = await db.scalars(query.where(
+        GroupSearchRun.started_at.between(earliest, latest.started_at),
+        func.json_extract(GroupSearchRun.filters, "$." + NATIVE_BATCH).is_(None),
+    ).order_by(GroupSearchRun.id.desc()))
+    selected, words = [], set()
+    for run in legacy:
+        if words.intersection(run.queries):
+            break
+        words.update(run.queries)
+        selected.append(run)
+    return selected[::-1]
+
+
 def add_event(db, run, category):
     db.add(GroupSearchEvent(run_id=run.id, position=run.position, category=category, at=now().isoformat()))
 
@@ -219,10 +268,11 @@ class GroupDiscovery:
         await db.commit()
 
     async def search_task(self, db, task):
-        run = await db.scalar(select(GroupSearchRun).where(GroupSearchRun.task_id == task.id))
-        if not run or run.status != "running" or run.account_id != task.account_id:
+        task_id, account_id = task.id, task.account_id
+        run = await db.scalar(select(GroupSearchRun).where(GroupSearchRun.task_id == task_id))
+        if not run or run.status != "running" or run.account_id != account_id:
             return
-        account = await eligible_account(db, task.account_id)
+        account = await eligible_account(db, account_id)
         if not account:
             return
         filters = SearchFilters.model_validate(run.filters)
@@ -233,7 +283,7 @@ class GroupDiscovery:
         if run.filters.get(SEARCH_BOT):
             from parser_web_api import run_bot_page
 
-            await run_bot_page(db, task.id, run, phone, target, filters.model_dump())
+            await run_bot_page(db, task_id, run, phone, target, filters.model_dump())
             return
         coordinated = bool(run.filters.get(AUTOMATIC_PRESET)) and not keyword.startswith("@")
         verify_target = bool(run.filters.get(WEB_VERIFICATION) and target)
@@ -242,12 +292,12 @@ class GroupDiscovery:
         if coordinated:
             cached = select(DiscoveredGroup.id).where(DiscoveredGroup.checked_at >= (now() - timedelta(days=7)).isoformat())
             if target and target.verify_writing and target.account_rights:
-                cached = cached.where(func.json_extract(DiscoveredGroup.metadata_json, "$.checked_account_id") == task.account_id)
+                cached = cached.where(func.json_extract(DiscoveredGroup.metadata_json, "$.checked_account_id") == account_id)
             recent = set(await db.scalars(cached))
         criteria = filters.model_dump()
 
         def inspect_candidate(peer_id, title, name, kind):
-            if peer_id in recent or owners.get(name.lower(), task.account_id) != task.account_id:
+            if peer_id in recent or owners.get(name.lower(), account_id) != account_id:
                 return False
             outcome, _ = assess({"title": title, "username": name, "kind": kind}, target, criteria, public=True)
             return outcome not in {"irrelevant", "rejected"}
@@ -270,17 +320,29 @@ class GroupDiscovery:
         if coordinated and target:
             owners = await asyncio.to_thread(verification_owners, CATALOG.with_name(WEB_DB.name))
         if verify_target and not expected and keyword.startswith("@"):
-            findings = await asyncio.to_thread(read_web_findings, CATALOG.with_name(WEB_DB.name), target, criteria)
-            finding = findings.get(keyword[1:].lower())
-            if finding and finding["category"] in {*TARGET_GROUPS, "irrelevant", "rejected"}:
+            from parser_web_api import recent_checked_group
+
+            name = keyword[1:].lower()
+            cached_group = await db.scalar(select(DiscoveredGroup).where(
+                func.lower(DiscoveredGroup.username) == name,
+            ).order_by(DiscoveredGroup.checked_at.desc()).limit(1))
+            fresh = cached_group and recent_checked_group(cached_group, target, account_id, now(), criteria)
+            await db.rollback()
+            if fresh:
+                reason = "recent_telegram_verification"
+            else:
+                findings = await asyncio.to_thread(read_web_findings, CATALOG.with_name(WEB_DB.name), target, criteria)
+                finding = findings.get(name)
+                reason = finding["reason"] if finding and finding["category"] in {*TARGET_GROUPS, "irrelevant", "rejected"} else None
+            if reason:
                 await write_transaction(db)
                 run = await db.get(GroupSearchRun, run_id)
-                if (run.status != "running" or run.position != position or run.task_id != task.id
+                if (run.status != "running" or run.position != position or run.task_id != task_id
                         or not await db.scalar(select(automation_allowed()))):
                     await db.rollback()
                     return
                 outcomes = {**run.counters.get("candidate_outcomes", {}),
-                            str(position): {"outcome": "web_resolved", "reason": finding["reason"]}}
+                            str(position): {"outcome": "web_resolved", "reason": reason}}
                 run.counters = {**run.counters, "candidate_outcomes": outcomes}
                 add_event(db, run, "web_resolved")
                 run.position += 1
@@ -292,7 +354,7 @@ class GroupDiscovery:
 
         async def can_continue():
             found = await db.scalar(select(GroupSearchRun.id).where(
-                GroupSearchRun.id == run_id, GroupSearchRun.task_id == task.id, GroupSearchRun.status == "running",
+                GroupSearchRun.id == run_id, GroupSearchRun.task_id == task_id, GroupSearchRun.status == "running",
                 automation_allowed(),
             ))
             await db.rollback()
@@ -335,7 +397,7 @@ class GroupDiscovery:
             raise
         await write_transaction(db)
         run = await db.get(GroupSearchRun, run_id)
-        if (run.status != "running" or run.position != position or run.task_id != task.id
+        if (run.status != "running" or run.position != position or run.task_id != task_id
                 or not await db.scalar(select(automation_allowed()))):
             await db.rollback()
             return
@@ -347,6 +409,7 @@ class GroupDiscovery:
                 results = [{**saved.metadata_json, "username": None, "link": None, "status": "unavailable",
                             "rights": unknown, "account_rights": unknown}]
         counts = dict(run.counters)
+        observations = dict(counts.get("group_observations", {}))
         if direct and not results:
             add_event(db, run, "catalog_not_found")
         for snapshot in results:
@@ -402,11 +465,11 @@ class GroupDiscovery:
                 if merged:
                     source_metadata = {"origins": list(merged.values()),
                                        "topic": source_metadata.get("topic") or group.metadata_json.get("topic")}
-            evidence = {**snapshot, "checked_account_id": task.account_id, **source_metadata}
+            evidence = {**snapshot, "checked_account_id": account_id, **source_metadata}
             if group and not filters.check_rights and snapshot["status"] != "unavailable":
                 previous = group.metadata_json
                 evidence["rights"] = previous.get("rights", snapshot["rights"])
-                if previous.get("checked_account_id") == task.account_id:
+                if previous.get("checked_account_id") == account_id:
                     evidence["account_rights"] = previous.get("account_rights", snapshot["account_rights"])
                 if snapshot.get("public_access") and group.status in {"open", "closed", "limited"}:
                     evidence["status"] = group.status
@@ -430,8 +493,13 @@ class GroupDiscovery:
             if target:
                 category, _ = assess({**evidence, "language": language, "country": geography},
                                      target, filters.model_dump(),
-                                     checked=True, account_id=task.account_id)
+                                     checked=True, account_id=account_id)
                 counts["target_" + category] = counts.get("target_" + category, 0) + 1
+            if coordinated:
+                identity = str(snapshot["id"])
+                observations[identity] = observations.get(identity, 0) + 1
+        if coordinated:
+            counts["group_observations"] = observations
         add_event(db, run, "query_completed")
         if direct:
             if not entry:

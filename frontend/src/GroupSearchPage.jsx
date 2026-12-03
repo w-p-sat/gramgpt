@@ -70,7 +70,9 @@ const displayStatus = key => labels[key] ?? 'Невідомо'
 const canUseAccount = account => account?.enabled && account.status === 'connected'
   && ['available', 'unknown', undefined].includes(account.availability?.state)
 const counts = [['found', 'Знайдено'], ['new', 'Нові'], ['open', 'Типові права дозволяють текст'], ['closed', 'Публікацію обмежено'],
-  ['review', 'На перевірку'], ['duplicates', 'Дублікати'], ['errors', 'Помилки']]
+  ['review', 'Статус доступу невідомий'], ['duplicates', 'Дублікати'], ['errors', 'Помилки']]
+const summaryCounts = [['completed', 'Виконано ключових запитів'], ['unique', 'Унікальні знайдені групи'],
+  ['duplicates', 'Дублікати'], ['targets', 'Цільові групи'], ['rejected', 'Відхилено'], ['queued', 'Передано на перевірку']]
 const numericFilters = ['min_members', 'max_members', 'max_slow_mode', 'min_online', 'limit']
 
 function Field({ label, children }) { return <label className="group-search-field">{label}{children}</label> }
@@ -234,13 +236,17 @@ export default function GroupSearchPage({ apiUrl }) {
   const targetCatalog = useData(request, activePreset ? route(`${root}/presets/${activePreset}/catalog`, {
     view: targetView, q: targetQuery, offset: targetOffset, limit: pageSize, sort: targetSort,
   }) : null, revision, 5000)
-  const latest = useData(request, root + '/runs?limit=1', revision, 1500)
+  const latest = useData(request, activePreset ? route(root + '/runs', { preset_id: activePreset, limit: 1 })
+    : root + '/runs?limit=1', revision, 1500)
+  const summary = useData(request, activePreset ? `${root}/presets/${activePreset}/search-summary` : null, revision, 1500)
   const bot = useData(request, root + '/web/bot', revision, 5000)
   const botHistory = useData(request, root + '/web/bot/history', revision, 5000)
   const run = latest.data?.[0]
-  const running = run?.status === 'running'
-  const active = running || run?.status === 'paused'
-  const datasetRevision = `${revision}:${run?.id}:${run?.position}:${run?.status}`
+  const progress = summary.data
+  const searchStatus = activePreset ? progress?.status : run?.status
+  const running = searchStatus === 'running'
+  const active = running || searchStatus === 'paused'
+  const datasetRevision = `${revision}:${run?.id}:${progress?.completed ?? run?.position}:${searchStatus}`
   const catalog = useData(request, route(root + '/catalog', {
     ...catalogFilters, language: filters.language, country: filters.geography, min_members: filters.min_members,
     max_members: filters.max_members, offset: catalogOffset, limit: pageSize,
@@ -615,7 +621,8 @@ export default function GroupSearchPage({ apiUrl }) {
             verification: 'Перевірка кандидата', native_search: 'Внутрішній пошук',
           }[row.task_kind]}</small>}</td>
           <td>{row.assigned}</td><td>{row.completed}</td><td>{row.errors}</td><td>{row.limits}</td>
-          <td>{row.retry_at ? dateLabel(row.retry_at) : '—'}</td>
+          <td>{row.retry_at ? dateLabel(row.retry_at) : '—'}
+            {row.last_limited_at && <small className="block">Останній FloodWait · {dateLabel(row.last_limited_at)}</small>}</td>
         </tr>)}</tbody>
       </table></div>}
       <Pager offset={accountPage} total={accountStats.data?.length ?? 0} setOffset={setAccountStatsOffset} />
@@ -626,14 +633,20 @@ export default function GroupSearchPage({ apiUrl }) {
       <div className="group-search-row">
         <button type="button" className="group-search-primary" disabled={busy || active || (!activePreset && (!canStart || !queryList.length || !filters.kinds.length))}
           onClick={() => perform(async () => {
-            if (activePreset) await send(`presets/${activePreset}/run`)
+            if (activePreset) await send(`presets/${activePreset}/run?coordinated=true`)
             else await send('runs', options())
             return 'Запит на пошук збережено.'
           })}>{activePreset ? 'Запустити пошук Telegram' : 'Почати пошук'}</button>
-        {[['pause', 'Пауза', running], ['resume', 'Відновити', run?.status === 'paused'],
-          ['stop', 'Зупинити', active], ['repeat', 'Повторити пошук', run && !active]].map(([action, label, enabled]) =>
+        {[['pause', 'Пауза', running], ['resume', 'Відновити', progress?.batches.some(batch => batch.status === 'paused') || searchStatus === 'paused'],
+          ['stop', 'Зупинити', active], ['repeat', 'Повторити пошук', !active && (progress || run)]].map(([action, label, enabled]) =>
           <button key={action} type="button" disabled={busy || !enabled || run?.candidate_verification} onClick={() => perform(async () => {
-            await send(`runs/${run.id}/${action}`); return 'Стан пошуку оновлено.'
+            if (!activePreset) await send(`runs/${run.id}/${action}`)
+            else if (action === 'repeat') await send(`presets/${activePreset}/run?coordinated=true`)
+            else await Promise.all(progress.batches.filter(batch =>
+              (action === 'pause' && batch.status === 'running') || (action === 'resume' && batch.status === 'paused') ||
+              (action === 'stop' && ['running', 'paused'].includes(batch.status)))
+              .map(batch => send(`runs/${batch.id}/${action}`)))
+            return 'Стан пошуку оновлено.'
           })}>{label}</button>)}
         <button type="button" disabled={busy || active || !selected || !canStart} onClick={() => batch('recheck')}>Перевірити вибрані групи</button>
         <button type="button" disabled={busy || active} onClick={() => batch('clear')}>Очистити базу</button>
@@ -643,15 +656,21 @@ export default function GroupSearchPage({ apiUrl }) {
           })
         }}>Аварійна зупинка</button>
       </div>
-      {[accounts, coordinator, latest, groups, events, presets, history, detail].map((result, index) =>
+      {[accounts, coordinator, latest, summary, groups, events, presets, history, detail].map((result, index) =>
         result.error && <p key={index} role="alert">{result.error}</p>)}
-      {run && <>
+      {progress && activePreset && <>
+        <p>{displayStatus(progress.status)} · {progress.completed}/{progress.total} · {progress.elapsed_seconds} с</p>
+        <progress aria-label="Прогрес пошуку" value={progress.completed} max={progress.total} />
+        <dl className="group-search-metrics">{summaryCounts.map(([key, label]) =>
+          <div key={key}><dt>{label}</dt><dd>{progress[key]}</dd></div>)}</dl>
+      </>}
+      {run && !activePreset && <>
         <p>{displayStatus(run.status)} · {run.position}/{run.queries.length}
           {running && ` · ${run.queries[run.position] ?? ''}`}
           {` · ${run.elapsed_seconds} с`}</p>
         <progress aria-label="Прогрес пошуку" value={run.position} max={run.queries.length} />
       </>}
-      <dl className="group-search-metrics">{counts.map(([key, label]) => <div key={key}><dt>{label}</dt><dd>{run?.counters[key] ?? 0}</dd></div>)}</dl>
+      {!activePreset && <dl className="group-search-metrics">{counts.map(([key, label]) => <div key={key}><dt>{label}</dt><dd>{run?.counters[key] ?? 0}</dd></div>)}</dl>}
     </Card>
     <details><summary>Журнал пошуку</summary><ul>{events.data?.map((event, index) => <li key={index}>
       {dateLabel(event.at)} · {displayStatus(event.category)} · запит №{event.position + 1}
