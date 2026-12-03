@@ -62,6 +62,11 @@ def init(path=REGISTRY):
         db.executescript(SCHEMA)
         with db:
             db.executemany("INSERT OR IGNORE INTO provider(id) VALUES (?)", ((name,) for name in PROVIDERS))
+            for row in db.execute("SELECT id,provider,file,username,format,declared_license FROM source WHERE state='review'").fetchall():
+                if source_kind(row["provider"], row["file"], row["username"], row["format"], row["declared_license"]) == "telegram_reference":
+                    db.execute("UPDATE source SET state='rejected' WHERE id=? AND state='review'", (row["id"],))
+                    log(db, "screened", source=row["id"], provider=row["provider"],
+                        details={"reason": "telegram_reference"})
 
 
 def log(db, action, *, source=None, provider=None, details=None):
@@ -73,6 +78,8 @@ def state(path=REGISTRY):
     with closing(connect(path)) as db:
         row = dict(db.execute("SELECT * FROM settings WHERE id=1").fetchone())
         row["providers"] = json.loads(row["providers"])
+        row["waiting_for_cycle"] = bool(row["state"] == "running" and row["next_at"]
+                                        and row["next_at"] > now().isoformat())
         row["platforms"] = [dict(item) for item in db.execute("SELECT * FROM provider ORDER BY id")]
         return row
 
@@ -102,7 +109,12 @@ def list_rows(table, limit, offset, path=REGISTRY, status=None):
         params = (status,) if predicate else ()
         total = db.execute(f"SELECT count(*) FROM ({query})", params).fetchone()[0]
         rows = db.execute(query + " ORDER BY id DESC LIMIT ? OFFSET ?", (*params, limit, offset))
-        return {"total": total, "items": [dict(row) for row in rows]}
+        items = [dict(row) for row in rows]
+        if table == "source":
+            for item in items:
+                item["classification"] = source_kind(item["provider"], item["file"], item["username"],
+                                                     item["format"], item["declared_license"])
+        return {"total": total, "items": items}
 
 
 def decision(key, action, license=None, attribution=None, evidence=None, path=REGISTRY):
@@ -127,6 +139,16 @@ def decision(key, action, license=None, attribution=None, evidence=None, path=RE
         log(db, action, source=key, provider=row["provider"])
 
 
+def source_kind(provider, file, username, format, declared_license):
+    if not file and username and format == "link":
+        return "telegram_reference"
+    if not file:
+        return "unclassified"
+    if not LICENSE_NAMES.get(declared_license.lower()):
+        return "unconfirmed_license"
+    return "repository_file" if provider in {"github", "huggingface"} else "dataset"
+
+
 def save_findings(db, name, findings, auto_licensed=False):
     for finding in findings[:100]:
         if not allowed_url(finding.page) or finding.file and not allowed_url(finding.file):
@@ -140,13 +162,17 @@ def save_findings(db, name, findings, auto_licensed=False):
                 log(db, "license_changed", source=existing["id"], provider=name)
             continue
         restricted = any(word in finding.declared_license.lower() for word in ("-nc", "noncommercial", "non-commercial", "all rights reserved"))
+        kind = source_kind(name, finding.file, finding.username, finding.format, finding.declared_license)
+        initial = "unavailable" if restricted else "rejected" if kind == "telegram_reference" else "review"
         key = db.execute("""INSERT INTO source(provider,title,page,file,format,username,declared_license,found_at,state)
                             VALUES(?,?,?,?,?,?,?,?,?)""",
                          (name, finding.title, finding.page, finding.file, finding.format, finding.username,
-                          finding.declared_license, now().isoformat(), "unavailable" if restricted else "review")).lastrowid
+                          finding.declared_license, now().isoformat(), initial)).lastrowid
         log(db, "found", source=key, provider=name)
+        if initial == "rejected":
+            log(db, "screened", source=key, provider=name, details={"reason": kind})
         license = LICENSE_NAMES.get(finding.declared_license.lower())
-        if auto_licensed and finding.catalog_license and license:
+        if initial == "review" and auto_licensed and finding.catalog_license and license:
             db.execute("UPDATE source SET state='approved',license=?,attribution=?,evidence=?,automatic=1 WHERE id=?",
                        (license, finding.title, finding.page, key))
             log(db, "approve", source=key, provider=name)
@@ -322,6 +348,9 @@ def metrics(path=REGISTRY, catalog=CATALOG):
     result = {"catalog": statistics(catalog), "growth": {}}
     with closing(connect(path)) as db:
         result["registry"] = dict(db.execute("SELECT state,count(*) FROM source GROUP BY state"))
+        result["sources_found"] = db.execute("SELECT count(*) FROM source").fetchone()[0]
+        result["file_candidates"] = db.execute("SELECT count(*) FROM source WHERE file!=''").fetchone()[0]
+        result["approved_catalogs"] = db.execute("SELECT count(*) FROM source WHERE file!='' AND state='approved'").fetchone()[0]
     periods = {"day": 1, "week": 7, "month": 30}
     result["growth"] = dict.fromkeys(periods, 0)
     if catalog.exists():

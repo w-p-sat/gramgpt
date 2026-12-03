@@ -24,6 +24,38 @@ class WebSearchTests(unittest.TestCase):
         self.db, self.catalog = folder / "web.db", folder / "catalog.db"
         init(self.db)
 
+    def test_paid_provider_confirmation_survives_restart_and_key_replacement_requires_confirmation(self):
+        with patch("parser_web_search.protect", return_value=b"ciphertext"):
+            engine_config("exa", True, 3, "synthetic", False, True, self.db)
+            with closing(connect(self.db)) as db, db:
+                db.execute("ALTER TABLE engine DROP COLUMN free_account")
+            init(self.db)
+            self.assertTrue(next(engine for engine in status(self.db)["engines"] if engine["id"] == "exa")["free_account"])
+            with closing(connect(self.db)) as db, db:
+                db.execute("UPDATE engine SET status='rate_limited',retry_after='2099-01-01' WHERE id='exa'")
+            engine_config("exa", True, 4, None, False, None, self.db)
+            with closing(connect(self.db)) as db:
+                self.assertEqual(tuple(db.execute("SELECT status,retry_after FROM engine WHERE id='exa'").fetchone()),
+                                 ("rate_limited", "2099-01-01"))
+            with self.assertRaises(ValueError):
+                engine_config("exa", True, 3, "replacement", False, False, self.db)
+            engine_config("exa", False, 3, None, True, False, self.db)
+            self.assertFalse(next(engine for engine in status(self.db)["engines"] if engine["id"] == "exa")["free_account"])
+
+    def test_twenty_four_hour_clock_preserves_cache_and_progress(self):
+        instant = now().replace(day=2, hour=0, minute=0, second=0, microsecond=0)
+        configure({"keywords": "astronomy", "minutes": 60}, self.db)
+        engine_config("wikimedia", True, 3, None, False, False, self.db)
+        control("running", self.db)
+        urls = Mock(return_value=[])
+        for hour in range(25):
+            with patch("parser_web_search.now", return_value=instant + timedelta(hours=hour)):
+                tick(self.db, self.catalog, urls=urls)
+                if hour == 12:
+                    init(self.db)
+        self.assertEqual(urls.call_count, 1)
+        self.assertFalse(status(self.db)["cycle_active"])
+
     def test_web_first_uses_complete_current_evidence_and_preserves_fallback(self):
         target = TargetCriteria(keywords=["astronomy"], languages=["en"], verify_writing=True)
         filters = {"min_members": 100}

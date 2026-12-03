@@ -225,6 +225,8 @@ export default function GroupSearchPage({ apiUrl }) {
   const accounts = useData(request, 'accounts', revision)
   const coordinator = useData(request, 'coordinator/status', revision, 3000)
   const webSettings = useData(request, root + '/web/settings', revision, 5000)
+  const sourceSettings = useData(request, root + '/sources/settings', revision, 15000)
+  const verificationStatus = useData(request, root + '/web/verification', revision, 15000)
   const [statisticsPeriod, setStatisticsPeriod] = useState('24h')
   const accountStats = useData(request, route(root + '/web/verification/accounts', { period: statisticsPeriod }), revision, 5000)
   const [accountStatsOffset, setAccountStatsOffset] = useState(0)
@@ -329,7 +331,10 @@ export default function GroupSearchPage({ apiUrl }) {
       if ((action === 'start' || action === 'resume') ? webEnabled : cfg.state !== 'stopped') {
         operations.push(send(`web/control/${action === 'resume' ? 'start' : action}`))
       }
-      if (target.catalog_search) operations.push(send(`sources/control/${action === 'resume' ? 'start' : action}`))
+      const catalogs = !turnOn ? await request(root + '/sources/settings') : null
+      if (turnOn ? target.catalog_search : catalogs.state !== 'stopped') {
+        operations.push(send(`sources/control/${action === 'resume' ? 'start' : action}`))
+      }
       if (turnOn && botEnabled) operations.push(send('web/bot/start', {
         authorized: true, pages: Number(botPages), initialization_evidence: botInitializationEvidence.trim() || null,
       }))
@@ -500,6 +505,20 @@ export default function GroupSearchPage({ apiUrl }) {
           <button type="button" key={action} disabled={busy} onClick={() => controlSearch(action)}>{label}</button>)}
       </div>}
       {message?.text && <p role={message.error ? 'alert' : 'status'}>{message.text}</p>}
+      <dl className="group-search-metrics">
+        <div><dt>Внутрішній пошук</dt><dd>{progress ? `${displayStatus(progress.status)} · ${progress.completed}/${progress.total}` : 'Очікує запуску'}</dd></div>
+        <div><dt>@en_SearchBot</dt><dd>{bot.data?.error || bot.data?.uncertain ? 'Потрібна ручна перевірка' :
+          botEnabled ? displayStatus(bot.data?.state ?? 'stopped') : 'Потрібне підтвердження дозволу'}</dd></div>
+        <div><dt>Вебпошук</dt><dd>{webSettings.data?.waiting_for_cycle ? `Очікує циклу · ${dateLabel(webSettings.data.next_at)}`
+          : displayStatus(webSettings.data?.state)}</dd></div>
+        <div><dt>Каталоги</dt><dd>{sourceSettings.data?.waiting_for_cycle
+          ? `Очікують циклу · ${dateLabel(sourceSettings.data.next_at)}` : displayStatus(sourceSettings.data?.state)}</dd></div>
+        <div><dt>Перевірка</dt><dd>{verificationStatus.data?.state === 'running' && !verificationStatus.data.eligible_queued
+          ? 'Очікує придатних кандидатів' : displayStatus(verificationStatus.data?.state)}
+          {verificationStatus.data && ` · У черзі ${verificationStatus.data.queued}`}</dd></div>
+        <div><dt>Цільовий каталог</dt><dd>{targetCatalog.data?.counts
+          ? targetCatalog.data.counts.confirmed + targetCatalog.data.counts.manual_access : '—'}</dd></div>
+      </dl>
     <details><summary>Пошукові пресети</summary><div className="group-search-row">
       <Field label="Редагувати пресет"><select value={preset} onChange={event => selectPreset(Number(event.target.value))}>
         <option value={0}>Новий пресет</option>
@@ -611,16 +630,20 @@ export default function GroupSearchPage({ apiUrl }) {
       {accountStats.error && <p role="alert">{accountStats.error}</p>}
       {!!accountStats.data?.length && <div className="group-search-table"><table>
         <thead><tr><th>Акаунт</th><th>Стан</th><th>Призначено</th><th>Виконано</th>
-          <th>Помилки</th><th>Обмеження</th><th>Обмеження до</th></tr></thead>
+          <th>Групи за збереженими вимірами</th><th>Помилки</th><th>Обмеження</th><th>Обмеження до</th></tr></thead>
         <tbody>{accountStats.data.slice(accountPage, accountPage + pageSize).map(row => <tr key={row.id}>
           <td>{row.name || accounts.data?.find(item => item.id === row.id)?.name || `#${row.id}`}</td>
           <td>{displayStatus(row.state)}{row.idle_reason && <small className="block">
             {row.idle_reason}{row.last_event_at && ` · ${dateLabel(row.last_event_at)}`}
+            {row.last_failure_type && ` · ${row.last_failure_type}`}
           </small>}{row.task_kind && <small className="block">{{
             bot_history: 'Історія бота', bot_search: 'Пошук через бота',
             verification: 'Перевірка кандидата', native_search: 'Внутрішній пошук',
           }[row.task_kind]}</small>}</td>
-          <td>{row.assigned}</td><td>{row.completed}</td><td>{row.errors}</td><td>{row.limits}</td>
+          <td>{row.assigned}</td><td>{row.completed_queries ?? row.completed}</td>
+          <td>{row.found_groups == null ? 'Немає історичних вимірів' :
+            `Знайдено ${row.found_groups} · Цільові ${row.target_groups} · Повтори ${row.duplicate_groups} · Відхилено ${row.rejected_groups} · Виміряно запитів ${row.measured_queries}`}</td>
+          <td>{row.errors}</td><td>{row.limits}</td>
           <td>{row.retry_at ? dateLabel(row.retry_at) : '—'}
             {row.last_limited_at && <small className="block">Останній FloodWait · {dateLabel(row.last_limited_at)}</small>}</td>
         </tr>)}</tbody>
@@ -694,9 +717,12 @@ export default function GroupSearchPage({ apiUrl }) {
     <details><summary>03. Пошук через Telegram-ботів</summary>
       <p>@en_SearchBot використовує запити активного пресету й акаунт перевірки.</p>
       <Check label="Сервіс дозволив автоматизацію · підключити @en_SearchBot до запуску" checked={botEnabled} onChange={setBotEnabled} />
-      {botEnabled && <Field label="HTTPS-підтвердження дозволу сервісу на автоматичний Start">
-        <input type="url" value={botInitializationEvidence} onChange={event => setBotInitializationEvidence(event.target.value)} />
-      </Field>}
+      <Field label="HTTPS-підтвердження дозволу сервісу на автоматичний Start">
+        <input type="url" disabled={!botEnabled} value={botInitializationEvidence} onChange={event => setBotInitializationEvidence(event.target.value)} />
+      </Field>
+      {bot.data && <p>{bot.data.dialog_ready ? 'Діалог готовий' : 'Готовність діалогу не підтверджено'} ·
+        {bot.data.initialization_approved ? 'Дозвіл Start записано для запуску' : 'Дозвіл Start не записано'}</p>}
+      {bot.data?.response && <p>Остання відповідь · кнопок {bot.data.response.buttons} · варіантів фільтра груп {bot.data.response.group_buttons}</p>}
       <Field label="Дозволена кількість сторінок на запит"><input type="number" min="1" max="50" value={botPages}
         onChange={event => setBotPages(event.target.value)} /></Field>
       {bot.data && <p>{displayStatus(bot.data.state)} · Запити {bot.data.position}/{bot.data.queries} ·

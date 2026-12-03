@@ -229,14 +229,19 @@ class GroupDiscovery:
         if not await db.scalar(select(automation_allowed())):
             await db.rollback()
             return
-        existing = await db.scalar(select(GroupSearchRun.id).where(GroupSearchRun.status.in_(ACTIVE)).limit(1))
-        if existing is None and due is not None:
+        if due is not None:
             preset = await db.get(GroupSearchPreset, due)
             if preset and preset.interval_minutes and preset.next_at and preset.next_at <= timestamp.isoformat():
                 preset.next_at = (timestamp + timedelta(minutes=preset.interval_minutes)).isoformat()
-                options = SearchOptions.model_validate(preset.options)
-                if await eligible_account(db, options.account_id):
-                    await new_run(db, options)
+                identifier = preset.options.get("account_id")
+                if identifier and (preset.options.get("target") or {}).get("telegram_search") != "disabled":
+                    existing = await db.scalar(select(GroupSearchRun.id).where(GroupSearchRun.status.in_(ACTIVE),
+                        or_(GroupSearchRun.account_id == identifier,
+                            func.json_extract(GroupSearchRun.filters, "$." + AUTOMATIC_PRESET) == preset.id)).limit(1))
+                    if existing is None and await eligible_account(db, identifier):
+                        run = await new_run(db, SearchOptions.model_validate(preset.options))
+                        run.filters = {**run.filters, AUTOMATIC_PRESET: preset.id,
+                                       NATIVE_BATCH: f"scheduled:{run.id}:{run.started_at}"}
         runs = await db.scalars(select(GroupSearchRun).outerjoin(CoordinatorTask, GroupSearchRun.task_id == CoordinatorTask.id)
             .where(GroupSearchRun.status == "running",
                    (GroupSearchRun.task_id.is_(None)) | CoordinatorTask.status.in_(("failed", "completed"))).order_by(
@@ -392,6 +397,8 @@ class GroupDiscovery:
                 if direct:
                     outcomes[str(position)] = {"outcome": "verification_error", "reason": "telegram_" + category}
                 current.counters = {**current.counters, "errors": current.counters.get("errors", 0) + 1,
+                                    "last_failure": {"type": type(error).__name__, "category": category,
+                                                     "at": now().isoformat(), "position": position},
                                     **({"candidate_outcomes": outcomes} if direct else {})}
             await db.commit()
             raise
@@ -500,6 +507,12 @@ class GroupDiscovery:
                 observations[identity] = observations.get(identity, 0) + 1
         if coordinated:
             counts["group_observations"] = observations
+        metric_keys = ("found", "duplicates", "target_confirmed", "target_manual_access",
+                       "target_irrelevant", "target_rejected")
+        counts["query_metrics"] = {**counts.get("query_metrics", {}), str(position): {
+            "at": now().isoformat(),
+            **{key: counts.get(key, 0) - run.counters.get(key, 0) for key in metric_keys},
+        }}
         add_event(db, run, "query_completed")
         if direct:
             if not entry:

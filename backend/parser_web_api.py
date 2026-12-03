@@ -10,7 +10,7 @@ from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel, Field, HttpUrl, PositiveInt, SecretStr, field_validator
-from sqlalchemy import func, select, update
+from sqlalchemy import func, select, true, update
 
 from automation_control import automation_allowed, coordinator_pause_condition
 from group_discovery_models import AUTOMATIC_PRESET, BOT_HISTORY, SEARCH_BOT, WEB_VERIFICATION, DiscoveredGroup, GroupSearchEvent, GroupSearchPreset, GroupSearchRun
@@ -357,7 +357,7 @@ class Engine(BaseModel):
     cap: int = Field(ge=1, le=2500)
     key: SecretStr | None = None
     remove: bool = False
-    free_account: bool = False
+    free_account: bool | None = None
 
 
 class ManualResults(BaseModel):
@@ -400,6 +400,7 @@ def router(path=WEB_DB, sessions=None, *, dispatch_ready=None):
             run = await db.scalar(bot_runs(history=history).order_by(GroupSearchRun.id.desc()).limit(1))
             stats = await asyncio.to_thread(bot_stats, path, run.id if run else None, HISTORY_PROVIDER if history else BOT_PROVIDER)
             cursor = await asyncio.to_thread(bot_cursor, path, bot_token(run, position=0 if history else None)) if run else {}
+            dialog = await asyncio.to_thread(bot_cursor, path, f"bot-dialog:{run.account_id}") if run else {}
             execution = {}
             if history and run and run.status == "running":
                 task = await db.get(CoordinatorTask, run.task_id) if run.task_id else None
@@ -418,6 +419,9 @@ def router(path=WEB_DB, sessions=None, *, dispatch_ready=None):
                     "page": cursor.get("pages", 0), "total_pages": cursor.get("total_pages"),
                     "messages": cursor.get("messages", 0),
                     "page_limit": run.filters.get(SEARCH_BOT) if run and not history else None,
+                    "dialog_ready": bool(dialog.get("ready")),
+                    "initialization_approved": bool(run and run.filters.get("_bot_initialization_evidence")),
+                    "response": cursor.get("response"),
                     "error": cursor.get("error") or ("unconfirmed_action" if cursor.get("inflight") and not cursor.get("pending") else None),
                     "uncertain": bool(cursor.get("inflight"))}
 
@@ -487,6 +491,11 @@ def router(path=WEB_DB, sessions=None, *, dispatch_ready=None):
                         if evidence:
                             existing.filters = {**existing.filters, "_bot_initialization_evidence": str(evidence)}
                             await db.commit()
+                    elif (checkpoint.get("error") == "group_filter_missing"
+                          and checkpoint.get("pending", {}).get("threshold")):
+                        checkpoint.pop("blocked", None)
+                        checkpoint.pop("error", None)
+                        await asyncio.to_thread(bot_cursor, path, bot_token(existing), checkpoint)
                     elif checkpoint.get("blocked") or (checkpoint.get("inflight") and not checkpoint.get("pending", {}).get("threshold")):
                         raise HTTPException(409, "Дію не можна повторити. Пропустіть поточне слово.")
                     run_id = existing.id
@@ -495,6 +504,16 @@ def router(path=WEB_DB, sessions=None, *, dispatch_ready=None):
                         query.removeprefix("site:t.me ")[:160].strip() for query in queries(options)))
                     if not words or any(word.startswith("/") for word in words):
                         raise HTTPException(422, "Пресет не містить пошукових запитів")
+                    if not history:
+                        previous = await db.scalars(bot_runs().where(GroupSearchRun.status == "stopped"))
+                        names = {word.casefold() for word in words}
+                        for stopped in previous:
+                            if stopped.position >= len(stopped.queries):
+                                continue
+                            checkpoint = await asyncio.to_thread(bot_cursor, path, bot_token(stopped))
+                            if (checkpoint.get("error") == "service_limit" or
+                                (checkpoint.get("inflight") and stopped.queries[stopped.position].casefold() in names)):
+                                raise HTTPException(409, "Є непідтверджена дія або обмеження попереднього запуску бота. Перевірте діалог вручну.")
                     run = await new_run(db, SearchOptions(
                         account_id=account, queries=words, target=TargetCriteria.model_validate(options["target"]),
                         filters=SearchFilters.model_validate(options.get("target_filters", {})),
@@ -750,6 +769,20 @@ def router(path=WEB_DB, sessions=None, *, dispatch_ready=None):
                     CoordinatorTaskActivity.task_type == "group_search",
                     CoordinatorTaskActivity.error_category == "rate_limit")
               .group_by(CoordinatorTaskActivity.account_id))).all())
+            request_period = () if since is None else (GroupSearchEvent.at >= since.isoformat(),)
+            requests = dict((await db.execute(select(GroupSearchRun.account_id, func.count()).join(
+                GroupSearchEvent, GroupSearchEvent.run_id == GroupSearchRun.id,
+            ).where(GroupSearchRun.account_id.in_(identifiers), GroupSearchEvent.category == "query_completed",
+                    *request_period).group_by(GroupSearchRun.account_id))).all())
+            entries = func.json_each(GroupSearchRun.counters, "$.query_metrics").table_valued("value")
+            fields = ("found", "duplicates", "target_confirmed", "target_manual_access", "target_irrelevant", "target_rejected")
+            metrics_period = () if since is None else (func.json_extract(entries.c.value, "$.at") >= since.isoformat(),)
+            measured = {row.account_id: row for row in (await db.execute(select(
+                GroupSearchRun.account_id, func.count().label("measured_requests"),
+                *(func.sum(func.json_extract(entries.c.value, "$." + field)).label(field) for field in fields),
+            ).select_from(GroupSearchRun).join(entries, true()).where(GroupSearchRun.account_id.in_(identifiers),
+                                                                      *metrics_period)
+             .group_by(GroupSearchRun.account_id))).all()}
             ready_ids = set(await db.scalars(eligible_accounts().with_only_columns(TelegramAccount.id)
                                            .where(TelegramAccount.id.in_(identifiers))))
             states = {row.id: row for row in (await db.execute(select(
@@ -772,6 +805,7 @@ def router(path=WEB_DB, sessions=None, *, dispatch_ready=None):
                 ready = account in ready_ids
                 retry = retry_tasks.get(account)
                 counts = stats.get(account)
+                metrics = measured.get(account)
                 state = states.get(account)
                 current = next((run for run in assigned if run.task_id in running_ids), None)
                 task_kind = ("bot_history" if current.filters.get(BOT_HISTORY)
@@ -780,9 +814,13 @@ def router(path=WEB_DB, sessions=None, *, dispatch_ready=None):
                              else "native_search") if current else None
                 paused = assigned and all(run.status == "paused" for run in assigned)
                 event = last_events.get(max(run.id for run in assigned)) if paused else None
+                failure = max(assigned, key=lambda run: run.id).counters.get("last_failure") if paused else None
                 reason = {
-                    "permanent": "Пошук зупинився через невідновлювану помилку завдання.",
+                    "permanent": ("Пошук зупинився через невідновлювану помилку завдання." if failure
+                                  else "Пошук зупинився. Попередня версія зберегла категорію помилки без типу винятку."),
                     "rate_limit": "Пошук призупинено після обмеження Telegram.",
+                    "unauthorized": "Потрібно повторно авторизувати акаунт Telegram.",
+                    "account_unavailable": "Перевірте доступність і стан авторизації акаунта.",
                 }.get(event.category if event else None, "Пошукове завдання призупинено.")
                 results.append({"id": account, "state": "rate_limit" if retry else "unavailable" if not ready
                                 else "running" if any(run.task_id in running_ids for run in assigned)
@@ -791,6 +829,13 @@ def router(path=WEB_DB, sessions=None, *, dispatch_ready=None):
                                 "assigned": sum(len(run.queries) - run.position for run in assigned),
                                 "completed": counts.completed if counts else 0, "limits": counts.limits if counts else 0,
                                 "errors": counts.errors if counts else 0,
+                                "completed_queries": requests.get(account, 0),
+                                "measured_queries": metrics.measured_requests if metrics else 0,
+                                "found_groups": metrics.found if metrics else None,
+                                "target_groups": metrics.target_confirmed + metrics.target_manual_access if metrics else None,
+                                "rejected_groups": metrics.target_irrelevant + metrics.target_rejected if metrics else None,
+                                "duplicate_groups": metrics.duplicates if metrics else None,
+                                "last_failure_type": failure["type"] if failure else None,
                                 "name": state.name if state else None,
                                 "authorization": state.status if state else None,
                                 "availability": state.state if state else None,

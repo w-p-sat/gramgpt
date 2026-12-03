@@ -151,6 +151,34 @@ class GroupDiscoveryTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((state["state"], state["position"], state["keyword"]), ("paused", 1, "second"))
             self.assertEqual(bot_cursor(web, token), {"inflight": True})
 
+    async def test_stopped_bot_with_uncertain_send_blocks_duplicate_search(self):
+        from group_discovery_models import AUTOMATIC_PRESET, SEARCH_BOT
+        from group_discovery_service import SearchOptions, new_run
+        from parser_web_api import bot_cursor, bot_token
+
+        web = self.db_path.with_name("web_search.db")
+        app = FastAPI()
+        app.include_router(web_router(web, self.sessions))
+        async with self.backend() as (client, _), fixtures.AsyncClient(
+            transport=fixtures.ASGITransport(app=app), base_url="http://test",
+        ) as web_client:
+            await self.seed()
+            preset = (await self.api(client, "POST", "/presets", 201, json={
+                "name": "Bot fixture", "account_id": 1, "queries": ["astronomy"],
+                "target": {"keywords": ["astronomy"]},
+            })).json()
+            await self.api(web_client, "POST", f"/web/preset/{preset['id']}")
+            async with self.sessions() as db:
+                old = await new_run(db, SearchOptions(account_id=1, queries=["astronomy"]))
+                old.status = "stopped"
+                old.filters = {**old.filters, AUTOMATIC_PRESET: preset["id"], SEARCH_BOT: 1}
+                token = bot_token(old)
+                await db.commit()
+            bot_cursor(web, token, {"inflight": True, "pending": {"action": "query", "threshold": 17}})
+            await self.api(web_client, "POST", "/web/bot/start", 409, json={"authorized": True, "pages": 1})
+            checkpoint = bot_cursor(web, token)
+            self.assertEqual(checkpoint["pending"]["threshold"], 17)
+
     async def test_search_bot_persists_pages_deduplicates_and_exports(self):
         from parser_search_bot import BOT_PROVIDER
 

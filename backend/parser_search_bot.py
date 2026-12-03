@@ -241,6 +241,10 @@ async def search_page(phone, keyword, cursor, reserve, can_continue, *, prepare=
                             return [], {"phase": "filter", "pages": 0, "message": incoming.id, "signature": digest}
                         if EMPTY_RESULTS.search(text) and not extract(incoming):
                             return [], {"pages": 0, "total_pages": 0, "done": True}
+                        await reserve({**cursor, "inflight": True, "pending": pending,
+                                       "response": {"id": incoming.id, "buttons": len(buttons(incoming)),
+                                                    "group_buttons": sum(label(button.text) in GROUP_BUTTONS
+                                                                         for button in buttons(incoming))}})
                         raise BotProtocolError("group_filter_missing")
                     if action == "filter" and not (groups_applied(incoming) or (
                             re.search(r"(?im)^\s*no groups found\b", text) and not extract(incoming))):

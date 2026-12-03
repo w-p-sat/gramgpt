@@ -12,7 +12,7 @@ from fastapi.testclient import TestClient
 from parser_catalog import import_rows, source_details, statistics
 from parser_source_api import router
 from parser_source_providers import ADAPTERS, Finding
-from parser_source_registry import connect, init, list_rows, metrics, source_import, state, tick
+from parser_source_registry import connect, init, list_rows, metrics, save_findings, source_import, state, tick
 
 
 class SourceRegistryTests(unittest.TestCase):
@@ -29,6 +29,19 @@ class SourceRegistryTests(unittest.TestCase):
         response = self.client.request(method, self.root + route, **options)
         self.assertEqual(response.status_code, status, response.text)
         return response.json()
+
+    def test_links_without_catalog_files_are_screened_and_logged(self):
+        with closing(connect(self.registry)) as db, db:
+            save_findings(db, "wikimedia", [Finding("Reference", "https://en.wikipedia.org/?curid=42",
+                                                      "", "link", username="sample_group")])
+            db.execute("UPDATE source SET state='review' WHERE username='sample_group'")
+        init(self.registry)
+        init(self.registry)
+        self.assertEqual(list_rows("source", 25, 0, self.registry, "review")["total"], 0)
+        rejected = list_rows("source", 25, 0, self.registry, "rejected")["items"]
+        self.assertEqual([row["classification"] for row in rejected], ["telegram_reference"])
+        with closing(connect(self.registry)) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM event WHERE action='screened'").fetchone()[0], 2)
 
     def configure(self, auto=False):
         return self.request("PUT", "/settings", json={

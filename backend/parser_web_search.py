@@ -25,7 +25,8 @@ CREATE TABLE IF NOT EXISTS config (
 INSERT OR IGNORE INTO config(id) VALUES (1);
 CREATE TABLE IF NOT EXISTS engine (
     id TEXT PRIMARY KEY, enabled INTEGER NOT NULL DEFAULT 0, secret BLOB, cap INTEGER NOT NULL,
-    status TEXT NOT NULL DEFAULT 'ready', retry_after TEXT, remaining_remote INTEGER
+    status TEXT NOT NULL DEFAULT 'ready', retry_after TEXT, remaining_remote INTEGER,
+    free_account INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS request (
     id INTEGER PRIMARY KEY, provider TEXT NOT NULL, query TEXT NOT NULL, at TEXT NOT NULL,
@@ -134,6 +135,10 @@ def init(path=WEB_DB):
     with closing(connect(path)) as db:
         db.executescript(SCHEMA)
         with db:
+            db.execute("BEGIN IMMEDIATE")
+            if "free_account" not in {row["name"] for row in db.execute("PRAGMA table_info(engine)")}:
+                db.execute("ALTER TABLE engine ADD COLUMN free_account INTEGER NOT NULL DEFAULT 0")
+                db.execute("UPDATE engine SET free_account=1 WHERE enabled=1 AND secret IS NOT NULL")
             db.executemany("INSERT OR IGNORE INTO engine(id,cap) VALUES(?,?)",
                            ((key, provider[1]) for key, provider in PROVIDERS.items()))
             # A reservation may have reached the upstream before a restart. Do not send it again in this cycle.
@@ -225,11 +230,13 @@ def status(path=WEB_DB):
             remaining = max(0, row["cap"] - used)
             if caps is not None:
                 remaining = min(remaining, max(0, caps.get(row["id"], 0) - preset_usage(db, row["id"], preset_id)))
-            if row["status"] == "quota" and row["retry_after"] and row["retry_after"] > now().isoformat():
+            if row["status"] in {"quota", "local_quota"} and row["retry_after"] and row["retry_after"] > now().isoformat():
                 remaining = 0
             elif row["id"] == "tavily" and row["remaining_remote"] is not None:
                 remaining = min(remaining, max(0, row["remaining_remote"]))
-            new = db.execute("SELECT coalesce(sum(new_groups),0) FROM request WHERE provider=?", (row["id"],)).fetchone()[0]
+            new, last_ok, errors = db.execute("""SELECT coalesce(sum(new_groups),0),
+                max(at) FILTER (WHERE status='ok'), count(*) FILTER (WHERE status IN ('error','quota','rate_limited'))
+                FROM request WHERE provider=?""", (row["id"],)).fetchone()
             found, duplicates, verified = db.execute("""SELECT count(*),
                 coalesce(sum(c.duplicate=1 OR c.outcome='duplicate'),0),
                 count(DISTINCT CASE WHEN c.outcome IN ('open','closed','review') THEN c.fingerprint END)
@@ -237,7 +244,9 @@ def status(path=WEB_DB):
                 WHERE r.provider=? AND c.outcome!='invalid_link'""", (row["id"],)).fetchone()
             engines.append({"id": row["id"], "name": name, "maximum": maximum, "period": period, "terms": terms,
                             "enabled": bool(row["enabled"]), "has_key": row["secret"] is not None, "cap": row["cap"],
+                            "free_account": bool(row["free_account"]),
                             "used": used, "remaining": remaining, "status": row["status"], "new_groups": new,
+                            "last_success_at": last_ok, "errors": errors,
                             "found_candidates": found, "duplicates": duplicates, "verified_groups": verified})
         scan = current_scan(db, config["options"])
         progress = {}
@@ -260,6 +269,9 @@ def status(path=WEB_DB):
                                  "remaining": len(planned), "current": planned[0].removeprefix("site:t.me ") if planned else None}
             engine["retry_after"] = db.execute("SELECT retry_after FROM engine WHERE id=?", (key,)).fetchone()[0]
         return {**config, "engines": engines, "progress": progress,
+                "waiting_for_cycle": bool(config["state"] == "running" and config["next_at"]
+                                          and config["next_at"] > now().isoformat()
+                                          and not (scan and not scan["completed_at"])),
                 "cycle_active": bool(scan and not scan["completed_at"]),
                 "pending": db.execute("SELECT count(DISTINCT username) FROM pending").fetchone()[0]}
 
@@ -290,14 +302,21 @@ def configure(options, path=WEB_DB, *, selection=False):
 
 def engine_config(provider, enabled, cap, key, remove, free_account, path=WEB_DB):
     with closing(connect(path)) as db, db:
-        row = db.execute("SELECT secret,enabled FROM engine WHERE id=?", (provider,)).fetchone()
+        row = db.execute("SELECT secret,enabled,cap,status,free_account FROM engine WHERE id=?", (provider,)).fetchone()
         if key and not free_account:
             raise ValueError("Підтвердьте безкоштовний акаунт без способу оплати й автоматичних поповнень")
         secret = None if remove else protect(key.encode()) if key else row["secret"]
-        if enabled and provider not in KEYLESS and (not secret or not free_account):
+        confirmed = bool(secret and (row["free_account"] if free_account is None else free_account))
+        if enabled and provider not in KEYLESS and not confirmed:
             raise ValueError("Потрібні ключ та підтвердження безкоштовного режиму")
-        db.execute("UPDATE engine SET enabled=?,cap=?,secret=?,status='ready',retry_after=NULL,remaining_remote=NULL WHERE id=?",
-                   (int(enabled and not remove), cap, secret, provider))
+        reset = bool(remove or (key and row["status"] not in {"quota", "rate_limited"})
+                     or (cap != row["cap"] and row["status"] == "local_quota"))
+        db.execute("""UPDATE engine SET enabled=?,cap=?,secret=?,free_account=?,
+            status=CASE WHEN ? THEN 'ready' ELSE status END,
+            retry_after=CASE WHEN ? THEN NULL ELSE retry_after END,
+            remaining_remote=CASE WHEN ? THEN NULL ELSE remaining_remote END WHERE id=?""",
+                   (int(enabled and not remove), cap, secret, int(confirmed),
+                    reset, reset, reset, provider))
         if bool(row["enabled"]) != bool(enabled and not remove):
             refresh_schedule(db, json.loads(db.execute("SELECT options FROM config WHERE id=1").fetchone()[0]))
 
@@ -772,6 +791,8 @@ def refresh_tavily(path=WEB_DB, available=tavily_available):
 def engine_tick(path, catalog, row, scan_id, at, options, selected, target, caps, preset_id, urls, archive, available):
     with closing(connect(path)) as db:
         provider = row["id"]
+        if provider not in KEYLESS and (not row["free_account"] or not row["secret"]):
+            return
         if caps is not None and provider not in caps:
             return
         if db.execute("SELECT state FROM config").fetchone()[0] != "running":
@@ -782,7 +803,7 @@ def engine_tick(path, catalog, row, scan_id, at, options, selected, target, caps
             return
         if usage(db, provider) >= row["cap"]:
             with db:
-                update_engine(db, provider, "quota", remaining=0, until=quota_reset(provider, at))
+                update_engine(db, provider, "local_quota", remaining=0, until=quota_reset(provider, at))
             return
         if caps is not None and preset_usage(db, provider, preset_id) >= caps[provider]:
             with db:
@@ -797,9 +818,10 @@ def engine_tick(path, catalog, row, scan_id, at, options, selected, target, caps
                 remaining = available(key)
             with db:
                 db.execute("BEGIN IMMEDIATE")
-                live = db.execute("SELECT enabled,cap,secret FROM engine WHERE id=?", (provider,)).fetchone()
+                live = db.execute("SELECT enabled,cap,secret,free_account FROM engine WHERE id=?", (provider,)).fetchone()
                 active = db.execute("SELECT 1 FROM config WHERE state='running' AND options=?", (selected,)).fetchone()
                 if (not active or not live["enabled"] or live["secret"] != row["secret"] or usage(db, provider) >= live["cap"]
+                        or (provider not in KEYLESS and not live["free_account"])
                         or caps is not None and preset_usage(db, provider, preset_id) >= caps[provider]):
                     return
                 claimed = db.execute("""UPDATE scan_work SET state='sending' WHERE scan_id=? AND provider=?
@@ -872,7 +894,7 @@ def tick(path=WEB_DB, catalog=CATALOG, *, urls=query_results, archive=current_ar
             if db.execute("""UPDATE scan SET completed_at=? WHERE id=? AND completed_at IS NULL AND NOT EXISTS(
                     SELECT 1 FROM scan_work AS work JOIN engine ON engine.id=work.provider
                     WHERE work.scan_id=? AND (work.state='sending' OR
-                        (work.state='pending' AND engine.status!='quota')))""",
+                        (work.state='pending' AND engine.status NOT IN ('quota','local_quota'))))""",
                           (finished.isoformat(), scan_id, scan_id)).rowcount:
                 live_options = json.loads(db.execute("SELECT options FROM config WHERE id=1").fetchone()[0])
                 refresh_schedule(db, live_options)

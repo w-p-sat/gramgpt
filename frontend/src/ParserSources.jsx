@@ -8,9 +8,13 @@ const labels = {
   error: 'Помилка', ok: 'Доступно', pending: 'Очікує сканування', configured: 'Налаштування збережено',
   found: 'Джерело знайдено', approve: 'Джерело погоджено', reject: 'Джерело відхилено',
   imported: 'Імпорт виконано', license_changed: 'Ліцензія змінилася', verification_queued: 'Перевірку груп поставлено в чергу',
+  screened: 'Відсіяно посилання без файлу каталогу',
 }
 const titles = { github: 'GitHub', huggingface: 'Hugging Face', zenodo: 'Zenodo', kaggle: 'Kaggle',
   wikimedia: 'Wikimedia', tgsonar: 'TGSonar' }
+const classes = { telegram_reference: 'Посилання на Telegram без каталогу',
+  unconfirmed_license: 'Непідтверджені права використання', repository_file: 'Файл репозиторію',
+  dataset: 'Набір даних', unclassified: 'Недостатньо метаданих' }
 
 export default function ParserSources({ request, accounts, onVerify, canVerify }) {
   const [open, setOpen] = useState(false)
@@ -119,7 +123,9 @@ export default function ParserSources({ request, accounts, onVerify, canVerify }
         {' · '}{labels[platform.status]}{platform.blocked_until && ' до ' + dateLabel(platform.blocked_until)}
       </span>)}
     </div>}
-    {stats.data && <p>Приріст за день: {stats.data.growth.day} · за 7 днів: {stats.data.growth.week}
+    {stats.data && <p>Знайдено джерел {stats.data.sources_found} · Джерела з файлами {stats.data.file_candidates}
+      {' · '}Погоджено каталогів {stats.data.approved_catalogs}</p>}
+    {stats.data && <p>Приріст імпортованого каталогу за день: {stats.data.growth.day} · за 7 днів: {stats.data.growth.week}
       {' · '}за 30 днів: {stats.data.growth.month}</p>}
     {field('Стан джерела', <select value={status} onChange={event => {
       setStatus(event.target.value); setOffset(0); setApproval(null)
@@ -135,6 +141,7 @@ export default function ParserSources({ request, accounts, onVerify, canVerify }
           <div>{item.username ? '@' + item.username :
             <a href={item.file} target="_blank" rel="noreferrer">{item.format.toUpperCase().slice(1)}</a>}</div></td>
         <td>{labels[item.state]} · {item.license || item.declared_license || 'Ліцензія невідома'}
+          {classes[item.classification] && <div>{classes[item.classification]}</div>}
           {item.evidence && <div><a href={item.evidence} target="_blank" rel="noreferrer">Підстава дозволу</a></div>}</td>
         <td>Унікальні для джерела: {stats.data?.catalog.sources.find(source =>
           source.source === (item.provider === 'tgsonar' ? 'tgsonar' : 'source-' + item.id))?.groups ?? 0}
@@ -143,7 +150,8 @@ export default function ParserSources({ request, accounts, onVerify, canVerify }
         <td>{item.file && item.state !== 'approved' && <button type="button" disabled={busy}
           onClick={() => setApproval({ id: item.id, license: item.license || '', attribution: item.attribution || '',
             evidence: item.evidence || '' })}>Погодити</button>}
-        {item.username && <button type="button" disabled={!canVerify} onClick={() => onVerify(item.username)}>Перевірити права</button>}
+        {item.username && item.state !== 'rejected' && <button type="button" disabled={!canVerify}
+          onClick={() => onVerify(item.username)}>Перевірити права</button>}
         {item.state !== 'rejected' && <button type="button" disabled={busy}
           onClick={() => send('/registry/' + item.id + '/reject', 'POST', {})}>Відхилити</button>}
         {item.state !== 'review' && <button type="button" disabled={busy}

@@ -3,7 +3,8 @@ import { dateLabel, json, route, useData } from './mailingData'
 
 const root = 'group-search/web'
 const labels = { running: 'Працює', stopped: 'Зупинено', paused: 'На паузі', ready: 'Готово',
-  ok: 'Виконано', error: 'Помилка API', quota: 'Безкоштовна квота недоступна', reserved: 'Запит зарезервовано',
+  ok: 'Виконано', error: 'Помилка API', quota: 'Безкоштовна квота недоступна',
+  local_quota: 'Вичерпано локальний ліміт', reserved: 'Запит зарезервовано',
   rate_limited: 'Обмеження частоти запитів', interrupted: 'Перервано під час перезапуску' }
 const fields = { topics: 'Теми', countries: 'Країни', cities: 'Міста', professions: 'Професії', keywords: 'Ключові слова' }
 const checks = { pending: 'Очікують перевірки', channel: 'Канали', bot_profile: 'Боти та особисті профілі',
@@ -72,7 +73,8 @@ export function CandidateVerification({ request, presetRevision, period = 'all' 
     <p>Спільна перевірка результатів, отриманих з усіх джерел.</p>
     {(error || loadError) && <p role="alert">{error || loadError}</p>}
     {data && <>
-      <strong>{labels[data.state]}</strong>
+      <strong>{data.state === 'running' && !data.eligible_queued
+        ? (data.queued ? 'Очікування придатних кандидатів' : 'Очікування нових кандидатів') : labels[data.state]}</strong>
       <div className="group-search-row">
         {verificationActions.map(([action, label, state]) => <button key={action} type="button"
           disabled={busy || (state ? data.state !== state : data.state === 'stopped')}
@@ -149,7 +151,7 @@ function EngineForm({ engine, save, busy, accountRequired, progress, checkUsage 
   const [enabled, setEnabled] = useState(engine.enabled)
   const [cap, setCap] = useState(engine.cap)
   const [key, setKey] = useState('')
-  const [freeAccount, setFreeAccount] = useState(false)
+  const [freeAccount, setFreeAccount] = useState(engine.free_account ?? false)
   return <form onSubmit={event => {
     event.preventDefault()
     save(engine.id, { enabled, cap: Number(cap), key: key.trim() || null, free_account: freeAccount }, () => setKey(''))
@@ -160,6 +162,7 @@ function EngineForm({ engine, save, busy, accountRequired, progress, checkUsage 
       Повторів {engine.duplicates ?? 0}</p>
     <p>{labels[engine.status]} · Використано тут: {engine.used} · Залишок ліміту: {engine.remaining}
       {' · '}Вперше додано в каталог: {engine.new_groups} · {engine.period === 'month' ? 'місячний ліміт' : 'загальний ліміт'}</p>
+    <p>Остання успішна операція {dateLabel(engine.last_success_at)} · Помилки {engine.errors ?? 0}</p>
     {progress && <p>Опрацьовано: {progress.processed} · Уже виконані раніше: {progress.cached}
       {' · '}Залишилося: {progress.remaining}
       {progress.interrupted > 0 && ' · Перервано: ' + progress.interrupted}
@@ -173,7 +176,7 @@ function EngineForm({ engine, save, busy, accountRequired, progress, checkUsage 
       {accountRequired && <>
         <label className="group-search-field">{engine.has_key ? 'Замінити збережений ключ' : 'API-ключ'}
           <input type="password" autoComplete="new-password" maxLength={512} value={key}
-            onChange={event => setKey(event.target.value)} /></label>
+            onChange={event => { setKey(event.target.value); setFreeAccount(false) }} /></label>
         <label><input type="checkbox" checked={freeAccount} onChange={event => setFreeAccount(event.target.checked)} />
           {' '}Безкоштовний акаунт без платного балансу, способу оплати й автоматичних поповнень</label>
       </>}
@@ -182,7 +185,7 @@ function EngineForm({ engine, save, busy, accountRequired, progress, checkUsage 
         Перевірити квоту
       </button>}
       {engine.has_key && <button type="button" disabled={busy} onClick={() => {
-        save(engine.id, { enabled: false, cap: Number(cap), remove: true }, () => { setKey(''); setEnabled(false) })
+        save(engine.id, { enabled: false, cap: Number(cap), remove: true }, () => { setKey(''); setEnabled(false); setFreeAccount(false) })
       }}>Видалити ключ</button>}
     </div>
   </form>
@@ -218,7 +221,7 @@ export default function ParserWebSearch({ request, accounts, presetRevision }) {
     <p>Пошук Telegram-груп, проіндексованих пошуковими системами.</p>
     {(error || settings.error || history.error) && <p role="alert">{error || settings.error || history.error}</p>}
     {config && form && <>
-      <strong>{labels[config.state]}</strong>
+      <strong>{config.waiting_for_cycle ? 'Очікування наступного циклу' : labels[config.state]}</strong>
       {config.options.preset_name && <p>Пресет · {config.options.preset_name}</p>}
       <p>Наступний цикл: {config.next_at ? dateLabel(config.next_at) : config.cycle_active
         ? 'після завершення поточного циклу' : 'ще не заплановано'}</p>
