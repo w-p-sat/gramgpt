@@ -712,16 +712,19 @@ class GroupDiscoveryTests(unittest.IsolatedAsyncioTestCase):
         coordinator = fixtures.main.account_coordinator
         discovery = GroupDiscovery(coordinator)
         settings = {**coordinator.get_settings(), "task_concurrency": 8}
+        # Each pool starts with ready accounts, independent of the previous pool's request spacing.
+        pools = (range(1, 2), range(2, 7), range(7, 17))
         async with self.backend():
             async with self.sessions() as db:
                 db.add_all(TelegramAccount(id=i, name=f"Fixture {i}", phone=f"{i:06}", status="connected")
-                           for i in range(1, 11))
+                           for pool in pools for i in pool)
                 await db.commit()
-            for count in (1, 5, 10):
+            for pool in pools:
+                count = len(pool)
                 with self.subTest(accounts=count):
                     web = self.catalog.with_name(f"pool_{count}.db")
                     init_web(web)
-                    configure_web({"verification_accounts": list(range(1, count + 1))}, web)
+                    configure_web({"verification_accounts": list(pool)}, web)
                     verification_state(web, "running")
                     seen = {}
                     active = peak = claimed = 0
@@ -772,7 +775,7 @@ class GroupDiscoveryTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(claimed, min(count, settings["task_concurrency"]))
                     self.assertGreaterEqual(peak, min(count, 2))
                     self.assertLessEqual(peak, claimed)
-                    self.assertEqual(len(set(seen.values())), count)
+                    self.assertEqual(set(seen.values()), set(pool))
                     with closing(connect(web)) as local:
                         self.assertEqual(dict(local.execute("SELECT * FROM verification_owner")), seen)
                         self.assertEqual(local.execute("SELECT count(*) FROM candidate_completion").fetchone()[0], 20)
