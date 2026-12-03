@@ -157,7 +157,7 @@ class GroupDiscoveryTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((state["state"], state["position"], state["keyword"]), ("paused", 1, "second"))
             self.assertEqual(bot_cursor(web, token), {"inflight": True})
 
-    async def test_stopped_bot_with_uncertain_send_blocks_duplicate_search(self):
+    async def test_stopped_bot_recovers_original_pending_action(self):
         from group_discovery_models import AUTOMATIC_PRESET, SEARCH_BOT
         from group_discovery_service import SearchOptions, new_run
         from parser_web_api import bot_cursor, bot_token
@@ -179,11 +179,22 @@ class GroupDiscoveryTests(unittest.IsolatedAsyncioTestCase):
                 old.status = "stopped"
                 old.filters = {**old.filters, AUTOMATIC_PRESET: preset["id"], SEARCH_BOT: 1}
                 token = bot_token(old)
+                run_id = old.id
                 await db.commit()
-            bot_cursor(web, token, {"inflight": True, "pending": {"action": "query", "threshold": 17}})
+            pending = {"inflight": True, "pending": {"action": "query", "threshold": 17}}
+            bot_cursor(web, token, {**pending, "blocked": True, "error": "service_limit"})
+            self.assertFalse((await self.api(web_client, "GET", "/web/bot")).json()["can_skip"])
+            await self.api(web_client, "POST", "/web/bot/skip", 409)
             await self.api(web_client, "POST", "/web/bot/start", 409, json={"authorized": True, "pages": 1})
-            checkpoint = bot_cursor(web, token)
-            self.assertEqual(checkpoint["pending"]["threshold"], 17)
+            self.assertEqual(bot_cursor(web, token)["error"], "service_limit")
+            bot_cursor(web, token, {**pending, "blocked": True, "error": "group_filter_missing"})
+            state = (await self.api(web_client, "GET", "/web/bot")).json()
+            self.assertEqual((state["state"], state["can_skip"]), ("stopped", True))
+            result = await self.api(web_client, "POST", "/web/bot/start", json={"authorized": True, "pages": 1})
+            self.assertEqual(result.json()["id"], run_id)
+            self.assertEqual(bot_cursor(web, token), pending)
+            state = (await self.api(web_client, "GET", "/web/bot")).json()
+            self.assertEqual((state["state"], state["uncertain"], state["can_skip"]), ("running", True, False))
 
     async def test_search_bot_persists_pages_deduplicates_and_exports(self):
         from parser_search_bot import BOT_PROVIDER

@@ -397,7 +397,7 @@ def router(path=WEB_DB, sessions=None, *, dispatch_ready=None):
         if sessions is None:
             raise HTTPException(503, "Координатор недоступний")
         async with sessions() as db:
-            run = await db.scalar(bot_runs(history=history).order_by(GroupSearchRun.id.desc()).limit(1))
+            run = await displayed_bot_run(db, history=history)
             stats = await asyncio.to_thread(bot_stats, path, run.id if run else None, HISTORY_PROVIDER if history else BOT_PROVIDER)
             cursor = await asyncio.to_thread(bot_cursor, path, bot_token(run, position=0 if history else None)) if run else {}
             dialog = await asyncio.to_thread(bot_cursor, path, f"bot-dialog:{run.account_id}") if run else {}
@@ -423,7 +423,8 @@ def router(path=WEB_DB, sessions=None, *, dispatch_ready=None):
                     "initialization_approved": bool(run and run.filters.get("_bot_initialization_evidence")),
                     "response": cursor.get("response"),
                     "error": cursor.get("error") or ("unconfirmed_action" if cursor.get("inflight") and not resumable(cursor) else None),
-                    "uncertain": bool(cursor.get("inflight"))}
+                    "uncertain": bool(cursor.get("inflight")),
+                    "can_skip": not history and can_skip_bot_word(run, cursor)}
 
     @api.get("/bot/usernames")
     async def bot_usernames():
@@ -480,13 +481,26 @@ def router(path=WEB_DB, sessions=None, *, dispatch_ready=None):
                         or not await eligible_account(db, account)):
                     raise HTTPException(409, "Увімкніть координатор і виберіть доступний акаунт")
                 existing = await db.scalar(bot_runs(history=history).where(GroupSearchRun.status.in_(ACTIVE)).limit(1))
+                if not existing and not history:
+                    stopped = await displayed_bot_run(db)
+                    if (stopped and stopped.status == "stopped" and not stopped.task_id
+                            and stopped.position < len(stopped.queries)
+                            and stopped.filters.get(AUTOMATIC_PRESET) == preset_id and stopped.account_id == account):
+                        saved = await asyncio.to_thread(bot_cursor, path, bot_token(stopped))
+                        if saved.get("inflight"):
+                            existing = stopped
                 if existing:
                     if existing.filters.get(AUTOMATIC_PRESET) != preset_id or existing.account_id != account:
                         raise HTTPException(409, "Завершіть попередній запуск бота")
+                    run_id = existing.id
+                    if existing.status == "stopped":
+                        service_blocked, _ = await unresolved_bot_words(db, path)
+                        if service_blocked:
+                            raise HTTPException(409, "Бот повідомив про обмеження доступу. Перевірте діалог вручну.")
                     checkpoint = await asyncio.to_thread(bot_cursor, path, bot_token(existing))
                     manual = {"bot_start_unconfirmed", "bot_start_pending", "bot_manual_action",
                               "bot_initialization_permission_required"}
-                    if checkpoint.get("error") in manual:
+                    if checkpoint.get("error") in manual and not checkpoint.get("inflight"):
                         await asyncio.to_thread(bot_cursor, path, bot_token(existing), {})
                         if evidence:
                             existing.filters = {**existing.filters, "_bot_initialization_evidence": str(evidence)}
@@ -496,24 +510,23 @@ def router(path=WEB_DB, sessions=None, *, dispatch_ready=None):
                         checkpoint.pop("blocked", None)
                         checkpoint.pop("error", None)
                         await asyncio.to_thread(bot_cursor, path, bot_token(existing), checkpoint)
+                    elif checkpoint.get("error") == "service_limit":
+                        raise HTTPException(409, "Бот повідомив про обмеження доступу. Перевірте діалог вручну.")
                     elif checkpoint.get("blocked") or (checkpoint.get("inflight") and not resumable(checkpoint)):
                         raise HTTPException(409, "Дію не можна повторити. Пропустіть поточне слово.")
-                    run_id = existing.id
+                    if existing.status == "stopped":
+                        existing.status, existing.finished_at = "paused", None
+                        await db.commit()
                 else:
                     words = ["Історія @en_SearchBot"] if history else list(dict.fromkeys(
                         query.removeprefix("site:t.me ")[:160].strip() for query in queries(options)))
                     if not words or any(word.startswith("/") for word in words):
                         raise HTTPException(422, "Пресет не містить пошукових запитів")
                     if not history:
-                        previous = await db.scalars(bot_runs().where(GroupSearchRun.status == "stopped"))
+                        service_blocked, unresolved = await unresolved_bot_words(db, path)
                         names = {word.casefold() for word in words}
-                        for stopped in previous:
-                            if stopped.position >= len(stopped.queries):
-                                continue
-                            checkpoint = await asyncio.to_thread(bot_cursor, path, bot_token(stopped))
-                            if (checkpoint.get("error") == "service_limit" or
-                                (checkpoint.get("inflight") and stopped.queries[stopped.position].casefold() in names)):
-                                raise HTTPException(409, "Є непідтверджена дія або обмеження попереднього запуску бота. Перевірте діалог вручну.")
+                        if service_blocked or names & unresolved:
+                            raise HTTPException(409, "Є непідтверджена дія або обмеження попереднього запуску бота. Перевірте діалог вручну.")
                     run = await new_run(db, SearchOptions(
                         account_id=account, queries=words, target=TargetCriteria.model_validate(options["target"]),
                         filters=SearchFilters.model_validate(options.get("target_filters", {})),
@@ -535,12 +548,13 @@ def router(path=WEB_DB, sessions=None, *, dispatch_ready=None):
         async with verification_lock:
             async with sessions() as db:
                 await write_transaction(db)
-                run = await db.scalar(bot_runs().where(GroupSearchRun.status == "paused").order_by(GroupSearchRun.id.desc()).limit(1))
-                if not run or run.task_id or run.position >= len(run.queries):
+                run = await displayed_bot_run(db)
+                if not run or run.status not in {"paused", "stopped"} or run.task_id or run.position >= len(run.queries):
                     raise HTTPException(409, "Спочатку призупиніть завдання бота")
                 checkpoint = await asyncio.to_thread(bot_cursor, path, bot_token(run))
-                if not (checkpoint.get("inflight") or checkpoint.get("error")):
-                    raise HTTPException(409, "Для цього слова немає помилки або непідтвердженої дії")
+                if not can_skip_bot_word(run, checkpoint):
+                    raise HTTPException(409, "Пропуск недоступний для цього стану або обмеження сервісу")
+                run.status, run.finished_at = "paused", None
                 run.position += 1
                 add_event(db, run, "bot_keyword_skipped")
                 if run.position == len(run.queries):
@@ -894,6 +908,19 @@ def bot_runs(*, history=False):
     )
 
 
+async def displayed_bot_run(db, *, history=False):
+    query = bot_runs(history=history)
+    if not history:
+        query = query.order_by(GroupSearchRun.status.in_(ACTIVE).desc())
+    return await db.scalar(query.order_by(GroupSearchRun.id.desc()).limit(1))
+
+
+def can_skip_bot_word(run, cursor):
+    return bool(run and run.status in {"paused", "stopped"} and not run.task_id
+                and run.position < len(run.queries) and cursor.get("error") not in {"service_limit", "telegram_flood_wait"}
+                and (cursor.get("inflight") or cursor.get("error")))
+
+
 def bot_stats(path, run_id, provider=BOT_PROVIDER):
     with closing(connect(path)) as db:
         row = db.execute("""SELECT count(DISTINCT c.fingerprint), coalesce(sum(c.added),0),
@@ -940,6 +967,26 @@ def bot_token(run, *, position=None):
     return f"bot:{run.id}:{run.started_at}:{run.position if position is None else position}"
 
 
+def unresolved_bot_cursors(path):
+    with closing(connect(path)) as db:
+        return dict(db.execute("""SELECT token, json_extract(state,'$.error') FROM bot_search_cursor
+            WHERE json_extract(state,'$.inflight') OR json_extract(state,'$.error')='service_limit'"""))
+
+
+async def unresolved_bot_words(db, path):
+    cursors = await asyncio.to_thread(unresolved_bot_cursors, path)
+    runs = await db.scalars(bot_runs())
+    words = set()
+    for run in runs:
+        for position, word in enumerate(run.queries):
+            token = bot_token(run, position=position)
+            if token in cursors:
+                if cursors[token] == "service_limit":
+                    return True, words
+                words.add(word.casefold())
+    return False, words
+
+
 async def run_bot_page(db, task_id, run, phone, target, filters, *, path=None, catalog=None):
     path, catalog = path or WEB_DB, catalog or CATALOG
     run_id, position, keyword = run.id, run.position, run.queries[run.position]
@@ -977,6 +1024,11 @@ async def run_bot_page(db, task_id, run, phone, target, filters, *, path=None, c
             if history:
                 links, cursor = await read_history_batch(phone, cursor, can_continue)
             else:
+                if not cursor.get("inflight") and not cursor.get("phase"):
+                    service_blocked, unresolved = await unresolved_bot_words(db, path)
+                    await db.rollback()
+                    if service_blocked or keyword.casefold() in unresolved:
+                        raise BotProtocolError("service_limit" if service_blocked else "previous_unconfirmed_action")
                 links, cursor = await search_page(phone, keyword, cursor, reserve, can_continue, prepare=prepare)
             if not history and cursor["pages"] >= maximum and not cursor["done"]:
                 cursor.pop("blocked", None)

@@ -703,7 +703,7 @@ async def exercise_bot_export(page, base, fixture, web, downloads):
     configure({"target": TargetCriteria(keywords=["astronomy"]).model_dump()}, web)
     async with fixture.sessions() as db:
         run = await new_run(db, SearchOptions(account_id=1, queries=["astronomy"]))
-        run.status = "paused"
+        run.status = "stopped"
         run.filters = {**run.filters, SEARCH_BOT: 10}
         token = bot_token(run)
         await db.commit()

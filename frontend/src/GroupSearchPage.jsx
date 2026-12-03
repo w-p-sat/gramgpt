@@ -740,6 +740,7 @@ export default function GroupSearchPage({ apiUrl }) {
         group_filter_missing: 'Бот не повернув однозначну кнопку фільтра груп.',
         group_filter_unconfirmed: 'Бот не підтвердив застосування фільтра груп.',
         ambiguous_reply: 'Не вдалося однозначно пов’язати відповідь із поточним пошуком. Перевірте діалог із ботом. Якщо потрібну відповідь неможливо визначити, пропустіть поточне слово.',
+        previous_unconfirmed_action: 'Це слово вже має непідтверджену дію в попередньому запуску. Перевірте діалог або пропустіть слово.',
         legacy_unfiltered_page: 'Попередню сторінку збережено без підтвердження фільтра груп.',
         message_changed: 'Збережена сторінка змінилася.',
         pagination_changed: 'На сторінці більше немає однозначної кнопки переходу.',
@@ -752,7 +753,7 @@ export default function GroupSearchPage({ apiUrl }) {
         telegram_flood_wait: 'Telegram вимагає зачекати.',
         reply_timeout: 'Час очікування відповіді минув.',
       }[bot.data.error] ?? `Помилка Telegram · ${bot.data.error}`}</p>}
-      {bot.data?.page_limit != null && bot.data.state === 'paused' && (bot.data.uncertain || bot.data.error) &&
+      {bot.data?.can_skip &&
         <button type="button" disabled={busy} onClick={() => perform(async () => {
           await send('web/bot/skip'); return 'Поточне слово пропущено. Запуск залишається на паузі.'
         })}>Пропустити поточне слово</button>}
