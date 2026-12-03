@@ -16,7 +16,7 @@ from automation_control import automation_allowed, coordinator_pause_condition
 from group_discovery_models import AUTOMATIC_PRESET, BOT_HISTORY, SEARCH_BOT, WEB_VERIFICATION, DiscoveredGroup, GroupSearchEvent, GroupSearchPreset, GroupSearchRun
 from group_discovery_service import ACTIVE, SearchFilters, SearchOptions, add_event, eligible_account, eligible_accounts, latest_native_batch, native_observations, new_run
 from group_discovery_telegram import GroupSearchInterrupted
-from parser_search_bot import BOT_PROVIDER, HISTORY_PROVIDER, BotProtocolError, prepare_dialog, read_history_batch, search_page
+from parser_search_bot import BOT_PROVIDER, HISTORY_PROVIDER, BotProtocolError, prepare_dialog, read_history_batch, resumable, search_page
 from parser_catalog import CATALOG, import_rows, iter_target_catalog, lookup_usernames
 from parser_dispatch import run_periodic
 from parser_service import write_transaction
@@ -416,13 +416,13 @@ def router(path=WEB_DB, sessions=None, *, dispatch_ready=None):
             return {**stats, **execution, "id": run.id if run else None, "state": run.status if run else "stopped",
                     "position": run.position if run else 0, "queries": len(run.queries) if run else 0,
                     "keyword": run.queries[run.position] if run and run.position < len(run.queries) else None,
-                    "page": cursor.get("pages", 0), "total_pages": cursor.get("total_pages"),
+                    "page": cursor.get("page", cursor.get("pages", 0)), "total_pages": cursor.get("total_pages"),
                     "messages": cursor.get("messages", 0),
                     "page_limit": run.filters.get(SEARCH_BOT) if run and not history else None,
                     "dialog_ready": bool(dialog.get("ready")),
                     "initialization_approved": bool(run and run.filters.get("_bot_initialization_evidence")),
                     "response": cursor.get("response"),
-                    "error": cursor.get("error") or ("unconfirmed_action" if cursor.get("inflight") and not cursor.get("pending") else None),
+                    "error": cursor.get("error") or ("unconfirmed_action" if cursor.get("inflight") and not resumable(cursor) else None),
                     "uncertain": bool(cursor.get("inflight"))}
 
     @api.get("/bot/usernames")
@@ -491,12 +491,12 @@ def router(path=WEB_DB, sessions=None, *, dispatch_ready=None):
                         if evidence:
                             existing.filters = {**existing.filters, "_bot_initialization_evidence": str(evidence)}
                             await db.commit()
-                    elif (checkpoint.get("error") == "group_filter_missing"
-                          and checkpoint.get("pending", {}).get("threshold")):
+                    elif resumable(checkpoint) and checkpoint.get("error") in {
+                            "group_filter_missing", "group_filter_unconfirmed", "ambiguous_reply"}:
                         checkpoint.pop("blocked", None)
                         checkpoint.pop("error", None)
                         await asyncio.to_thread(bot_cursor, path, bot_token(existing), checkpoint)
-                    elif checkpoint.get("blocked") or (checkpoint.get("inflight") and not checkpoint.get("pending", {}).get("threshold")):
+                    elif checkpoint.get("blocked") or (checkpoint.get("inflight") and not resumable(checkpoint)):
                         raise HTTPException(409, "Дію не можна повторити. Пропустіть поточне слово.")
                     run_id = existing.id
                 else:

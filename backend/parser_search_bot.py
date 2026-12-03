@@ -6,7 +6,11 @@ from contextlib import asynccontextmanager
 
 from telethon.errors import FloodWaitError
 from telethon.helpers import add_surrogate, del_surrogate
-from telethon.tl.types import InlineButtonTypeCallback, InlineButtonTypeUrl, MessageEntityTextUrl
+from telethon.tl.custom.messagebutton import MessageButton
+from telethon.tl.functions.messages import GetCustomEmojiDocumentsRequest
+from telethon.tl.types import (
+    DocumentAttributeCustomEmoji, InlineButtonTypeCallback, InlineButtonTypeUrl, MessageEntityTextUrl, ReplyInlineMarkup,
+)
 
 from parser_web_providers import username
 from telegram_service import (
@@ -21,8 +25,9 @@ ACTION_DELAY = 5
 NEXT_PAGE = {"next", "next page", "далее", "следующая", "следующая страница", "вперёд", "вперед",
              "→", "➡", "➜", "➝", "➔", "⟶", "⟹", "»", "›", "▶", "⏩", "⏭"}
 GROUP_BUTTONS = {"👥", "groups", "группы", "групи", "👥 groups", "👥 группы", "👥 групи"}
+CHANNEL_BUTTONS = {"📣", "📢", "channels", "каналы", "канали"}
 GROUP_WORD = r"(?:groups?|групп[ыа]|групи)"
-NON_GROUP = re.compile(r"(?:^|[·|\[(])\s*(?:channel|канал|bot|бот|profile|профиль)(?=\s*[:·|\])–—-]|\s*$)|(?:📢|🤖)", re.I)
+NON_GROUP = re.compile(r"(?:^|[·|\[(])\s*(?:channel|канал|bot|бот|profile|профиль)(?=\s*[:·|\])–—-]|\s*$)|[📢📣🤖]", re.I)
 PAGE = re.compile(r"(?im)^\s*(?:(?:page|страница|сторінка)\s+)?(\d{1,5})\s*(?:/|of|из|із)\s*(\d{1,5})\s*$")
 EMPTY_RESULTS = re.compile(r"(?im)^\s*(?:no (?:groups|results) found|no results|nothing found|ничего не найдено|нет результатов|группы не найдены)\b")
 PUBLIC_LINK = re.compile(r"https?://(?:www\.)?(?:t\.me|telegram\.me)/[A-Za-z0-9_+/]+|(?<![\w/])@[A-Za-z][A-Za-z0-9_]{4,31}\b", re.I)
@@ -33,7 +38,27 @@ SERVICE_LIMIT = re.compile(
 
 
 def buttons(message):
+    markup = getattr(message, "reply_markup", None)
+    if isinstance(markup, ReplyInlineMarkup):
+        return [button for row in markup.rows for button in row.buttons]
     return [button for row in (message.buttons or []) for button in row]
+
+
+def button_type(button):
+    return getattr(button, "button", button).type
+
+
+def button_icon(button):
+    return getattr(getattr(getattr(button, "button", button), "style", None), "icon", None)
+
+
+async def emoji_labels(client, message):
+    ids = sorted({icon for button in buttons(message) if (icon := button_icon(button))})
+    if not ids:
+        return {}
+    documents = await client(GetCustomEmojiDocumentsRequest(document_id=ids))
+    return {document.id: attribute.alt for document in documents
+            for attribute in getattr(document, "attributes", ()) if isinstance(attribute, DocumentAttributeCustomEmoji)}
 
 
 class BotProtocolError(ValueError):
@@ -41,10 +66,13 @@ class BotProtocolError(ValueError):
 
 
 async def prepare_dialog(client, peer, state, save, can_continue, *, permitted):
-    def has_search_prompt(messages):
-        return any(not message.out and (callback(message, GROUP_BUTTONS) is not None or groups_applied(message)
-                   or re.search(r"(?i)\b(?:enter (?:a |your )?query|введіть запит|введите запрос)\b",
-                                message.raw_text or "")) for message in messages)
+    async def has_search_prompt(messages):
+        for message in messages:
+            if not message.out and (groups_applied(message) or re.search(
+                    r"(?i)\b(?:enter (?:a |your )?query|введіть запит|введите запрос)\b", message.raw_text or "")
+                    or callback(message, GROUP_BUTTONS, await emoji_labels(client, message))):
+                return True
+        return False
 
     messages = await client.get_messages(peer, limit=10)
     latest = next((message for message in messages if not message.out), None)
@@ -52,7 +80,7 @@ async def prepare_dialog(client, peer, state, save, can_continue, *, permitted):
         raise BotProtocolError("service_limit")
     if state.get("ready"):
         return
-    if has_search_prompt(messages):
+    if await has_search_prompt(messages):
         await save({"ready": True})
         return
     if state.get("start_reserved"):
@@ -75,24 +103,37 @@ async def prepare_dialog(client, peer, state, save, can_continue, *, permitted):
         await asyncio.sleep(ACTION_DELAY)
         if not await can_continue():
             raise GroupSearchInterrupted()
-        if has_search_prompt(await client.get_messages(peer, limit=10)):
+        if await has_search_prompt(await client.get_messages(peer, limit=10)):
             await save({"ready": True})
             return
     raise BotProtocolError("bot_start_pending")
 
 
 def label(value):
-    return unicodedata.normalize("NFKC", value).translate({0xFE0E: None, 0xFE0F: None, 0x200D: None}).strip().casefold()
+    value = unicodedata.normalize("NFKC", value)
+    return "".join(char for char in value if unicodedata.category(char) != "Cf"
+                   and not 0xFE00 <= ord(char) <= 0xFE0F and not 0xE0100 <= ord(char) <= 0xE01EF).strip().casefold()
 
 
-def callback(message, labels):
-    matches = [button for button in buttons(message) if isinstance(button.button.type, InlineButtonTypeCallback)
-               and not button.button.type.requires_password and label(button.text) in labels]
+def callback_matches(message, labels, icons=None):
+    icons = icons or {}
+    return [button for button in buttons(message) if isinstance(kind := button_type(button), InlineButtonTypeCallback)
+            and not kind.requires_password and isinstance(kind.data, bytes)
+            and (label(button.text) in labels or label(icons.get(button_icon(button), "")) in labels)]
+
+
+def callback(message, labels, icons=None):
+    matches = callback_matches(message, labels, icons)
     return matches[0] if len(matches) == 1 else None
 
 
-def signature(message):
-    raw = repr((message.raw_text, [(button.text, button.data, button.url) for button in buttons(message)]))
+def signature(message, *, include_icons=True):
+    def fields(button):
+        kind = button_type(button)
+        values = (button.text, getattr(kind, "data", None), getattr(kind, "url", None))
+        return (*values, icon) if include_icons and (icon := button_icon(button)) else values
+
+    raw = repr((message.raw_text, [fields(button) for button in buttons(message)]))
     return hashlib.sha256(raw.encode()).hexdigest()
 
 
@@ -101,7 +142,7 @@ def extract(message, *, marked_only=False):
     rejected = set()
 
     def add(link, title):
-        if marked_only and "👥" not in title:
+        if marked_only and "👥" not in label(title):
             return
         if name := username("https://t.me/" + link[1:] if link.startswith("@") else link):
             if NON_GROUP.search(title):
@@ -113,8 +154,8 @@ def extract(message, *, marked_only=False):
         for match in PUBLIC_LINK.finditer(line):
             add(match[0], line)
     for button in buttons(message):
-        if isinstance(button.button.type, InlineButtonTypeUrl):
-            add(button.url, button.text)
+        if isinstance(kind := button_type(button), InlineButtonTypeUrl):
+            add(kind.url, button.text)
     raw = add_surrogate(message.raw_text or "") if marked_only else ""
     for entity, text in message.get_entities_text(MessageEntityTextUrl):
         if marked_only:
@@ -125,23 +166,23 @@ def extract(message, *, marked_only=False):
     return [result for name, result in found.items() if name not in rejected]
 
 
-def groups_applied(message):
+def groups_applied(message, icons=None):
     heading = (message.raw_text or "").splitlines()[:3]
+    icons = icons or {}
     return any(not re.search(r"\b(?:channels?|канал[ыи]?)\b", line, re.I)
                and re.match(rf"^(?:👥\s*|(?:filter|фильтр|фільтр)\s*:\s*)?{GROUP_WORD}\b", label(line))
                for line in heading) or any(
         re.search(r"[✅✓✔☑]", button.text)
-        and label(re.sub(r"[✅✓✔☑]", "", button.text)) in GROUP_BUTTONS for button in buttons(message)
+        and (label(re.sub(r"[✅✓✔☑]", "", button.text)) in GROUP_BUTTONS
+             or label(icons.get(button_icon(button), "")) in GROUP_BUTTONS) for button in buttons(message)
     )
 
 
-def page_total(message):
-    for text in [message.raw_text or "", *(button.text for button in buttons(message))]:
-        if match := PAGE.search(text):
-            current, total = map(int, match.groups())
-            if 1 <= current <= total:
-                return total
-    return None
+def page_numbers(message):
+    pages = {(int(current), int(total))
+             for text in [message.raw_text or "", *(button.text for button in buttons(message))]
+             for current, total in PAGE.findall(label(text)) if 1 <= int(current) <= int(total)}
+    return next(iter(pages)) if len(pages) == 1 else (None, None)
 
 
 @asynccontextmanager
@@ -184,7 +225,7 @@ async def search_page(phone, keyword, cursor, reserve, can_continue, *, prepare=
     from group_discovery_telegram import GroupSearchInterrupted
 
     pending = cursor.get("pending")
-    if cursor.get("inflight") and not (pending and pending.get("threshold")):
+    if cursor.get("inflight") and not resumable(cursor):
         raise BotProtocolError("unconfirmed_action")
     if cursor.get("pages") and not cursor.get("phase"):
         raise BotProtocolError("legacy_unfiltered_page")
@@ -198,65 +239,116 @@ async def search_page(phone, keyword, cursor, reserve, can_continue, *, prepare=
         seen = cursor.get("seen", [])
         if not pending:
             action = {"filter": "filter", "groups": "next"}.get(cursor.get("phase"), "query")
-            previous = None
-            if action != "query":
-                previous = await client.get_messages(peer, ids=cursor["message"])
-                if not previous or signature(previous) != cursor["signature"]:
-                    raise BotProtocolError("message_changed")
-                button = callback(previous, GROUP_BUTTONS if action == "filter" else NEXT_PAGE)
-                if button is None:
-                    raise BotProtocolError("group_filter_missing" if action == "filter" else "pagination_changed")
             await asyncio.sleep(ACTION_DELAY)
             if not await can_continue():
                 raise GroupSearchInterrupted
-            await reserve({**cursor, "inflight": True, "pending": {"action": action}})
+            previous = None
+            if action != "query":
+                previous = await client.get_messages(peer, ids=cursor["message"])
+                if not previous or cursor["signature"] not in (signature(previous), signature(previous, include_icons=False)):
+                    raise BotProtocolError("message_changed")
+                button = callback(previous, GROUP_BUTTONS if action == "filter" else NEXT_PAGE,
+                                  await emoji_labels(client, previous))
+                if button is None:
+                    raise BotProtocolError("group_filter_missing" if action == "filter" else "pagination_changed")
+            pending = {"action": action}
+            if previous:
+                pending["threshold"] = previous.id
+                pending["signature"] = signature(previous)
+            else:
+                latest = await client.get_messages(peer, limit=1)
+                pending["after"] = max((message.id for message in latest), default=0)
+            if not await can_continue():
+                raise GroupSearchInterrupted
+            await reserve({**cursor, "inflight": True, "pending": pending})
             try:
                 if previous:
+                    if not hasattr(button, "click"):
+                        button = MessageButton(client, button, peer, peer, previous.id)
                     await button.click()
-                    threshold = previous.id
                 else:
                     sent = await client.send_message(peer, keyword, parse_mode=None)
-                    threshold = sent.id
+                    pending = {**pending, "threshold": sent.id}
+                    await reserve({**cursor, "inflight": True, "pending": pending})
             except FloodWaitError:
                 await reserve(cursor)
                 raise
-            pending = {"action": action, "threshold": threshold}
-            await reserve({**cursor, "inflight": True, "pending": pending})
-        action, threshold = pending["action"], pending["threshold"]
+        action = pending["action"]
+        threshold = pending.get("threshold")
+        lower_bound = threshold - 1 if threshold else pending["after"]
         async with asyncio.timeout(20):
             while True:
                 if not await can_continue():
                     raise GroupSearchInterrupted
-                for incoming in await client.get_messages(peer, limit=5):
-                    if incoming.out or incoming.id < threshold:
+                window = sorted((message for message in await client.get_messages(peer, limit=51, min_id=lower_bound)
+                                 if message.id > lower_bound), key=lambda message: message.id)
+                outgoing = [message for message in window if message.out]
+                if threshold is None and len(outgoing) == 1 and outgoing[0].raw_text == keyword:
+                    threshold = outgoing[0].id
+                    pending = {**pending, "threshold": threshold}
+                    await reserve({**cursor, "inflight": True, "pending": pending})
+                if len(window) >= 51 or any(message.id != threshold for message in outgoing):
+                    await reserve({**cursor, "inflight": True, "pending": pending,
+                                   "response": {"messages": len(window), "outgoing": len(outgoing)}})
+                    raise BotProtocolError("ambiguous_reply")
+                candidates = []
+                response = None
+                error = None
+                for incoming in window:
+                    if not threshold or incoming.out or incoming.id < threshold:
                         continue
                     digest = signature(incoming)
-                    if incoming.id == threshold and (action == "query" or digest == cursor.get("signature")):
+                    if incoming.id == threshold and (action == "query" or
+                            digest == (pending.get("signature") or cursor.get("signature")) or
+                            (not pending.get("signature") and signature(incoming, include_icons=False) == cursor.get("signature"))):
                         continue
                     text = (incoming.raw_text or "").casefold()
                     if any(SERVICE_LIMIT.match(line) for line in text.splitlines()[:2]):
                         raise BotProtocolError("service_limit")
-                    if action == "query":
-                        if callback(incoming, GROUP_BUTTONS) is not None:
-                            return [], {"phase": "filter", "pages": 0, "message": incoming.id, "signature": digest}
-                        if EMPTY_RESULTS.search(text) and not extract(incoming):
-                            return [], {"pages": 0, "total_pages": 0, "done": True}
-                        await reserve({**cursor, "inflight": True, "pending": pending,
-                                       "response": {"id": incoming.id, "buttons": len(buttons(incoming)),
-                                                    "group_buttons": sum(label(button.text) in GROUP_BUTTONS
-                                                                         for button in buttons(incoming))}})
-                        raise BotProtocolError("group_filter_missing")
-                    if action == "filter" and not (groups_applied(incoming) or (
-                            re.search(r"(?im)^\s*no groups found\b", text) and not extract(incoming))):
-                        raise BotProtocolError("group_filter_unconfirmed")
-                    if digest in seen:
-                        return [], {"phase": "groups", "pages": pages, "done": True,
-                                    "total_pages": cursor.get("total_pages")}
-                    links = extract(incoming)
-                    total = page_total(incoming) or cursor.get("total_pages")
-                    more = callback(incoming, NEXT_PAGE) is not None
-                    blocked = not more and bool(total and pages + 1 < total)
-                    return links, {"phase": "groups", "pages": pages + 1, "message": incoming.id, "signature": digest,
-                                   "total_pages": total, "seen": [*seen, digest], "done": not more and not blocked,
-                                   **({"blocked": True, "error": "pagination_missing"} if blocked else {})}
+                    icons = await emoji_labels(client, incoming)
+                    group_buttons = callback_matches(incoming, GROUP_BUTTONS, icons)
+                    current, reported_total = page_numbers(incoming)
+                    response = {"id": incoming.id, "buttons": len(buttons(incoming)),
+                                "group_buttons": len(group_buttons),
+                                "channel_buttons": len(callback_matches(incoming, CHANNEL_BUTTONS, icons)),
+                                "page": current}
+                    confirmed = groups_applied(incoming, icons)
+                    if action == "query" and not confirmed:
+                        error = None
+                        if len(group_buttons) == 1:
+                            candidates.append(([], {"phase": "filter", "pages": 0, "message": incoming.id, "signature": digest}))
+                        elif EMPTY_RESULTS.search(text) and not extract(incoming):
+                            candidates.append(([], {"pages": 0, "total_pages": 0, "done": True}))
+                        else:
+                            error = "group_filter_missing"
+                        continue
+                    empty = bool(re.search(r"(?im)^\s*no groups found\b", text) and not extract(incoming))
+                    links = extract(incoming, marked_only=not confirmed)
+                    only_marked = current and links and {link["url"] for link in links} == {
+                        link["url"] for link in extract(incoming)}
+                    if not (confirmed or empty or only_marked):
+                        error = "group_filter_unconfirmed"
+                        continue
+                    if (current and current != cursor.get("page", pages) + 1) or digest in seen:
+                        error = "ambiguous_reply"
+                        continue
+                    error = None
+                    total = reported_total or cursor.get("total_pages")
+                    more = (not reported_total or current < reported_total) and callback(incoming, NEXT_PAGE, icons) is not None
+                    blocked = not more and bool(total and (current or pages + 1) < total)
+                    candidates.append((links, {"phase": "groups", "pages": pages + 1, "page": current or pages + 1,
+                                              "message": incoming.id, "signature": digest, "total_pages": total,
+                                              "seen": [*seen, digest], "done": not more and not blocked,
+                                              **({"blocked": True, "error": "pagination_missing"} if blocked else {})}))
+                if len(candidates) == 1 and error is None:
+                    return candidates[0]
+                if response:
+                    await reserve({**cursor, "inflight": True, "pending": pending,
+                                   "response": {**response, "candidates": len(candidates)}})
+                    raise BotProtocolError("ambiguous_reply" if candidates else error)
                 await asyncio.sleep(2)
+
+
+def resumable(cursor):
+    pending = cursor.get("pending") or {}
+    return bool(pending.get("threshold") or (pending.get("action") == "query" and "after" in pending))

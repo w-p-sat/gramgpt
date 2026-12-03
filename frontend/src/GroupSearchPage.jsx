@@ -722,7 +722,12 @@ export default function GroupSearchPage({ apiUrl }) {
       </Field>
       {bot.data && <p>{bot.data.dialog_ready ? 'Діалог готовий' : 'Готовність діалогу не підтверджено'} ·
         {bot.data.initialization_approved ? 'Дозвіл Start записано для запуску' : 'Дозвіл Start не записано'}</p>}
-      {bot.data?.response && <p>Остання відповідь · кнопок {bot.data.response.buttons} · варіантів фільтра груп {bot.data.response.group_buttons}</p>}
+      {bot.data?.response?.id != null && <p>Відповідь №{bot.data.response.id} · кнопок {bot.data.response.buttons} ·
+        фільтрів груп {bot.data.response.group_buttons}
+        {bot.data.response.channel_buttons != null && ` · фільтрів каналів ${bot.data.response.channel_buttons}`}
+        {bot.data.response.page != null && ` · сторінка ${bot.data.response.page}`}</p>}
+      {bot.data?.response?.messages != null && <p>Повідомлень у діалозі після контрольної точки {bot.data.response.messages} ·
+        вихідних {bot.data.response.outgoing}</p>}
       <Field label="Дозволена кількість сторінок на запит"><input type="number" min="1" max="50" value={botPages}
         onChange={event => setBotPages(event.target.value)} /></Field>
       {bot.data && <p>{displayStatus(bot.data.state)} · Запити {bot.data.position}/{bot.data.queries} ·
@@ -734,6 +739,7 @@ export default function GroupSearchPage({ apiUrl }) {
         unconfirmed_action: 'Немає даних для безпечного відновлення попередньої дії.',
         group_filter_missing: 'Бот не повернув однозначну кнопку фільтра груп.',
         group_filter_unconfirmed: 'Бот не підтвердив застосування фільтра груп.',
+        ambiguous_reply: 'Не вдалося однозначно пов’язати відповідь із поточним пошуком. Перевірте діалог із ботом. Якщо потрібну відповідь неможливо визначити, пропустіть поточне слово.',
         legacy_unfiltered_page: 'Попередню сторінку збережено без підтвердження фільтра груп.',
         message_changed: 'Збережена сторінка змінилася.',
         pagination_changed: 'На сторінці більше немає однозначної кнопки переходу.',

@@ -691,14 +691,25 @@ async def exercise_target_presets(page, base, fixture, web, catalog, downloads, 
 
 
 async def exercise_bot_export(page, base, fixture, web, downloads):
-    from group_discovery_models import DiscoveredGroup
+    from group_discovery_models import SEARCH_BOT, DiscoveredGroup
+    from group_discovery_service import SearchOptions, new_run
     from parser_search_bot import BOT_PROVIDER, HISTORY_PROVIDER
     from parser_targets import TargetCriteria
+    from parser_web_api import bot_cursor, bot_token
     from parser_web_search import capture, configure, connect, init, now
 
     await page.call("Browser.setDownloadBehavior", behavior="allow", downloadPath=str(downloads))
     init(web)
     configure({"target": TargetCriteria(keywords=["astronomy"]).model_dump()}, web)
+    async with fixture.sessions() as db:
+        run = await new_run(db, SearchOptions(account_id=1, queries=["astronomy"]))
+        run.status = "paused"
+        run.filters = {**run.filters, SEARCH_BOT: 10}
+        token = bot_token(run)
+        await db.commit()
+    bot_cursor(web, token, {"inflight": True, "pending": {"action": "query", "threshold": 41},
+                            "error": "ambiguous_reply", "blocked": True,
+                            "response": {"id": 42, "buttons": 4, "group_buttons": 1, "channel_buttons": 1, "page": 1}})
     with closing(connect(web)) as db, db:
         for provider in (BOT_PROVIDER, HISTORY_PROVIDER):
             request_id = db.execute("""INSERT INTO request(provider,query,at,cycle,status,count)
@@ -708,6 +719,9 @@ async def exercise_bot_export(page, base, fixture, web, downloads):
     await page.call("Page.navigate", url=base + "/index.html")
     await page.click("Парсер")
     await page.click("03. Пошук через Telegram-ботів")
+    await page.contains("Не вдалося однозначно пов’язати відповідь із поточним пошуком.")
+    await page.contains("фільтрів каналів 1")
+    await page.contains("Пропустити поточне слово")
     button = "Вивантажити цільові групи бота (.txt)"
 
     async def click_export():
@@ -746,7 +760,7 @@ async def exercise_bot_export(page, base, fixture, web, downloads):
     content_type = await page.evaluate("""fetch('/api/group-search/web/bot/usernames')
         .then(response => response.headers.get('content-type'))""")
     assert content_type == "text/plain; charset=utf-8"
-    print("Chrome 03: empty result feedback and actual TXT download with two unique, confirmed usernames.", flush=True)
+    print("Chrome 03: ambiguous reply diagnostics, skip control and TXT download with two unique usernames.", flush=True)
 
 
 async def run(dist, fixture):
