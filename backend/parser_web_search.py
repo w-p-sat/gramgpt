@@ -13,7 +13,7 @@ from urllib.error import HTTPError
 
 from parser_catalog import CATALOG, lookup_usernames
 from parser_source_registry import now
-from parser_web_providers import KEYLESS, PROVIDERS, USERNAME, QuotaError, current_archive, query_results, tavily_available, username
+from parser_web_providers import KEYLESS, PROVIDERS, USERNAME, QuotaError, current_archive, query_results, serper_available, tavily_available, username
 from parser_targets import TARGET_GROUPS, TargetCriteria, assess, explicit_channel, terms
 
 WEB_DB = CATALOG.with_name("parser_v3_web.db")
@@ -31,6 +31,10 @@ CREATE TABLE IF NOT EXISTS engine (
 CREATE TABLE IF NOT EXISTS request (
     id INTEGER PRIMARY KEY, provider TEXT NOT NULL, query TEXT NOT NULL, at TEXT NOT NULL,
     cycle TEXT NOT NULL, status TEXT NOT NULL, count INTEGER NOT NULL DEFAULT 0, new_groups INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS free_credit (
+    provider TEXT PRIMARY KEY, remaining INTEGER NOT NULL CHECK(remaining>=0),
+    cycle TEXT NOT NULL, confirmed INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS request_cycle ON request(provider,cycle);
 CREATE INDEX IF NOT EXISTS request_query ON request(provider,query,at);
@@ -233,9 +237,12 @@ def status(path=WEB_DB):
             used_by_preset = preset_usage(db, row["id"], preset_id) if preset_cap is not None else None
             preset_remaining = max(0, preset_cap - used_by_preset) if preset_cap is not None else None
             remaining = min(local_remaining, preset_remaining) if preset_remaining is not None else local_remaining
+            free = free_balance(db, row["id"]) if row["id"] not in KEYLESS else None
+            if row["id"] not in KEYLESS:
+                remaining = min(remaining, free or 0)
             if row["status"] in {"quota", "local_quota"} and row["retry_after"] and row["retry_after"] > instant.isoformat():
                 remaining = 0
-            elif row["id"] == "tavily" and row["remaining_remote"] is not None:
+            elif row["id"] in {"tavily", "serper"} and row["remaining_remote"] is not None:
                 remaining = min(remaining, max(0, row["remaining_remote"]))
             new, last_ok, errors = db.execute("""SELECT coalesce(sum(new_groups),0),
                 max(at) FILTER (WHERE status='ok'), count(*) FILTER (WHERE status IN ('error','auth_error','gateway_timeout','quota','rate_limited'))
@@ -247,7 +254,7 @@ def status(path=WEB_DB):
                 WHERE r.provider=? AND c.outcome!='invalid_link'""", (row["id"],)).fetchone()
             engines.append({"id": row["id"], "name": name, "maximum": maximum, "period": period, "terms": terms,
                             "enabled": bool(row["enabled"]), "has_key": row["secret"] is not None, "cap": row["cap"],
-                            "free_account": bool(row["free_account"]),
+                            "free_account": bool(row["free_account"]), "free_remaining": free,
                             "used": used, "remaining": remaining, "status": row["status"], "new_groups": new,
                             "local_remaining": local_remaining, "preset_cap": preset_cap, "preset_used": used_by_preset,
                             "preset_remaining": preset_remaining, "local_reset_at": quota_reset(row["id"], instant) if period == "month" else None,
@@ -311,16 +318,39 @@ def configure(options, path=WEB_DB, *, selection=False):
         refresh_schedule(db, options)
 
 
-def engine_config(provider, enabled, cap, key, remove, free_account, path=WEB_DB):
+def free_balance(db, provider):
+    row = db.execute("SELECT remaining FROM free_credit WHERE provider=? AND cycle=?",
+                     (provider, cycle(provider))).fetchone()
+    return row[0] if row else None
+
+
+def engine_config(provider, enabled, cap, key, remove, free_account, path=WEB_DB, *, free_credits=None):
     with closing(connect(path)) as db, db:
+        db.execute("BEGIN IMMEDIATE")
         row = db.execute("SELECT secret,enabled,cap,status,free_account FROM engine WHERE id=?", (provider,)).fetchone()
         if key and not free_account:
             raise ValueError("Підтвердьте безкоштовний акаунт без способу оплати й автоматичних поповнень")
-        secret = None if remove else protect(key.encode()) if key else row["secret"]
+        same_key = bool(key and row["secret"] and protect(row["secret"], decrypt=True) == key.encode())
+        secret = None if remove else protect(key.encode()) if key and not same_key else row["secret"]
         confirmed = bool(secret and (row["free_account"] if free_account is None else free_account))
+        if free_credits is not None:
+            if provider in KEYLESS or remove or not secret or free_account is not True:
+                raise ValueError("Підтвердьте безкоштовний режим для цього ключа й залишку")
+            if not 0 <= free_credits <= PROVIDERS[provider][1]:
+                raise ValueError("Некоректний залишок безкоштовних запитів")
+            if db.execute("SELECT 1 FROM request WHERE provider=? AND status='reserved'", (provider,)).fetchone():
+                raise ValueError("Дочекайтеся завершення поточного запиту джерела")
+        if remove or (key and not same_key) or free_account is False:
+            db.execute("DELETE FROM free_credit WHERE provider=?", (provider,))
+        if free_credits is not None:
+            db.execute("""INSERT INTO free_credit VALUES(?,?,?,?) ON CONFLICT(provider) DO UPDATE SET
+                       remaining=CASE WHEN free_credit.cycle=excluded.cycle AND free_credit.confirmed=excluded.confirmed
+                                      THEN free_credit.remaining ELSE excluded.remaining END,
+                       cycle=excluded.cycle,confirmed=excluded.confirmed""",
+                       (provider, free_credits, cycle(provider), free_credits))
         if enabled and provider not in KEYLESS and not confirmed:
             raise ValueError("Потрібні ключ та підтвердження безкоштовного режиму")
-        reset = bool(remove or (key and row["status"] not in {"quota", "rate_limited"})
+        reset = bool(remove or ((key or free_credits is not None) and row["status"] not in {"quota", "rate_limited"})
                      or (cap != row["cap"] and row["status"] == "local_quota"))
         db.execute("""UPDATE engine SET enabled=?,cap=?,secret=?,free_account=?,
             status=CASE WHEN ? THEN 'ready' ELSE status END,
@@ -794,7 +824,8 @@ def refresh_tavily(path=WEB_DB, available=tavily_available):
             raise ValueError("Tavily обмежив частоту. Наступна дозволена спроба відображається в панелі")
         key = protect(value, decrypt=True).decode()
         try:
-            remaining = available(key)
+            balance = free_balance(db, "tavily")
+            remaining = available(key, allow_null_paygo=True) if balance is not None else available(key)
         except QuotaError as error:
             with db:
                 db.execute("UPDATE engine SET status='quota',remaining_remote=0,retry_after=? WHERE id='tavily' AND secret=?",
@@ -818,6 +849,11 @@ def engine_tick(path, catalog, row, scan_id, at, options, selected, target, caps
             AND state IN ('pending','sending') ORDER BY position LIMIT 1""", (scan_id, provider)).fetchone()
         if not work or work["state"] == "sending" or row["retry_after"] and row["retry_after"] > at.isoformat():
             return
+        if provider not in KEYLESS and not free_balance(db, provider):
+            with db:
+                db.execute("UPDATE engine SET status='free_credit_required' WHERE id=? AND secret IS ?",
+                           (provider, row["secret"]))
+            return
         if provider == "commoncrawl" and db.execute("""SELECT count(*) FROM request
                 WHERE provider=? AND cycle=? AND status='gateway_timeout'
                 AND (query=? OR substr(query,instr(query,' ')+1)=?)""",
@@ -840,7 +876,9 @@ def engine_tick(path, catalog, row, scan_id, at, options, selected, target, caps
             query = work["query"] if provider != "commoncrawl" else archive() + " " + work["query"]
             key = protect(row["secret"], decrypt=True).decode() if row["secret"] else ""
             if provider == "tavily":
-                remaining = available(key)
+                remaining = available(key, allow_null_paygo=True)
+            elif provider == "serper":
+                remaining = serper_available(key)
             with db:
                 db.execute("BEGIN IMMEDIATE")
                 live = db.execute("SELECT enabled,cap,secret,free_account FROM engine WHERE id=?", (provider,)).fetchone()
@@ -849,10 +887,14 @@ def engine_tick(path, catalog, row, scan_id, at, options, selected, target, caps
                         or (provider not in KEYLESS and not live["free_account"])
                         or caps is not None and preset_usage(db, provider, preset_id) >= caps[provider]):
                     return
+                if provider not in KEYLESS and not free_balance(db, provider):
+                    return
                 claimed = db.execute("""UPDATE scan_work SET state='sending' WHERE scan_id=? AND provider=?
                     AND position=? AND state='pending'""", (scan_id, provider, work["position"]))
                 if not claimed.rowcount:
                     return
+                if provider not in KEYLESS:
+                    db.execute("UPDATE free_credit SET remaining=remaining-1 WHERE provider=?", (provider,))
                 request_id = db.execute("INSERT INTO request(provider,query,at,cycle,status) VALUES(?,?,?,?,?)",
                                         (provider, query, at.isoformat(), cycle(provider), "reserved")).lastrowid
                 if preset_id is not None:
@@ -931,7 +973,7 @@ def tick(path=WEB_DB, catalog=CATALOG, *, urls=query_results, archive=current_ar
             if db.execute("""UPDATE scan SET completed_at=? WHERE id=? AND completed_at IS NULL AND NOT EXISTS(
                     SELECT 1 FROM scan_work AS work JOIN engine ON engine.id=work.provider
                     WHERE work.scan_id=? AND (work.state='sending' OR
-                        (work.state='pending' AND engine.enabled AND engine.status NOT IN ('quota','local_quota','auth_error')
+                        (work.state='pending' AND engine.enabled AND engine.status NOT IN ('quota','local_quota','auth_error','free_credit_required')
                          AND NOT (engine.status IN ('error','rate_limited') AND coalesce(engine.retry_after,'')>?))))""",
                           (finished.isoformat(), scan_id, scan_id, finished.isoformat())).rowcount:
                 live_options = json.loads(db.execute("SELECT options FROM config WHERE id=1").fetchone()[0])

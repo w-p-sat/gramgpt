@@ -14,7 +14,7 @@ from fastapi.testclient import TestClient
 from parser_catalog import import_rows, lookup_usernames, source_details, statistics
 from parser_web_api import apply_checks, pending, router, verification_lock, verification_stats
 from group_discovery_api import export_names, target_rows
-from parser_web_providers import QuotaError, query_urls, tavily_available, username
+from parser_web_providers import QuotaError, query_urls, serper_available, tavily_available, username
 from parser_web_search import candidate_audit, capture, configure, connect, control, diagnostics, engine_config, fingerprint, history, init, now, queries, read_web_findings, recent_verdict, record_web_checks, retry_time, status, tick
 from parser_targets import TargetCriteria, assess
 
@@ -292,9 +292,11 @@ class WebSearchTests(unittest.TestCase):
             with self.subTest(limit=limit), self.assertRaises(QuotaError):
                 payload["account"]["paygo_limit"] = limit
                 tavily_available(key, Mock(return_value=payload))
+        payload["account"]["paygo_limit"] = None
+        self.assertEqual(tavily_available(key, Mock(return_value=payload), allow_null_paygo=True), 1)
         del payload["account"]["paygo_limit"]
         with self.assertRaises(QuotaError):
-            tavily_available(key, Mock(return_value=payload))
+            tavily_available(key, Mock(return_value=payload), allow_null_paygo=True)
         get = Mock(return_value={"results": []})
         query_urls("tavily", "site:t.me python", key, get)
         body = get.call_args.args[2]
@@ -306,11 +308,18 @@ class WebSearchTests(unittest.TestCase):
         exa = Mock(return_value={"results": [{"url": "https://t.me/public_chat", "text": "ignored"}]})
         self.assertEqual(query_urls("serper", "site:t.me test", "fixture", serper), ["https://t.me/public_chat"])
         self.assertEqual(query_urls("exa", "site:t.me test", "fixture", exa), ["https://t.me/public_chat"])
+
         self.assertEqual(serper.call_args.args[2]["num"], 10)
         self.assertEqual(exa.call_args.args[2]["type"], "lite")
         self.assertNotIn("contents", exa.call_args.args[2])
         exhausted = HTTPError("https://google.serper.dev/search", 402, "quota", {}, None)
         self.assertTrue(retry_time(exhausted, "serper", now()).startswith("9999"))
+
+    def test_serper_balance_must_fit_the_free_trial(self):
+        self.assertEqual(serper_available("fixture", Mock(return_value={"balance": 2407})), 2407)
+        for value in (0, 2501, True, None):
+            with self.subTest(value=value), self.assertRaises(QuotaError):
+                serper_available("fixture", Mock(return_value={"balance": value}))
 
     def test_scheduler_dedup_quota_and_classification(self):
         import_rows(self.catalog, [{"username": "existing_chat", "type": "group"}], source_details("tgsonar"))
@@ -463,7 +472,7 @@ class WebSearchTests(unittest.TestCase):
         configure({"keywords": "fixture"}, self.db)
         control("running", self.db)
         with patch("parser_web_search.protect", side_effect=lambda value, **kw: value):
-            engine_config("exa", True, 10, "old-fixture", False, True, self.db)
+            engine_config("exa", True, 10, "old-fixture", False, True, self.db, free_credits=10)
             urls = Mock(side_effect=HTTPError("https://api.exa.ai/search", 401, "unauthorized", {}, None))
             tick(self.db, self.catalog, urls=urls)
             self.assertFalse(status(self.db)["cycle_active"])
@@ -472,9 +481,34 @@ class WebSearchTests(unittest.TestCase):
                 urls.assert_called_once()
                 state = next(engine for engine in status(self.db)["engines"] if engine["id"] == "exa")
                 self.assertEqual((state["status"], state["next_retry_at"]), ("auth_error", None))
-                engine_config("exa", True, 10, "new-fixture", False, True, self.db)
+                engine_config("exa", True, 10, "new-fixture", False, True, self.db, free_credits=10)
                 state = next(engine for engine in status(self.db)["engines"] if engine["id"] == "exa")
                 self.assertEqual((state["status"], state["retry_after"]), ("ready", None))
+
+    def test_free_balance_is_reserved_once_and_key_change_cannot_inherit_it(self):
+        configure({"keywords": "first\nsecond"}, self.db)
+        control("running", self.db)
+        urls = Mock(return_value=[])
+        with patch("parser_web_search.protect", side_effect=lambda value, **kw: value):
+            engine_config("exa", True, 3, "synthetic", False, True, self.db)
+            tick(self.db, self.catalog, urls=urls)
+            urls.assert_not_called()
+            engine_config("exa", True, 3, None, False, True, self.db, free_credits=1)
+            # Resume the same cycle without waiting for the normal scan interval.
+            with closing(connect(self.db)) as db, db:
+                db.execute("UPDATE config SET next_at=NULL")
+            tick(self.db, self.catalog, urls=urls)
+            init(self.db)
+            tick(self.db, self.catalog, urls=urls)
+            urls.assert_called_once()
+            state = next(engine for engine in status(self.db)["engines"] if engine["id"] == "exa")
+            self.assertEqual((state["free_remaining"], state["remaining"]), (0, 0))
+            engine_config("exa", True, 3, "synthetic", False, True, self.db, free_credits=1)
+            self.assertEqual(next(engine for engine in status(self.db)["engines"]
+                                  if engine["id"] == "exa")["free_remaining"], 0)
+            engine_config("exa", True, 3, "replacement", False, True, self.db)
+            self.assertIsNone(next(engine for engine in status(self.db)["engines"]
+                                   if engine["id"] == "exa")["free_remaining"])
 
     def test_candidate_audit_tracks_rejections_and_import(self):
         import_rows(self.catalog, [{"username": "known_group", "type": "group"}], source_details("tgsonar"))

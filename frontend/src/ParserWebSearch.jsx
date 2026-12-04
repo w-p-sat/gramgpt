@@ -6,6 +6,7 @@ const labels = { running: 'Працює', stopped: 'Зупинено', paused: '
   ok: 'Виконано', error: 'Помилка API', auth_error: 'API відхилив доступ · потрібен чинний ключ',
   quota: 'Безкоштовна квота недоступна', gateway_timeout: 'Сервер не відповів вчасно',
   local_quota: 'Вичерпано локальний ліміт', reserved: 'Запит зарезервовано',
+  free_credit_required: 'Потрібне актуальне підтвердження безкоштовного залишку',
   rate_limited: 'Обмеження частоти запитів', interrupted: 'Перервано під час перезапуску' }
 const fields = { topics: 'Теми', countries: 'Країни', cities: 'Міста', professions: 'Професії', keywords: 'Ключові слова' }
 const checks = { pending: 'Очікують перевірки', channel: 'Канали', bot_profile: 'Боти та особисті профілі',
@@ -154,9 +155,11 @@ function EngineForm({ engine, save, busy, accountRequired, progress, checkUsage 
   const [cap, setCap] = useState(engine.cap)
   const [key, setKey] = useState('')
   const [freeAccount, setFreeAccount] = useState(engine.free_account ?? false)
+  const [freeCredits, setFreeCredits] = useState('')
   return <form onSubmit={event => {
     event.preventDefault()
-    save(engine.id, { enabled, cap: Number(cap), key: key.trim() || null, free_account: freeAccount }, () => setKey(''))
+    save(engine.id, { enabled, cap: Number(cap), key: key.trim() || null, free_account: freeAccount,
+      free_credits: !freeAccount || freeCredits === '' ? null : Number(freeCredits) }, () => { setKey(''); setFreeCredits('') })
   }}>
     <h3><a href={engine.terms} target="_blank" rel="noreferrer">{engine.name}</a></h3>
     <p>{engine.enabled ? 'Підключено' : accountRequired && !engine.has_key ? 'Потрібен API-ключ' : 'Вимкнено'} ·
@@ -169,6 +172,7 @@ function EngineForm({ engine, save, busy, accountRequired, progress, checkUsage 
       {' · '}залишок {engine.preset_remaining}</p>}
     <p>Зовнішній залишок · {engine.reported_remote_remaining == null
       ? 'невідомий' : `останнє значення ${engine.reported_remote_remaining}`}</p>
+    {accountRequired && <p>Підтверджений безкоштовний залишок для GramGPT · {engine.free_remaining ?? 'не підтверджено'}</p>}
     {engine.next_retry_at && <p>Наступна спроба джерела · {dateLabel(engine.next_retry_at)}</p>}
     <p>Остання успішна операція {dateLabel(engine.last_success_at)} · Помилки {engine.errors ?? 0}</p>
     {progress && <p>Опрацьовано: {progress.processed} · Уже виконані раніше: {progress.cached}
@@ -185,9 +189,13 @@ function EngineForm({ engine, save, busy, accountRequired, progress, checkUsage 
       {accountRequired && <>
         <label className="group-search-field">{engine.has_key ? 'Замінити збережений ключ' : 'API-ключ'}
           <input type="password" autoComplete="new-password" maxLength={512} value={key}
-            onChange={event => { setKey(event.target.value); setFreeAccount(false) }} /></label>
+            onChange={event => { setKey(event.target.value); setFreeAccount(false); setFreeCredits('') }} /></label>
         <label><input type="checkbox" checked={freeAccount} onChange={event => setFreeAccount(event.target.checked)} />
-          {' '}Безкоштовний акаунт без платного балансу, способу оплати й автоматичних поповнень</label>
+          {' '}Ключ належить перевіреному безкоштовному акаунту. Автопоповнення, платне перевищення й автооновлення тарифу вимкнені або недоступні.</label>
+        <label className="group-search-field">Залишок безкоштовних запитів за новою перевіркою
+          <input type="number" min={0} max={engine.maximum} value={freeCredits} disabled={!freeAccount}
+            onChange={event => setFreeCredits(event.target.value)} />
+        </label>
       </>}
       <button disabled={busy}>Зберегти джерело</button>
       {engine.id === 'tavily' && engine.has_key && <button type="button" disabled={busy} onClick={checkUsage}>

@@ -364,6 +364,7 @@ class Engine(BaseModel):
     key: SecretStr | None = None
     remove: bool = False
     free_account: bool | None = None
+    free_credits: int | None = Field(default=None, ge=0, le=2500, strict=True)
 
 
 class ManualResults(BaseModel):
@@ -674,7 +675,8 @@ def router(path=WEB_DB, sessions=None, *, dispatch_ready=None):
                 or key and (len(key) > 512 or not key.isascii() or not key.isprintable() or any(ch.isspace() for ch in key))):
             raise HTTPException(422, "Некоректний ліміт або ключ для джерела")
         try:
-            engine_config(provider, data.enabled, data.cap, key, data.remove, data.free_account, path)
+            engine_config(provider, data.enabled, data.cap, key, data.remove, data.free_account, path,
+                          free_credits=data.free_credits)
         except ValueError as error:
             raise HTTPException(422, str(error))
         except OSError:

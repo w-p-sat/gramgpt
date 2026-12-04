@@ -76,12 +76,14 @@ def username(url, *, allow_bot=False):
     return name if USERNAME.fullmatch(name) and name not in RESERVED and (allow_bot or not name.endswith("bot")) else None
 
 
-def tavily_available(key, get=read):
+def tavily_available(key, get=read, *, allow_null_paygo=False):
     result = get("https://api.tavily.com/usage", {"Authorization": "Bearer " + key})
     account = result["account"]
     paygo_limit = account.get("paygo_limit")
+    paygo_disabled = (type(paygo_limit) in (int, float) and paygo_limit == 0
+                      or allow_null_paygo and "paygo_limit" in account and paygo_limit is None)
     if (str(account.get("current_plan", "")).casefold() not in {"researcher", "free"}
-            or type(paygo_limit) not in (int, float) or paygo_limit != 0
+            or not paygo_disabled
             or account.get("paygo_usage", -1) != 0
             or account.get("plan_limit") != 1000):
         raise QuotaError("Безкоштовний план Tavily без оплати понад ліміт не підтверджено")
@@ -92,6 +94,14 @@ def tavily_available(key, get=read):
     if remaining <= 0:
         raise QuotaError("Безкоштовну квоту Tavily вичерпано")
     return remaining
+
+
+def serper_available(key, get=read):
+    payload = get("https://google.serper.dev/account", {"X-API-KEY": key})
+    balance = payload.get("balance")
+    if type(balance) is not int or not 0 < balance <= PROVIDERS["serper"][1]:
+        raise QuotaError("Безкоштовний залишок Serper недоступний")
+    return balance
 
 
 def query_urls(provider, query, key="", get=read, *, metadata=False):

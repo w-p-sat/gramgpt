@@ -104,6 +104,7 @@ async def simulate(backup):
             verify(backup / name)
             copy_database(backup / name, work / name)
         main, web_path, catalog, registry, coordinator_path = (work / name for name in names)
+        web.init(web_path)
         options = web.status(web_path)["options"]
         preset = options["preset_id"]
         accounts = web.verification_accounts(options)
@@ -122,6 +123,12 @@ async def simulate(backup):
         patches.enter_context(patch.object(account_coordinator, "db_path", coordinator_path))
         patches.enter_context(patch("parser_search_bot.ACTION_DELAY", 0))
         patches.enter_context(patch("parser_web_search.protect", lambda value, **kw: b"mock-key"))
+        patches.enter_context(patch("parser_web_search.serper_available", return_value=100))
+        for provider in ("exa", "serper", "tavily"):
+            engine_state = next(row for row in web.status(web_path)["engines"] if row["id"] == provider)
+            if engine_state["enabled"] and engine_state["has_key"]:
+                web.engine_config(provider, True, engine_state["cap"], None, False, True, web_path,
+                                  free_credits=100)
 
         calls, looked_up, imports = [], [], []
         def find(provider, query, key):
@@ -203,7 +210,7 @@ async def simulate(backup):
                         for heartbeat in range(2):
                             Clock.instant += timedelta(minutes=heartbeat)
                             await asyncio.to_thread(web.tick, web_path, catalog, urls=find,
-                                                    archive=lambda: "fixture-archive", available=lambda _: 100)
+                                                    archive=lambda: "fixture-archive", available=lambda _, **kwargs: 100)
                             await asyncio.to_thread(sources.tick, registry, catalog, load=load,
                                                     planned=("fixture", words))
                             await web_api.reconcile(sessions, web_path, catalog,
