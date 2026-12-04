@@ -71,7 +71,14 @@ def verification_busy_accounts(runs, preset_id):
 
 def queue_audit(path, db, target, filters, catalog, findings):
     names = {row[0].lower() for row in db.execute("SELECT username FROM pending")}
-    evidence = lookup_usernames(catalog, names) if catalog else {}
+    evidence = {}
+    if catalog:
+        # A catalog import can supply evidence for an archived web result that never entered the queue.
+        candidates = sorted(names | {row[0] for row in db.execute("""
+            SELECT DISTINCT name FROM web_candidate WHERE name IS NOT NULL AND outcome='target_review'
+        """)})
+        for offset in range(0, len(candidates), 500):
+            evidence.update(lookup_usernames(catalog, candidates[offset:offset + 500]))
     audit = candidate_audit(path, target, filters, queued_names=names, catalog_evidence=evidence, connection=db)
     by_name = {row["username"]: row for row in audit if row["username"]}
     for name, result in findings.items():

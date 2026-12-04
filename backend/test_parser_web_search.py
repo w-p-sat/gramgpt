@@ -141,6 +141,23 @@ class WebSearchTests(unittest.TestCase):
             db.execute("INSERT INTO web_identity VALUES(?,NULL,?)", (fingerprint("verified_group"), now().isoformat()))
         self.assertNotIn("verified_group", read_web_findings(self.db, target, filters))
 
+    def test_catalog_metadata_requeues_archived_web_candidate_without_confirming_it(self):
+        target = TargetCriteria(keywords=["astronomy"], languages=["en"])
+        options = {"target": target.model_dump()}
+        with closing(connect(self.db)) as db, db:
+            request_id = db.execute("INSERT INTO request(provider,query,at,cycle,status) VALUES('wikimedia','fixture',?,'fixture','ok')",
+                                    (now().isoformat(),)).lastrowid
+            capture(db, request_id, ["https://t.me/sky_fixture"], {}, target=target, filters={})
+        # A stored review for another preset does not qualify as a decision for this one.
+        with closing(connect(self.db)) as db, db:
+            db.execute("DELETE FROM web_target_decision WHERE request_id=?", (request_id,))
+        self.assertEqual(pending(self.db, self.catalog, options), [])
+        import_rows(self.catalog, [{"username": "sky_fixture", "title": "Astronomy discussion",
+                                    "type": "group", "language": "en"}], source_details("tgsonar"))
+        self.assertEqual(pending(self.db, self.catalog, options), ["sky_fixture"])
+        self.assertEqual(read_web_findings(self.db, target, {}), {})
+        self.assertEqual(pending(self.db, self.catalog, options), ["sky_fixture"])
+
     def test_metadata_priority_and_channel_cache_preserve_pending(self):
         target = TargetCriteria(keywords=["astronomy"], languages=["en"])
         options = {"target": target.model_dump(), "target_filters": {"min_members": 100}}
