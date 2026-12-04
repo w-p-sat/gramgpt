@@ -12,6 +12,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from parser_catalog import import_rows, lookup_usernames, source_details, statistics
+from parser_query_expansion import variants
 from parser_web_api import apply_checks, pending, router, verification_lock, verification_stats
 from group_discovery_api import export_names, target_rows
 from parser_web_providers import QuotaError, query_urls, serper_available, tavily_available, username
@@ -526,6 +527,71 @@ class WebSearchTests(unittest.TestCase):
             urls = Mock(return_value=[])
             tick(self.db, self.catalog, urls=urls)
             urls.assert_called_once_with("exa", "site:t.me работа чат", "synthetic")
+
+    def test_expansion_continues_exhausted_legacy_scan_and_respects_free_balance(self):
+        keywords = [f"keyword_{index:03d}" for index in range(117)] + ["робота"]
+        target = TargetCriteria(keywords=keywords, languages=["uk"], providers={"exa": 130, "serper": 130})
+        configure({"preset_id": 7, "target": target.model_dump()}, self.db)
+        instant = now()
+        with (patch("parser_web_search.protect", side_effect=lambda value, **kw: value),
+              patch("parser_web_search.serper_available", side_effect=[2, 1]) as remote):
+            for provider in target.providers:
+                engine_config(provider, True, 130, "fixture", False, True, self.db, free_credits=2)
+            init(self.db)
+            with closing(connect(self.db)) as db, db:
+                for provider in target.providers:
+                    for keyword in keywords:
+                        request = db.execute("""INSERT INTO request(provider,query,at,cycle,status,new_groups)
+                            VALUES(?,?,?,?,'ok',?)""",
+                            (provider, "SITE:T.ME  " + keyword.upper(), (instant - timedelta(days=31)).isoformat(),
+                             "total" if provider == "serper" else instant.strftime("%Y-%m"), int(keyword == "робота")))
+                        db.execute("INSERT INTO web_request_preset VALUES(?,7)", (request.lastrowid,))
+                db.execute("UPDATE scan_work SET state='done'")
+            urls = Mock(return_value=[{"url": "https://t.me/only_synonym", "title": "Вакансії",
+                                      "description": "Спільнота фахівців"}])
+            tick(self.db, self.catalog, urls=urls)
+            urls.assert_not_called()
+            control("running", self.db)
+            tick(self.db, self.catalog, urls=urls)
+            init(self.db)
+            tick(self.db, self.catalog, urls=urls)
+            tick(self.db, self.catalog, urls=urls)
+            self.assertEqual([(call.args[0], call.args[1]) for call in urls.call_args_list], [
+                ("exa", "site:t.me робота чат"), ("serper", "site:t.me робота чат"),
+                ("exa", "site:t.me робота група"), ("serper", "site:t.me робота група"),
+            ])
+            self.assertEqual(remote.call_count, 2)
+            self.assertEqual({row["free_remaining"] for row in status(self.db)["engines"]
+                              if row["id"] in target.providers}, {0})
+            self.assertEqual(candidate_audit(self.db, target, {})[0]["audit_category"], "irrelevant")
+            self.assertEqual(status(self.db)["cycle_active"], False)
+
+    def test_expansion_uses_preset_synonyms_and_combines_dimensions(self):
+        target = TargetCriteria(categories={"Логістика": ["робота"]}, languages=["uk"],
+                                countries=["Польща"], cities=["Варшава"], professions=["водій"])
+        phrases = set(variants("site:t.me робота", target))
+        self.assertTrue({"вакансії", "робота Польща", "робота Варшава",
+                         "робота водій", "робота Польща Варшава", "робота Логістика"} <= phrases)
+        cities = target.model_copy(update={"cities": []})
+        self.assertIn("робота Краків", set(variants("site:t.me робота", cities)))
+
+    def test_expansion_stops_at_remote_denial_and_preset_cap(self):
+        target = TargetCriteria(keywords=["робота"], languages=["uk"], providers={"exa": 2, "serper": 5})
+        configure({"preset_id": 7, "target": target.model_dump()}, self.db)
+        with (patch("parser_web_search.protect", side_effect=lambda value, **kw: value),
+              patch("parser_web_search.serper_available", side_effect=[2, QuotaError("fixture")])):
+            for provider in target.providers:
+                engine_config(provider, True, 5, "fixture", False, True, self.db, free_credits=3)
+            control("running", self.db)
+            urls = Mock(return_value=[])
+            for _ in range(4):
+                tick(self.db, self.catalog, urls=urls)
+            self.assertEqual([(call.args[0], call.args[1]) for call in urls.call_args_list], [
+                ("exa", "site:t.me робота"), ("serper", "site:t.me робота"), ("exa", "site:t.me робота чат"),
+            ])
+            engines = {engine["id"]: engine for engine in status(self.db)["engines"]}
+            self.assertEqual((engines["exa"]["preset_remaining"], engines["exa"]["free_remaining"]), (0, 1))
+            self.assertEqual((engines["serper"]["status"], engines["serper"]["free_remaining"]), ("quota", 2))
 
     def test_free_balance_is_reserved_once_and_key_change_cannot_inherit_it(self):
         configure({"keywords": "first\nsecond"}, self.db)

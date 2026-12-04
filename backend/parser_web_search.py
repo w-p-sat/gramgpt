@@ -12,11 +12,14 @@ from email.utils import parsedate_to_datetime
 from urllib.error import HTTPError
 
 from parser_catalog import CATALOG, lookup_usernames
+from parser_query_expansion import unique_phrases, variants
 from parser_source_registry import now
 from parser_web_providers import KEYLESS, PROVIDERS, USERNAME, QuotaError, current_archive, query_results, serper_available, tavily_available, username
-from parser_targets import TARGET_GROUPS, TargetCriteria, assess, explicit_channel, terms
+from parser_targets import TARGET_GROUPS, TargetCriteria, assess, explicit_channel, has_term, terms
 
 WEB_DB = CATALOG.with_name("parser_v3_web.db")
+EXPANSION_PROVIDERS = {"exa", "serper", "tavily"}
+EXPANSION_BATCH = 32
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS config (
     id INTEGER PRIMARY KEY CHECK(id=1), state TEXT NOT NULL DEFAULT 'stopped',
@@ -207,6 +210,8 @@ def usage(db, provider):
                       (provider, cycle(provider))).fetchone()[0]
 
 def preset_usage(db, provider, preset_id):
+    if preset_id is None:
+        return usage(db, provider)
     return db.execute("""SELECT count(*) FROM request r JOIN web_request_preset p ON p.request_id=r.id
                          WHERE provider=? AND cycle=? AND preset_id=?""", (provider, cycle(provider), preset_id)).fetchone()[0]
 
@@ -802,29 +807,71 @@ def start_scan(db, options, at):
         db.execute("DELETE FROM scan WHERE id=?", (prior["id"],))
     cutoff = (at - timedelta(days=30)).isoformat()
     for (provider,) in db.execute("SELECT id FROM engine WHERE enabled=1 ORDER BY id"):
-        recent = {row[0] for row in db.execute(
-            "SELECT query FROM request WHERE provider=? AND status='ok' AND at>?", (provider, cutoff),
-        )}
+        expanding = provider in EXPANSION_PROVIDERS and options.get("target") is not None
+        if expanding:
+            recent = {terms(row[0]) for row in db.execute("""SELECT query FROM request WHERE provider=?
+                AND status IN ('ok','reserved','interrupted')""", (provider,))}
+        else:
+            recent = {row[0] for row in db.execute(
+                "SELECT query FROM request WHERE provider=? AND status='ok' AND at>?", (provider, cutoff),
+            )}
         if provider == "commoncrawl":
             recent = {value.partition(" ")[2] for value in recent}
         planned = choices_for(provider, options)
-        if provider in {"exa", "serper", "tavily"} and planned and all(query in recent for query in planned):
-            languages = (options.get("target") or {}).get("languages", [])
-            group_term = next((term for code, term in (("ru", "чат"), ("uk", "чат"), ("en", "group chat"))
-                               if code in languages), None)
-            if group_term:
-                # Broaden discovery only, while retaining the preset's verification criteria.
-                planned = list(dict.fromkeys([*planned, *(f"{query} {group_term}" for query in planned
-                                                         if group_term not in terms(query))]))
         planned_keys = set(planned)
         retries = failed.get(provider, set())
-        ordered = dict.fromkeys([*(query for query in deferred.get(provider, []) if query in planned_keys),
-                                 *(query for query in planned if query not in retries), *planned])
+        ordered = list(dict.fromkeys([*(query for query in deferred.get(provider, []) if expanding or query in planned_keys),
+                                      *(query for query in planned if query not in retries), *planned]))
+        if expanding:
+            ordered = list(unique_phrases(ordered))
+        query_key = terms if expanding else str
         db.executemany("INSERT INTO scan_work VALUES(?,?,?,?,?,NULL)",
-                       ((scan, provider, index, value, "cached" if value in recent else "pending")
+                       ((scan, provider, index, value, "cached" if query_key(value) in recent else "pending")
                         for index, value in enumerate(ordered)))
     db.execute("UPDATE config SET next_at=NULL WHERE id=1")
     return scan
+
+
+def refill_scan(db, scan_id, at, options, target):
+    if target is None:
+        return
+    preset_id = options.get("preset_id")
+    stop_words = [*target.stop_words, *options.get("target_filters", {}).get("stop_words", "").split(",")]
+    for engine in db.execute("SELECT * FROM engine WHERE enabled=1 AND free_account=1 AND secret IS NOT NULL"):
+        provider = engine["id"]
+        if provider not in EXPANSION_PROVIDERS or provider not in target.providers:
+            continue
+        if engine["retry_after"] and engine["retry_after"] > at.isoformat():
+            continue
+        budget = min(EXPANSION_BATCH, free_balance(db, provider) or 0, engine["cap"] - usage(db, provider),
+                     target.providers[provider] - preset_usage(db, provider, preset_id))
+        if budget <= 0 or db.execute("""SELECT 1 FROM scan_work WHERE scan_id=? AND provider=?
+                AND state IN ('pending','sending') LIMIT 1""", (scan_id, provider)).fetchone():
+            continue
+        work = db.execute("SELECT position,query FROM scan_work WHERE scan_id=? AND provider=?",
+                          (scan_id, provider)).fetchall()
+        seen = {terms(row["query"]) for row in work}
+        scores = {}
+        for row in db.execute("""SELECT r.query,r.new_groups,p.preset_id FROM request AS r
+            LEFT JOIN web_request_preset AS p ON p.request_id=r.id WHERE r.provider=?""", (provider,)):
+            key = terms(row["query"])
+            seen.add(key)
+            if row["preset_id"] == preset_id:
+                scores[key] = scores.get(key, 0) + row["new_groups"]
+        seeds = sorted(unique_phrases(queries(options)), key=lambda query: -scores.get(terms(query), 0))
+        position = max((row["position"] for row in work), default=-1) + 1
+        additions = []
+        for phrase in itertools.chain.from_iterable(variants(seed, target) for seed in seeds):
+            phrase = " ".join(phrase.split())[:320].rstrip()
+            query = "site:t.me " + phrase
+            key = terms(query)
+            if key in seen or any(has_term(terms(phrase), word) for word in stop_words):
+                continue
+            seen.add(key)
+            additions.append((scan_id, provider, position + len(additions), query))
+            if len(additions) == budget:
+                break
+        db.executemany("INSERT INTO scan_work VALUES(?,?,?,?,'pending',NULL)", additions)
 
 
 def refresh_tavily(path=WEB_DB, available=tavily_available):
@@ -968,6 +1015,7 @@ def tick(path=WEB_DB, catalog=CATALOG, *, urls=query_results, archive=current_ar
             caps = provider_caps(options)
             preset_id = options.get("preset_id")
             scan_id = scan["id"] if scan and not scan["completed_at"] else start_scan(db, options, at)
+            refill_scan(db, scan_id, at, options, target)
         jobs = db.execute("SELECT * FROM engine WHERE enabled=1 ORDER BY id").fetchall()
         def execute(row):
             engine_tick(path, catalog, row, scan_id, at, options, config["options"], target, caps, preset_id,
@@ -982,6 +1030,10 @@ def tick(path=WEB_DB, catalog=CATALOG, *, urls=query_results, archive=current_ar
         with db:
             db.execute("BEGIN IMMEDIATE")
             finished = now()
+            if db.execute("SELECT 1 FROM config WHERE state='running' AND options=?", (config["options"],)).fetchone():
+                active_scan = current_scan(db, options)
+                if active_scan and active_scan["id"] == scan_id and not active_scan["completed_at"]:
+                    refill_scan(db, scan_id, finished, options, target)
             if db.execute("""UPDATE scan SET completed_at=? WHERE id=? AND completed_at IS NULL AND NOT EXISTS(
                     SELECT 1 FROM scan_work AS work JOIN engine ON engine.id=work.provider
                     WHERE work.scan_id=? AND (work.state='sending' OR
