@@ -838,6 +838,15 @@ class GroupDiscoveryTests(unittest.IsolatedAsyncioTestCase):
         manual = SimpleNamespace(account_id=3, status="paused", task_id=None, filters={})
         self.assertEqual(verification_busy_accounts([paused, claimed, manual], 3), {2, 3})
 
+    async def test_web_worker_retains_enabled_idle_verification_on_startup(self):
+        from parser_web_api import verification_state
+        web = self.catalog.with_name("idle_verification.db")
+        init_web(web)
+        verification_state(web, "running")
+        with patch("parser_web_api.run_periodic", new_callable=AsyncMock):
+            async with web_worker(self.sessions, web, self.catalog):
+                self.assertEqual(verification_state(web)["state"], "running")
+
     async def test_verification_pool_preserves_floodwait_owner(self):
         from group_discovery_service import GroupDiscovery
         from parser_web_api import verification_state

@@ -1576,9 +1576,10 @@ def distribute_candidates(accounts, names, owners):
 async def worker(sessions, path=WEB_DB, catalog=CATALOG, *, get_settings=None):
     await asyncio.to_thread(init, path)
     current = await asyncio.to_thread(verification_state, path)
-    if current["state"] == "running":
+    batches = await asyncio.to_thread(verification_batches, path, current)
+    if current["state"] == "running" and (current["run_id"] or batches):
         await asyncio.to_thread(verification_state, path, "paused")
-    for run_id, started_at in await asyncio.to_thread(verification_batches, path, current):
+    for run_id, started_at in batches:
         if run_id == current["run_id"]:
             continue
         async with sessions() as db:
