@@ -7,6 +7,7 @@ const labels = { running: 'Працює', stopped: 'Зупинено', paused: '
   quota: 'Безкоштовна квота недоступна', gateway_timeout: 'Сервер не відповів вчасно',
   local_quota: 'Вичерпано локальний ліміт', reserved: 'Запит зарезервовано',
   free_credit_required: 'Потрібне актуальне підтвердження безкоштовного залишку',
+  free_credit_exhausted: 'Вичерпано підтверджений безкоштовний залишок',
   rate_limited: 'Обмеження частоти запитів', interrupted: 'Перервано під час перезапуску' }
 const fields = { topics: 'Теми', countries: 'Країни', cities: 'Міста', professions: 'Професії', keywords: 'Ключові слова' }
 const checks = { pending: 'Очікують перевірки', channel: 'Канали', bot_profile: 'Боти та особисті профілі',

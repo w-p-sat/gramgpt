@@ -238,8 +238,11 @@ def status(path=WEB_DB):
             preset_remaining = max(0, preset_cap - used_by_preset) if preset_cap is not None else None
             remaining = min(local_remaining, preset_remaining) if preset_remaining is not None else local_remaining
             free = free_balance(db, row["id"]) if row["id"] not in KEYLESS else None
+            engine_status = row["status"]
             if row["id"] not in KEYLESS:
                 remaining = min(remaining, free or 0)
+                if row["enabled"] and not free and engine_status in {"ready", "free_credit_required"}:
+                    engine_status = "free_credit_required" if free is None else "free_credit_exhausted"
             if row["status"] in {"quota", "local_quota"} and row["retry_after"] and row["retry_after"] > instant.isoformat():
                 remaining = 0
             elif row["id"] in {"tavily", "serper"} and row["remaining_remote"] is not None:
@@ -255,7 +258,7 @@ def status(path=WEB_DB):
             engines.append({"id": row["id"], "name": name, "maximum": maximum, "period": period, "terms": terms,
                             "enabled": bool(row["enabled"]), "has_key": row["secret"] is not None, "cap": row["cap"],
                             "free_account": bool(row["free_account"]), "free_remaining": free,
-                            "used": used, "remaining": remaining, "status": row["status"], "new_groups": new,
+                            "used": used, "remaining": remaining, "status": engine_status, "new_groups": new,
                             "local_remaining": local_remaining, "preset_cap": preset_cap, "preset_used": used_by_preset,
                             "preset_remaining": preset_remaining, "local_reset_at": quota_reset(row["id"], instant) if period == "month" else None,
                             "reported_remote_remaining": row["remaining_remote"] if row["status"] != "local_quota" else None,

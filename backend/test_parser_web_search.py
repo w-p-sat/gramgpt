@@ -491,6 +491,8 @@ class WebSearchTests(unittest.TestCase):
         urls = Mock(return_value=[])
         with patch("parser_web_search.protect", side_effect=lambda value, **kw: value):
             engine_config("exa", True, 3, "synthetic", False, True, self.db)
+            self.assertEqual(next(engine for engine in status(self.db)["engines"] if engine["id"] == "exa")["status"],
+                             "free_credit_required")
             tick(self.db, self.catalog, urls=urls)
             urls.assert_not_called()
             engine_config("exa", True, 3, None, False, True, self.db, free_credits=1)
@@ -502,7 +504,8 @@ class WebSearchTests(unittest.TestCase):
             tick(self.db, self.catalog, urls=urls)
             urls.assert_called_once()
             state = next(engine for engine in status(self.db)["engines"] if engine["id"] == "exa")
-            self.assertEqual((state["free_remaining"], state["remaining"]), (0, 0))
+            self.assertEqual((state["free_remaining"], state["remaining"], state["status"]),
+                             (0, 0, "free_credit_exhausted"))
             engine_config("exa", True, 3, "synthetic", False, True, self.db, free_credits=1)
             self.assertEqual(next(engine for engine in status(self.db)["engines"]
                                   if engine["id"] == "exa")["free_remaining"], 0)
