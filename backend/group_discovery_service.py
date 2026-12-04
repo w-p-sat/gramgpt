@@ -239,6 +239,8 @@ class GroupDiscovery:
                 identifier = preset.options.get("account_id")
                 if identifier and (preset.options.get("target") or {}).get("telegram_search") != "disabled":
                     existing = await db.scalar(select(GroupSearchRun.id).where(GroupSearchRun.status.in_(ACTIVE),
+                        or_(GroupSearchRun.status != "paused", GroupSearchRun.task_id.is_not(None),
+                            func.json_extract(GroupSearchRun.filters, "$." + SEARCH_BOT).is_(None)),
                         or_(GroupSearchRun.account_id == identifier,
                             func.json_extract(GroupSearchRun.filters, "$." + AUTOMATIC_PRESET) == preset.id)).limit(1))
                     if existing is None and await eligible_account(db, identifier):

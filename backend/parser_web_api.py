@@ -64,8 +64,9 @@ def verification_state(path, state=None):
 
 
 def verification_busy_accounts(runs, preset_id):
-    return {run.account_id for run in runs if run.filters.get(WEB_VERIFICATION)
-            or run.filters.get(AUTOMATIC_PRESET) != (preset_id or -1)}
+    return {run.account_id for run in runs
+            if not (run.status == "paused" and run.task_id is None and run.filters.get(SEARCH_BOT))
+            and (run.filters.get(WEB_VERIFICATION) or run.filters.get(AUTOMATIC_PRESET) != (preset_id or -1))}
 
 
 def queue_audit(path, db, target, filters, catalog, findings):

@@ -824,6 +824,16 @@ class GroupDiscoveryTests(unittest.IsolatedAsyncioTestCase):
             with closing(connect(web)) as local:
                 self.assertEqual(local.execute("SELECT count(*) FROM pending WHERE run_id IS NULL").fetchone()[0], 3)
 
+    def test_idle_paused_bot_does_not_reserve_account_for_verification(self):
+        from group_discovery_models import AUTOMATIC_PRESET, SEARCH_BOT
+        from parser_web_api import verification_busy_accounts
+
+        paused = SimpleNamespace(account_id=1, status="paused", task_id=None,
+                                 filters={SEARCH_BOT: 10, AUTOMATIC_PRESET: 9})
+        claimed = SimpleNamespace(account_id=2, status="paused", task_id=4, filters=paused.filters)
+        manual = SimpleNamespace(account_id=3, status="paused", task_id=None, filters={})
+        self.assertEqual(verification_busy_accounts([paused, claimed, manual], 3), {2, 3})
+
     async def test_verification_pool_preserves_floodwait_owner(self):
         from group_discovery_service import GroupDiscovery
         from parser_web_api import verification_state
@@ -1005,6 +1015,9 @@ class GroupDiscoveryTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(await db.scalar(select(func.count()).select_from(GroupSearchRun)), 2)
 
     async def test_presets_and_explicit_schedule(self):
+        from group_discovery_models import AUTOMATIC_PRESET, SEARCH_BOT
+        from group_discovery_service import SearchOptions, new_run
+
         async with self.backend() as (client, _):
             await self.seed()
             body = {"name": "Синтетичний пошук", "account_id": 1, "queries": ["пошук"]}
@@ -1014,6 +1027,9 @@ class GroupDiscoveryTests(unittest.IsolatedAsyncioTestCase):
             await self.api(client, "DELETE", f"/presets/{copy['id']}", 204)
             await self.api(client, "PUT", f"/presets/{preset['id']}", json={**body, "interval_minutes": 60})
             async with self.sessions() as db:
+                bot = await new_run(db, SearchOptions(account_id=1, queries=["fixture"]))
+                bot.status = "paused"
+                bot.filters = {**bot.filters, SEARCH_BOT: 10, AUTOMATIC_PRESET: preset["id"]}
                 await db.execute(update(GroupSearchPreset).values(next_at=now().isoformat()))
                 await db.commit()
             self.search.return_value = []
