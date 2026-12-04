@@ -259,6 +259,18 @@ class WebSearchTests(unittest.TestCase):
                     self.assertEqual(assess({**row, **conditions, "title": "Unrelated"}, preset, {}, checked=True)[0],
                                      "irrelevant")
 
+    def test_russian_keyword_inflections_preserve_language_and_phrase_order(self):
+        target = TargetCriteria(keywords=["поиск вакансий"], languages=["ru"])
+        row = {"title": "Поиска вакансии", "username": "work_fixture", "kind": "supergroup", "members": 100}
+        self.assertEqual(assess({**row, "language": "ru"}, target, {})[0], "candidate")
+        self.assertEqual(assess(row, target, {}, checked=True), ("review", "target_missing_evidence"))
+        self.assertEqual(assess({**row, "language": "uk"}, target, {}), ("irrelevant", "target_language"))
+        self.assertEqual(assess({**row, "title": "Вакансии для поиска"}, target, {}),
+                         ("irrelevant", "target_keywords"))
+        target.minimum_matches = 2
+        target.keywords.append("поиска вакансии")
+        self.assertEqual(assess(row, target, {}), ("irrelevant", "target_keywords"))
+
     def test_urls_and_query_generation(self):
         self.assertEqual(username("https://t.me/s/Public_Chat/123"), "public_chat")
         for link in ("https://t.me/+secret", "https://t.me/joinchat/invite", "https://t.me/SomeBot",

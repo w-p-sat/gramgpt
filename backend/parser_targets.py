@@ -1,8 +1,10 @@
 import re
 import unicodedata
+from functools import lru_cache
 from typing import Annotated, Literal
 
 from pydantic import BaseModel, Field
+from snowballstemmer import stemmer
 
 
 Term = Annotated[str, Field(min_length=1, max_length=160, pattern=r"\w")]
@@ -36,6 +38,15 @@ def terms(value):
 def has_term(text, phrase):
     keyword = terms(phrase)
     return bool(keyword and f" {keyword} " in f" {text} ")
+
+
+@lru_cache(maxsize=4096)
+def russian_stem(word):
+    return stemmer("russian").stemWord(word) if re.fullmatch(r"[а-яё]+", word) else word
+
+
+def russian_phrase(text):
+    return " ".join(map(russian_stem, text.split()))
 
 
 def explicit_channel(row):
@@ -90,6 +101,10 @@ def assess(row, target, filters, *, public=False, checked=False, account_id=None
     required = target.keywords + [word for words in target.categories.values() for word in words]
     matches = {terms(word) for word in required if has_term(text, word)}
     enough = len(matches) >= target.minimum_matches
+    if not enough and "ru" in languages and row.get("language") in (None, "", "ru"):
+        stemmed_text = russian_phrase(text)
+        phrases = {russian_phrase(terms(word)) for word in required}
+        enough = sum(has_term(stemmed_text, phrase) for phrase in phrases) >= target.minimum_matches
     dimensions = (target.cities, target.professions)
     qualified = all(not values or any(has_term(text, value) for value in values) for values in dimensions) and all(
         not filters.get(field) or has_term(terms(row.get(field)), filters[field]) for field in ("title", "description")
