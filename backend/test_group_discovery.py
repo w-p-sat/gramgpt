@@ -1205,8 +1205,17 @@ class TelegramAdapterTests(unittest.IsolatedAsyncioTestCase):
         fake.is_user_authorized.return_value = True
         intermediate = SimpleNamespace(id=31, out=False, raw_text="Channels\n@not_a_group",
                                        buttons=[], get_entities_text=lambda _: [])
-        confirmed = SimpleNamespace(id=31, out=False, raw_text="Группы\n1/1\nAstronomy · @sky_group",
-                                    buttons=[], get_entities_text=lambda _: [])
+        body = "[AD] Sponsor\n\n👥 Astronomy\n\nPage 1/2\nSort by relevance and activity"
+        ad = MessageEntityTextUrl(5, len("Sponsor"), "https://t.me/sky_sponsor")
+        offset = len(body[:body.index("Astronomy")].encode("utf-16-le")) // 2
+        group = MessageEntityTextUrl(offset, len("Astronomy"), "https://t.me/sky_group")
+        confirmed = SimpleNamespace(id=31, out=False, raw_text=body, buttons=None,
+                                    reply_markup=ReplyInlineMarkup([
+                                        KeyboardButtonRow([KeyboardButton("All", InlineButtonTypeCallback(b"fixture-all")),
+                                                           KeyboardButton("📣", InlineButtonTypeCallback(b"fixture-channels"))]),
+                                        KeyboardButtonRow([KeyboardButton("🔄👤Member", InlineButtonTypeCallback(b"fixture-sort")),
+                                                           KeyboardButton("➡️", InlineButtonTypeCallback(b"fixture-next"))]),
+                                    ]), get_entities_text=lambda _: [(ad, "Sponsor"), (group, "Astronomy")])
         fake.get_messages.side_effect = [[intermediate], [confirmed], [intermediate]]
         reserve = AsyncMock()
         checkpoint = {"phase": "filter", "pages": 0, "inflight": True,
@@ -1222,7 +1231,7 @@ class TelegramAdapterTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(fake.get_messages.await_count, 3)
         self.assertTrue(reserve.await_args.args[0]["response"]["edited"])
         self.assertEqual([link["url"] for link in links], ["https://t.me/sky_group"])
-        self.assertEqual((next_state["pages"], next_state["total_pages"]), (1, 1))
+        self.assertEqual((next_state["pages"], next_state["total_pages"], next_state["done"]), (1, 2, False))
         for variant in ("➡️", "➡︎", "→", "➜"):
             button = SimpleNamespace(text=variant, button=SimpleNamespace(type=InlineButtonTypeCallback(b"next")))
             self.assertIs(callback(SimpleNamespace(buttons=[[button]]), NEXT_PAGE), button)

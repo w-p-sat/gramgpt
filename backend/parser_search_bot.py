@@ -144,7 +144,8 @@ def extract(message, *, marked_only=False):
     rejected = set()
 
     def add(link, title):
-        if marked_only and "👥" not in label(title):
+        normalized = label(title)
+        if normalized.startswith("[ad]") or (marked_only and not normalized.startswith("👥")):
             return
         if name := username("https://t.me/" + link[1:] if link.startswith("@") else link):
             if NON_GROUP.search(title):
@@ -158,13 +159,12 @@ def extract(message, *, marked_only=False):
     for button in buttons(message):
         if isinstance(kind := button_type(button), InlineButtonTypeUrl):
             add(kind.url, button.text)
-    raw = add_surrogate(message.raw_text or "") if marked_only else ""
-    for entity, text in message.get_entities_text(MessageEntityTextUrl):
-        if marked_only:
-            start = raw.rfind("\n", 0, entity.offset) + 1
-            end = raw.find("\n", entity.offset + entity.length)
-            text = del_surrogate(raw[start:end if end != -1 else len(raw)])
-        add(entity.url, text)
+    raw = add_surrogate(message.raw_text or "")
+    for entity, _ in message.get_entities_text(MessageEntityTextUrl):
+        start = raw.rfind("\n", 0, entity.offset) + 1
+        end = raw.find("\n", entity.offset + entity.length)
+        line = del_surrogate(raw[start:end if end != -1 else len(raw)])
+        add(entity.url, line)
     return [result for name, result in found.items() if name not in rejected]
 
 
