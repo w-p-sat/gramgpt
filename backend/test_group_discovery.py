@@ -795,6 +795,34 @@ class GroupDiscoveryTests(unittest.IsolatedAsyncioTestCase):
                     print(f"POOL {count}: 20 unique checks in {elapsed:.3f}s, {20 / elapsed:.2f} checks/s, "
                           f"claimed {claimed}, simulated lookup peak {peak}", flush=True)
 
+    async def test_catalog_verification_progresses_while_web_backlog_is_nonempty(self):
+        from parser_web_api import verification_state
+        from parser_targets import TargetCriteria
+
+        web = self.catalog.with_name("mixed_sources.db")
+        init_web(web)
+        target = TargetCriteria(keywords=["astronomy"])
+        configure_web({"target": target.model_dump(), "verification_accounts": [1]}, web)
+        verification_state(web, "running")
+        import_rows(self.catalog, [{"username": name, "title": "Astronomy group", "type": "group"}
+                                   for name in ("catalog_fixture", "web_fixture_0")], source_details("tgsonar"))
+        with closing(connect(web)) as local, local:
+            local.execute("INSERT INTO request(id,provider,query,at,cycle,status) VALUES(1,'wikimedia','fixture',?,'fixture','ok')",
+                          (now().isoformat(),))
+            names = capture(local, 1, [{"url": f"https://t.me/web_fixture_{i}", "title": "Astronomy group"}
+                                       for i in range(12)], {}, target=target, filters={})
+            local.executemany("INSERT INTO pending(request_id,username) VALUES(1,?)", ((name,) for name in names))
+        async with self.backend():
+            await self.seed()
+            await reconcile(self.sessions, web, self.catalog)
+            async with self.sessions() as db:
+                run = await db.scalar(select(GroupSearchRun))
+                self.assertEqual(len(run.queries), 10)
+                self.assertIn("@catalog_fixture", run.queries)
+                self.assertEqual(len(set(run.queries)), 10)
+            with closing(connect(web)) as local:
+                self.assertEqual(local.execute("SELECT count(*) FROM pending WHERE run_id IS NULL").fetchone()[0], 3)
+
     async def test_verification_pool_preserves_floodwait_owner(self):
         from group_discovery_service import GroupDiscovery
         from parser_web_api import verification_state

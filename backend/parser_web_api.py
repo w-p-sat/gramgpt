@@ -4,6 +4,7 @@ import logging
 from contextlib import asynccontextmanager, closing
 from datetime import datetime, timedelta, timezone
 from heapq import heapify, heappop, heappush
+from itertools import zip_longest
 from math import ceil
 from typing import Annotated, Literal
 from weakref import WeakValueDictionary
@@ -1439,20 +1440,26 @@ async def reconcile(sessions, path, catalog, *, batch_limit=10):
         owners = await asyncio.to_thread(verification_owners, path)
         excluded = checked | {name for name, owner in owners.items() if owner not in available}
         names = await asyncio.to_thread(pending, path, catalog, options, checked=excluded, limit=None)
-        if target and not names:
-            excluded.update(await db.scalars(select(func.lower(DiscoveredGroup.username))
-                                           .where(DiscoveredGroup.username.is_not(None))))
+        catalog_names = await asyncio.to_thread(inventory_candidates, catalog, target, criteria,
+                                                excluded | set(names), None) if target else []
+        if catalog_names:
+            catalog_set = set(catalog_names)
+            discovered = await db.scalars(select(func.lower(DiscoveredGroup.username))
+                                          .where(DiscoveredGroup.username.is_not(None)))
+            catalog_set.difference_update(discovered)
             historical = await db.scalars(select(GroupSearchRun).where(
                 func.json_extract(GroupSearchRun.filters, "$.target").is_not(None),
-            ))
-            excluded.update(query[1:].lower() for run in historical
+            )) if catalog_set else ()
+            catalog_set.difference_update(query[1:].lower() for run in historical
                             for position, query in enumerate(run.queries[:run.position])
                             if query.startswith("@") and (result := run.counters.get("candidate_outcomes", {}).get(str(position)))
                             and result.get("outcome") != "web_resolved")
-            findings = await asyncio.to_thread(read_web_findings, path, target, criteria)
-            excluded.update(name for name, item in findings.items()
-                            if item["category"] in {*TARGET_GROUPS, "irrelevant", "rejected"})
-            names = await asyncio.to_thread(inventory_candidates, catalog, target, criteria, excluded, None)
+            if catalog_set:
+                findings = await asyncio.to_thread(read_web_findings, path, target, criteria)
+                catalog_set.difference_update(name for name, item in findings.items()
+                                              if item["category"] in {*TARGET_GROUPS, "irrelevant", "rejected"})
+                fresh_catalog = (name for name in catalog_names if name in catalog_set)
+                names = [name for pair in zip_longest(names, fresh_catalog) for name in pair if name is not None]
         if len(available) > slots:
             last_runs = dict((await db.execute(select(GroupSearchRun.account_id, func.max(GroupSearchRun.id))
                 .where(GroupSearchRun.account_id.in_(available),
