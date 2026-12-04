@@ -11,7 +11,7 @@ from fastapi.testclient import TestClient
 
 from parser_catalog import import_rows, source_details, statistics
 from parser_source_api import router
-from parser_source_providers import ADAPTERS, Finding
+from parser_source_providers import ADAPTERS, Finding, zenodo_files
 from parser_source_registry import connect, init, list_rows, metrics, save_findings, source_import, state, tick
 
 
@@ -35,7 +35,7 @@ class SourceRegistryTests(unittest.TestCase):
             save_findings(db, "wikimedia", [Finding("Reference", "https://en.wikipedia.org/?curid=42",
                                                       "", "link", username="sample_group"),
                                            Finding("Same reference", "https://en.wikipedia.org/?curid=43",
-                                                   "", "link", username="sample_group")])
+                                                   "", "link", username="SAMPLE_GROUP")])
             db.execute("UPDATE source SET state='review' WHERE username='sample_group'")
         init(self.registry)
         init(self.registry)
@@ -44,6 +44,17 @@ class SourceRegistryTests(unittest.TestCase):
         self.assertEqual([row["classification"] for row in rejected], ["telegram_reference"])
         with closing(connect(self.registry)) as db:
             self.assertEqual(db.execute("SELECT count(*) FROM event WHERE action='screened'").fetchone()[0], 2)
+
+    def test_group_metadata_is_kept_for_review_and_unrelated_files_are_ignored(self):
+        names = ["chats.csv", "chat_language.csv", "users.json", "messages.csv", "readme.txt"]
+        record = {"id": 123, "metadata": {"title": "Telegram chats", "access_right": "open",
+                                          "license": {"id": "odc-by-1.0"}, "resource_type": {"type": "dataset"}},
+                  "files": [{"key": name, "links": {"self": f"https://zenodo.org/files/{name}"}} for name in names]}
+        findings = list(zenodo_files(record))
+        self.assertEqual([finding.file.rsplit("/", 1)[-1] for finding in findings], ["chats.csv"])
+        with closing(connect(self.registry)) as db, db:
+            save_findings(db, "zenodo", findings, auto_licensed=True)
+            self.assertEqual(db.execute("SELECT state FROM source WHERE provider='zenodo'").fetchone()[0], "review")
 
     def configure(self, auto=False):
         return self.request("PUT", "/settings", json={

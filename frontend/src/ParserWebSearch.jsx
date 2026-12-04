@@ -4,7 +4,7 @@ import { dateLabel, json, route, useData } from './mailingData'
 const root = 'group-search/web'
 const labels = { running: 'Працює', stopped: 'Зупинено', paused: 'На паузі', ready: 'Готово',
   ok: 'Виконано', error: 'Помилка API', auth_error: 'API відхилив доступ · потрібен чинний ключ',
-  quota: 'Безкоштовна квота недоступна',
+  quota: 'Безкоштовна квота недоступна', gateway_timeout: 'Сервер не відповів вчасно',
   local_quota: 'Вичерпано локальний ліміт', reserved: 'Запит зарезервовано',
   rate_limited: 'Обмеження частоти запитів', interrupted: 'Перервано під час перезапуску' }
 const fields = { topics: 'Теми', countries: 'Країни', cities: 'Міста', professions: 'Професії', keywords: 'Ключові слова' }
@@ -175,6 +175,7 @@ function EngineForm({ engine, save, busy, accountRequired, progress, checkUsage 
       {' · '}Залишилося: {progress.remaining}
       {progress.deferred_by_quota > 0 && ` · відкладено через ліміт пресету: ${progress.deferred_by_quota}`}
       {progress.deferred_by_error > 0 && ` · відкладено після помилки: ${progress.deferred_by_error}`}
+      {progress.retry_exhausted > 0 && ` · вичерпано повторні спроби: ${progress.retry_exhausted}`}
       {progress.interrupted > 0 && ' · Перервано: ' + progress.interrupted}
       {progress.current && <><br />Поточне або наступне слово: {progress.current}</>}</p>}
     <div className="group-search-row">

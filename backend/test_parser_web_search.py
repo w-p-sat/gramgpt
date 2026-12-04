@@ -424,6 +424,28 @@ class WebSearchTests(unittest.TestCase):
             tick(self.db, self.catalog, urls=urls, archive=archive)
             self.assertEqual(urls.call_args.args[:2], ("commoncrawl", "CC-MAIN-2026-47 second"))
 
+    def test_commoncrawl_504_stops_after_two_retries_without_blocking_wikimedia(self):
+        instant = now().replace(day=1, hour=0)
+        configure({"keywords": "astronomy", "minutes": 60}, self.db)
+        engine_config("commoncrawl", True, 20, None, False, False, self.db)
+        engine_config("wikimedia", True, 20, None, False, False, self.db)
+        control("running", self.db)
+
+        def find(provider, query, key):
+            if provider == "commoncrawl":
+                raise HTTPError("https://index.commoncrawl.org/", 504, "Gateway Timeout", {}, None)
+            return []
+
+        urls = Mock(side_effect=find)
+        for day in range(4):
+            with patch("parser_web_search.now", return_value=instant + timedelta(days=day)):
+                tick(self.db, self.catalog, urls=urls, archive=lambda: "CC-MAIN-2026-47")
+                init(self.db)
+        self.assertEqual(sum(call.args[0] == "commoncrawl" for call in urls.call_args_list), 3)
+        self.assertEqual(sum(call.args[0] == "wikimedia" for call in urls.call_args_list), 1)
+        self.assertEqual(status(self.db)["progress"]["wikimedia"]["cached"], 1)
+        self.assertEqual(status(self.db)["progress"]["commoncrawl"]["retry_exhausted"], 1)
+
     def test_rejected_credentials_wait_for_key_replacement(self):
         instant = now()
         configure({"keywords": "fixture"}, self.db)

@@ -738,6 +738,14 @@ async def exercise_bot_export(page, base, fixture, web, downloads):
     await page.contains("Не вдалося однозначно пов’язати відповідь із поточним пошуком.")
     await page.contains("фільтрів каналів 1")
     await page.contains("Пропустити поточне слово")
+    await page.evaluate("""[...document.querySelectorAll('label')]
+        .find(label => label.textContent.includes('підключити @en_SearchBot до запуску'))
+        .querySelector('input').click()""")
+    await page.contains("Повторювати за розкладом пресету")
+    await page.evaluate("""[...document.querySelectorAll('label')]
+        .find(label => label.textContent.includes('Повторювати за розкладом пресету'))
+        .querySelector('input').click()""")
+    await page.contains("Підтверджена кількість дій бота")
     button = "Вивантажити цільові групи бота (.txt)"
 
     async def click_export():

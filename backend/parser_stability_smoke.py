@@ -244,7 +244,8 @@ async def simulate(backup):
                           "mock_bot_callbacks": len(bot.clicks), "mock_telegram_lookups": len(looked_up),
                           "mock_web_by_provider": dict(Counter(provider for provider, _ in calls)),
                           "catalog_imports": len(imports), "catalog_new": sum(imports),
-                          "retained_export_names": len(before_export), "retained_preset_names": len(before_active)},
+                          "retained_export_names": len(before_export), "retained_preset_names": len(before_active),
+                          "mock_new_unique_preset_names": len(active_export - before_active)},
                          ensure_ascii=False))
 
 

@@ -208,7 +208,10 @@ class GroupDiscovery:
         self.coordinator = coordinator
 
     async def recover(self, db):
-        recovered = await db.scalars(update(GroupSearchRun).where(GroupSearchRun.status == "running")
+        recovered = await db.scalars(update(GroupSearchRun).where(
+            GroupSearchRun.status == "running",
+            func.coalesce(func.json_extract(GroupSearchRun.filters, "$._bot_schedule.enabled"), False).is_(False),
+        )
                                      .values(status="paused").returning(GroupSearchRun))
         for run in recovered:
             add_event(db, run, "paused")

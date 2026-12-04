@@ -44,6 +44,18 @@ def format_of(name):
     return PurePosixPath(name.lower()).suffix
 
 
+def catalog_file(path, collection):
+    if format_of(path) not in FORMATS:
+        return False
+    tokens = set(re.findall(r"[a-z]+", PurePosixPath(path).stem.casefold()))
+    if tokens & {"messages", "users", "members", "reactions", "hashtags", "channels", "language", "readme", "license"}:
+        return False
+    group_terms = {"group", "groups", "chat", "chats", "communities"}
+    context = set(re.findall(r"[a-z]+", collection.casefold()))
+    return bool(tokens & group_terms or
+                tokens & {"data", "dataset", "catalog", "catalogue", "directory", "list"} and context & group_terms)
+
+
 def allowed_url(url):
     try:
         parts = urlsplit(url)
@@ -96,9 +108,9 @@ def github(query, cursor, get):
                 subtree = get(f"https://api.github.com/repos/{name}/git/trees/{item['sha']}")
                 for child in subtree["tree"]:
                     child_path = path + "/" + child["path"]
-                    if child["type"] == "blob" and format_of(child_path) in FORMATS:
+                    if child["type"] == "blob" and catalog_file(child_path, name):
                         findings.append(Finding(child_path, repo["html_url"], f"https://raw.githubusercontent.com/{name}/{branch}/{quote(child_path)}", format_of(child_path)))
-            if item["type"] == "blob" and format_of(path) in FORMATS:
+            if item["type"] == "blob" and catalog_file(path, name):
                 findings.append(Finding(path, repo["html_url"], f"https://raw.githubusercontent.com/{name}/{branch}/{quote(path)}", format_of(path)))
     return findings, str(int(cursor or 1) + 1) if len(repositories) == 5 and int(cursor or 1) < 20 else ""
 
@@ -116,7 +128,7 @@ def huggingface(query, cursor, get):
         license = next((tag.split(":", 1)[1] for tag in tags if tag.startswith("license:")), "")
         for file in dataset.get("siblings", []):
             path = file["rfilename"]
-            if format_of(path) in FORMATS:
+            if catalog_file(path, name):
                 page = f"https://huggingface.co/datasets/{name}"
                 findings.append(Finding(path, page, f"{page}/resolve/main/{quote(path)}", format_of(path), license))
     return findings, ""
@@ -134,7 +146,7 @@ def zenodo_files(record):
     for item in record.get("files", []):
         suffix = format_of(item["key"])
         url = item.get("links", {}).get("self")
-        if suffix in FORMATS and url and allowed_url(url):
+        if catalog_file(item["key"], metadata["title"]) and url and allowed_url(url):
             auto = catalog_license and item["key"].lower() in {"groups.csv", "public_groups.csv", "telegram_groups.csv"}
             yield Finding(f"{metadata['title']} · {item['key']}", f"https://zenodo.org/records/{record['id']}",
                           url, suffix, license, catalog_license=auto)
@@ -157,7 +169,7 @@ def kaggle(query, cursor, get):
         metadata = get(base + "/list/" + quote(ref))
         for item in metadata.get("datasetFiles", metadata.get("files", [])):
             name = item.get("name", "")
-            if format_of(name) in FORMATS:
+            if catalog_file(name, ref):
                 findings.append(Finding(name, f"https://www.kaggle.com/datasets/{ref}",
                                         f"{base}/download/{ref}/{quote(name)}", format_of(name), dataset.get("licenseName", "")))
     return findings, str(page + 1) if datasets and page < 20 else ""

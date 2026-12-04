@@ -28,14 +28,15 @@ from group_discovery_telegram import GroupSearchInterrupted, channel_snapshot, d
 from database import enable_foreign_keys
 from group_discovery_models import DiscoveredGroup, GroupSearchPreset, GroupSearchRun
 from group_discovery_api import group_discovery_router
-from group_discovery_service import normalized, now
+from group_discovery_service import GroupDiscovery, normalized, now
 from parser_catalog import import_rows, source_details
 from parser_source_api import control_verification, queue_checks
 from parser_source_registry import configure, control, init, state
-from parser_web_api import reconcile, router as web_router, verification_stats, worker as web_worker
+from parser_web_api import bot_cursor, reconcile, router as web_router, schedule_bot_run, verification_stats, worker as web_worker
 from parser_web_search import capture, configure as configure_web, connect, control as control_web, init as init_web
 from models import CoordinatorControl, TelegramAccount, TelegramAccountChat, TelegramSourcePermission
 from sqlalchemy import event, func, insert, select, update
+from automation_control import set_automation
 from telegram_service import DialogSyncError
 
 
@@ -908,6 +909,47 @@ class GroupDiscoveryTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(tuple(db.execute("SELECT state,run_id FROM config").fetchone()), ("paused", None))
                 self.assertEqual(tuple(db.execute("SELECT username,run_id FROM pending").fetchone()), ("group_103", None))
                 self.assertEqual(db.execute("SELECT count(*) FROM request").fetchone()[0], 1)
+
+    async def test_bot_schedule_reserves_once_and_honors_pause(self):
+        web = self.db_path.with_name("web_search.db")
+        app = FastAPI()
+        app.include_router(web_router(web, self.sessions))
+        async with self.backend(automation_on=False) as (client, _), fixtures.AsyncClient(
+            transport=fixtures.ASGITransport(app=app), base_url="http://test",
+        ) as web_client:
+            await self.seed()
+            preset = (await self.api(client, "POST", "/presets", 201, json={
+                "name": "Bot schedule", "account_id": 1, "queries": ["astronomy"], "interval_minutes": 60,
+            })).json()
+            await self.api(web_client, "POST", f"/web/preset/{preset['id']}")
+            bot_cursor(web, "bot-dialog:1", {"ready": True})
+            instant = now()
+            grant = {"evidence": "https://example.test/permission", "actions": 8,
+                     "valid_until": (instant + timedelta(hours=5)).isoformat()}
+            async with self.sessions() as db:
+                await set_automation(db, True)
+            for _ in range(2):
+                await self.api(web_client, "POST", "/web/bot/start", json={"authorized": True, "pages": 1, "schedule": grant})
+                result = await self.api(web_client, "GET", "/web/bot")
+                self.assertEqual(result.json()["schedule"]["remaining"], 6)
+            async with self.sessions() as db:
+                await db.execute(update(GroupSearchRun).values(status="completed", finished_at=instant.isoformat()))
+                await db.commit()
+            with patch("parser_web_api.now", return_value=instant + timedelta(hours=2)):
+                await schedule_bot_run(self.sessions, web)
+                await schedule_bot_run(self.sessions, web)
+                result = await self.api(web_client, "GET", "/web/bot")
+                self.assertEqual(result.json()["schedule"]["remaining"], 4)
+                async with self.sessions() as db:
+                    self.assertEqual(await db.scalar(select(func.count()).select_from(GroupSearchRun)), 2)
+                    await GroupDiscovery(None).recover(db)
+                    self.assertEqual(await db.scalar(select(GroupSearchRun.status).order_by(GroupSearchRun.id.desc()).limit(1)), "running")
+                    await db.execute(update(GroupSearchRun).values(status="completed", finished_at=instant.isoformat()))
+                    await db.commit()
+                await self.api(web_client, "POST", "/web/bot/pause")
+                await schedule_bot_run(self.sessions, web)
+                async with self.sessions() as db:
+                    self.assertEqual(await db.scalar(select(func.count()).select_from(GroupSearchRun)), 2)
 
     async def test_presets_and_explicit_schedule(self):
         async with self.backend() as (client, _):

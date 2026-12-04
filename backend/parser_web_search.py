@@ -238,7 +238,7 @@ def status(path=WEB_DB):
             elif row["id"] == "tavily" and row["remaining_remote"] is not None:
                 remaining = min(remaining, max(0, row["remaining_remote"]))
             new, last_ok, errors = db.execute("""SELECT coalesce(sum(new_groups),0),
-                max(at) FILTER (WHERE status='ok'), count(*) FILTER (WHERE status IN ('error','auth_error','quota','rate_limited'))
+                max(at) FILTER (WHERE status='ok'), count(*) FILTER (WHERE status IN ('error','auth_error','gateway_timeout','quota','rate_limited'))
                 FROM request WHERE provider=?""", (row["id"],)).fetchone()
             found, duplicates, verified = db.execute("""SELECT count(*),
                 coalesce(sum(c.duplicate=1 OR c.outcome='duplicate'),0),
@@ -271,6 +271,7 @@ def status(path=WEB_DB):
                 progress[key] = {"processed": totals.get("done", 0), "cached": totals.get("cached", 0),
                                  "interrupted": totals.get("interrupted", 0),
                                  **({"deferred_by_error": totals["deferred_error"]} if totals.get("deferred_error") else {}),
+                                 **({"retry_exhausted": totals["retry_exhausted"]} if totals.get("retry_exhausted") else {}),
                                  **({"deferred_by_quota": totals["preset_quota"]} if totals.get("preset_quota") else {}),
                                  "remaining": totals.get("pending", 0) + totals.get("sending", 0),
                                  "current": current[0].removeprefix("site:t.me ") if current else None}
@@ -817,6 +818,14 @@ def engine_tick(path, catalog, row, scan_id, at, options, selected, target, caps
             AND state IN ('pending','sending') ORDER BY position LIMIT 1""", (scan_id, provider)).fetchone()
         if not work or work["state"] == "sending" or row["retry_after"] and row["retry_after"] > at.isoformat():
             return
+        if provider == "commoncrawl" and db.execute("""SELECT count(*) FROM request
+                WHERE provider=? AND cycle=? AND status='gateway_timeout'
+                AND (query=? OR substr(query,instr(query,' ')+1)=?)""",
+                (provider, cycle(provider), work["query"], work["query"])).fetchone()[0] >= 3:
+            with db:
+                db.execute("UPDATE scan_work SET state='retry_exhausted' WHERE scan_id=? AND provider=? AND position=?",
+                           (scan_id, provider, work["position"]))
+            return
         if usage(db, provider) >= row["cap"]:
             with db:
                 update_engine(db, provider, "local_quota", until=quota_reset(provider, at))
@@ -867,6 +876,7 @@ def engine_tick(path, catalog, row, scan_id, at, options, selected, target, caps
             outcome = ("rate_limited" if http == 429 else "quota"
                        if isinstance(error, QuotaError) or http in (402, 432, 433) else
                        "auth_error" if http in (401, 403) and provider not in KEYLESS else "error")
+            gateway_timeout = provider == "commoncrawl" and http == 504
             with db:
                 current = db.execute("SELECT secret FROM engine WHERE id=?", (provider,)).fetchone()
                 if current["secret"] == row["secret"]:
@@ -875,9 +885,17 @@ def engine_tick(path, catalog, row, scan_id, at, options, selected, target, caps
                                   remaining=0 if outcome == "quota" else None,
                                   until="9999-01-01T00:00:00+00:00" if outcome == "auth_error" else retry_time(error, provider, at))
                 if request_id:
-                    db.execute("UPDATE request SET status=? WHERE id=?", (outcome, request_id))
+                    db.execute("UPDATE request SET status=? WHERE id=?",
+                               ("gateway_timeout" if gateway_timeout else outcome, request_id))
                     db.execute("UPDATE scan_work SET state=?,request_id=NULL WHERE request_id=?",
                                ("deferred_error" if outcome == "error" else "pending", request_id))
+                elif gateway_timeout:
+                    request_id = db.execute("INSERT INTO request(provider,query,at,cycle,status) VALUES(?,?,?,?,?)",
+                                            (provider, work["query"], at.isoformat(), cycle(provider), "gateway_timeout")).lastrowid
+                    if preset_id is not None:
+                        db.execute("INSERT INTO web_request_preset VALUES(?,?)", (request_id, preset_id))
+                    db.execute("UPDATE scan_work SET state='deferred_error' WHERE scan_id=? AND provider=? AND position=?",
+                               (scan_id, provider, work["position"]))
 
 def tick(path=WEB_DB, catalog=CATALOG, *, urls=query_results, archive=current_archive, available=tavily_available, parallel=False):
     """Perform at most one request per enabled provider per worker heartbeat."""
