@@ -1,3 +1,4 @@
+import AccountPicker from './AccountPicker'
 import { useEffect, useState } from 'react'
 
 const root = 'parsers'
@@ -39,8 +40,6 @@ const toLocalInput = value => {
   const time = new Date(value)
   return new Date(time.getTime() - time.getTimezoneOffset() * 60000).toISOString().slice(0, 16)
 }
-const enabledAccount = account => account.enabled && account.status === 'connected' && account.role === 'monitoring' &&
-  ['available', 'unknown'].includes(account.availability?.state ?? 'unknown')
 
 function useParsersData(request, path, revision, interval = 0) {
   const [snapshot, setSnapshot] = useState(null)
@@ -149,7 +148,7 @@ function SourceMembership({ accounts }) {
 }
 
 function ProfileEditor({ initial, catalog, accounts, capabilities, Section, SourceImportPanel, onSave, onPermission,
-  busy, availabilityLabels, chatTypeLabels }) {
+  busy, chatTypeLabels }) {
   const [form, setForm] = useState(() => ({
     ...initial, keywords: (initial.keywords ?? []).join('\n'),
     date_from: toLocalInput(initial.date_from), date_to: toLocalInput(initial.date_to),
@@ -157,6 +156,7 @@ function ProfileEditor({ initial, catalog, accounts, capabilities, Section, Sour
     scheduled: initial.interval_minutes != null, interval_minutes: initial.interval_minutes ?? 60,
   }))
   const change = (key, value) => setForm(previous => ({ ...previous, [key]: value }))
+  const [accountPicker, setAccountPicker] = useState(false)
   const accountIds = new Set(form.account_ids)
   const phrases = [...new Set(form.keywords.split('\n').map(value => value.trim()).filter(Boolean))]
   const validPhrases = phrases.length <= 30 && phrases.every(value => value.length <= 100)
@@ -228,21 +228,12 @@ function ProfileEditor({ initial, catalog, accounts, capabilities, Section, Sour
               : <span>{capabilities?.ai_status === 'available' ? 'доступна' : 'стан невідомий'}</span>}
           </p>
         </Section>
-        <FilteredPicker Section={Section} title="Telegram-акаунти" items={accounts} idOf={account => account.id}
-          selected={form.account_ids} onChange={value => change('account_ids', value)}
-          searchLabel="Пошук акаунтів" filterLabel="Фільтр акаунтів" bulk allow={enabledAccount}
-          searchText={account => [account.name, account.id].join(' ')}
-          filters={{
-            eligible: ['Доступні для моніторингу', enabledAccount],
-            unavailable: ['Недоступні для моніторингу', account => !enabledAccount(account)],
-            selected: ['Вибрані', (account, ids) => ids.has(account.id)],
-          }} render={(account, selection) => <label className="flex flex-wrap items-center gap-x-2 gap-y-1 text-sm">
-            <input type="checkbox" checked={selection.checked} disabled={selection.disabled} onChange={selection.toggle} />
-            <span>{account.name}</span>
-            <span className="text-xs text-gray-400">#{account.id} · {account.status === 'connected' ? 'Підключено' : 'Не підключено'} ·{' '}
-              {account.role === 'monitoring' ? 'Моніторинг' : account.role === 'recruiting' ? 'Рекрутинг' : 'Без ролі'} ·{' '}
-              {account.enabled ? availabilityLabels[account.availability?.state ?? 'unknown'] ?? 'Стан невідомий' : 'Вимкнено'}</span>
-          </label>} />
+        <Section title="Telegram-акаунти">
+          <button type="button" className={button} onClick={() => setAccountPicker(true)}>Вибрати акаунти</button>
+          <span> · Вибрано {form.account_ids.length}</span>
+          {accountPicker && <AccountPicker accounts={accounts} selected={form.account_ids}
+            onConfirm={ids => change('account_ids', ids)} onClose={() => setAccountPicker(false)} />}
+        </Section>
         <FilteredPicker Section={Section} title="Джерела з каталогу" items={catalog} idOf={chat => chat.telegram_chat_id}
           selected={form.chat_ids} onChange={value => change('chat_ids', value)}
           searchLabel="Пошук джерел" filterLabel="Фільтр джерел"
@@ -462,7 +453,7 @@ const freshProfile = {
 const profilePageSize = 20
 const historyPageSize = 20
 
-export default function ParsersPage({ Section, SourceImportPanel, request, apiUrl, formatDate, availabilityLabels,
+export default function ParsersPage({ Section, SourceImportPanel, request, apiUrl, formatDate,
   chatTypeLabels, openCoordinator, openNeuro }) {
   const [tab, setTab] = useState('profiles')
   const [profileId, setProfileId] = useState(() => Number(localStorage.getItem('gramgpt_parser_profile')) || null)
@@ -629,7 +620,7 @@ export default function ParsersPage({ Section, SourceImportPanel, request, apiUr
       {profileOptions && accounts.data && catalog.data && <ProfileEditor key={editorKey + ':' + editorVersion}
         initial={profileOptions} catalog={catalog.data} accounts={accounts.data} capabilities={capabilities.data}
         Section={Section} SourceImportPanel={SourceImportPanel} onSave={save} onPermission={permission}
-        availabilityLabels={availabilityLabels} chatTypeLabels={chatTypeLabels} busy={busy} />}
+        chatTypeLabels={chatTypeLabels} busy={busy} />}
     </>}
 
     {viewingRuns && !profileId && <p className="text-sm text-gray-400">Спочатку виберіть профіль у розділі «Профілі».</p>}

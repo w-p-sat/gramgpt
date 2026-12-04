@@ -7,7 +7,7 @@ from typing import Annotated, Literal
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from fastapi import FastAPI, Depends, HTTPException, Query, Request, Response
-from automation_control import AutomationSwitch, automation_allowed, coordinator_pause_condition, emergency_stop, get_automation, reset_emergency, set_automation
+from automation_control import AutomationSwitch, account_restricted, automation_allowed, coordinator_pause_condition, emergency_stop, get_automation, reset_emergency, set_automation
 from coordinator_service import (
     BackgroundWorker, CoordinatorAlreadyRunning, CoordinatorScheduleEntry, CoordinatorScheduleRequest, CoordinatorScheduleToggle,
     CoordinatorTaskEntry, TaskActivityEntry, TaskStatus, TaskType, account_coordinator,
@@ -21,6 +21,7 @@ from ai_service import (
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field, StrictBool, model_validator
 from sqlalchemy import String, and_, case, cast, delete, func, literal, select, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -34,6 +35,7 @@ from parser_catalog_sources import auto_refresh
 from parser_source_api import router as parser_source_router, worker as parser_source_worker
 from parser_web_api import router as parser_web_router, worker as parser_web_worker
 from mailing_api import mailing_router
+from account_dashboard import account_dashboard_router, account_rows
 from parser_service import ParserService
 from classification_service import classify_and_store, message_text_hash
 from chat_sync_service import (
@@ -50,7 +52,7 @@ from models import (
     TelegramChat, NeuroPreset, TelegramChannel,
     MonitoredPost, CommentDraft, MessageClassification,
 )
-from telethon.errors import UnauthorizedError
+from telethon.errors import AuthKeyUnregisteredError, UnauthorizedError, UserDeactivatedBanError
 from schemas import (
     AccountEnabledUpdate, AccountRole, AccountRoleState, AccountRoleUpdate,
     BulkAccountRoleUpdate, TelegramAccountCreate,
@@ -109,7 +111,8 @@ async def lifespan(app: FastAPI):
         availability = await db.get(TelegramAccountAvailability, task.account_id)
         if (
             account is None or not account.enabled or account.status != "connected"
-            or account.role not in SYNC_ROLES or (availability is not None and availability.state != "available")
+            or (not task.targeted and account.role not in SYNC_ROLES)
+            or (availability is not None and availability.state != "available")
         ):
             raise ValueError("Account is unavailable")
         if task.schedule_id is not None:
@@ -231,6 +234,7 @@ app.include_router(parser_source_router(sessions=lambda: AsyncSessionLocal()))
 app.include_router(parser_web_router(sessions=lambda: AsyncSessionLocal(),
                                      dispatch_ready=lambda: account_coordinator.dispatch_running))
 app.include_router(mailing_router(get_db))
+app.include_router(account_dashboard_router(get_db, monitor=channel_monitor))
 app.include_router(publication_templates_router(get_db))
 app.include_router(publication_drafts_router(get_db))
 app.include_router(publication_sources_router(get_db))
@@ -323,25 +327,17 @@ async def get_analytics_report(
 
 @app.get("/api/accounts")
 async def get_accounts(db: AsyncSession = Depends(get_db)):
-    result = await db.execute(
-        select(TelegramAccount, TelegramAccountAvailability)
-        .outerjoin(TelegramAccountAvailability)
-        .order_by(TelegramAccount.id.desc())
-    )
-
+    telemetry, _ = await account_rows(db, datetime.now(timezone.utc).replace(tzinfo=None))
+    fields = ("id", "name", "phone", "username", "status", "role", "enabled", "created_at",
+              "technical", "workload", "retry_at", "ready", "country")
     return [
         {
-            "id": a.id,
-            "name": a.name,
-            "phone": a.phone,
-            "status": a.status,
-            "role": a.role,
-            "enabled": a.enabled,
-            "mailing_country": a.mailing_country,
-            "created_at": a.created_at.isoformat(),
-            "availability": account_availability(state),
+            **{key: row[key] for key in fields},
+            "mailing_country": row["country"],
+            "availability": {"state": row["availability_state"], "checked_at": row["checked_at"],
+                             "last_success_at": row["last_success_at"]},
         }
-        for a, state in result
+        for row in reversed(telemetry)
     ]
 
 
@@ -374,16 +370,31 @@ async def record_successful_login(account: TelegramAccount, db: AsyncSession) ->
 async def check_account_availability(account_id: int, db: AsyncSession = Depends(get_db)) -> AccountAvailability:
     account = await get_account(account_id, db)
     require_enabled_account(account)
+    if await db.scalar(select(account_restricted(account_id, datetime.now(timezone.utc).replace(tzinfo=None)))):
+        raise HTTPException(409, "Для акаунта діє обмеження Telegram або очікується перевірка координатором")
+    if await db.scalar(select(CoordinatorControl.id).where(coordinator_pause_condition())):
+        raise HTTPException(409, "Перевірка недоступна під час загальної паузи координатора")
     phone = account.phone
     created_at = await db.scalar(select(cast(TelegramAccount.created_at, String)).where(TelegramAccount.id == account_id))
     await db.rollback()
     checked_at = datetime.now(timezone.utc).replace(tzinfo=None)
+    result = {}
     try:
         async with asyncio.timeout(15):
             result = await check_telegram_account(phone)
         state = "available" if result["connected"] else "unauthorized"
+    except UserDeactivatedBanError:
+        state = "banned"
+    except AuthKeyUnregisteredError:
+        state = "session_invalid"
     except UnauthorizedError:
         state = "unauthorized"
+    except (OSError, TimeoutError):
+        state = "network_error"
+    except DialogSyncError as error:
+        if error.category == "rate_limit":
+            raise HTTPException(409, f"Telegram обмежив запити. Зачекайте {error.retry_after} с.") from None
+        state = error.category if error.category in ("unauthorized", "unavailable") else "unavailable"
     except Exception:
         state = "unavailable"
 
@@ -403,6 +414,11 @@ async def check_account_availability(account_id: int, db: AsyncSession = Depends
         },
         where=TelegramAccountAvailability.checked_at < checked_at,
     ))
+    if result.get("connected") and "username" in result:
+        await db.execute(update(TelegramAccount).where(
+            TelegramAccount.id == account_id, TelegramAccount.phone == phone,
+            cast(TelegramAccount.created_at, String) == created_at,
+        ).values(username=result["username"]))
     await db.commit()
     record = await db.get(TelegramAccountAvailability, account_id)
     if record is None:
@@ -572,8 +588,8 @@ async def save_account_sync_schedule(
     account_id: int, data: AccountSyncScheduleRequest, db: AsyncSession = Depends(get_db),
 ) -> CoordinatorScheduleEntry:
     account = await get_account(account_id, db)
-    if data.enabled and (not account.enabled or account.status != "connected" or account.role not in SYNC_ROLES):
-        raise HTTPException(status_code=409, detail="Для синхронізації потрібен підключений активний акаунт із роллю")
+    if data.enabled and (not account.enabled or account.status != "connected"):
+        raise HTTPException(status_code=409, detail="Для синхронізації потрібен підключений активний акаунт")
     interval = data.interval_minutes * 60
     now = datetime.now(timezone.utc).replace(tzinfo=None)
     statement = insert(CoordinatorSchedule).values(
@@ -614,8 +630,10 @@ async def clear_account_work_hours(account_id: int, db: AsyncSession = Depends(g
 async def sync_telegram_account_chats(account_id: int, db: AsyncSession = Depends(get_db)) -> AccountChatSnapshot:
     account = await get_account(account_id, db)
     require_enabled_account(account)
-    if account.status != "connected" or account.role not in SYNC_ROLES:
-        raise HTTPException(status_code=409, detail="A connected account with an assigned role is required")
+    if account.status != "connected":
+        raise HTTPException(status_code=409, detail="Потрібен підключений акаунт")
+    if await db.scalar(select(account_restricted(account_id, datetime.now(timezone.utc).replace(tzinfo=None)))):
+        raise HTTPException(409, "Синхронізація очікує завершення обмеження Telegram")
 
     try:
         return await sync_account_chats(db, account)
@@ -1058,9 +1076,6 @@ async def start_monitor(
 ):
     account = await get_account(data.account_id, db)
     require_enabled_account(account)
-    if account.role != "monitoring":
-        raise HTTPException(status_code=409, detail="Monitoring role is required")
-
     availability = await db.get(TelegramAccountAvailability, account.id)
     if availability is not None and availability.state != "available":
         raise HTTPException(status_code=409, detail="Перевірте доступність Telegram-акаунта")
@@ -1556,12 +1571,19 @@ async def create_coordinator_schedule(
         raise HTTPException(status_code=422, detail="Розклад синхронізації не потребує чату")
     if data.task_type != "sync" and (data.chat_id is None or await db.get(TelegramChat, data.chat_id) is None):
         raise HTTPException(status_code=404, detail="Джерело розкладу не знайдено")
+    if data.account_id is not None:
+        await get_account(data.account_id, db)
     schedule = CoordinatorSchedule(
-        task_type=data.task_type, chat_id=data.chat_id, enabled=data.enabled, interval_seconds=data.interval_seconds,
+        task_type=data.task_type, chat_id=data.chat_id, account_id=data.account_id,
+        enabled=data.enabled, interval_seconds=data.interval_seconds,
         next_run_at=data.run_at.astimezone(timezone.utc).replace(tzinfo=None),
     )
     db.add(schedule)
-    await db.commit()
+    try:
+        await db.commit()
+    except IntegrityError:
+        await db.rollback()
+        raise HTTPException(409, "Для цього акаунта вже є розклад цієї операції") from None
     return CoordinatorScheduleEntry.from_record(schedule)
 
 
@@ -1681,16 +1703,7 @@ async def assign_coordinator_group(
     import sqlite3
 
     if data.account_id is not None:
-        account = await get_account(data.account_id, db)
-        require_enabled_account(account)
-        if account.role != "recruiting":
-            raise HTTPException(status_code=409, detail="Recruiting role is required")
-
-        if account.status != "connected":
-            raise HTTPException(
-                status_code=400,
-                detail="Telegram-акаунт не підключений"
-            )
+        await get_account(data.account_id, db)
 
     with closing(sqlite3.connect(account_coordinator.db_path)) as conn, conn:
         group = conn.execute(

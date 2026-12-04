@@ -559,6 +559,21 @@ class ClassificationQueueAPITests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(schedule["enabled"])
             self.assertGreater(schedule["next_run_at"], schedule["last_run_at"])
 
+    async def test_roleless_explicit_sync_schedule_keeps_account(self):
+        async with self.backend() as (client, _):
+            await self.seed_chat_accounts()
+            response = await client.post("/api/coordinator/schedules", json={
+                "task_type": "sync", "account_id": 3, "run_at": "2000-01-01T07:00:00Z", "enabled": True,
+            })
+            self.assertEqual(response.status_code, 201)
+            self.assertEqual(response.json()["account_id"], 3)
+            async with self.sessions() as db:
+                coordinator = main.account_coordinator
+                self.assertTrue(await coordinator.schedule_due_task(db, ("sync",)))
+                task = await coordinator.claim_task(db, ("sync",))
+                self.assertTrue(task.targeted)
+                self.assertEqual(task.account_id, 3)
+
     async def test_account_work_hours_persist_and_apply_in_local_timezone(self):
         coordinator = main.account_coordinator
         route = "/api/accounts/1/work-hours"
@@ -1208,6 +1223,9 @@ class ClassificationQueueAPITests(unittest.IsolatedAsyncioTestCase):
         user = User(id=77, first_name="Synthetic candidate")
         async with self.backend() as (client, _):
             await self.seed_chat_accounts()
+            async with self.sessions() as db:
+                await db.execute(update(TelegramAccount).where(TelegramAccount.id == 2).values(role=None))
+                await db.commit()
             with patch("telegram_service.TelegramClient", return_value=self.dialog_client([user])):
                 self.assertEqual((await client.post("/api/accounts/2/chats/sync")).status_code, 200)
             entry = {"account_id": 2, "telegram_user_id": 77, "telegram_message_id": 9}
@@ -2048,7 +2066,7 @@ class ClassificationQueueAPITests(unittest.IsolatedAsyncioTestCase):
             enabled = await client.patch(first + "/enabled", json={"enabled": True})
             self.assertEqual(enabled.json(), {"id": ids[0], "role": "recruiting", "enabled": True})
 
-    async def test_existing_workflows_respect_account_role_and_enabled(self):
+    async def test_explicit_account_assignments_respect_enabled_without_fixed_role(self):
         directory = self.enterContext(tempfile.TemporaryDirectory())
         path = Path(directory) / "coordinator.db"
         self.enterContext(patch.object(main.account_coordinator, "db_path", path))
@@ -2063,11 +2081,10 @@ class ClassificationQueueAPITests(unittest.IsolatedAsyncioTestCase):
             fetch.reset_mock()
             group = "/api/coordinator/groups/1/assign"
             assignment = {"account_id": 1}
-            self.assertEqual((await client.patch(group, json=assignment)).status_code, 409)
-            self.assertEqual((await client.patch("/api/accounts/1/role", json={"role": "recruiting"})).status_code, 200)
             self.assertEqual((await client.patch(group, json=assignment)).status_code, 200)
+            self.assertEqual((await client.patch("/api/accounts/1/role", json={"role": None})).status_code, 200)
             start = await client.post("/api/monitor/start", json={"account_id": 1, "channel_ids": [1]})
-            self.assertEqual(start.status_code, 409)
+            self.assertEqual(start.status_code, 200)
             await client.patch("/api/accounts/1/role", json={"role": "monitoring"})
             await client.patch("/api/accounts/1/enabled", json={"enabled": False})
             await main.channel_monitor.check_channels()
@@ -2103,7 +2120,7 @@ class ClassificationQueueAPITests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(backup.execute("PRAGMA integrity_check").fetchone(), ("ok",))
             self.assertEqual(backup.execute("SELECT name FROM telegram_accounts").fetchone(), ("Legacy fixture",))
         with patch.object(database, "engine", self.engine), patch.object(main, "init_db", database.init_db):
-            for _ in range(2):
+            for attempt in range(2):
                 async with self.backend() as (client, _):
                     response = await client.get("/api/accounts")
                     self.assertEqual(response.status_code, 200)
@@ -2117,6 +2134,13 @@ class ClassificationQueueAPITests(unittest.IsolatedAsyncioTestCase):
                         task = await db.get(CoordinatorTask, 9)
                         self.assertEqual((task.status, task.priority, task.chat_id, task.account_id),
                                          ("pending", 3, None, None))
+                        if attempt == 0:
+                            db.add(TelegramAccountAvailability(account_id=7, state="unauthorized",
+                                                                checked_at=datetime(2026, 1, 2)))
+                            await db.commit()
+                    history = (await client.get("/api/account-dashboard/7")).json()["status_history"]
+                    self.assertEqual([(event["state"], event["source"]) for event in history],
+                                     [("unauthorized", "telegram_check")])
 
     async def test_neuro_migration_preserves_template_and_backs_up_before_adding_gemini_option(self):
         async with self.engine.begin() as connection:

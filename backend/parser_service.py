@@ -40,7 +40,7 @@ class ParserOptions(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
 
     name: str = Field(min_length=1, max_length=100)
-    account_ids: list[SQLiteID] = Field(min_length=1, max_length=100)
+    account_ids: list[SQLiteID] = Field(min_length=1, max_length=5000)
     chat_ids: list[SQLiteID] = Field(min_length=1, max_length=100)
     keywords: list[str] = Field(default_factory=list, max_length=30)
     kinds: list[MessageKind] = Field(default_factory=list, max_length=6)
@@ -100,7 +100,7 @@ def eligible_accounts(chat_id):
         .outerjoin(TelegramAccountAvailability)
         .where(
             TelegramAccount.enabled.is_(True), TelegramAccount.status == "connected",
-            TelegramAccount.role == "monitoring", TelegramAccountChat.telegram_chat_id == chat_id,
+            TelegramAccountChat.telegram_chat_id == chat_id,
             TelegramAccountChat.active.is_(True), TelegramAccountChat.rights["can_read"].as_boolean().is_(True),
             or_(TelegramAccountAvailability.account_id.is_(None), TelegramAccountAvailability.state == "available"),
         )

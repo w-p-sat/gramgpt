@@ -1,0 +1,26 @@
+.account-dashboard, .account-dialog { color: #e6f3f1; }
+.account-dialog { margin: auto; width: min(94vw, 58rem); max-height: 90vh; overflow: auto; background: #101716; border: 1px solid #335451; border-radius: .75rem; padding: 1rem; }
+.account-dialog::backdrop { background: #000a; }
+.account-bar { display: flex; flex-wrap: wrap; align-items: center; gap: .55rem; margin-block: .6rem; }
+.account-bar label { display: grid; gap: .2rem; font-size: .8rem; }
+.account-bar button, .account-bar input, .account-bar select, .account-dashboard th button { background: #182522; border: 1px solid #36554f; color: inherit; border-radius: .35rem; padding: .3rem .55rem; }
+.account-bar button:disabled { opacity: .48; }
+.account-bar .account-accent, .account-cards button[aria-pressed=true] { border-color: #81d8d0; color: #bffcf6; background: #1d3835; }
+.account-options { max-height: 46vh; overflow-y: auto; }
+.account-option { display: flex; align-items: center; gap: .55rem; min-height: 2rem; border-bottom: 1px solid #253a36; padding: .3rem .4rem; cursor: pointer; }
+.account-option:has(input:checked) { background: #1b3430; }
+.account-option input { accent-color: #81d8d0; }
+.account-option small { margin-left: auto; color: #a4bfba; text-align: right; }
+.account-muted { color: #a4bfba; font-size: .8rem; }
+.account-dashboard { background: #111817; border: 1px solid #253c37; border-radius: .75rem; padding: 1rem; }
+.account-cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(7.5rem, 1fr)); gap: .4rem; }
+.account-cards button { min-height: 2.85rem; display: grid; place-content: center; border: 1px solid #344d48; border-radius: .4rem; background: #182522; font-size: .76rem; }
+.account-cards strong { color: #81d8d0; font-size: 1rem; }
+.account-table { overflow-x: auto; }
+.account-table table { width: 100%; border-collapse: collapse; font-size: .78rem; }
+.account-table td, .account-table th { text-align: left; padding: .42rem; border-bottom: 1px solid #283f3a; }
+.account-table th { white-space: nowrap; }
+.account-link { color: #81d8d0; text-align: left; text-decoration: underline; text-underline-offset: .15rem; }
+.account-state { color: #81d8d0; }
+.account-state[data-state=banned], .account-state[data-state=unauthorized], .account-state[data-state=session_invalid] { color: #fda4af; }
+.account-state[data-state=restricted], .account-state[data-state=spam_block], .account-state[data-state=network_error] { color: #fcd98a; }

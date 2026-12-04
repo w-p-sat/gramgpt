@@ -165,6 +165,12 @@ def recoverable_parser_retry():
     ).correlate(GroupSearchRun).exists()
 
 
+def group_search_module(filters):
+    if filters.get(SEARCH_BOT):
+        return "bot"
+    return "verification" if filters.get(WEB_VERIFICATION) else "native"
+
+
 async def native_observations(db, run):
     observations = run.counters.get("group_observations")
     if observations is not None:
@@ -301,6 +307,7 @@ class GroupDiscovery:
                         target_account_id=run.account_id,
                     )
                     run.task_id = task.id
+                    task.module = group_search_module(run.filters)
                     task.available_at = await verification_spacing(db, run.account_id, timestamp)
                     run.counters = {**run.counters, "dispatched_at": timestamp.isoformat()}
                 except CoordinatorQueueFull:

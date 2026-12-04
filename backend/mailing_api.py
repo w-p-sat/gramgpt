@@ -798,7 +798,7 @@ def mailing_router(get_db):
         ).where(
             PublicationPlan.id == plan_id, PublicationPlan.status == "published", PublicationPlan.dry_run.is_(False),
             PublicationPlan.telegram_message_id.is_not(None), TelegramAccount.enabled.is_(True),
-            TelegramAccount.status == "connected", TelegramAccount.role == "recruiting",
+            TelegramAccount.status == "connected",
             TelegramAccountChat.active.is_(True), TelegramAccountChat.rights["can_read"].as_boolean().is_(True),
         )
         observed = (await db.execute(scope)).one_or_none()

@@ -452,6 +452,62 @@ async def exercise_group_search(page, base):
     await page.call("Emulation.setDeviceMetricsOverride", width=1500, height=1100, deviceScaleFactor=1, mobile=False)
 
 
+async def exercise_account_dashboard(page, base, fixture):
+    from sqlalchemy import insert
+    from time import perf_counter
+    from models import CoordinatorRestriction, TelegramAccount, TelegramAccountAvailability
+
+    moment = fixture.aware_now().replace(tzinfo=None)
+    async with fixture.sessions() as db:
+        await db.execute(insert(TelegramAccount), [
+            {"id": identity, "name": f"Акаунт {identity}", "phone": f"0000{identity:08}",
+             "username": f"fixture_{identity}", "status": "connected" if identity % 3 else "not_connected",
+             "mailing_country": "Україна" if identity % 2 else "Польща"}
+            for identity in range(102, 5001)
+        ])
+        db.add(CoordinatorRestriction(scope="account", subject_id=5000, operation="", reason="rate_limit",
+                                      retry_at=moment + timedelta(hours=4)))
+        db.add(TelegramAccountAvailability(account_id=5000, state="available", checked_at=moment))
+        await db.commit()
+    await page.call("Page.enable")
+    await page.call("Emulation.setDeviceMetricsOverride", width=1440, height=1020, deviceScaleFactor=1, mobile=False)
+    started = perf_counter()
+    await page.call("Page.navigate", url=base + "/index.html")
+    await page.wait("document.body?.innerText.includes('із 5000')")
+    dashboard_ms = (perf_counter() - started) * 1000
+    await page.capture("account-dashboard-v2")
+    async with fixture.sessions() as db:
+        db.add(CoordinatorRestriction(scope="account", subject_id=4999, operation="", reason="rate_limit",
+                                      retry_at=moment + timedelta(hours=5)))
+        await db.commit()
+    await page.wait("""[...document.querySelectorAll('.account-cards button')]
+        .find(node => node.textContent.includes('Тимчасово обмежені'))?.querySelector('strong').textContent === '2'""")
+    await page.evaluate("[...document.querySelectorAll('.account-cards button')].find(x=>x.textContent.includes('Тимчасово обмежені')).click()")
+    await page.contains("@fixture_5000")
+    await page.click("Акаунт 5000")
+    await page.contains("Історія технічних статусів")
+    await page.click("Закрити деталі")
+    await page.click("Розсилки в чати")
+    started = perf_counter()
+    await page.click("Вибрати акаунти")
+    await page.wait("document.querySelectorAll('dialog[open] .account-option').length === 25")
+    await page.wait("document.querySelector('dialog[open]')?.innerText.includes('із 5000')")
+    picker_ms = (perf_counter() - started) * 1000
+    await page.click("Вибрати всі")
+    await page.contains("Вибрано 5000")
+    await page.click("Зняти весь вибір")
+    await page.fill("Назва, номер, ID або username", "@fixture_5000")
+    await page.wait("document.querySelectorAll('dialog[open] .account-option').length === 1")
+    await page.evaluate("document.querySelector('dialog[open] .account-option span').click()")
+    await page.wait("document.querySelector('dialog[open] input[type=checkbox]').checked")
+    await page.contains("Вибрано 1")
+    await page.capture("account-picker-v2")
+    heap = await page.call("Runtime.getHeapUsage")
+    print(f"Dashboard 5000: {dashboard_ms:.0f} ms; picker: {picker_ms:.0f} ms; JS heap: "
+          f"{heap['usedSize'] / 1024**2:.1f} MiB.", flush=True)
+    fixture.sender.assert_not_awaited()
+
+
 async def exercise_candidate_verification(page, base, client, web, catalog):
     from parser_web_api import apply_checks
     from parser_web_search import capture, configure, connect, control, now
@@ -942,6 +998,8 @@ async def run(dist, fixture):
                         await page.call("Emulation.setTimezoneOverride", timezoneId="UTC")
                         if parser_copy:
                             await exercise_parser_start_copy(page, base, fixture, web, catalog)
+                        elif "--account-dashboard" in sys.argv:
+                            await exercise_account_dashboard(page, base, fixture)
                         elif "--bot-export" in sys.argv:
                             await exercise_bot_export(page, base, fixture, web, downloads)
                             fixture.sender.assert_not_awaited()

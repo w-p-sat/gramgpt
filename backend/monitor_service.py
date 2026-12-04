@@ -4,12 +4,12 @@ import logging
 from collections.abc import Awaitable, Callable
 from datetime import datetime, timedelta, timezone
 
-from sqlalchemy import func, or_, select
+from sqlalchemy import func, literal, or_, select
 from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from automation_control import automation_allowed
+from automation_control import account_restricted, automation_allowed
 from database import AsyncSessionLocal
 from models import (
     CoordinatorRoleWorkHours, CoordinatorTask, MonitoredPost, TelegramAccount, TelegramAccountAvailability,
@@ -35,7 +35,8 @@ def allowed_monitor_channels(account_id: int, channel_ids: list[int]):
         .outerjoin(TelegramAccountAvailability)
         .where(
             TelegramChannel.id.in_(channel_ids), TelegramAccount.id == account_id, automation_allowed(),
-            TelegramAccount.status == "connected", TelegramAccount.enabled.is_(True), TelegramAccount.role == "monitoring",
+            TelegramAccount.status == "connected", TelegramAccount.enabled.is_(True),
+            ~account_restricted(TelegramAccount.id, datetime.now(timezone.utc).replace(tzinfo=None)),
             or_(TelegramAccountAvailability.account_id.is_(None), TelegramAccountAvailability.state == "available"),
             TelegramChat.chat_type.in_(("group", "supergroup", "channel")),
             TelegramAccountChat.active.is_(True), TelegramAccountChat.rights["can_read"].as_boolean().is_(True),
@@ -69,6 +70,8 @@ class ChannelMonitor:
                 raise RuntimeError(
                     "Не вибрано акаунт для моніторингу"
                 )
+            if await db.scalar(select(account_restricted(self.account_id, datetime.now(timezone.utc).replace(tzinfo=None)))):
+                return
 
             if not (await db.execute(allowed_monitor_channels(self.account_id, self.channel_ids))).first():
                 self.running = False
@@ -104,7 +107,7 @@ class ChannelMonitor:
             .join(TelegramSourcePermission, TelegramSourcePermission.telegram_chat_id == TelegramChat.telegram_chat_id)
             .where(
                 TelegramAccount.id == task.account_id, TelegramAccount.enabled.is_(True),
-                TelegramAccount.status == "connected", TelegramAccount.role == "monitoring",
+                TelegramAccount.status == "connected", or_(literal(task.targeted), TelegramAccount.role == "monitoring"),
                 or_(TelegramAccountAvailability.account_id.is_(None), TelegramAccountAvailability.state == "available"),
                 TelegramChat.telegram_chat_id == task.chat_id,
                 TelegramChat.chat_type.in_(("channel", "group", "supergroup")),

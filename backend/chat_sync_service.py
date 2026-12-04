@@ -177,7 +177,7 @@ async def get_chat_catalog(db: AsyncSession, chat_ids: list[int] | None = None) 
                 account_id=account.id, name=account.name, active=membership.active,
                 enabled=account.enabled, role=account.role, status=account.status, rights=rights,
                 available=(
-                    account.enabled and account.status == "connected" and account.role in SYNC_ROLES
+                    account.enabled and account.status == "connected"
                     and health in (None, "available")
                     and rights is not None and rights.get("can_read") is True
                 ),
@@ -223,7 +223,6 @@ async def save_dialogs(
         cast(TelegramAccount.created_at, String) == created_at,
         TelegramAccount.enabled.is_(True),
         TelegramAccount.status == "connected",
-        TelegramAccount.role.in_(SYNC_ROLES),
     )
     state = insert(TelegramChatSyncState).from_select(
         ["account_id", "started_at", "last_synced_at"], eligible,

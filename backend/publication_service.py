@@ -32,7 +32,11 @@ def publishing_account(task: CoordinatorTask):
         .outerjoin(TelegramAccountAvailability, TelegramAccountAvailability.account_id == TelegramAccount.id)
         .where(
             TelegramAccount.id == task.account_id, TelegramAccount.enabled.is_(True),
-            TelegramAccount.status == "connected", TelegramAccount.role == "recruiting",
+            TelegramAccount.status == "connected",
+            or_(TelegramAccount.role == "recruiting", select(MailingRunAccount.account_id)
+                .join(MailingSlot, MailingSlot.run_id == MailingRunAccount.run_id)
+                .where(MailingSlot.plan_id == task.publication_id,
+                       MailingRunAccount.account_id == TelegramAccount.id).correlate(TelegramAccount).exists()),
             or_(TelegramAccountAvailability.account_id.is_(None), TelegramAccountAvailability.state == "available"),
             TelegramChat.telegram_chat_id == task.chat_id, TelegramAccountChat.active.is_(True),
             rights["can_read"].as_boolean().is_(True),

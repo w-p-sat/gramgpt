@@ -92,6 +92,7 @@ class CoordinatorTaskEntry(BaseModel):
 class CoordinatorScheduleRequest(BaseModel):
     task_type: Literal["monitoring", "sync", "publication", "ai_analysis"]
     chat_id: int | None = Field(default=None, ge=-(2**63), le=2**63 - 1, strict=True)
+    account_id: int | None = Field(default=None, gt=0, le=2**63 - 1, strict=True)
     run_at: AwareDatetime
     interval_seconds: int | None = Field(default=None, ge=60, le=86400 * 365, strict=True)
     enabled: StrictBool = False
@@ -270,12 +271,15 @@ class AccountCoordinator:
                         CoordinatorTask.task_type.in_(("monitoring", "ai_analysis", "parser_read")),
                         TelegramChat.chat_type.in_(("channel", "group", "supergroup")),
                         TelegramSourcePermission.operation == CoordinatorTask.task_type,
-                        TelegramAccount.role == "monitoring",
+                        or_(CoordinatorTask.task_type == "parser_read", CoordinatorTask.targeted.is_(True),
+                            TelegramAccount.role == "monitoring"),
                     ),
                     and_(
                         CoordinatorTask.task_type == "publication",
                         TelegramSourcePermission.operation == "recruiting_publication",
-                        TelegramAccount.role == "recruiting",
+                        or_(TelegramAccount.role == "recruiting", select(MailingSlot.plan_id).where(
+                            MailingSlot.plan_id == CoordinatorTask.publication_id,
+                        ).correlate(CoordinatorTask).exists()),
                         or_(
                             and_(TelegramChat.chat_type == "channel", rights["can_post"].as_boolean().is_(True)),
                             and_(
@@ -323,7 +327,9 @@ class AccountCoordinator:
                     ),
                 ),
                 or_(
-                    and_(CoordinatorTask.task_type == "sync", TelegramAccount.role.in_(("monitoring", "recruiting"))),
+                    and_(CoordinatorTask.task_type == "sync", or_(
+                        CoordinatorTask.targeted.is_(True), TelegramAccount.role.in_(("monitoring", "recruiting")),
+                    )),
                     and_(CoordinatorTask.task_type == "group_search", select(GroupSearchRun.id).where(
                         GroupSearchRun.task_id == CoordinatorTask.id, GroupSearchRun.status == "running",
                         GroupSearchRun.account_id == TelegramAccount.id, CoordinatorTask.targeted.is_(True),
@@ -776,7 +782,7 @@ class AccountCoordinator:
         ).exists()
         target_available = select(TelegramAccount.id).where(
             TelegramAccount.id == schedule.account_id, TelegramAccount.enabled.is_(True),
-            TelegramAccount.status == "connected", TelegramAccount.role.in_(("monitoring", "recruiting")),
+            TelegramAccount.status == "connected",
         ).exists()
         outstanding_task = select(CoordinatorTask.id).where(
             CoordinatorTask.schedule_id == schedule.id, CoordinatorTask.status.in_(("pending", "running")),

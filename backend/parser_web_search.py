@@ -480,11 +480,16 @@ def verification_owners(path):
 def preset_options(current, preset):
     options = preset.options
     target = TargetCriteria.model_validate(options.get("target") or {"keywords": options["queries"]})
+    saved = current.get("preset_account_pools", {}).get(str(preset.id))
+    defaults = current.get("account_defaults", current) if saved is None else saved
     return {**current, "preset_id": preset.id, "preset_name": preset.name, "target": target.model_dump(),
             "target_filters": {**options.get("filters", {}), "check_rights": target.verify_writing},
-            "verification_account": (next(iter(verification_accounts(current)), None)
-                                     if current.get("verification_accounts") is not None
-                                     else options.get("account_id") or current.get("verification_account")),
+            "verification_accounts": defaults.get("verification_accounts"),
+            "native_accounts": defaults.get("native_accounts"), "bot_account": defaults.get("bot_account"),
+            "verification_account": (next(iter(verification_accounts(defaults)), None)
+                                     if defaults.get("verification_accounts") is not None
+                                     else (options.get("account_id") if saved is None else None)
+                                     or defaults.get("verification_account")),
             "minutes": target.minutes}
 
 

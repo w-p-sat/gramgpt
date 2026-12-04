@@ -56,6 +56,34 @@ def snapshot(group_id, name, rights):
 
 
 class GroupDiscoveryTests(unittest.IsolatedAsyncioTestCase):
+    async def test_roleless_module_accounts_survive_preset_switches(self):
+        web = self.catalog.with_name("module_accounts.db")
+        init_web(web)
+        app = FastAPI()
+        app.include_router(web_router(web, self.sessions))
+        async with self.backend(automation_on=False) as (client, _), fixtures.AsyncClient(
+            transport=fixtures.ASGITransport(app=app), base_url="http://test",
+        ) as web_client:
+            await self.seed()
+            async with self.sessions() as db:
+                db.add(TelegramAccount(id=2, name="Fixture 2", phone="000002", status="not_connected"))
+                await db.commit()
+            presets = [(await self.api(client, "POST", "/presets", 201, json={
+                "name": label, "account_id": 1, "queries": [label],
+                "target": {"keywords": [label]},
+            })).json()["id"] for label in ("first", "second")]
+            for preset, identities in zip(presets, ([1, 2], [2])):
+                await self.api(web_client, "POST", f"/web/preset/{preset}")
+                await self.api(web_client, "PUT", "/web/settings", json={
+                    "native_accounts": identities, "verification_accounts": identities, "bot_account": identities[0],
+                })
+            await self.api(web_client, "POST", f"/web/preset/{presets[0]}")
+            options = (await self.api(web_client, "GET", "/web/settings")).json()["options"]
+            self.assertEqual((options["native_accounts"], options["verification_accounts"], options["bot_account"]),
+                             ([1, 2], [1, 2], 1))
+            state = (await client.get("/api/account-dashboard/1")).json()
+            self.assertEqual({row["module"] for row in state["assignments"]}, {"native", "verification", "bot"})
+
     async def test_dispatcher_restores_explicit_start_but_respects_manual_pause_and_stop(self):
         async with self.backend() as (client, _):
             self.assertTrue((await client.post("/api/coordinator/start")).json()["running"])

@@ -358,8 +358,10 @@ class Options(BaseModel):
     minutes: int = Field(60, ge=15, le=43200)
     verification_account: int | None = Field(None, gt=0)
     verification_accounts: list[PositiveInt] | None = None
+    native_accounts: Annotated[list[PositiveInt], Field(max_length=5000)] | None = None
+    bot_account: PositiveInt | None = None
 
-    @field_validator("verification_accounts")
+    @field_validator("verification_accounts", "native_accounts")
     @classmethod
     def distinct_accounts(cls, values):
         if values is not None and len(set(values)) != len(values):
@@ -524,7 +526,8 @@ def router(path=WEB_DB, sessions=None, *, dispatch_ready=None):
             raise HTTPException(409, "Диспетчер координатора зупинено. Увімкніть координатор для читання історії.")
         async with verification_lock(path):
             options = (await asyncio.to_thread(status, path))["options"]
-            preset_id, account = options.get("preset_id"), options.get("verification_account")
+            preset_id = options.get("preset_id")
+            account = options.get("bot_account") or options.get("verification_account")
             if not preset_id or not options.get("target") or not account:
                 raise HTTPException(409, "Застосуйте пресет і виберіть акаунт перевірки")
             async with sessions() as db:
@@ -676,16 +679,38 @@ def router(path=WEB_DB, sessions=None, *, dispatch_ready=None):
             pool = data.verification_accounts
             options.update(verification_accounts=pool, verification_account=(pool[0] if pool else None)
                            if pool is not None else data.verification_account)
-            if sessions and verification_accounts(options):
+            for key in ("native_accounts", "bot_account"):
+                if key in data.model_fields_set:
+                    options[key] = getattr(data, key)
+            identifiers = set(verification_accounts(options)) | set(options.get("native_accounts") or ())
+            if options.get("bot_account"):
+                identifiers.add(options["bot_account"])
+            if sessions:
                 async with sessions() as db:
-                    identifiers = verification_accounts(options)
                     existing = set(await db.scalars(select(TelegramAccount.id).where(TelegramAccount.id.in_(identifiers))))
-                    if existing != set(identifiers):
+                    if existing != identifiers:
                         raise HTTPException(422, "Один або кілька акаунтів не знайдено")
+                    active = await db.scalar(bot_runs().where(GroupSearchRun.status.in_(ACTIVE)).limit(1))
+                    if active and (options.get("bot_account") or options.get("verification_account")) != active.account_id:
+                        raise HTTPException(409, "Завершіть активний запуск бота перед зміною його акаунта")
+            keys = ("verification_accounts", "verification_account", "native_accounts", "bot_account")
+            if preset := options.get("preset_id"):
+                options["account_defaults"] = current.get("account_defaults", {key: current.get(key) for key in keys})
+                options["preset_account_pools"] = {**current.get("preset_account_pools", {}),
+                    str(preset): {key: options.get(key) for key in keys}}
             try:
                 await asyncio.to_thread(configure, options, path)
             except ValueError as error:
                 raise HTTPException(409, str(error)) from error
+            if sessions and options.get("preset_id"):
+                assignments = {"native": options.get("native_accounts"), "verification": verification_accounts(options),
+                               "bot": [options["bot_account"]] if options.get("bot_account") else []}
+                async with sessions() as db:
+                    await db.execute(update(GroupSearchPreset).where(
+                        GroupSearchPreset.id == options["preset_id"],
+                    ).values(options=func.json_set(GroupSearchPreset.options, "$.account_assignments",
+                                                  func.json(json.dumps(assignments)))))
+                    await db.commit()
         return {"queries": len(queries(options))}
 
     @api.post("/preset/{preset_id}")
@@ -1079,7 +1104,7 @@ async def schedule_bot_run(sessions, path):
                 or not await db.scalar(select(automation_allowed()))
                 or not await eligible_account(db, latest.account_id)
                 or options.get("preset_id") != latest.filters[AUTOMATIC_PRESET]
-                or options.get("verification_account") != latest.account_id):
+                or (options.get("bot_account") or options.get("verification_account")) != latest.account_id):
             return
         current_words = list(dict.fromkeys(query.removeprefix("site:t.me ")[:160].strip() for query in queries(options)))
         if current_words != latest.queries:

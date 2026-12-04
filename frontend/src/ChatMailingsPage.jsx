@@ -1,9 +1,10 @@
+import AccountPicker from './AccountPicker'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { BarChart3, Ban, CalendarClock, Eye, Hash, MessageSquare, Play, ShieldCheck, SlidersHorizontal, Users, X } from 'lucide-react'
 import { uiError } from './uk'
 import { button, primary, grid, input, root, route, json, useData, statuses, errors, dateLabel, mediaNames } from './mailingData'
 import { CatalogPicker, Field, Check, Feedback, Hours, PanePages } from './MailingControls'
-import { Media, Recruiters, Sources } from './MailingEditor'
+import { Media, Sources } from './MailingEditor'
 import { Counts, History, RunJournal, TaskTable } from './MailingHistory'
 import MailingExclusions from './MailingExclusions'
 import './chatMailings.css'
@@ -570,22 +571,6 @@ function Control({ Section, profile, dirty, request, revision, perform, chats, a
   </div>
 }
 
-function AccountDialog({ onClose, onConfirm, initial, children }) {
-  const ref = useRef(null)
-  const [selection, setSelection] = useState(initial)
-  useEffect(() => { ref.current.showModal() }, [])
-  return <dialog ref={ref} onClose={onClose} aria-labelledby="mailing-account-title" className="m-auto max-h-[90vh] w-[min(94vw,58rem)] overflow-y-auto rounded-xl border border-white/15 bg-[#0d100e] p-4 text-white backdrop:bg-black/70">
-    <div className="mb-3 flex items-center justify-between gap-3">
-      <h2 id="mailing-account-title" className="font-semibold">Акаунти</h2>
-      <div className="flex gap-2">
-        <button className={primary} type="button" onClick={() => { onConfirm(selection); ref.current.close() }}>Готово</button>
-        <button className={button} type="button" aria-label="Закрити вибір акаунтів" onClick={() => ref.current.close()}><X size={16} aria-hidden="true" /></button>
-      </div>
-    </div>
-    {children(selection, setSelection)}
-  </dialog>
-}
-
 function HistoryDialog({ onClose, historyProps }) {
   const ref = useRef(null)
   useEffect(() => { ref.current.showModal() }, [])
@@ -628,7 +613,7 @@ export default function ChatMailingsPage({ SourceImportPanel, apiUrl, openCandid
   const coordinator = useData(request, 'coordinator/status', revision, 3000)
   const history = useData(request, profile && route(root + '/runs', { profile_id: profile.id, limit: 10 }), revision, 3000)
   const currentRun = history.data?.find(run => active.includes(run.status)) ?? history.data?.[0]
-  const recruiters = accounts.data?.filter(a => a.role === 'recruiting') ?? empty
+  const recruiters = accounts.data ?? empty
   const catalog = [...new Map([...(chats.data ?? []), ...(selectedChats.data ?? [])]
     .map(chat => [chat.telegram_chat_id, chat])).values()]
   function select(row) {
@@ -711,17 +696,11 @@ export default function ChatMailingsPage({ SourceImportPanel, apiUrl, openCandid
       {(profile || dirty) && <p className="mailing-profile-state">{profile?.name ?? 'Нова заготовка'}{dirty ? ' · Незбережені зміни' : ''}</p>}
     </div>
     <Feedback result={result} />
-    {accountPicker && <AccountDialog initial={form.account_ids} onClose={() => setAccountPicker(false)}
-      onConfirm={ids => { if (ids !== form.account_ids) edit('account_ids', ids) }}>
-      {(ids, setIds) => <>
-        <Feedback result={accounts} />
-        <Recruiters accounts={accounts.data ?? empty} selected={ids} setSelected={setIds} request={request}
-          perform={perform} revision={revision} onHoursSaved={() => setRevision(value => value + 1)} />
-      </>}
-    </AccountDialog>}
+    {accountPicker && <AccountPicker accounts={recruiters} selected={form.account_ids}
+      onClose={() => setAccountPicker(false)} onConfirm={ids => edit('account_ids', ids)} />}
     <Fold id="mailing-diagnostics" title="Діагностика акаунтів і черги" Icon={ShieldCheck}>
       <Feedback result={coordinator} />
-      <p className="text-sm text-gray-300">Підключені рекрутери {recruiters.filter(account => account.status === 'connected').length}
+      <p className="text-sm text-gray-300">Підключені акаунти {recruiters.filter(account => account.status === 'connected').length}
         {' · '}У черзі {status?.tasks?.pending ?? '—'} · У роботі {status?.tasks?.running ?? '—'}</p>
       {status && <>
         <p className="text-sm text-gray-300">{status.automation.emergency_stopped ? 'Діє аварійна зупинка'

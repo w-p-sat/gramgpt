@@ -506,8 +506,11 @@ def group_discovery_router(get_db, web_path=None, *, get_settings=None):
         if row is None:
             row = GroupSearchPreset()
             db.add(row)
+        assignments = (row.options or {}).get("account_assignments")
         row.name = data.name.strip()
         row.options = data.model_dump(exclude={"name", "interval_minutes"})
+        if assignments is not None:
+            row.options["account_assignments"] = assignments
         if data.target:
             row.options["filters"]["check_rights"] = data.target.verify_writing
             generated = [value.removeprefix("site:t.me ")[:160].strip() for value in web_queries(
@@ -551,9 +554,10 @@ def group_discovery_router(get_db, web_path=None, *, get_settings=None):
             for existing in active:
                 if existing.filters.get(AUTOMATIC_PRESET) == preset_id and not existing.filters.get(SEARCH_BOT):
                     return run_data(existing)
-            pool = verification_accounts(current)
-            if current.get("verification_accounts") is None and account:
-                pool = [account]
+            pool = current.get("native_accounts")
+            if pool is None:
+                pool = ([account] if current.get("verification_accounts") is None and account
+                        else verification_accounts(current))
             blocked = {row.account_id for row in active if row.account_id is not None
                        and not row.filters.get(WEB_VERIFICATION)
                        and not (row.filters.get(SEARCH_BOT) and row.filters.get(AUTOMATIC_PRESET) == preset_id)}

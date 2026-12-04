@@ -48,6 +48,18 @@ def mp4_fixture():
 
 
 class MailingAPITests(unittest.IsolatedAsyncioTestCase):
+    async def test_roleless_account_can_be_saved_and_simulated_for_approved_source(self):
+        async with self.backend() as (client, _):
+            await self.seed(client)
+            async with self.sessions() as db:
+                await db.execute(update(TelegramAccount).where(TelegramAccount.id == 2).values(role=None))
+                await db.commit()
+            profile = await self.profile(client)
+            self.assertEqual(profile["account_ids"], [2])
+            simulation = await self.request(client, "POST", f"/profiles/{profile['id']}/simulate")
+            self.assertTrue(simulation["eligible"])
+            self.sender.assert_not_awaited()
+
     make_queue = fixtures.ClassificationQueueAPITests.make_queue
     backend = fixtures.ClassificationQueueAPITests.backend
 

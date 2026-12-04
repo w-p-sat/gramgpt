@@ -1,3 +1,5 @@
+import AccountPicker from './AccountPicker'
+import AccountDashboard from './AccountDashboard'
 
 import { lazy, Suspense, useEffect, useRef, useState } from 'react'
 import { DraftPlanner, SourcePolicyEditor, VacancyCatalog, VacancyImport, vacancyFormInput } from './VacancyWorkflows'
@@ -187,6 +189,7 @@ function StatCard({ title, value, change, icon: Icon, positive = true, note }) {
 function Dashboard({ apiData, apiStatus, setActive }) {
   return (
     <div className="space-y-6">
+      <AccountDashboard apiUrl={API_URL} navigate={setActive} />
       <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
         <StatCard title="Акаунти Telegram" value={apiData?.accounts ?? '—'} icon={Users} note="Збережено локально" />
         <StatCard title="Активні плани публікацій" value={apiData?.active_campaigns ?? '—'} icon={Send} note="Заплановані та в роботі" />
@@ -412,8 +415,7 @@ function AccountChatsPanel({ account, onClose }) {
   const [syncing, setSyncing] = useState(false)
   const [error, setError] = useState('')
   const route = `${API_URL}/api/accounts/${account.id}/chats`
-  const canSync = account.status === 'connected' && account.enabled !== false &&
-    ['monitoring', 'recruiting'].includes(account.role)
+  const canSync = account.status === 'connected' && account.enabled !== false && !account.retry_at
 
   useEffect(() => {
     const controller = new AbortController()
@@ -437,7 +439,7 @@ function AccountChatsPanel({ account, onClose }) {
       const response = await fetch(`${route}/sync`, { method: 'POST' })
       if (!response.ok) {
         const messages = {
-          409: 'Перевірте роль, активність і авторизацію акаунта. Можливо, стан змінився під час синхронізації.',
+          409: 'Перевірте активність, авторизацію й обмеження акаунта.',
           429: 'Telegram тимчасово обмежив запити.',
           504: 'Час очікування Telegram вичерпано.',
         }
@@ -464,7 +466,7 @@ function AccountChatsPanel({ account, onClose }) {
         </button>
         <span>Остання синхронізація {localDate(snapshot?.last_synced_at)}</span>
       </div>
-      {!canSync && <p className="text-sm text-gray-400">Для синхронізації потрібні підключення, активність і роль акаунта.</p>}
+      {!canSync && <p className="text-sm text-gray-400">Синхронізація потребує підключеного акаунта без чинного обмеження.</p>}
       {!snapshot && !error && !syncing && <p role="status" className="text-sm text-gray-400">Завантаження збережених чатів…</p>}
       {error && <p role="alert" className="text-sm text-red-300">{error}</p>}
       {snapshot?.chats.length === 0 && <p className="text-sm text-gray-400">Збережених чатів поки немає.</p>}
@@ -1782,60 +1784,22 @@ function PostClassification({ result }) {
   )
 }
 
-function AccountRoleSelector({ connectedAccounts, publisherAccountId, setPublisherAccountId,
+function AccountRoleSelector({ accounts, publisherAccountId, setPublisherAccountId,
   recruiterAccountId, setRecruiterAccountId }) {
-  return (
-    <div className="grid gap-4 md:grid-cols-2">
-      <div>
-        <label className="mb-2 block text-sm text-white">
-          Account 1 — Test / Publisher
-        </label>
-
-        <select
-          value={publisherAccountId}
-          onChange={event => {
-            const newId = event.target.value
-            setPublisherAccountId(newId)
-
-            if (newId === recruiterAccountId) {
-              setRecruiterAccountId('')
-            }
-          }}
-          className="w-full rounded-xl border border-white/10 bg-[#111827] p-3 text-white"
-        >
-          <option value="">Вибери акаунт</option>
-
-          {connectedAccounts.map(account => (
-            <option key={account.id} value={String(account.id)}>
-              {account.name || account.phone}
-            </option>
-          ))}
-        </select>
-      </div>
-
-      <div>
-        <label className="mb-2 block text-sm text-white">
-          Account 2 — Recruiter / Monitor
-        </label>
-
-        <select
-          value={recruiterAccountId}
-          onChange={event => setRecruiterAccountId(event.target.value)}
-          className="w-full rounded-xl border border-white/10 bg-[#111827] p-3 text-white"
-        >
-          <option value="">Вибери акаунт</option>
-
-          {connectedAccounts
-            .filter(account => String(account.id) !== publisherAccountId)
-            .map(account => (
-              <option key={account.id} value={String(account.id)}>
-                {account.name || account.phone}
-              </option>
-            ))}
-        </select>
-      </div>
-    </div>
-  )
+  const [picker, setPicker] = useState(null)
+  const choices = [
+    { key: 'publisher', title: 'Акаунт для публікацій', value: publisherAccountId, set: setPublisherAccountId },
+    { key: 'monitor', title: 'Акаунт для моніторингу', value: recruiterAccountId, set: setRecruiterAccountId },
+  ]
+  const current = choices.find(item => item.key === picker)
+  return <div className="account-bar">
+    {choices.map(item => <button key={item.key} type="button" onClick={() => setPicker(item.key)}>
+      {item.title} · {accounts.find(account => String(account.id) === item.value)?.name ?? 'Не вибрано'}
+    </button>)}
+    {current && <AccountPicker accounts={accounts} single title={current.title}
+      selected={current.value ? [Number(current.value)] : []}
+      onConfirm={ids => current.set(String(ids[0] ?? ''))} onClose={() => setPicker(null)} />}
+  </div>
 }
 function NeuroCommentingPage({ setActive, focusedSource, clearFocus }) {
   const [monitorRunning, setMonitorRunning] = useState(false)
@@ -3660,7 +3624,7 @@ setGeneratedComments(previous => ({
   Зберегти налаштування координатора
 </button>
 </div>
-        <AccountRoleSelector connectedAccounts={connectedAccounts} publisherAccountId={publisherAccountId}
+        <AccountRoleSelector accounts={accounts} publisherAccountId={publisherAccountId}
           setPublisherAccountId={setPublisherAccountId} recruiterAccountId={recruiterAccountId}
           setRecruiterAccountId={setRecruiterAccountId}/>
 

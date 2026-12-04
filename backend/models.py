@@ -104,6 +104,7 @@ class CoordinatorTask(Base):
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     task_type: Mapped[str] = mapped_column(String(32))
+    module: Mapped[str | None] = mapped_column(String(24))
     status: Mapped[str] = mapped_column(String(12))
     priority: Mapped[int] = mapped_column(Integer)
     chat_id: Mapped[int | None] = mapped_column(ForeignKey("telegram_chats.telegram_chat_id", ondelete="SET NULL"))
@@ -214,6 +215,8 @@ class TelegramAccount(Base):
         nullable=False
     )
 
+    username: Mapped[str | None] = mapped_column(String(100))
+
     phone: Mapped[str] = mapped_column(
         String(30),
         unique=True,
@@ -237,6 +240,16 @@ class TelegramAccountAvailability(Base):
     state: Mapped[str] = mapped_column(String(24))
     checked_at: Mapped[datetime] = mapped_column(DateTime)
     last_success_at: Mapped[datetime | None] = mapped_column(DateTime)
+
+
+class TelegramAccountStatusEvent(Base):
+    __tablename__ = "telegram_account_status_events"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    account_id: Mapped[int] = mapped_column(index=True)
+    state: Mapped[str] = mapped_column(String(32))
+    source: Mapped[str] = mapped_column(String(32))
+    checked_at: Mapped[datetime] = mapped_column(DateTime)
 
 
 class TelegramAccountWorkHours(Base):

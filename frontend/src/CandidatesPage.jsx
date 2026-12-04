@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
 import { vacancyFormInput as inputClass } from './VacancyWorkflows'
+import AccountPicker from './AccountPicker'
 
 const statuses = {
   new: 'Нове звернення', in_review: 'На розгляді', human_review: 'Передано людині',
@@ -29,7 +30,8 @@ function exportJson(data) {
 }
 
 function CandidateIntake({ Section, accounts, sources, request, execute, busy }) {
-  const [accountId, setAccountId] = useState('')
+  const [accountId, setAccountId] = useState(() => localStorage.getItem('gramgpt.inquiry.account') ?? '')
+  const [picker, setPicker] = useState(false)
   const [sourceId, setSourceId] = useState('')
   const [messageId, setMessageId] = useState('')
   const [consent, setConsent] = useState(false)
@@ -49,15 +51,17 @@ function CandidateIntake({ Section, accounts, sources, request, execute, busy })
 
   return <Section title="Вхідне звернення">
     <form className="grid gap-3 text-sm text-gray-300 sm:grid-cols-2" onSubmit={register}>
-      <label className="grid gap-1">Рекрутинговий акаунт
-        <select className={inputClass} value={accountId} required disabled={busy}
-          onChange={event => { setAccountId(event.target.value); setConsent(false) }}>
-          <option value="">Виберіть акаунт</option>
-          {accounts.filter(item => item.enabled && item.role === 'recruiting' && item.status === 'connected').map(item => (
-            <option key={item.id} value={item.id}>{item.name}</option>
-          ))}
-        </select>
-      </label>
+      <div className="grid gap-1">Акаунт звернення
+        <button type="button" className={buttonClass} disabled={busy} onClick={() => setPicker(true)}>
+          {accounts.find(item => String(item.id) === accountId)?.name ?? 'Вибрати акаунт'}
+        </button>
+        {picker && <AccountPicker accounts={accounts} single selected={accountId ? [Number(accountId)] : []}
+          onClose={() => setPicker(false)} onConfirm={ids => {
+            const value = String(ids[0] ?? '')
+            localStorage.setItem('gramgpt.inquiry.account', value)
+            setAccountId(value); setConsent(false)
+          }} />}
+      </div>
       <label className="grid gap-1">Приватний чат кандидата
         <select className={inputClass} value={sourceId} required disabled={busy}
           onChange={event => { setSourceId(event.target.value); setConsent(false) }}>
@@ -88,7 +92,7 @@ function CandidateIntake({ Section, accounts, sources, request, execute, busy })
           onChange={event => setConsent(event.target.checked)} />
         Підтверджую добровільне звернення
       </label>
-      <button className={primaryClass + ' w-fit'} type="submit" disabled={busy || !consent || !selected?.allowed}>
+      <button className={primaryClass + ' w-fit'} type="submit" disabled={busy || !accountId || !consent || !selected?.allowed}>
         Зареєструвати звернення
       </button>
     </form>

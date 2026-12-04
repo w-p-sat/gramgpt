@@ -85,7 +85,7 @@ class MailingOptions(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
 
     name: str = Field(min_length=1, max_length=120)
-    account_ids: list[PositiveID] = Field(min_length=1, max_length=100)
+    account_ids: list[PositiveID] = Field(min_length=1, max_length=5000)
     chat_ids: list[ChatID] = Field(min_length=1, max_length=100)
     vacancy_id: PositiveID
     template_id: PositiveID
@@ -144,14 +144,14 @@ def utc_naive(value):
 
 async def validate_references(db, options):
     accounts = set(await db.scalars(select(TelegramAccount.id).where(
-        TelegramAccount.id.in_(options.account_ids), TelegramAccount.role == "recruiting",
+        TelegramAccount.id.in_(options.account_ids),
     )))
     groups = set(await db.scalars(select(TelegramChat.telegram_chat_id).where(
         TelegramChat.telegram_chat_id.in_(options.chat_ids), TelegramChat.chat_type.in_(GROUPS),
     )))
     vacancy = await db.get(Vacancy, options.vacancy_id)
     if accounts != set(options.account_ids) or groups != set(options.chat_ids):
-        raise HTTPException(422, "Потрібні відомі акаунти з роллю рекрутингу та групи зі спільного каталогу")
+        raise HTTPException(422, "Потрібні відомі акаунти та групи зі спільного каталогу")
     if vacancy is None or not is_current_vacancy(vacancy) or await db.get(PublicationTemplate, options.template_id) is None:
         raise HTTPException(422, "Потрібна чинна перевірена вакансія і збережений шаблон")
     if options.dialogue.mode == "ai" and options.dialogue.custom_preset_id is not None:
@@ -185,7 +185,7 @@ async def account_choices(db, chat_id, ids, instant, media_kind):
         .outerjoin(TelegramAccountAvailability)
         .outerjoin(TelegramAccountWorkHours, TelegramAccountWorkHours.account_id == TelegramAccount.id)
         .where(
-            TelegramAccount.id.in_(ids), TelegramAccount.role == "recruiting",
+            TelegramAccount.id.in_(ids),
             TelegramAccount.status == "connected", TelegramAccount.enabled.is_(True),
             TelegramAccountChat.telegram_chat_id == chat_id, TelegramAccountChat.active.is_(True),
             rights["can_read"].as_boolean().is_(True), predicate,

@@ -10,7 +10,7 @@ from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 
-from automation_control import emergency_latched
+from automation_control import account_restricted, emergency_latched
 from candidate_analysis_api import CandidateAnalysisView
 from chat_sync_service import SourcePermissionUpdate, set_source_permission
 from candidate_matching import latest_candidate_analysis, matching_vacancies
@@ -122,7 +122,8 @@ def inquiry_access(account_id: int, user_id: int):
         .outerjoin(TelegramAccountAvailability, TelegramAccountAvailability.account_id == TelegramAccount.id)
         .where(
             TelegramAccount.id == account_id, TelegramAccount.enabled.is_(True),
-            TelegramAccount.role == "recruiting", TelegramAccount.status == "connected",
+            TelegramAccount.status == "connected",
+            ~account_restricted(TelegramAccount.id, datetime.now(timezone.utc).replace(tzinfo=None)),
             or_(TelegramAccountAvailability.account_id.is_(None), TelegramAccountAvailability.state == "available"),
             TelegramChat.telegram_chat_id == user_id, TelegramChat.chat_type == "private",
             TelegramAccountChat.active.is_(True), TelegramAccountChat.rights["can_read"].as_boolean().is_(True),
@@ -186,7 +187,7 @@ def candidate_inquiries_router(get_db) -> APIRouter:
         access = inquiry_access(data.account_id, data.telegram_user_id)
         phone = await db.scalar(access)
         if phone is None:
-            raise HTTPException(status_code=409, detail="Потрібні дозвіл джерела та доступ активного рекрутингового акаунта")
+            raise HTTPException(status_code=409, detail="Потрібні дозвіл джерела та доступ підключеного акаунта")
         receipt = inquiry_by_receipt(data.account_id, data.telegram_user_id, data.telegram_message_id)
         existing = await db.scalar(receipt)
         if existing is not None:

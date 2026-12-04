@@ -499,7 +499,8 @@ async def check_telegram_account(phone: str):
     client = TelegramClient(
         str(get_session_path(phone)),
         TELEGRAM_API_ID,
-        TELEGRAM_API_HASH
+        TELEGRAM_API_HASH,
+        flood_sleep_threshold=0,
     )
 
     try:

@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react'
+import AccountPicker from './AccountPicker'
 
 const input = 'rounded-lg border border-white/10 bg-[#111827] px-2 py-1 text-sm text-white'
 const button = 'rounded-lg border border-white/15 px-3 py-2 text-sm text-white disabled:opacity-40'
@@ -133,9 +134,10 @@ function ScheduleForm({ chats, accounts, request, onSave }) {
   const [enabled, setEnabled] = useState(false)
   const [busy, setBusy] = useState(false)
   const [message, setMessage] = useState('')
+  const [picker, setPicker] = useState(false)
+  const [plannedAccount, setPlannedAccount] = useState(null)
   const isSync = kind === 'sync'
-  const options = isSync ? accounts.filter(account => account.enabled && account.status === 'connected' && account.role)
-    .map(account => [account.id, account.name]) : chats
+  const options = chats
     .filter(chat => ['group', 'supergroup', 'channel'].includes(chat.chat_type) && chat.permissions[kind])
     .map(chat => [chat.telegram_chat_id, chat.title])
   async function save(event) {
@@ -144,7 +146,8 @@ function ScheduleForm({ chats, accounts, request, onSave }) {
     try {
       const path = isSync ? `accounts/${target}/sync-schedule` : 'coordinator/schedules'
       const payload = isSync ? { enabled, interval_minutes: Number(minutes) } : {
-        task_type: kind, chat_id: Number(target), run_at: new Date(start).toISOString(), enabled,
+        task_type: kind, chat_id: Number(target), account_id: plannedAccount,
+        run_at: new Date(start).toISOString(), enabled,
         interval_seconds: minutes ? Number(minutes) * 60 : null,
       }
       await request(path, json(isSync ? 'PUT' : 'POST', payload))
@@ -163,12 +166,22 @@ function ScheduleForm({ chats, accounts, request, onSave }) {
         <option value="sync">Синхронізація акаунта</option>
       </select>
     </label>
-    <label className="grid gap-1 text-sm">{isSync ? 'Акаунт планової синхронізації' : 'Дозволене джерело розкладу'}
+    {isSync ? <div>
+      <button type="button" className={button} onClick={() => setPicker(true)}>Вибрати акаунт синхронізації</button>
+      {target && <span> · {accounts.find(account => account.id === Number(target))?.name}</span>}
+    </div> : <label className="grid gap-1 text-sm">Дозволене джерело розкладу
       <select className={input} required value={target} onChange={event => setTarget(event.target.value)}>
         <option value="">Виберіть…</option>
         {options.map(([id, title]) => <option key={id} value={id}>{title}</option>)}
       </select>
-    </label>
+    </label>}
+    {!isSync && <button type="button" className={button} onClick={() => setPicker(true)}>
+      {accounts.find(account => account.id === plannedAccount)?.name ?? 'Вибрати акаунт розкладу'}
+    </button>}
+    {picker && <AccountPicker accounts={accounts} single
+      selected={isSync ? target ? [Number(target)] : [] : plannedAccount ? [plannedAccount] : []}
+      onConfirm={ids => { if (isSync) setTarget(String(ids[0] ?? '')); else setPlannedAccount(ids[0] ?? null) }}
+      onClose={() => setPicker(false)} />}
     {!isSync && <label className="grid gap-1 text-sm">Перший запуск (місцевий час браузера)
       <input className={input} type="datetime-local" required value={start} onChange={event => setStart(event.target.value)} />
     </label>}
@@ -178,7 +191,7 @@ function ScheduleForm({ chats, accounts, request, onSave }) {
     </label>
     <label className="flex gap-2 text-sm"><input type="checkbox" checked={enabled}
       onChange={event => setEnabled(event.target.checked)} /> Увімкнути розклад</label>
-    <button className={button} type="submit" disabled={busy}>Зберегти розклад</button>
+    <button className={button} type="submit" disabled={busy || !target}>Зберегти розклад</button>
     {message && <p role="status" className="w-full text-sm">{message}</p>}
   </form>
 }

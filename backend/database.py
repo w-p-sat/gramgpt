@@ -137,6 +137,30 @@ async def init_db():
             await connection.exec_driver_sql(
                 "ALTER TABLE telegram_accounts ADD COLUMN enabled BOOLEAN NOT NULL DEFAULT 1"
             )
+        if "username" not in account_columns:
+            await connection.exec_driver_sql("ALTER TABLE telegram_accounts ADD COLUMN username VARCHAR(100)")
+        for action, condition in (("INSERT", ""), ("UPDATE", "WHEN NEW.state IS NOT OLD.state")):
+            await connection.exec_driver_sql(f"""CREATE TRIGGER IF NOT EXISTS account_availability_{action.lower()}
+                AFTER {action} ON telegram_account_availability {condition}
+                BEGIN
+                    INSERT INTO telegram_account_status_events(account_id,state,source,checked_at)
+                    VALUES(NEW.account_id,NEW.state,'telegram_check',NEW.checked_at);
+                END""")
+        for action, condition in (("INSERT", ""), ("UPDATE", "WHEN NEW.status IS NOT OLD.status OR NEW.enabled IS NOT OLD.enabled")):
+            await connection.exec_driver_sql(f"""CREATE TRIGGER IF NOT EXISTS account_connection_{action.lower()}
+                AFTER {action} ON telegram_accounts {condition}
+                BEGIN
+                    INSERT INTO telegram_account_status_events(account_id,state,source,checked_at)
+                    VALUES(NEW.id,CASE WHEN NEW.enabled THEN NEW.status ELSE 'disabled' END,'local',CURRENT_TIMESTAMP);
+                END""")
+        for action in ("INSERT", "UPDATE"):
+            await connection.exec_driver_sql(f"""CREATE TRIGGER IF NOT EXISTS account_restriction_{action.lower()}
+                AFTER {action} ON coordinator_restrictions
+                WHEN NEW.scope='account' AND NEW.recovered_at IS NULL
+                BEGIN
+                    INSERT INTO telegram_account_status_events(account_id,state,source,checked_at)
+                    VALUES(NEW.subject_id,NEW.reason,'coordinator',CURRENT_TIMESTAMP);
+                END""")
         if "mailing_country" not in account_columns:
             await connection.exec_driver_sql("ALTER TABLE telegram_accounts ADD COLUMN mailing_country VARCHAR(100)")
         columns = await connection.exec_driver_sql("PRAGMA table_info(coordinator_tasks)")
@@ -154,6 +178,7 @@ async def init_db():
         if "dedupe_key" not in task_columns:
             await connection.exec_driver_sql("ALTER TABLE coordinator_tasks ADD COLUMN dedupe_key VARCHAR(128)")
         for name, definition in (
+            ("module", "VARCHAR(24)"),
             ("attempts", "INTEGER NOT NULL DEFAULT 0"),
             ("available_at", "DATETIME"),
             ("last_error", "VARCHAR(24)"),
