@@ -37,6 +37,20 @@ SERVICE_LIMIT = re.compile(
     r"\s*(?:⚠\ufe0f?\s*)?(?:captcha|premium|payment|rate limit|try again later|капча|подписка|оплата|лимит|слишком много)\b",
     re.I,
 )
+SERVICE_COMMANDS = {"/more", "👤my", "🔏privacy and terms", "❓help"}
+QUOTA_COUNTER = re.compile(r"(?im)^\s*(searches|pages viewed)\s*:\s*(\d{1,4})\s*/\s*(\d{1,4})\s*$")
+
+
+def my_quota(message):
+    if message.out:
+        return None
+    fields = QUOTA_COUNTER.findall(message.raw_text or "")
+    counts = {name.casefold(): (int(used), int(limit)) for name, used, limit in fields}
+    if len(fields) != 2 or counts.keys() != {"searches", "pages viewed"}:
+        return None
+    if any(not 0 <= used <= limit or limit == 0 for used, limit in counts.values()):
+        return None
+    return {"message_id": message.id, "searches": list(counts["searches"]), "pages_viewed": list(counts["pages viewed"])}
 
 
 def buttons(message):
@@ -67,7 +81,7 @@ class BotProtocolError(ValueError):
     pass
 
 
-async def prepare_dialog(client, peer, state, save, can_continue, *, permitted):
+async def prepare_dialog(client, peer, state, save, can_continue, *, permitted, authorize_action=None):
     async def has_search_prompt(messages):
         for message in messages:
             if not message.out and (groups_applied(message) or re.search(
@@ -91,6 +105,8 @@ async def prepare_dialog(client, peer, state, save, can_continue, *, permitted):
         raise BotProtocolError("bot_manual_action")
     if not permitted:
         raise BotProtocolError("bot_initialization_permission_required")
+    if authorize_action:
+        await authorize_action(client, peer, "start")
     from group_discovery_telegram import GroupSearchInterrupted
     await asyncio.sleep(ACTION_DELAY)
     if not await can_continue():
@@ -171,6 +187,10 @@ def extract(message, *, marked_only=False):
 def groups_applied(message, icons=None):
     heading = (message.raw_text or "").splitlines()[:3]
     icons = icons or {}
+    if page_numbers(message)[0] and callback(message, {"all"}, icons):
+        marked = {item["url"] for item in extract(message, marked_only=True)}
+        if marked and marked == {item["url"] for item in extract(message)}:
+            return True
     return any(not re.search(r"\b(?:channels?|канал[ыи]?)\b", line, re.I)
                and re.match(rf"^(?:👥\s*|(?:filter|фильтр|фільтр)\s*:\s*)?{GROUP_WORD}\b", label(line))
                for line in heading) or any(
@@ -223,7 +243,7 @@ async def read_history_batch(phone, cursor, can_continue):
 
 
 @guarded_telegram_read
-async def search_page(phone, keyword, cursor, reserve, can_continue, *, prepare=None):
+async def search_page(phone, keyword, cursor, reserve, can_continue, *, prepare=None, authorize_action=None, observe_quota=None):
     from group_discovery_telegram import GroupSearchInterrupted
 
     pending = cursor.get("pending")
@@ -260,6 +280,8 @@ async def search_page(phone, keyword, cursor, reserve, can_continue, *, prepare=
             else:
                 latest = await client.get_messages(peer, limit=1)
                 pending["after"] = max((message.id for message in latest), default=0)
+            if authorize_action:
+                await authorize_action(client, peer, action)
             if not await can_continue():
                 raise GroupSearchInterrupted
             await reserve({**cursor, "inflight": True, "pending": pending})
@@ -285,7 +307,8 @@ async def search_page(phone, keyword, cursor, reserve, can_continue, *, prepare=
                     raise GroupSearchInterrupted
                 window = sorted((message for message in await client.get_messages(peer, limit=51, min_id=lower_bound)
                                  if message.id > lower_bound), key=lambda message: message.id)
-                outgoing = [message for message in window if message.out]
+                outgoing = [message for message in window if message.out
+                            and label(message.raw_text or "") not in SERVICE_COMMANDS]
                 if threshold is None and len(outgoing) == 1 and outgoing[0].raw_text == keyword:
                     threshold = outgoing[0].id
                     pending = {**pending, "threshold": threshold}
@@ -295,10 +318,16 @@ async def search_page(phone, keyword, cursor, reserve, can_continue, *, prepare=
                                    "response": {"messages": len(window), "outgoing": len(outgoing)}})
                     raise BotProtocolError("ambiguous_reply")
                 candidates = []
+                group_chain = []
                 response = None
                 error = None
                 for incoming in window:
                     if not threshold or incoming.out or incoming.id < threshold:
+                        continue
+                    quota = my_quota(incoming)
+                    if quota:
+                        if observe_quota:
+                            await observe_quota(quota)
                         continue
                     digest = signature(incoming)
                     if incoming.id == threshold and (action == "query" or
@@ -311,11 +340,14 @@ async def search_page(phone, keyword, cursor, reserve, can_continue, *, prepare=
                     icons = await emoji_labels(client, incoming)
                     group_buttons = callback_matches(incoming, GROUP_BUTTONS, icons)
                     current, reported_total = page_numbers(incoming)
+                    confirmed = groups_applied(incoming, icons)
+                    if not (current or group_buttons or confirmed or EMPTY_RESULTS.search(text)
+                            or action == "filter" and incoming.id == threshold):
+                        continue
                     response = {"id": incoming.id, "buttons": len(buttons(incoming)),
                                 "group_buttons": len(group_buttons),
                                 "channel_buttons": len(callback_matches(incoming, CHANNEL_BUTTONS, icons)),
                                 "page": current, "edited": incoming.id == threshold}
-                    confirmed = groups_applied(incoming, icons)
                     if action == "query" and not confirmed:
                         error = None
                         if len(group_buttons) == 1:
@@ -332,17 +364,24 @@ async def search_page(phone, keyword, cursor, reserve, can_continue, *, prepare=
                     if not (confirmed or empty or only_marked):
                         error = "group_filter_unconfirmed"
                         continue
-                    if (current and current != cursor.get("page", pages) + 1) or digest in seen:
-                        error = "ambiguous_reply"
-                        continue
+                    prior = group_chain[-1][1] if group_chain else cursor
+                    expected = prior.get("page", pages) + 1
+                    if (current and current != expected) or digest in seen or (
+                        group_chain and (not current or reported_total != prior.get("total_pages"))
+                    ):
+                        raise BotProtocolError("ambiguous_reply")
                     error = None
-                    total = reported_total or cursor.get("total_pages")
+                    total = reported_total or prior.get("total_pages")
                     more = (not reported_total or current < reported_total) and callback(incoming, NEXT_PAGE, icons) is not None
                     blocked = not more and bool(total and (current or pages + 1) < total)
-                    candidates.append((links, {"phase": "groups", "pages": pages + 1, "page": current or pages + 1,
+                    page_count = pages + len(group_chain) + 1
+                    group_chain.append((links, {"phase": "groups", "pages": page_count, "page": current or expected,
                                               "message": incoming.id, "signature": digest, "total_pages": total,
-                                              "seen": [*seen, digest], "done": not more and not blocked,
+                                              "seen": [*prior.get("seen", seen), digest], "done": not more and not blocked,
                                               **({"blocked": True, "error": "pagination_missing"} if blocked else {})}))
+                if group_chain and not candidates and error is None:
+                    recovered = {link["url"]: link for page_links, _ in group_chain for link in page_links}
+                    return list(recovered.values()), group_chain[-1][1]
                 if len(candidates) == 1 and error is None:
                     return candidates[0]
                 if response:

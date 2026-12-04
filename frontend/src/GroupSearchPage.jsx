@@ -346,6 +346,7 @@ export default function GroupSearchPage({ apiUrl }) {
           evidence: botSchedule.evidence,
           valid_until: new Date(botSchedule.until).toISOString(),
           actions: Number(botSchedule.actions),
+          page_cost_ceiling: botSchedule.pageCost ? Number(botSchedule.pageCost) : null,
         } } : {}),
       })))
       if (!turnOn) operations.push(request(root + '/web/bot').then(({ state, schedule }) =>
@@ -738,7 +739,7 @@ export default function GroupSearchPage({ apiUrl }) {
       <p>@en_SearchBot використовує запити активного пресету й акаунт перевірки.</p>
       <Check label="Сервіс дозволив автоматизацію · підключити @en_SearchBot до запуску" checked={botEnabled} onChange={setBotEnabled} />
       {botEnabled && <Check label="Повторювати за розкладом пресету" checked={Boolean(botSchedule)}
-        onChange={enabled => setBotSchedule(enabled ? { evidence: '', until: '', actions: '' } : null)} />}
+        onChange={enabled => setBotSchedule(enabled ? { evidence: '', until: '', actions: '', pageCost: '' } : null)} />}
       {botEnabled && botSchedule && <>
         <Field label="HTTPS-підтвердження дозволу та квоти бота"><input type="url" required value={botSchedule.evidence}
           onChange={event => setBotSchedule({ ...botSchedule, evidence: event.target.value })} /></Field>
@@ -746,10 +747,16 @@ export default function GroupSearchPage({ apiUrl }) {
           onChange={event => setBotSchedule({ ...botSchedule, until: event.target.value })} /></Field>
         <Field label="Підтверджена кількість дій бота"><input type="number" min="1" required value={botSchedule.actions}
           onChange={event => setBotSchedule({ ...botSchedule, actions: event.target.value })} /></Field>
+        <Field label="Підтверджена верхня межа переглядів за дію"><input type="number" min="1" max="100"
+          value={botSchedule.pageCost} onChange={event => setBotSchedule({ ...botSchedule, pageCost: event.target.value })} /></Field>
       </>}
+      {bot.data?.quota && <p>Остання відповідь My · пошуків {bot.data.quota.searches.join('/')} ·
+        переглядів {bot.data.quota.pages_viewed.join('/')}</p>}
       {bot.data?.schedule && <p>Розклад бота · доступно для наступних циклів {bot.data.schedule.remaining} дій
         {bot.data.schedule.next_at ? ` · наступний цикл ${dateLabel(bot.data.schedule.next_at)}`
-          : !bot.data.schedule.enabled ? ' · призупинено' : !bot.data.schedule.funded ? ' · квоти на наступний цикл недостатньо' : ''}
+          : !bot.data.schedule.enabled ? ' · призупинено'
+            : !bot.data.schedule.confirmed ? ' · потрібна підтверджена межа переглядів'
+              : !bot.data.schedule.funded ? ' · квоти на наступний цикл недостатньо' : ''}
         {bot.data.schedule.enabled && ` · дозвіл до ${dateLabel(bot.data.schedule.valid_until)}`}</p>}
       <Field label="HTTPS-підтвердження дозволу сервісу на автоматичний Start">
         <input type="url" disabled={!botEnabled} value={botInitializationEvidence} onChange={event => setBotInitializationEvidence(event.target.value)} />
@@ -781,6 +788,9 @@ export default function GroupSearchPage({ apiUrl }) {
         pagination_missing: 'Бот показує наступну сторінку, але кнопку переходу не розпізнано.',
         service_limit: 'Бот повідомив про обмеження доступу.',
         bot_grant_expired: 'Строк підтвердженої квоти минув. Курсор збережено.',
+        bot_action_permission_required: 'Для нової дії потрібні дозвіл сервісу й підтверджена верхня межа переглядів за дію.',
+        bot_quota_refresh_required: 'Після попередньої дії потрібна нова відповідь My. Курсор збережено.',
+        bot_quota_exhausted: 'За останньою відповіддю My залишку недостатньо для безпечної дії.',
         bot_initialization_permission_required: 'Для автоматичного Start вкажіть підтвердження дозволу сервісу або запустіть бота вручну.',
         bot_manual_action: 'Діалог існує, але пошук недоступний. Перевірте його вручну.',
         bot_start_pending: 'Команду Start надіслано. Відновіть пошук після відповіді бота.',

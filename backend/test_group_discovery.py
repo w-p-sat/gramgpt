@@ -235,11 +235,12 @@ class GroupDiscoveryTests(unittest.IsolatedAsyncioTestCase):
                 patch("parser_search_bot.TelegramClient", return_value=fake),
                 patch("parser_search_bot.ACTION_DELAY", 0),
             ):
-                await self.api(web_client, "POST", "/web/bot/start", json={"authorized": True, "pages": 10})
-                await client.post("/api/coordinator/start")
-                async with asyncio.timeout(24):
-                    while (await self.api(web_client, "GET", "/web/bot")).json()["state"] != "completed":
-                        await asyncio.sleep(.1)
+                with patch("parser_web_api.authorize_bot_action", new_callable=AsyncMock):
+                    await self.api(web_client, "POST", "/web/bot/start", json={"authorized": True, "pages": 10})
+                    await client.post("/api/coordinator/start")
+                    async with asyncio.timeout(24):
+                        while (await self.api(web_client, "GET", "/web/bot")).json()["state"] != "completed":
+                            await asyncio.sleep(.1)
             fake.send_message.assert_awaited_once()
             self.assertEqual(fake.send_message.await_args.args[1], "astronomy")
             self.assertEqual([(call.args[0].msg_id, call.args[0].data) for call in fake.await_args_list],
@@ -938,6 +939,30 @@ class GroupDiscoveryTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(tuple(db.execute("SELECT username,run_id FROM pending").fetchone()), ("group_103", None))
                 self.assertEqual(db.execute("SELECT count(*) FROM request").fetchone()[0], 1)
 
+    async def test_bot_quota_uses_actual_my_counters_and_reserves_each_observation_once(self):
+        from parser_search_bot import BotProtocolError, my_quota
+        from parser_web_api import bot_cursor, record_bot_quota
+
+        web = self.catalog.with_name("bot_quota.db")
+        init_web(web)
+        token = "bot-quota:1"
+        def result(message_id, pages):
+            return my_quota(SimpleNamespace(id=message_id, out=False,
+                                            raw_text=f"Searches: 1 / 10\nPages Viewed: {pages} / 100"))
+        first = result(571, 1)
+        next_report = result(584, 5)
+        record_bot_quota(web, token, first, ceiling=8, action="next")
+        with self.assertRaisesRegex(BotProtocolError, "bot_quota_refresh_required"):
+            record_bot_quota(web, token, first, ceiling=8, action="next")
+        record_bot_quota(web, token, next_report)
+        record_bot_quota(web, token, first)
+        init_web(web)
+        self.assertEqual(bot_cursor(web, token)["observation"], next_report)
+        with self.assertRaisesRegex(BotProtocolError, "bot_quota_exhausted"):
+            record_bot_quota(web, token, result(600, 97), ceiling=8, action="next")
+        record_bot_quota(web, token, result(601, 0), ceiling=8, action="next")
+        self.assertEqual(bot_cursor(web, token)["reserved_after"], 601)
+
     async def test_bot_schedule_reserves_once_and_honors_pause(self):
         web = self.db_path.with_name("web_search.db")
         app = FastAPI()
@@ -952,7 +977,7 @@ class GroupDiscoveryTests(unittest.IsolatedAsyncioTestCase):
             await self.api(web_client, "POST", f"/web/preset/{preset['id']}")
             bot_cursor(web, "bot-dialog:1", {"ready": True})
             instant = now()
-            grant = {"evidence": "https://example.test/permission", "actions": 8,
+            grant = {"evidence": "https://example.test/permission", "actions": 8, "page_cost_ceiling": 8,
                      "valid_until": (instant + timedelta(hours=5)).isoformat()}
             async with self.sessions() as db:
                 await set_automation(db, True)
@@ -1305,6 +1330,19 @@ class TelegramAdapterTests(unittest.IsolatedAsyncioTestCase):
         for variant in ("➡️", "➡︎", "→", "➜"):
             button = SimpleNamespace(text=variant, button=SimpleNamespace(type=InlineButtonTypeCallback(b"next")))
             self.assertIs(callback(SimpleNamespace(buttons=[[button]]), NEXT_PAGE), button)
+        next_page = SimpleNamespace(**(vars(confirmed) | {
+            "id": 36, "raw_text": "👥 @second_group\nPage 2/2", "get_entities_text": lambda _: [],
+        }))
+        my = SimpleNamespace(id=37, out=True, raw_text="👤My")
+        counters = SimpleNamespace(id=38, out=False, raw_text="Searches: 1 / 10\nPages Viewed: 5 / 100")
+        fake.get_messages.side_effect = [[confirmed, next_page, my, counters]]
+        observe = AsyncMock()
+        with patch("parser_search_bot.TelegramClient", return_value=fake):
+            links, state = await search_page("000971", "fixture", checkpoint, reserve, AsyncMock(return_value=True),
+                                             authorize_action=AsyncMock(side_effect=AssertionError), observe_quota=observe)
+        self.assertEqual((state["message"], state["page"], state["total_pages"]), (36, 2, 2))
+        self.assertEqual({link["url"] for link in links}, {"https://t.me/sky_group", "https://t.me/second_group"})
+        observe.assert_awaited_once_with({"message_id": 38, "searches": [1, 10], "pages_viewed": [5, 100]})
 
     async def test_bot_floodwait_and_uncertain_action_never_repost(self):
         from parser_search_bot import search_page

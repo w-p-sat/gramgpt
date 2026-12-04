@@ -9,7 +9,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 # These fixtures import application modules with synthetic settings and clients.
 from test_classification_queue_api import ASGITransport, AsyncClient
@@ -122,6 +122,7 @@ async def simulate(backup):
         patches.enter_context(patch("group_discovery_api.CATALOG", catalog))
         patches.enter_context(patch.object(account_coordinator, "db_path", coordinator_path))
         patches.enter_context(patch("parser_search_bot.ACTION_DELAY", 0))
+        patches.enter_context(patch("parser_web_api.authorize_bot_action", new_callable=AsyncMock))
         patches.enter_context(patch("parser_web_search.protect", lambda value, **kw: b"mock-key"))
         patches.enter_context(patch("parser_web_search.serper_available", return_value=100))
         for provider in ("exa", "serper", "tavily"):
