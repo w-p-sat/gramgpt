@@ -319,6 +319,15 @@ class ParsersAPITests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual([call.args[2] for call in self.read.await_args_list], [0, 11, 11])
 
     async def test_flood_wait_pauses_without_switching_accounts(self):
+        instant = datetime.now(timezone.utc)
+
+        class Clock(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return instant.astimezone(tz) if tz else instant.replace(tzinfo=None)
+
+        self.enterContext(patch("coordinator_service.datetime", Clock))
+        self.enterContext(patch("automation_control.datetime", Clock))
         async with self.backend() as (client, _):
             await self.seed()
             await self.allow(client)
@@ -329,9 +338,9 @@ class ParsersAPITests(unittest.IsolatedAsyncioTestCase):
                 while not (await client.get("/api/coordinator/status")).json()["paused"]:
                     await asyncio.sleep(0.05)
             self.assertEqual(self.read.await_count, 1)
-            await asyncio.sleep(1.1)
+            self.assertEqual((await client.post("/api/coordinator/resume")).status_code, 409)
             self.assertEqual(self.read.await_count, 1)
-            self.assertEqual((await client.post("/api/coordinator/resume")).status_code, 200)
+            instant += timedelta(seconds=2)
             await self.wait_run(client, run_id, lambda item: item["status"] == "completed")
             self.assertEqual([call.args[0] for call in self.read.await_args_list], ["000002", "000002"])
             self.assertEqual((await self.api(client, "GET", f"/runs/{run_id}/errors"))[0]["category"], "rate_limit")

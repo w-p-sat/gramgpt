@@ -1,3 +1,4 @@
+import asyncio
 import unittest
 from contextlib import closing
 from datetime import timedelta
@@ -11,7 +12,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from parser_catalog import import_rows, lookup_usernames, source_details, statistics
-from parser_web_api import apply_checks, pending, router, verification_stats
+from parser_web_api import apply_checks, pending, router, verification_lock, verification_stats
 from group_discovery_api import export_names, target_rows
 from parser_web_providers import QuotaError, query_urls, tavily_available, username
 from parser_web_search import candidate_audit, capture, configure, connect, control, diagnostics, engine_config, fingerprint, history, init, now, queries, read_web_findings, recent_verdict, record_web_checks, retry_time, status, tick
@@ -23,6 +24,23 @@ class WebSearchTests(unittest.TestCase):
         folder = Path(self.enterContext(TemporaryDirectory()))
         self.db, self.catalog = folder / "web.db", folder / "catalog.db"
         init(self.db)
+
+    def test_verification_lock_is_shared_per_database_and_event_loop(self):
+        async def contend():
+            lock = verification_lock(self.db)
+            self.assertIs(lock, verification_lock(self.db))
+            self.assertIsNot(lock, verification_lock(self.catalog))
+            async with lock:
+                waiting = asyncio.create_task(verification_lock(self.db).acquire())
+                await asyncio.sleep(0)
+                self.assertFalse(waiting.done())
+            self.assertTrue(await asyncio.wait_for(waiting, 1))
+            lock.release()
+            return lock
+
+        # Retain the first lock to prove that a new loop never reuses it.
+        original = asyncio.run(contend())
+        self.assertIsNot(original, asyncio.run(contend()))
 
     def test_paid_provider_confirmation_survives_restart_and_key_replacement_requires_confirmation(self):
         with patch("parser_web_search.protect", return_value=b"ciphertext"):
@@ -378,6 +396,51 @@ class WebSearchTests(unittest.TestCase):
         with patch("parser_web_search.now", return_value=instant + timedelta(hours=1)):
             tick(self.db, self.catalog, urls=urls, archive=lambda: "CC-MAIN-2026-47")
             self.assertEqual(urls.call_args.args[1], "CC-MAIN-2026-47 second")
+
+    def test_failed_provider_defers_bad_word_and_preserves_other_provider_progress(self):
+        instant = now()
+        configure({"keywords": "first\nsecond", "minutes": 60}, self.db)
+        engine_config("commoncrawl", True, 10, None, False, False, self.db)
+        engine_config("wikimedia", True, 10, None, False, False, self.db)
+        control("running", self.db)
+        archive = lambda: "CC-MAIN-2026-47"
+
+        def find(provider, query, key):
+            if provider == "commoncrawl" and query.endswith("first"):
+                raise TimeoutError
+            return []
+
+        urls = Mock(side_effect=find)
+        with patch("parser_web_search.now", return_value=instant):
+            tick(self.db, self.catalog, urls=urls, archive=archive)
+            init(self.db)
+            tick(self.db, self.catalog, urls=urls, archive=archive)
+            result = status(self.db)
+            self.assertEqual(result["progress"]["commoncrawl"]["deferred_by_error"], 1)
+            self.assertEqual(result["progress"]["wikimedia"]["processed"], 2)
+            self.assertFalse(result["cycle_active"])
+            self.assertEqual(urls.call_count, 3)
+        with patch("parser_web_search.now", return_value=instant + timedelta(hours=1)):
+            tick(self.db, self.catalog, urls=urls, archive=archive)
+            self.assertEqual(urls.call_args.args[:2], ("commoncrawl", "CC-MAIN-2026-47 second"))
+
+    def test_rejected_credentials_wait_for_key_replacement(self):
+        instant = now()
+        configure({"keywords": "fixture"}, self.db)
+        control("running", self.db)
+        with patch("parser_web_search.protect", side_effect=lambda value, **kw: value):
+            engine_config("exa", True, 10, "old-fixture", False, True, self.db)
+            urls = Mock(side_effect=HTTPError("https://api.exa.ai/search", 401, "unauthorized", {}, None))
+            tick(self.db, self.catalog, urls=urls)
+            self.assertFalse(status(self.db)["cycle_active"])
+            with patch("parser_web_search.now", return_value=instant + timedelta(days=2)):
+                tick(self.db, self.catalog, urls=urls)
+                urls.assert_called_once()
+                state = next(engine for engine in status(self.db)["engines"] if engine["id"] == "exa")
+                self.assertEqual((state["status"], state["next_retry_at"]), ("auth_error", None))
+                engine_config("exa", True, 10, "new-fixture", False, True, self.db)
+                state = next(engine for engine in status(self.db)["engines"] if engine["id"] == "exa")
+                self.assertEqual((state["status"], state["retry_after"]), ("ready", None))
 
     def test_candidate_audit_tracks_rejections_and_import(self):
         import_rows(self.catalog, [{"username": "known_group", "type": "group"}], source_details("tgsonar"))

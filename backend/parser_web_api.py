@@ -6,6 +6,7 @@ from datetime import timedelta, timezone
 from heapq import heapify, heappop, heappush
 from math import ceil
 from typing import Annotated, Literal
+from weakref import WeakValueDictionary
 from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, HTTPException, Query
@@ -33,7 +34,12 @@ from parser_targets import TARGET_GROUPS, TargetCriteria, assess
 Provider = Literal["commoncrawl", "tavily", "serper", "exa", "wikimedia", "telediscover"]
 VerificationAction = Literal["start", "pause", "resume", "stop"]
 StatisticsPeriod = Literal["today", "24h", "all"]
-verification_lock = asyncio.Lock()
+verification_locks = WeakValueDictionary()
+
+
+def verification_lock(path):
+    key = asyncio.get_running_loop(), path.resolve()
+    return verification_locks.setdefault(key, asyncio.Lock())
 NATIVE_PROVIDER = "telegram-native"
 
 
@@ -470,7 +476,7 @@ def router(path=WEB_DB, sessions=None, *, dispatch_ready=None):
             raise HTTPException(503, "Координатор недоступний")
         if history and dispatch_ready is not None and not dispatch_ready():
             raise HTTPException(409, "Диспетчер координатора зупинено. Увімкніть координатор для читання історії.")
-        async with verification_lock:
+        async with verification_lock(path):
             options = (await asyncio.to_thread(status, path))["options"]
             preset_id, account = options.get("preset_id"), options.get("verification_account")
             if not preset_id or not options.get("target") or not account:
@@ -545,7 +551,7 @@ def router(path=WEB_DB, sessions=None, *, dispatch_ready=None):
     async def skip_bot_keyword():
         if sessions is None:
             raise HTTPException(503, "Координатор недоступний")
-        async with verification_lock:
+        async with verification_lock(path):
             async with sessions() as db:
                 await write_transaction(db)
                 run = await displayed_bot_run(db)
@@ -573,7 +579,7 @@ def router(path=WEB_DB, sessions=None, *, dispatch_ready=None):
     async def control_bot_run(action, *, history):
         if sessions is None:
             raise HTTPException(503, "Координатор недоступний")
-        async with verification_lock:
+        async with verification_lock(path):
             async with sessions() as db:
                 run = await db.scalar(bot_runs(history=history).where(GroupSearchRun.status.in_(ACTIVE)).limit(1))
             await control_verification(sessions, run.id if run else None, action)
@@ -587,7 +593,7 @@ def router(path=WEB_DB, sessions=None, *, dispatch_ready=None):
 
     @api.put("/settings")
     async def save(data: Options):
-        async with verification_lock:
+        async with verification_lock(path):
             current = (await asyncio.to_thread(status, path))["options"]
             options = data.model_dump() if current.get("preset_id") is None else dict(current)
             pool = data.verification_accounts
@@ -609,7 +615,7 @@ def router(path=WEB_DB, sessions=None, *, dispatch_ready=None):
     async def choose_preset(preset_id: int):
         if sessions is None:
             raise HTTPException(503, "Пресети недоступні")
-        async with verification_lock:
+        async with verification_lock(path):
             async with sessions() as db:
                 active_bot = await db.scalar(select(GroupSearchRun.id).where(
                     func.json_extract(GroupSearchRun.filters, "$." + SEARCH_BOT).is_not(None),
@@ -684,7 +690,7 @@ def router(path=WEB_DB, sessions=None, *, dispatch_ready=None):
 
     @api.post("/control/{action}")
     async def change(action: Literal["start", "pause", "stop"]):
-        async with verification_lock:
+        async with verification_lock(path):
             current = await asyncio.to_thread(status, path)
             caps = provider_caps(current["options"])
             if action == "start" and not any(engine["enabled"] and (caps is None or engine["id"] in caps)
@@ -867,7 +873,7 @@ def router(path=WEB_DB, sessions=None, *, dispatch_ready=None):
 
     @api.post("/verification/{action}")
     async def change_verification(action: VerificationAction):
-        async with verification_lock:
+        async with verification_lock(path):
             current = await asyncio.to_thread(verification_state, path)
             batches = await asyncio.to_thread(verification_batches, path, current)
             source, target = {
@@ -1404,7 +1410,7 @@ async def worker(sessions, path=WEB_DB, catalog=CATALOG, *, get_settings=None):
         await asyncio.to_thread(tick, path, catalog, parallel=True)
 
     async def verify():
-        async with verification_lock:
+        async with verification_lock(path):
             batch_limit = (await asyncio.to_thread(get_settings))["task_concurrency"] if get_settings else 10
             await reconcile(sessions, path, catalog, batch_limit=batch_limit)
 

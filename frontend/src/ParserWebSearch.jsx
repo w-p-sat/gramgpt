@@ -3,7 +3,8 @@ import { dateLabel, json, route, useData } from './mailingData'
 
 const root = 'group-search/web'
 const labels = { running: 'Працює', stopped: 'Зупинено', paused: 'На паузі', ready: 'Готово',
-  ok: 'Виконано', error: 'Помилка API', quota: 'Безкоштовна квота недоступна',
+  ok: 'Виконано', error: 'Помилка API', auth_error: 'API відхилив доступ · потрібен чинний ключ',
+  quota: 'Безкоштовна квота недоступна',
   local_quota: 'Вичерпано локальний ліміт', reserved: 'Запит зарезервовано',
   rate_limited: 'Обмеження частоти запитів', interrupted: 'Перервано під час перезапуску' }
 const fields = { topics: 'Теми', countries: 'Країни', cities: 'Міста', professions: 'Професії', keywords: 'Ключові слова' }
@@ -73,8 +74,9 @@ export function CandidateVerification({ request, presetRevision, period = 'all' 
     <p>Спільна перевірка результатів, отриманих з усіх джерел.</p>
     {(error || loadError) && <p role="alert">{error || loadError}</p>}
     {data && <>
-      <strong>{data.state === 'running' && !data.eligible_queued
-        ? (data.queued ? 'Очікування придатних кандидатів' : 'Очікування нових кандидатів') : labels[data.state]}</strong>
+      <strong>{data.state === 'running' && !data.coordinator_ready ? 'Очікує координатора'
+        : data.state === 'running' && !data.eligible_queued
+          ? (data.queued ? 'Очікування придатних кандидатів' : 'Очікування нових кандидатів') : labels[data.state]}</strong>
       <div className="group-search-row">
         {verificationActions.map(([action, label, state]) => <button key={action} type="button"
           disabled={busy || (state ? data.state !== state : data.state === 'stopped')}
@@ -172,6 +174,7 @@ function EngineForm({ engine, save, busy, accountRequired, progress, checkUsage 
     {progress && <p>Опрацьовано: {progress.processed} · Уже виконані раніше: {progress.cached}
       {' · '}Залишилося: {progress.remaining}
       {progress.deferred_by_quota > 0 && ` · відкладено через ліміт пресету: ${progress.deferred_by_quota}`}
+      {progress.deferred_by_error > 0 && ` · відкладено після помилки: ${progress.deferred_by_error}`}
       {progress.interrupted > 0 && ' · Перервано: ' + progress.interrupted}
       {progress.current && <><br />Поточне або наступне слово: {progress.current}</>}</p>}
     <div className="group-search-row">

@@ -238,7 +238,7 @@ def status(path=WEB_DB):
             elif row["id"] == "tavily" and row["remaining_remote"] is not None:
                 remaining = min(remaining, max(0, row["remaining_remote"]))
             new, last_ok, errors = db.execute("""SELECT coalesce(sum(new_groups),0),
-                max(at) FILTER (WHERE status='ok'), count(*) FILTER (WHERE status IN ('error','quota','rate_limited'))
+                max(at) FILTER (WHERE status='ok'), count(*) FILTER (WHERE status IN ('error','auth_error','quota','rate_limited'))
                 FROM request WHERE provider=?""", (row["id"],)).fetchone()
             found, duplicates, verified = db.execute("""SELECT count(*),
                 coalesce(sum(c.duplicate=1 OR c.outcome='duplicate'),0),
@@ -270,6 +270,7 @@ def status(path=WEB_DB):
                     AND state IN ('pending','sending') ORDER BY position LIMIT 1""", (scan["id"], key)).fetchone()
                 progress[key] = {"processed": totals.get("done", 0), "cached": totals.get("cached", 0),
                                  "interrupted": totals.get("interrupted", 0),
+                                 **({"deferred_by_error": totals["deferred_error"]} if totals.get("deferred_error") else {}),
                                  **({"deferred_by_quota": totals["preset_quota"]} if totals.get("preset_quota") else {}),
                                  "remaining": totals.get("pending", 0) + totals.get("sending", 0),
                                  "current": current[0].removeprefix("site:t.me ") if current else None}
@@ -749,11 +750,15 @@ def choices_for(provider, options):
 
 def start_scan(db, options, at):
     deferred = {}
+    failed = {}
     prior = current_scan(db, options)
     if prior:
         for provider, query in db.execute("""SELECT provider,query FROM scan_work
             WHERE scan_id=? AND state IN ('pending','preset_quota') ORDER BY position""", (prior["id"],)):
             deferred.setdefault(provider, []).append(query)
+        for provider, query in db.execute("""SELECT provider,query FROM scan_work
+            WHERE scan_id=? AND state='deferred_error'""", (prior["id"],)):
+            failed.setdefault(provider, set()).add(query)
     scan = db.execute("INSERT INTO scan(started_at) VALUES(?)", (at.isoformat(),)).lastrowid
     db.execute("INSERT INTO scan_scope VALUES(?,?) ON CONFLICT(scope) DO UPDATE SET scan_id=excluded.scan_id",
                (scope_key(db, options), scan))
@@ -769,7 +774,9 @@ def start_scan(db, options, at):
             recent = {value.partition(" ")[2] for value in recent}
         planned = choices_for(provider, options)
         planned_keys = set(planned)
-        ordered = dict.fromkeys([*(query for query in deferred.get(provider, []) if query in planned_keys), *planned])
+        retries = failed.get(provider, set())
+        ordered = dict.fromkeys([*(query for query in deferred.get(provider, []) if query in planned_keys),
+                                 *(query for query in planned if query not in retries), *planned])
         db.executemany("INSERT INTO scan_work VALUES(?,?,?,?,?,NULL)",
                        ((scan, provider, index, value, "cached" if value in recent else "pending")
                         for index, value in enumerate(ordered)))
@@ -858,16 +865,19 @@ def engine_tick(path, catalog, row, scan_id, at, options, selected, target, caps
         except Exception as error:
             http = error.code if isinstance(error, HTTPError) else None
             outcome = ("rate_limited" if http == 429 else "quota"
-                       if isinstance(error, QuotaError) or http in (402, 432, 433) else "error")
+                       if isinstance(error, QuotaError) or http in (402, 432, 433) else
+                       "auth_error" if http in (401, 403) and provider not in KEYLESS else "error")
             with db:
                 current = db.execute("SELECT secret FROM engine WHERE id=?", (provider,)).fetchone()
                 if current["secret"] == row["secret"]:
                     update_engine(db, provider, outcome,
                                   hours=24 if outcome in ("quota", "rate_limited") or http in (401, 403) else 1,
-                                  remaining=0 if outcome == "quota" else None, until=retry_time(error, provider, at))
+                                  remaining=0 if outcome == "quota" else None,
+                                  until="9999-01-01T00:00:00+00:00" if outcome == "auth_error" else retry_time(error, provider, at))
                 if request_id:
                     db.execute("UPDATE request SET status=? WHERE id=?", (outcome, request_id))
-                    db.execute("UPDATE scan_work SET state='pending',request_id=NULL WHERE request_id=?", (request_id,))
+                    db.execute("UPDATE scan_work SET state=?,request_id=NULL WHERE request_id=?",
+                               ("deferred_error" if outcome == "error" else "pending", request_id))
 
 def tick(path=WEB_DB, catalog=CATALOG, *, urls=query_results, archive=current_archive, available=tavily_available, parallel=False):
     """Perform at most one request per enabled provider per worker heartbeat."""
@@ -903,7 +913,8 @@ def tick(path=WEB_DB, catalog=CATALOG, *, urls=query_results, archive=current_ar
             if db.execute("""UPDATE scan SET completed_at=? WHERE id=? AND completed_at IS NULL AND NOT EXISTS(
                     SELECT 1 FROM scan_work AS work JOIN engine ON engine.id=work.provider
                     WHERE work.scan_id=? AND (work.state='sending' OR
-                        (work.state='pending' AND engine.status NOT IN ('quota','local_quota'))))""",
-                          (finished.isoformat(), scan_id, scan_id)).rowcount:
+                        (work.state='pending' AND engine.enabled AND engine.status NOT IN ('quota','local_quota','auth_error')
+                         AND NOT (engine.status IN ('error','rate_limited') AND coalesce(engine.retry_after,'')>?))))""",
+                          (finished.isoformat(), scan_id, scan_id, finished.isoformat())).rowcount:
                 live_options = json.loads(db.execute("SELECT options FROM config WHERE id=1").fetchone()[0])
                 refresh_schedule(db, live_options)

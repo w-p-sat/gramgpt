@@ -521,8 +521,9 @@ export default function GroupSearchPage({ apiUrl }) {
           : displayStatus(webSettings.data?.state)}</dd></div>
         <div><dt>Каталоги</dt><dd>{sourceSettings.data?.waiting_for_cycle
           ? `Очікують циклу · ${dateLabel(sourceSettings.data.next_at)}` : displayStatus(sourceSettings.data?.state)}</dd></div>
-        <div><dt>Перевірка</dt><dd>{verificationStatus.data?.state === 'running' && !verificationStatus.data.eligible_queued
-          ? 'Очікує придатних кандидатів' : displayStatus(verificationStatus.data?.state)}
+        <div><dt>Перевірка</dt><dd>{verificationStatus.data?.state === 'running' && verificationStatus.data.coordinator_ready === false
+          ? 'Очікує координатора' : verificationStatus.data?.state === 'running' && !verificationStatus.data.eligible_queued
+            ? 'Очікує придатних кандидатів' : displayStatus(verificationStatus.data?.state)}
           {verificationStatus.data && ` · У черзі ${verificationStatus.data.queued}`}</dd></div>
         <div><dt>Цільовий каталог</dt><dd>{targetCatalog.data?.counts
           ? targetCatalog.data.counts.confirmed + targetCatalog.data.counts.manual_access : '—'}</dd></div>

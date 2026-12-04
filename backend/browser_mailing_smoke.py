@@ -470,19 +470,20 @@ async def exercise_candidate_verification(page, base, client, web, catalog):
         await page.click("Парсер")
         await page.click("06. Перевірка та фільтрація")
         panel = "[...document.querySelectorAll('summary')].find(e => e.textContent === '06. Перевірка та фільтрація').parentElement"
-        for label in ("Кандидати в черзі", "Опрацьовані кандидати", "Підтверджені групи", "Відхилені кандидати",
+        for label in ("Кандидати в черзі", "Опрацьовані кандидати", "Підтверджені цільові групи", "Відхилені кандидати",
                       "Поточна швидкість перевірки", "Орієнтовний час завершення", "Telegram підтвердив канал"):
             await page.contains(label)
         await page.click("Ефективність джерел")
         await page.wait(f"[...({panel}).querySelectorAll('tbody tr')].some(row => "
                         "row.cells[0].textContent === 'wikimedia' && row.cells[1].textContent === '2' && "
                         "row.cells[3].textContent === '1')")
-        for label, state in (("Запустити", "Працює"), ("Призупинити", "На паузі"),
-                             ("Відновити", "Працює"), ("Зупинити", "Зупинено")):
+        for label, state, stored in (("Запустити", "Очікує координатора", "running"), ("Призупинити", "На паузі", "paused"),
+                                     ("Відновити", "Очікує координатора", "running"), ("Зупинити", "Зупинено", "stopped")):
             button = f"[...({panel}).querySelectorAll('button')].find(b => b.textContent === {json.dumps(label)})"
             await page.wait(f"({button})?.disabled === false")
             await page.evaluate(f"({button}).click()")
             await page.wait(f"({panel}).querySelector('strong')?.textContent === {json.dumps(state)}")
+            assert (await page.request("group-search/web/verification"))["state"] == stored
         await page.call("Page.reload")
         await page.click("06. Перевірка та фільтрація")
         await page.wait(f"({panel}).querySelector('strong')?.textContent === 'Зупинено'")
@@ -789,7 +790,8 @@ async def run(dist, fixture):
             web = fixture.db_path.with_name("web_search.db")
             catalog = fixture.db_path.with_name("source_catalog.db")
             original_routes = main.app.router.routes[:]
-            main.app.include_router(web_router(web, fixture.sessions))
+            main.app.include_router(web_router(web, fixture.sessions,
+                                               dispatch_ready=lambda: main.account_coordinator.dispatch_running))
             if target_presets:
                 from group_discovery_api import group_discovery_router
                 from parser_source_api import router as source_router
