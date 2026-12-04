@@ -267,8 +267,19 @@ async def search_page(phone, keyword, cursor, reserve, can_continue, *, prepare=
             previous = None
             if action != "query":
                 previous = await client.get_messages(peer, ids=cursor["message"])
-                if not previous or cursor["signature"] not in (signature(previous), signature(previous, include_icons=False)):
+                later = await client.get_messages(peer, limit=51, min_id=cursor["message"])
+                if len(later) >= 51 or any(message.out and label(message.raw_text or "") not in SERVICE_COMMANDS
+                                           for message in later):
+                    raise BotProtocolError("ambiguous_reply")
+                edited = previous and cursor["signature"] not in (signature(previous), signature(previous, include_icons=False))
+                if edited or any(not message.out and page_numbers(message)[0] for message in later):
+                    baseline = signature(previous) if previous and not edited else cursor["signature"]
+                    pending = {"action": action, "threshold": cursor["message"], "signature": baseline}
+                    await reserve({**cursor, "inflight": True, "pending": pending})
+                elif not previous:
                     raise BotProtocolError("message_changed")
+        if not pending:
+            if previous:
                 button = callback(previous, GROUP_BUTTONS if action == "filter" else NEXT_PAGE,
                                   await emoji_labels(client, previous))
                 if button is None:

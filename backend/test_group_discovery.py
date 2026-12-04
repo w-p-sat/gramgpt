@@ -215,17 +215,20 @@ class GroupDiscoveryTests(unittest.IsolatedAsyncioTestCase):
                                 get_entities_text=lambda _: [])
         second = SimpleNamespace(id=22, out=False, raw_text="Группы\nСтраница 2/2\nAstronomy · @sky_group\nStars · @stars_group",
                                  buttons=[], get_entities_text=lambda _: [])
+        empty = SimpleNamespace(id=26, out=False, raw_text="No groups found",
+                                buttons=[], get_entities_text=lambda _: [])
         fake = AsyncMock()
         fake.is_user_authorized.return_value = True
-        fake.send_message.return_value = SimpleNamespace(id=21)
-        fake.get_messages.side_effect = [[menu], [], [menu], menu, [first], first, [second]]
+        fake.send_message.side_effect = [SimpleNamespace(id=21), SimpleNamespace(id=25)]
+        fake.get_messages.side_effect = [[menu], [], [menu], menu, [], [first], first, [], [second],
+                                         [second], [second], [empty]]
 
         async with self.backend() as (client, _), fixtures.AsyncClient(
             transport=fixtures.ASGITransport(app=app), base_url="http://test",
         ) as web_client:
             await self.seed()
-            body = {"name": "Bot fixture", "account_id": 1, "queries": ["astronomy"],
-                    "target": {"keywords": ["astronomy"]}}
+            body = {"name": "Bot fixture", "account_id": 1, "queries": ["astronomy", "stars"],
+                    "target": {"keywords": ["astronomy", "stars"]}}
             preset = (await self.api(client, "POST", "/presets", 201, json=body)).json()
             await self.api(web_client, "POST", f"/web/preset/{preset['id']}")
             await self.api(web_client, "POST", "/web/bot/start", 422, json={"authorized": False, "pages": 10})
@@ -241,17 +244,18 @@ class GroupDiscoveryTests(unittest.IsolatedAsyncioTestCase):
                     async with asyncio.timeout(24):
                         while (await self.api(web_client, "GET", "/web/bot")).json()["state"] != "completed":
                             await asyncio.sleep(.1)
-            fake.send_message.assert_awaited_once()
-            self.assertEqual(fake.send_message.await_args.args[1], "astronomy")
+            self.assertEqual([call.args[1] for call in fake.send_message.await_args_list], ["astronomy", "stars"])
             self.assertEqual([(call.args[0].msg_id, call.args[0].data) for call in fake.await_args_list],
                              [(22, b"fixture-group"), (22, b"fixture-next")])
             await self.api(web_client, "GET", "/web/bot/usernames", 204)
             state = (await self.api(web_client, "GET", "/web/bot")).json()
-            self.assertEqual((state["found"], state["duplicates"], state["position"]), (2, 1, 1))
+            self.assertEqual((state["found"], state["duplicates"], state["position"]), (2, 1, 2))
             async with self.sessions() as db:
                 finished = await db.get(GroupSearchRun, state["id"])
                 checkpoint = bot_cursor(web, bot_token(finished, position=0))
+                empty_checkpoint = bot_cursor(web, bot_token(finished, position=1))
             self.assertEqual((checkpoint["page"], checkpoint["total_pages"], checkpoint["done"]), (2, 2, True))
+            self.assertEqual((empty_checkpoint["pages"], empty_checkpoint["done"]), (0, True))
             with closing(connect(web)) as db:
                 self.assertEqual(db.execute("SELECT count(*) FROM request WHERE provider=?", (BOT_PROVIDER,)).fetchone()[0], 2)
                 self.assertEqual({row[0] for row in db.execute("SELECT username FROM pending")}, {"sky_group", "stars_group"})
@@ -1310,7 +1314,7 @@ class TelegramAdapterTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(fake.await_args.args[0].document_id, [123])
 
     async def test_bot_recovery_polls_without_repeating_filter_action(self):
-        from parser_search_bot import BotProtocolError, NEXT_PAGE, callback, search_page
+        from parser_search_bot import BotProtocolError, NEXT_PAGE, callback, search_page, signature
 
         fake = AsyncMock()
         fake.is_user_authorized.return_value = True
@@ -1359,6 +1363,16 @@ class TelegramAdapterTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((state["message"], state["page"], state["total_pages"]), (36, 2, 2))
         self.assertEqual({link["url"] for link in links}, {"https://t.me/sky_group", "https://t.me/second_group"})
         observe.assert_awaited_once_with({"message_id": 38, "searches": [1, 10], "pages_viewed": [5, 100]})
+        fake.get_messages.side_effect = [confirmed, [next_page, my, counters], [confirmed, next_page, my, counters]]
+        authorization = AsyncMock(side_effect=AssertionError)
+        with (patch("parser_search_bot.TelegramClient", return_value=fake), patch("parser_search_bot.ACTION_DELAY", 0)):
+            links, state = await search_page("000971", "fixture", {
+                "phase": "groups", "message": 31, "page": 1, "pages": 1, "signature": signature(confirmed),
+                "total_pages": 2,
+            }, reserve, AsyncMock(return_value=True), authorize_action=authorization)
+        authorization.assert_not_awaited()
+        self.assertEqual((state["page"], state["done"]), (2, True))
+        self.assertEqual([link["url"] for link in links], ["https://t.me/second_group"])
 
     async def test_bot_floodwait_and_uncertain_action_never_repost(self):
         from parser_search_bot import search_page

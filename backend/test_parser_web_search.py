@@ -485,6 +485,19 @@ class WebSearchTests(unittest.TestCase):
                 state = next(engine for engine in status(self.db)["engines"] if engine["id"] == "exa")
                 self.assertEqual((state["status"], state["retry_after"]), ("ready", None))
 
+    def test_cached_preset_tries_a_group_specific_query_without_repeating_the_base_query(self):
+        target = TargetCriteria(keywords=["работа"], languages=["ru"], providers={"exa": 3})
+        configure({"target": target.model_dump()}, self.db)
+        control("running", self.db)
+        with patch("parser_web_search.protect", side_effect=lambda value, **kw: value):
+            engine_config("exa", True, 3, "synthetic", False, True, self.db, free_credits=1)
+            with closing(connect(self.db)) as db, db:
+                db.execute("INSERT INTO request(provider,query,at,cycle,status) VALUES('exa',?,?,?,'ok')",
+                           ("site:t.me работа", now().isoformat(), now().strftime("%Y-%m")))
+            urls = Mock(return_value=[])
+            tick(self.db, self.catalog, urls=urls)
+            urls.assert_called_once_with("exa", "site:t.me работа чат", "synthetic")
+
     def test_free_balance_is_reserved_once_and_key_change_cannot_inherit_it(self):
         configure({"keywords": "first\nsecond"}, self.db)
         control("running", self.db)

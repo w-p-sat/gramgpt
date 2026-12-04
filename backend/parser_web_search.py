@@ -807,6 +807,14 @@ def start_scan(db, options, at):
         if provider == "commoncrawl":
             recent = {value.partition(" ")[2] for value in recent}
         planned = choices_for(provider, options)
+        if provider in {"exa", "serper", "tavily"} and planned and all(query in recent for query in planned):
+            languages = (options.get("target") or {}).get("languages", [])
+            group_term = next((term for code, term in (("ru", "чат"), ("uk", "чат"), ("en", "group chat"))
+                               if code in languages), None)
+            if group_term:
+                # Broaden discovery only, while retaining the preset's verification criteria.
+                planned = list(dict.fromkeys([*planned, *(f"{query} {group_term}" for query in planned
+                                                         if group_term not in terms(query))]))
         planned_keys = set(planned)
         retries = failed.get(provider, set())
         ordered = dict.fromkeys([*(query for query in deferred.get(provider, []) if query in planned_keys),
