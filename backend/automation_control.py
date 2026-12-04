@@ -5,7 +5,7 @@ from sqlalchemy import and_, or_, select, update
 from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from models import AutomationControl, CoordinatorControl
+from models import AutomationControl, CoordinatorControl, CoordinatorRestriction
 
 
 class AutomationSwitch(BaseModel):
@@ -38,6 +38,20 @@ def coordinator_pause_condition():
         CoordinatorControl.pause_reason != "rate_limit", CoordinatorControl.paused_until.is_(None),
         CoordinatorControl.paused_until > utc_now,
     ))
+
+
+def account_restricted(account_id, instant):
+    return select(CoordinatorRestriction.subject_id).where(
+        CoordinatorRestriction.scope == "account", CoordinatorRestriction.subject_id == account_id,
+        or_(CoordinatorRestriction.retry_at > instant, CoordinatorRestriction.recovered_at.is_(None)),
+    ).correlate_except(CoordinatorRestriction).exists()
+
+
+def operation_restricted(chat_id, operation, instant):
+    return select(CoordinatorRestriction.subject_id).where(
+        CoordinatorRestriction.scope == "chat_operation", CoordinatorRestriction.subject_id == chat_id,
+        CoordinatorRestriction.operation == operation, CoordinatorRestriction.retry_at > instant,
+    ).correlate_except(CoordinatorRestriction).exists()
 
 
 async def get_automation(db: AsyncSession) -> AutomationState:

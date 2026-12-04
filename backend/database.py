@@ -62,11 +62,32 @@ def backup_pending_migration(path: Path):
         )
         pending |= not {
             "ix_coordinator_tasks_dedup",
+            "ix_coordinator_tasks_account_load",
             "ix_coordinator_schedules_account_type",
             "ix_candidate_inquiries_key",
         }.issubset(names)
     if pending:
         create_backup(path, path.parent / "backups")
+
+
+async def migrate_parser_cooldown(connection):
+    # Older versions stored the last account wait as a coordinator-wide pause.
+    # Only reclassify a unique, targeted Parser task with an exact matching deadline and audit event.
+    match = """FROM coordinator_control c JOIN coordinator_tasks t ON t.available_at=c.paused_until
+        JOIN coordinator_task_activity a ON a.task_id=t.id AND a.attempt=t.attempts
+        WHERE c.id=1 AND c.pause_reason='rate_limit' AND c.paused_until IS NOT NULL
+          AND t.task_type='group_search' AND t.targeted=1 AND t.account_id IS NOT NULL
+          AND t.last_error='rate_limit' AND a.error_category='rate_limit' AND a.account_id=t.account_id
+          AND EXISTS(SELECT 1 FROM group_search_runs r WHERE r.task_id=t.id AND r.account_id=t.account_id)
+          AND (SELECT count(*) FROM coordinator_tasks other
+               WHERE other.available_at=c.paused_until AND other.last_error IN ('rate_limit','flood_wait','slow_mode'))=1"""
+    await connection.exec_driver_sql(f"""INSERT INTO coordinator_restrictions
+        (scope,subject_id,operation,retry_at,reason,task_id)
+        SELECT 'account',t.account_id,'',c.paused_until,'rate_limit',t.id {match}
+        ON CONFLICT(scope,subject_id,operation) DO UPDATE SET retry_at=excluded.retry_at,
+            reason=excluded.reason,task_id=excluded.task_id WHERE excluded.retry_at>coordinator_restrictions.retry_at""")
+    await connection.exec_driver_sql(f"""DELETE FROM coordinator_control WHERE id=1 AND EXISTS(
+        SELECT 1 {match})""")
 
 
 # Створення таблиць
@@ -75,6 +96,9 @@ async def init_db():
     if db_file and db_file != ":memory:":
         await asyncio.to_thread(backup_pending_migration, Path(db_file))
     async with engine.begin() as connection:
+        restrictions_present = (await connection.exec_driver_sql(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='coordinator_restrictions'"
+        )).scalar()
         await connection.run_sync(Base.metadata.create_all)
         for table in ("telegram_channels", "monitored_posts"):
             columns = await connection.exec_driver_sql(f"PRAGMA table_info({table})")
@@ -139,9 +163,14 @@ async def init_db():
         ):
             if name not in task_columns:
                 await connection.exec_driver_sql(f"ALTER TABLE coordinator_tasks ADD COLUMN {name} {definition}")
+        if not restrictions_present:
+            await migrate_parser_cooldown(connection)
         await connection.exec_driver_sql(
             "CREATE UNIQUE INDEX IF NOT EXISTS ix_coordinator_tasks_dedup "
             "ON coordinator_tasks (task_type, dedupe_key)"
+        )
+        await connection.exec_driver_sql(
+            "CREATE INDEX IF NOT EXISTS ix_coordinator_tasks_account_load ON coordinator_tasks (account_id,status)"
         )
         columns = await connection.exec_driver_sql("PRAGMA table_info(coordinator_schedules)")
         if "account_id" not in {row[1] for row in columns}:

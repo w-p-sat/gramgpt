@@ -43,10 +43,11 @@ class AccountDialog:
 
 
 class DialogSyncError(Exception):
-    def __init__(self, category: str, retry_after: int | None = None):
+    def __init__(self, category: str, retry_after: int | None = None, *, scope=None):
         super().__init__(category)
         self.category = category
         self.retry_after = retry_after
+        self.scope = scope
 
 
 class TelegramReadGate:
@@ -60,31 +61,47 @@ class TelegramReadGate:
 _read_gate: TelegramReadGate | None = None
 
 
+def telegram_gate():
+    global _read_gate
+    loop = asyncio.get_running_loop()
+    if _read_gate is None or _read_gate.loop is not loop:
+        _read_gate = TelegramReadGate(loop)
+    return _read_gate
+
+
+def serialized_telegram_session(operation):
+    @wraps(operation)
+    async def run(phone: str, *args, **kwargs):
+        gate = telegram_gate()
+        lock = gate.sessions.setdefault(normalize_phone(phone), asyncio.Lock())
+        async with lock, gate.capacity:
+            return await operation(phone, *args, **kwargs)
+    return run
+
+
 def guarded_telegram_read(operation):
     @wraps(operation)
     async def run(phone: str, *args, **kwargs):
-        global _read_gate
-        loop = asyncio.get_running_loop()
-        if _read_gate is None or _read_gate.loop is not loop:
-            _read_gate = TelegramReadGate(loop)
-        gate = _read_gate
+        gate = telegram_gate()
         key = normalize_phone(phone)
         lock = gate.sessions.setdefault(key, asyncio.Lock())
         async with lock, gate.capacity:
             retry_after = ceil(gate.cooldowns.get(key, 0) - monotonic())
             if retry_after > 0:
-                raise DialogSyncError("rate_limit", retry_after)
+                raise DialogSyncError("rate_limit", retry_after, scope="account")
             gate.cooldowns.pop(key, None)
             try:
                 return await operation(phone, *args, **kwargs)
             except (FloodWaitError, DialogSyncError) as error:
                 if isinstance(error, DialogSyncError) and error.category != "rate_limit":
                     raise
+                if isinstance(error, DialogSyncError) and error.scope != "account":
+                    raise
                 delay = max(1, (error.retry_after if isinstance(error, DialogSyncError) else error.seconds) or 1)
                 now = monotonic()
                 gate.cooldowns = {account: until for account, until in gate.cooldowns.items() if until > now}
                 gate.cooldowns[key] = now + delay
-                raise DialogSyncError("rate_limit", delay) from None
+                raise DialogSyncError("rate_limit", delay, scope="account") from None
     return run
 
 
@@ -180,7 +197,7 @@ async def list_account_dialogs(phone: str) -> list[AccountDialog]:
     except DialogSyncError:
         raise
     except FloodWaitError as error:
-        raise DialogSyncError("rate_limit", max(1, error.seconds)) from None
+        raise DialogSyncError("rate_limit", max(1, error.seconds), scope="account") from None
     except UnauthorizedError:
         raise DialogSyncError("unauthorized") from None
     except TimeoutError:
@@ -374,6 +391,7 @@ async def read_parser_page(
         await client.disconnect()
 
 
+@serialized_telegram_session
 async def publish_recruiting_announcement(phone: str, chat_id: int, text: str, can_send, *,
                                           attachment=None, media_kind=None, text_format="plain") -> int:
     client = TelegramClient(
@@ -476,6 +494,7 @@ async def read_inbound_inquiry(phone: str, telegram_user_id: int, message_id: in
         await client.disconnect()
 
 
+@guarded_telegram_read
 async def check_telegram_account(phone: str):
     client = TelegramClient(
         str(get_session_path(phone)),
@@ -503,6 +522,7 @@ async def check_telegram_account(phone: str):
     finally:
         await client.disconnect()
 
+@guarded_telegram_read
 async def check_post_discussion(phone: str, channel: str, post_id: int):
     client = TelegramClient(
         str(get_session_path(phone)),

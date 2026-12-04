@@ -22,7 +22,7 @@ from backup_sqlite import restore
 from mailing_models import MailingProfile, MailingRun, MailingSlot
 from mailing_rules import MailingMaterialError, mailing_task_capacity
 from models import (
-    Candidate, CandidateInquiry, CoordinatorControl, CoordinatorTask, PublicationDraft, PublicationPlan,
+    Candidate, CandidateInquiry, CoordinatorTask, PublicationDraft, PublicationPlan,
     TelegramAccount, TelegramAccountChat, TelegramChat, TelegramSourcePermission,
 )
 from publication_plans_api import publication_day_bounds
@@ -791,36 +791,40 @@ class MailingAPITests(unittest.IsolatedAsyncioTestCase):
                 await self.check_rate_limit(error)
 
     async def check_rate_limit(self, error):
+        from models import CoordinatorRestriction
+
         async with self.backend() as (client, _):
             await self.seed(client)
             _, run = await self.live(client, account_ids=[1, 2])
             self.sender.reset_mock(side_effect=True)
             self.sender.side_effect = error
             await self.request(client, "POST", "/coordinator/start", base="/api")
+            scope = "chat_operation" if isinstance(error, SlowModeWaitError) else "account"
             async with asyncio.timeout(5):
                 while True:
                     async with self.sessions() as db:
-                        control = await db.get(CoordinatorControl, 1)
-                        if control:
-                            self.assertEqual(control.pause_reason, "rate_limit")
-                            self.assertGreater(control.paused_until, self.aware_now().replace(tzinfo=None))
+                        restriction = await db.scalar(select(CoordinatorRestriction))
+                        if restriction:
+                            self.assertEqual(restriction.scope, scope)
+                            self.assertGreater(restriction.retry_at, self.aware_now().replace(tzinfo=None))
                             task = await db.scalar(select(CoordinatorTask))
                             self.assertEqual((task.account_id, task.status), (1, "pending"))
                             self.assertEqual(task.last_error, "slow_mode" if isinstance(error, SlowModeWaitError) else "flood_wait")
                             break
                     await asyncio.sleep(0.05)
-            await self.request(client, "POST", "/coordinator/resume", 409, base="/api")
+            self.assertFalse((await self.request(client, "GET", "/coordinator/status", base="/api"))["paused"])
             self.sender.assert_awaited_once()
             self.assertEqual((await self.request(client, "GET", f"/runs/{run['id']}"))["counts"], {"planned": 1})
             self.sender.side_effect = None
             self.sender.return_value = 100
-            async with self.sessions() as db:
-                past = self.aware_now().replace(tzinfo=None) - timedelta(seconds=1)
-                await db.execute(update(CoordinatorControl).values(paused_until=past))
-                await db.execute(update(CoordinatorTask).values(available_at=past))
-                await db.commit()
-            await self.request(client, "POST", "/coordinator/resume", base="/api")
-            await self.await_state(client, run, "published")
+            with patch("coordinator_service.check_telegram_account", new_callable=AsyncMock,
+                       return_value={"connected": True}):
+                async with self.sessions() as db:
+                    past = self.aware_now().replace(tzinfo=None) - timedelta(seconds=1)
+                    await db.execute(update(CoordinatorRestriction).values(retry_at=past))
+                    await db.execute(update(CoordinatorTask).values(available_at=past))
+                    await db.commit()
+                await self.await_state(client, run, "published")
             self.assertEqual([call.args[0] for call in self.sender.await_args_list], ["0000001", "0000001"])
             await self.request(client, "POST", "/coordinator/emergency-stop", base="/api")
         async with self.engine.begin() as db:

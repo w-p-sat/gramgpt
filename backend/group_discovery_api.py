@@ -12,7 +12,7 @@ from sqlalchemy.dialects.sqlite import insert
 from starlette.responses import Response, StreamingResponse
 
 from group_discovery_models import AUTOMATIC_PRESET, NATIVE_BATCH, SEARCH_BOT, WEB_VERIFICATION, DiscoveredGroup, GroupSearchEvent, GroupSearchMatch, GroupSearchPreset, GroupSearchRun
-from group_discovery_service import ACTIVE, SearchFilters, SearchOptions, add_event, eligible_account, eligible_accounts, latest_native_batch, native_observations, new_run, normalized, now
+from group_discovery_service import ACTIVE, SearchFilters, SearchOptions, add_event, eligible_account, latest_native_batch, native_observations, new_run, normalized, now, rank_parser_accounts
 from models import CoordinatorTask, RecruitingSourcePolicy, TelegramAccount, TelegramChat, TelegramSourcePermission
 from parser_catalog import CATALOG, iter_target_catalog, search as search_catalog, statistics as catalog_statistics
 from parser_exports import MEDIA_TYPES, csv_line, stream_xlsx
@@ -557,17 +557,10 @@ def group_discovery_router(get_db, web_path=None, *, get_settings=None):
             blocked = {row.account_id for row in active if row.account_id is not None
                        and not row.filters.get(WEB_VERIFICATION)
                        and not (row.filters.get(SEARCH_BOT) and row.filters.get(AUTOMATIC_PRESET) == preset_id)}
-            ready = await db.scalars(eligible_accounts().with_only_columns(TelegramAccount.id)
-                                    .where(TelegramAccount.id.in_(pool), TelegramAccount.id.not_in(blocked)))
-            ready_ids = set(ready)
-            if not ready_ids:
+            ordered = await rank_parser_accounts(db, pool, active, blocked)
+            if not ordered:
                 raise HTTPException(409, "Немає вільного доступного акаунта для пошуку за пресетом")
-            workload = dict.fromkeys(ready_ids, 0)
-            for row in active:
-                if row.account_id in workload:
-                    workload[row.account_id] += len(row.queries) - row.position
             settings = await asyncio.to_thread(get_settings) if get_settings else {"task_concurrency": 2}
-            ordered = sorted((identifier for identifier in pool if identifier in ready_ids), key=workload.get)
             search = SearchOptions.model_validate({**options, "account_id": ordered[0]})
             selected = ordered[:min(settings["task_concurrency"], len(search.queries))]
             jobs = []

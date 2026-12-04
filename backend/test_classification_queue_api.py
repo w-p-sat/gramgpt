@@ -358,7 +358,9 @@ class ClassificationQueueAPITests(unittest.IsolatedAsyncioTestCase):
                 await db.refresh(retried)
                 self.assertEqual((retried.status, retried.last_error), ("failed", "timeout"))
 
-    async def test_coordinator_stops_claiming_after_telegram_rate_limit_and_restart(self):
+    async def test_coordinator_stops_claiming_after_unknown_rate_limit_and_restart(self):
+        from telegram_service import DialogSyncError
+
         coordinator = main.account_coordinator
         async with self.backend():
             await self.seed_chat_accounts()
@@ -367,7 +369,7 @@ class ClassificationQueueAPITests(unittest.IsolatedAsyncioTestCase):
                 await coordinator.enqueue_task(db, "sync")
                 claimed = await coordinator.claim_task(db)
                 self.assertEqual(claimed.id, task.id)
-                error = FloodWaitError(request=None, capture=90)
+                error = DialogSyncError("rate_limit", 90)
                 self.assertTrue(await coordinator.fail_task(db, task.id, attempt=claimed.attempts, error=error))
                 self.assertIsNone(await coordinator.claim_task(db))
 

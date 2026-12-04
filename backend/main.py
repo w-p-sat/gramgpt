@@ -44,7 +44,7 @@ from chat_sync_service import (
 )
 from monitor_service import allowed_monitor_channels, channel_monitor
 from models import (
-    CoordinatorControl, CoordinatorRoleWorkHours, CoordinatorSchedule, CoordinatorTask,
+    CoordinatorControl, CoordinatorDispatchPreference, CoordinatorRoleWorkHours, CoordinatorSchedule, CoordinatorTask,
     TelegramAccount, TelegramAccountAvailability,
     TelegramAccountWorkHours,
     TelegramChat, NeuroPreset, TelegramChannel,
@@ -164,6 +164,15 @@ async def lifespan(app: FastAPI):
             classification=BackgroundWorker(control.start, control.stop),
             coordinator=BackgroundWorker(start_dispatch_worker, stop_dispatch_worker),
         ):
+            async with AsyncSessionLocal() as db:
+                preferred = await db.get(CoordinatorDispatchPreference, 1)
+                autostart = bool(preferred and preferred.enabled and
+                                 await db.scalar(select(automation_allowed(allow_paused=True))))
+            if autostart:
+                try:
+                    await account_coordinator.start_background_worker("coordinator")
+                except CoordinatorAlreadyRunning:
+                    pass
             yield
     finally:
         channel_monitor.enqueue_classification = None
@@ -1435,11 +1444,21 @@ async def start_coordinator(db: AsyncSession = Depends(get_db)):
         await account_coordinator.start_background_worker("coordinator")
     except CoordinatorAlreadyRunning:
         raise HTTPException(status_code=409, detail="Координатор уже працює в іншому процесі") from None
+    await save_dispatch_preference(db, True)
     return await get_coordinator_status(db)
+
+
+async def save_dispatch_preference(db, enabled):
+    statement = insert(CoordinatorDispatchPreference).values(id=1, enabled=enabled)
+    await db.execute(statement.on_conflict_do_update(
+        index_elements=[CoordinatorDispatchPreference.id], set_={"enabled": enabled},
+    ))
+    await db.commit()
 
 
 @app.post("/api/coordinator/stop")
 async def stop_coordinator(db: AsyncSession = Depends(get_db)):
+    await save_dispatch_preference(db, False)
     await account_coordinator.stop_background_worker("coordinator")
     return await get_coordinator_status(db)
 
@@ -1465,6 +1484,7 @@ async def change_automation(db: AsyncSession, enabled: bool) -> None:
     if not await set_automation(db, enabled):
         raise HTTPException(status_code=409, detail="Спочатку скиньте аварійну зупинку")
     if not enabled:
+        await save_dispatch_preference(db, False)
         await stop_automation_workers()
 
 
@@ -1477,6 +1497,7 @@ async def update_automation(data: AutomationSwitch, db: AsyncSession = Depends(g
 @app.post("/api/coordinator/emergency-stop")
 async def emergency_stop_automation(db: AsyncSession = Depends(get_db)):
     await emergency_stop(db)
+    await save_dispatch_preference(db, False)
     await stop_automation_workers()
     return await get_coordinator_status(db)
 

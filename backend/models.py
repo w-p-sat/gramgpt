@@ -98,6 +98,7 @@ class CoordinatorTask(Base):
     __table_args__ = (
         CheckConstraint("status IN ('pending', 'running', 'completed', 'failed')"),
         Index("ix_coordinator_tasks_claim", "status", "priority", "id"),
+        Index("ix_coordinator_tasks_account_load", "account_id", "status"),
         Index("ix_coordinator_tasks_dedup", "task_type", "dedupe_key", unique=True),
     )
 
@@ -133,6 +134,25 @@ class CoordinatorDispatchLease(Base):
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     owner: Mapped[str] = mapped_column(String(32))
     heartbeat_at: Mapped[datetime] = mapped_column(DateTime)
+
+
+class CoordinatorDispatchPreference(Base):
+    __tablename__ = "coordinator_dispatch_preference"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    enabled: Mapped[bool] = mapped_column(Boolean, server_default="0")
+
+
+class CoordinatorRestriction(Base):
+    __tablename__ = "coordinator_restrictions"
+
+    scope: Mapped[str] = mapped_column(String(24), primary_key=True)
+    subject_id: Mapped[int] = mapped_column(primary_key=True)
+    operation: Mapped[str] = mapped_column(String(32), primary_key=True)
+    retry_at: Mapped[datetime] = mapped_column(DateTime)
+    reason: Mapped[str] = mapped_column(String(32))
+    task_id: Mapped[int | None]
+    recovered_at: Mapped[datetime | None] = mapped_column(DateTime)
 
 
 class AutomationControl(Base):

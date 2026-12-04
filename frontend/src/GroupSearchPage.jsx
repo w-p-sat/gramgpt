@@ -54,7 +54,7 @@ const defaults = {
 const labels = {
   group: 'Група', supergroup: 'Супергрупа', channel: 'Канал', open: 'Типові права дозволяють текст', limited: 'Частково обмежений',
   closed: 'Публікацію обмежено', review: 'Потребує перевірки', unavailable: 'Недоступний', running: 'Виконується',
-  paused: 'На паузі', stopped: 'Зупинено', completed: 'Завершено', started: 'Пошук створено',
+  paused: 'На паузі', stopped: 'Зупинено', disabled: 'Вимкнено', completed: 'Завершено', started: 'Пошук створено',
   ready: 'Готовий', waiting: 'Очікує виконання',
   query_completed: 'Запит завершено', account_unavailable: 'Акаунт недоступний', rate_limit: 'Telegram обмежив запити',
   web_resolved: 'Перевірено через веб',
@@ -232,7 +232,9 @@ export default function GroupSearchPage({ apiUrl }) {
   const sourceSettings = useData(request, root + '/sources/settings', revision, 15000)
   const verificationStatus = useData(request, root + '/web/verification', revision, 15000)
   const [statisticsPeriod, setStatisticsPeriod] = useState('24h')
-  const accountStats = useData(request, route(root + '/web/verification/accounts', { period: statisticsPeriod }), revision, 5000)
+  const accountStats = useData(request, route(root + '/web/verification/accounts', {
+    period: statisticsPeriod, all_accounts: true,
+  }), revision, 5000)
   const [accountStatsOffset, setAccountStatsOffset] = useState(0)
   const accountPage = Math.min(accountStatsOffset, Math.max(0, Math.ceil((accountStats.data?.length ?? 0) / pageSize) - 1) * pageSize)
   const fallbackAccount = legacyAccount || webSettings.data?.options?.verification_account
@@ -310,6 +312,7 @@ export default function GroupSearchPage({ apiUrl }) {
       const verifies = Boolean(cfg.options.verification_account)
       const turnOn = action === 'start' || action === 'resume'
       const savedBot = turnOn && verifies ? await request(root + '/web/bot').catch(() => null) : null
+      const resumeHistory = action === 'resume' && botHistoryAllowed && botHistory.data?.state === 'paused'
       const savedGrant = savedBot?.schedule
       const resumeBot = savedBot?.state === 'paused' && savedGrant?.confirmed
         && Date.parse(savedGrant.valid_until) > Date.now()
@@ -325,7 +328,7 @@ export default function GroupSearchPage({ apiUrl }) {
         }
         if (!current.running) current = await request('coordinator/start', { method: 'POST' })
         if (current.paused) {
-          if (current.pause_reason === 'rate_limit' && current.paused_until) {
+          if (current.paused_until && Date.parse(current.paused_until) > Date.now()) {
             throw new Error(botCooldown(current.paused_until))
           }
           await request('coordinator/resume', { method: 'POST' })
@@ -334,7 +337,8 @@ export default function GroupSearchPage({ apiUrl }) {
       if (action === 'start' && !(native || verifies || botEnabled || webEnabled || target.catalog_search)) {
         throw new Error('Увімкніть джерело пошуку в активному пресеті.')
       }
-      const coordinatorReady = turnOn && (native || verifies || botEnabled || resumeBot) ? prepareCoordinator() : Promise.resolve()
+      const coordinatorReady = turnOn && (native || verifies || botEnabled || resumeBot || resumeHistory)
+        ? prepareCoordinator() : Promise.resolve()
       const operations = []
       if (native || !turnOn) operations.push(coordinatorReady.then(async () => {
         const runs = await request(route(root + '/runs', { preset_id: activePreset, active_only: true, limit: 50 }))
@@ -363,6 +367,9 @@ export default function GroupSearchPage({ apiUrl }) {
       })))
       if (!turnOn) operations.push(request(root + '/web/bot').then(({ state, schedule }) =>
         ['running', 'paused'].includes(state) || schedule?.enabled ? send(`web/bot/${action}`) : null))
+      if (resumeHistory) operations.push(coordinatorReady.then(() => send('web/bot/history/start', { authorized: true })))
+      if (!turnOn) operations.push(request(root + '/web/bot/history').then(({ state }) =>
+        ['running', 'paused'].includes(state) ? send(`web/bot/history/${action}`) : null))
       if (verifies || !turnOn) operations.push(coordinatorReady.then(async () => {
         const { state } = await request(root + '/web/verification')
         const next = turnOn ? { stopped: 'start', paused: 'resume' }[state]
@@ -538,6 +545,7 @@ export default function GroupSearchPage({ apiUrl }) {
           automation_disabled: 'Автоматизацію вимкнено',
           coordinator_paused: 'Координатор на паузі',
           telegram_cooldown: `Обмеження Telegram до ${telegramDeadline(bot.data?.retry_at)}`,
+          account_cooldown: `Обмеження акаунта до ${telegramDeadline(bot.data?.retry_at)}`,
           waiting_for_task: 'Очікує завдання координатора',
         }[bot.data?.wait_reason] ?? (bot.data?.state === 'running' && bot.data?.uncertain ? 'Перевіряє відповідь'
           : bot.data?.error || bot.data?.uncertain ? 'Потрібна ручна перевірка'
@@ -664,7 +672,8 @@ export default function GroupSearchPage({ apiUrl }) {
       {accountStats.error && <p role="alert">{accountStats.error}</p>}
       {!!accountStats.data?.length && <div className="group-search-table"><table>
         <thead><tr><th>Акаунт</th><th>Стан</th><th>Призначено</th><th>Виконано</th>
-          <th>Групи за збереженими вимірами</th><th>Помилки</th><th>Обмеження</th><th>Обмеження до</th></tr></thead>
+          <th>Навантаження координатора</th><th>Групи за збереженими вимірами</th><th>Помилки</th>
+          <th>Обмеження</th><th>Автоматичне відновлення</th></tr></thead>
         <tbody>{accountStats.data.slice(accountPage, accountPage + pageSize).map(row => <tr key={row.id}>
           <td>{row.name || accounts.data?.find(item => item.id === row.id)?.name || `#${row.id}`}</td>
           <td>{displayStatus(row.state)}{row.idle_reason && <small className="block">
@@ -675,10 +684,16 @@ export default function GroupSearchPage({ apiUrl }) {
             verification: 'Перевірка кандидата', native_search: 'Внутрішній пошук',
           }[row.task_kind]}</small>}</td>
           <td>{row.assigned}</td><td>{row.completed_queries ?? row.completed}</td>
+          <td>{row.pending_tasks ?? 0} у черзі · {row.completed_tasks ?? 0} завершено
+            {row.active_task_id && <small className="block">Активне завдання №{row.active_task_id}</small>}</td>
           <td>{row.found_groups == null ? 'Немає історичних вимірів' :
             `Знайдено ${row.found_groups} · Цільові ${row.target_groups} · Повтори ${row.duplicate_groups} · Відхилено ${row.rejected_groups} · Виміряно запитів ${row.measured_queries}`}</td>
-          <td>{row.errors}</td><td>{row.limits}</td>
-          <td>{row.retry_at ? dateLabel(row.retry_at) : '—'}
+          <td>{row.errors}</td><td>{{
+            rate_limit: 'Обмеження частоти Telegram', flood_wait: 'Обмеження Telegram для акаунта',
+            slow_mode: 'Повільний режим чату',
+          }[row.restriction_reason] ?? row.limits}</td>
+          <td>{row.recovery_pending ? 'Очікує перевірки доступності'
+            : row.retry_at ? telegramDeadline(row.retry_at) : '—'}
             {row.last_limited_at && <small className="block">Останній FloodWait · {dateLabel(row.last_limited_at)}</small>}</td>
         </tr>)}</tbody>
       </table></div>}
@@ -795,6 +810,10 @@ export default function GroupSearchPage({ apiUrl }) {
         {' · '}Ліміт {bot.data.page_limit}</p>}
       {bot.data?.wait_reason === 'telegram_cooldown' && <p role="status">
         {botCooldown(bot.data.retry_at)} Після завершення обмеження натисніть «Продовжити».
+      </p>}
+      {bot.data?.wait_reason === 'account_cooldown' && <p role="status">
+        Акаунт бота має обмеження до {telegramDeadline(bot.data.retry_at)}.
+        Координатор перевірить доступність автоматично. Курсор бота збережено.
       </p>}
       {bot.data?.state === 'paused' && bot.data.dialog_ready && !bot.data.uncertain
         && bot.data.action_permission_confirmed === false && !bot.data.error && <p role="status">

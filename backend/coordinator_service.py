@@ -18,9 +18,9 @@ from sqlalchemy.orm import aliased
 from pydantic import AwareDatetime, BaseModel, Field, StrictBool
 from telethon.errors import FloodWaitError, SlowModeWaitError, UnauthorizedError
 
-from automation_control import automation_allowed
+from automation_control import account_restricted, automation_allowed, operation_restricted
 from models import (
-    CoordinatorControl, CoordinatorDispatchLease, CoordinatorRoleWorkHours,
+    CoordinatorControl, CoordinatorDispatchLease, CoordinatorRestriction, CoordinatorRoleWorkHours,
     CoordinatorSchedule, CoordinatorTask, CoordinatorTaskActivity, PublicationPlan,
     TelegramAccount, TelegramAccountAvailability, TelegramAccountWorkHours,
     TelegramAccountChat, TelegramChat, TelegramSourcePermission,
@@ -31,7 +31,7 @@ from mailing_rules import (
     mailing_plan_current, mailing_task_capacity,
 )
 from mailing_models import MailingRun, MailingSlot
-from telegram_service import DialogSyncError
+from telegram_service import DialogSyncError, check_telegram_account
 from work_hours import working_revisions
 from parser_service import eligible_for_parser_task
 from group_discovery_models import GroupSearchRun
@@ -41,6 +41,13 @@ TaskType = Literal["monitoring", "inbound", "sync", "publication", "ai_analysis"
 TaskStatus = Literal["pending", "running", "completed", "failed"]
 TaskHandler = Callable[[AsyncSession, CoordinatorTask], Awaitable[None]]
 logger = logging.getLogger(__name__)
+
+
+def account_task_load(account_id, states):
+    task = aliased(CoordinatorTask)
+    return select(func.count()).where(
+        task.account_id == account_id, task.status.in_(states),
+    ).correlate_except(task).scalar_subquery()
 DEFAULT_TASK_PRIORITIES = {
     "monitoring": 0, "inbound": 0, "sync": 0, "publication": 0, "ai_analysis": 0,
 }
@@ -298,6 +305,8 @@ class AccountCoordinator:
                 TelegramAccount.enabled.is_(True),
                 TelegramAccount.status == "connected",
                 ~active_task,
+                ~account_restricted(TelegramAccount.id, now),
+                ~operation_restricted(CoordinatorTask.chat_id, CoordinatorTask.task_type, now),
                 or_(
                     and_(CoordinatorTask.attempts == 0, CoordinatorTask.targeted.is_(False)),
                     CoordinatorTask.account_id == TelegramAccount.id,
@@ -325,7 +334,8 @@ class AccountCoordinator:
                 or_(CoordinatorTask.task_type != "publication", mailing_account_allowed()),
             )
             .correlate(CoordinatorTask)
-            .order_by(TelegramAccount.id)
+            .order_by(account_task_load(TelegramAccount.id, ("pending", "running")),
+                      account_task_load(TelegramAccount.id, ("completed",)), TelegramAccount.id)
             .limit(1)
             .scalar_subquery()
         )
@@ -423,6 +433,11 @@ class AccountCoordinator:
             CoordinatorTask.task_type.in_(RESTARTABLE_TASK_TYPES),
             and_(literal(campaign_rate_limit), retry_campaign),
         ))
+        scoped_account_wait = (isinstance(error, FloodWaitError)
+                               or isinstance(error, DialogSyncError) and error.scope == "account")
+        can_retry = or_(can_retry, and_(literal(scoped_account_wait and category == "rate_limit"),
+                                       CoordinatorTask.task_type == "group_search",
+                                       CoordinatorTask.account_id.is_not(None)))
         failed = await db.scalar(
             update(CoordinatorTask)
             .where(
@@ -447,16 +462,83 @@ class AccountCoordinator:
                 await finish_mailing_runs(db, now, plan_id=failed.publication_id)
             self._record_task_activity(db, failed, now)
         if failed is not None and category == "rate_limit":
-            pause = insert(CoordinatorControl).values(id=1, pause_reason=category, paused_until=available_at)
-            await db.execute(pause.on_conflict_do_update(
-                index_elements=[CoordinatorControl.id],
-                set_={
-                    "pause_reason": category,
-                    "paused_until": func.max(func.coalesce(CoordinatorControl.paused_until, now), pause.excluded.paused_until),
-                },
-            ))
+            await self.record_restriction(db, failed, error, now, available_at)
         await db.commit()
         return failed is not None
+
+    @staticmethod
+    async def record_restriction(db, task, error, now, retry_at):
+        if isinstance(error, SlowModeWaitError) and task.chat_id is not None:
+            scope, subject, operation, reason = "chat_operation", task.chat_id, task.task_type, "slow_mode"
+        elif task.account_id is not None and (isinstance(error, FloodWaitError)
+                or isinstance(error, DialogSyncError) and error.scope == "account"):
+            scope, subject, operation, reason = "account", task.account_id, "", "rate_limit"
+        else:
+            pause = insert(CoordinatorControl).values(id=1, pause_reason="rate_limit", paused_until=retry_at)
+            await db.execute(pause.on_conflict_do_update(
+                index_elements=[CoordinatorControl.id],
+                set_={"paused_until": func.max(func.coalesce(CoordinatorControl.paused_until, now),
+                                              pause.excluded.paused_until)},
+            ))
+            return
+        restriction = insert(CoordinatorRestriction).values(
+            scope=scope, subject_id=subject, operation=operation, retry_at=retry_at, reason=reason, task_id=task.id,
+        )
+        await db.execute(restriction.on_conflict_do_update(
+            index_elements=["scope", "subject_id", "operation"],
+            set_={"retry_at": retry_at, "reason": reason, "task_id": task.id, "recovered_at": None},
+            where=CoordinatorRestriction.retry_at < retry_at,
+        ))
+
+    async def recover_account(self, sessions):
+        instant = datetime.now(timezone.utc).replace(tzinfo=None)
+        async with sessions() as db:
+            row = (await db.execute(select(
+                CoordinatorRestriction.subject_id, CoordinatorRestriction.retry_at, TelegramAccount.phone,
+            ).join(TelegramAccount, TelegramAccount.id == CoordinatorRestriction.subject_id).where(
+                CoordinatorRestriction.scope == "account", CoordinatorRestriction.recovered_at.is_(None),
+                CoordinatorRestriction.retry_at <= instant, TelegramAccount.enabled.is_(True),
+                TelegramAccount.status == "connected", automation_allowed(),
+                ~select(CoordinatorTask.id).where(CoordinatorTask.account_id == TelegramAccount.id,
+                                                CoordinatorTask.status == "running").exists(),
+            ).order_by(CoordinatorRestriction.retry_at, TelegramAccount.id).limit(1))).first()
+        if row is None:
+            return
+        account_id, deadline, phone = row
+        result = None
+        delay = 60
+        try:
+            async with asyncio.timeout(15):
+                result = await check_telegram_account(phone)
+        except (DialogSyncError, FloodWaitError) as error:
+            delay = max(delay, getattr(error, "retry_after", None) or getattr(error, "seconds", 0))
+        except UnauthorizedError:
+            result = {"connected": False}
+        except Exception:
+            logger.warning("Не вдалося перевірити доступність акаунта після обмеження")
+        instant = datetime.now(timezone.utc).replace(tzinfo=None)
+        async with sessions() as db:
+            fields = {"retry_at": instant + timedelta(seconds=delay)} if result is None else {"recovered_at": instant}
+            updated = await db.scalar(update(CoordinatorRestriction).where(
+                CoordinatorRestriction.scope == "account", CoordinatorRestriction.subject_id == account_id,
+                CoordinatorRestriction.retry_at == deadline, CoordinatorRestriction.recovered_at.is_(None),
+                select(TelegramAccount.id).where(TelegramAccount.id == account_id,
+                    TelegramAccount.phone == phone, TelegramAccount.enabled.is_(True)).exists(),
+            ).values(**fields).returning(CoordinatorRestriction.subject_id))
+            if updated is not None and result is not None:
+                available = result["connected"]
+                availability = insert(TelegramAccountAvailability).values(
+                    account_id=account_id, state="available" if available else "unauthorized",
+                    checked_at=instant, last_success_at=instant if available else None,
+                )
+                await db.execute(availability.on_conflict_do_update(
+                    index_elements=[TelegramAccountAvailability.account_id],
+                    set_={"state": availability.excluded.state, "checked_at": instant,
+                          "last_success_at": func.coalesce(availability.excluded.last_success_at,
+                                                           TelegramAccountAvailability.last_success_at)},
+                    where=TelegramAccountAvailability.checked_at <= instant,
+                ))
+            await db.commit()
 
     def _record_task_activity(self, db: AsyncSession, task: CoordinatorTask, now: datetime) -> None:
         duration_ms = max(0, int((now - (task.started_at or now)).total_seconds() * 1000))
@@ -541,6 +623,7 @@ class AccountCoordinator:
 
     async def _dispatch(self, sessions, handlers, stop, owner: str, prepare=None) -> None:
         active = set()
+        recovery = None
         loop = asyncio.get_running_loop()
         scheduled_types = tuple(kind for kind in handlers if kind not in ("publication", "parser_read", "group_search"))
         heartbeat = loop.time()
@@ -576,6 +659,10 @@ class AccountCoordinator:
                     if prepare is not None and not stop.is_set():
                         async with sessions() as db:
                             await prepare(db, settings, slots)
+                    if not stop.is_set() and (recovery is None or recovery.done()):
+                        if recovery is not None:
+                            await self._collect_tasks((recovery,))
+                        recovery = asyncio.create_task(self.recover_account(sessions))
                     if "publication" in handlers:
                         async with sessions() as db:
                             await self.schedule_due_publication(db, owner)
@@ -597,6 +684,8 @@ class AccountCoordinator:
                     except TimeoutError:
                         pass
         finally:
+            if recovery is not None:
+                await self._collect_tasks((recovery,))
             await self._collect_tasks(active)
             async with sessions() as db:
                 await db.execute(delete(CoordinatorDispatchLease).where(
@@ -615,7 +704,11 @@ class AccountCoordinator:
                 CoordinatorDispatchLease.id == 1, CoordinatorDispatchLease.owner == owner,
             )):
                 return
-            if not await db.scalar(select(automation_allowed())):
+            now = datetime.now(timezone.utc).replace(tzinfo=None)
+            if not await db.scalar(select(and_(
+                automation_allowed(), ~account_restricted(task.account_id, now),
+                ~operation_restricted(task.chat_id, task.task_type, now),
+            ))):
                 await db.execute(update(CoordinatorTask).where(
                     CoordinatorTask.id == task.id, CoordinatorTask.status == "running",
                     CoordinatorTask.attempts == task.attempts,
@@ -632,7 +725,9 @@ class AccountCoordinator:
                 await self.finish_task(db, task.id, attempt=task.attempts, success=True)
 
     async def pause_dispatch(self, db: AsyncSession) -> None:
-        await db.execute(insert(CoordinatorControl).values(id=1, pause_reason="manual").on_conflict_do_nothing())
+        await db.execute(insert(CoordinatorControl).values(id=1, pause_reason="manual").on_conflict_do_update(
+            index_elements=[CoordinatorControl.id], set_={"pause_reason": "manual"},
+        ))
         await db.commit()
 
     async def resume_dispatch(self, db: AsyncSession) -> bool:

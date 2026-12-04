@@ -34,8 +34,8 @@ from parser_source_api import control_verification, queue_checks
 from parser_source_registry import configure, control, init, state
 from parser_web_api import bot_cursor, reconcile, router as web_router, schedule_bot_run, verification_stats, worker as web_worker
 from parser_web_search import capture, configure as configure_web, connect, control as control_web, init as init_web
-from models import CoordinatorControl, TelegramAccount, TelegramAccountChat, TelegramSourcePermission
-from sqlalchemy import event, func, insert, select, update
+from models import CoordinatorControl, CoordinatorRestriction, CoordinatorTask, CoordinatorTaskActivity, TelegramAccount, TelegramAccountChat, TelegramSourcePermission
+from sqlalchemy import delete, event, func, insert, select, update
 from automation_control import set_automation
 from telegram_service import DialogSyncError
 
@@ -56,6 +56,150 @@ def snapshot(group_id, name, rights):
 
 
 class GroupDiscoveryTests(unittest.IsolatedAsyncioTestCase):
+    async def test_dispatcher_restores_explicit_start_but_respects_manual_pause_and_stop(self):
+        async with self.backend() as (client, _):
+            self.assertTrue((await client.post("/api/coordinator/start")).json()["running"])
+            self.assertTrue((await client.post("/api/coordinator/pause")).json()["paused"])
+        async with self.backend() as (client, _):
+            status = (await client.get("/api/coordinator/status")).json()
+            self.assertTrue(status["running"])
+            self.assertEqual(status["pause_reason"], "manual")
+            self.assertFalse((await client.post("/api/coordinator/stop")).json()["running"])
+        async with self.backend() as (client, _):
+            self.assertFalse((await client.get("/api/coordinator/status")).json()["running"])
+
+    async def test_coordinator_balances_supported_pool_sizes_and_prevents_session_overlap(self):
+        coordinator = fixtures.main.account_coordinator
+        settings = {**coordinator.get_settings(), "task_queue_limit": 250}
+        async with self.backend():
+            async with self.sessions() as db:
+                db.add_all(TelegramAccount(id=i, name=f"Fixture {i}", phone=f"fixture-{i}",
+                                          status="connected", role="monitoring", enabled=False)
+                           for i in range(1, 101))
+                await db.commit()
+                for size in (1, 5, 8, 20, 50, 100):
+                    with self.subTest(size=size):
+                        await db.execute(delete(CoordinatorTask))
+                        await db.execute(update(TelegramAccount).values(enabled=TelegramAccount.id <= size))
+                        await db.commit()
+                        for seq in range(size * 2):
+                            await coordinator._insert_task(db, "sync", None, chat_id=None,
+                                                           dedupe_key=f"fixture-{seq}", settings=settings)
+                        await db.commit()
+                        counts = dict.fromkeys(range(1, size + 1), 0)
+                        claimed_ids = set()
+                        for _ in range(size * 2):
+                            task = await coordinator.claim_task(db, ("sync",))
+                            self.assertIsNotNone(task)
+                            self.assertNotIn(task.id, claimed_ids)
+                            claimed_ids.add(task.id)
+                            counts[task.account_id] += 1
+                            if size == 1 and len(claimed_ids) == 1:
+                                self.assertIsNone(await coordinator.claim_task(db, ("sync",)))
+                            await coordinator.finish_task(db, task.id, attempt=task.attempts, success=True)
+                        self.assertEqual(set(counts.values()), {2})
+
+    async def test_legacy_account_wait_keeps_owner_and_bot_checkpoint_and_recovers(self):
+        from database import migrate_parser_cooldown
+        from group_discovery_models import AUTOMATIC_PRESET, SEARCH_BOT
+        from group_discovery_service import GroupDiscovery, SearchOptions, new_run
+        from parser_web_api import bot_token, run_bot_page, store_bot_page
+        from parser_targets import TargetCriteria
+
+        coordinator = fixtures.main.account_coordinator
+        web = self.catalog.with_name("scoped_web.db")
+        init_web(web)
+        app = FastAPI()
+        app.include_router(web_router(web, self.sessions))
+        async with self.backend() as (client, _), fixtures.AsyncClient(
+            transport=fixtures.ASGITransport(app=app), base_url="http://test",
+        ) as web_client:
+            ids = (3, 4, 5, 6, 7, 8, 9, 10)
+            deadline = (now() + timedelta(hours=4)).replace(tzinfo=None)
+            stamp = now().replace(tzinfo=None)
+            async with self.sessions() as db:
+                db.add_all(TelegramAccount(id=i, name=f"Fixture {i}", phone=f"fixture-{i}",
+                                           status="connected", role="monitoring") for i in ids)
+                await db.commit()
+            preset = (await self.api(client, "POST", "/presets", 201, json={
+                "name": "Fixture", "account_id": 5, "queries": ["first", "second"],
+                "target": {"keywords": ["first", "second"]},
+            })).json()
+            await self.api(web_client, "POST", f"/web/preset/{preset['id']}")
+            async with self.sessions() as db:
+                old_task = CoordinatorTask(id=2142, task_type="group_search", account_id=9, status="pending",
+                                           attempts=1, priority=10, targeted=True, last_error="rate_limit",
+                                           available_at=deadline, created_at=stamp)
+                db.add(old_task)
+                await db.flush()
+                db.add(CoordinatorTaskActivity(task_id=2142, attempt=1, task_type="group_search", account_id=9,
+                                               status="retry", error_category="rate_limit", occurred_at=stamp,
+                                               duration_ms=0))
+                db.add(CoordinatorControl(id=1, pause_reason="rate_limit", paused_until=deadline))
+                owner = await new_run(db, SearchOptions(account_id=9, queries=["@fixture_candidate"]))
+                owner.task_id = 2142
+                bot = GroupSearchRun(id=31, account_id=5, queries=["first", "second"] + [
+                    f"unused {i}" for i in range(58)
+                ], status="paused", position=1, started_at=now().isoformat(),
+                    filters={SEARCH_BOT: 10, AUTOMATIC_PRESET: preset["id"]})
+                db.add(bot)
+                bot_id, token = bot.id, bot_token(bot)
+                await db.commit()
+            async with self.engine.begin() as connection:
+                await migrate_parser_cooldown(connection)
+            checkpoint = {"phase": "groups", "page": 3, "pages": 3, "total_pages": 11, "message": 20}
+            target = TargetCriteria(keywords=["second"])
+            store_bot_page(web, self.catalog, token, "second",
+                           [{"url": f"https://t.me/fixture_group_{i}"} for i in range(30)],
+                           checkpoint, target, {})
+            bot_cursor(web, "bot-dialog:5", {"ready": True})
+            state = (await self.api(web_client, "GET", "/web/bot")).json()
+            self.assertEqual((state["id"], state["position"], state["queries"], state["page"],
+                              state["total_pages"], state["found"]), (31, 1, 60, 3, 11, 30))
+            await self.api(web_client, "POST", "/web/bot/start", json={"authorized": True, "pages": 10})
+            self.assertEqual(bot_cursor(web, token), checkpoint)
+            async with self.sessions() as db:
+                await GroupDiscovery(coordinator).prepare(db, coordinator.get_settings(), 2)
+                claimed = await coordinator.claim_task(db, ("group_search",))
+                self.assertEqual(claimed.account_id, 5)
+                self.assertNotEqual(claimed.id, 2142)
+                claimed_id, attempt = claimed.id, claimed.attempts
+                page_four = {**checkpoint, "page": 4, "pages": 4}
+                with patch("parser_web_api.search_page", new_callable=AsyncMock, return_value=(
+                    [{"url": "https://t.me/fixture_new_group"}], page_four,
+                )) as page:
+                    bot = await db.get(GroupSearchRun, bot_id)
+                    await run_bot_page(db, claimed_id, bot, "fixture-5", target, {}, path=web, catalog=self.catalog)
+                    self.assertEqual(page.await_args.args[:3], ("fixture-5", "second", checkpoint))
+                await coordinator.finish_task(db, claimed_id, attempt=attempt, success=True)
+                await GroupDiscovery(coordinator).prepare(db, coordinator.get_settings(), 2)
+                await db.execute(update(CoordinatorTask).where(CoordinatorTask.account_id == 5,
+                                 CoordinatorTask.status == "pending").values(available_at=stamp))
+                await db.commit()
+                following = await coordinator.claim_task(db, ("group_search",))
+                await coordinator.fail_task(db, following.id, attempt=following.attempts,
+                                            error=FloodWaitError(request=None, capture=60))
+                self.assertIsNone(await db.get(CoordinatorControl, 1))
+                self.assertEqual((await db.get(CoordinatorTask, 2142)).account_id, 9)
+                await GroupDiscovery(coordinator).recover(db)
+                self.assertEqual((await db.get(GroupSearchRun, bot_id)).status, "running")
+                self.assertEqual((await db.get(GroupSearchRun, owner.id)).status, "running")
+                await db.execute(update(CoordinatorRestriction).where(CoordinatorRestriction.subject_id == 9)
+                                 .values(retry_at=stamp))
+                await db.execute(update(CoordinatorTask).where(CoordinatorTask.id == 2142).values(available_at=stamp))
+                await db.commit()
+                self.assertIsNone(await coordinator.claim_task(db, ("group_search",)))
+            with patch("coordinator_service.check_telegram_account", new_callable=AsyncMock,
+                       return_value={"connected": True}) as probe:
+                await coordinator.recover_account(self.sessions)
+                probe.assert_awaited_once_with("fixture-9")
+            async with self.sessions() as db:
+                resumed = await coordinator.claim_task(db, ("group_search",))
+                self.assertEqual((resumed.id, resumed.account_id), (2142, 9))
+                self.assertIsNotNone(await db.get(CoordinatorRestriction, ("account", 5, "")))
+            self.assertEqual(bot_cursor(web, token), page_four)
+            state = (await self.api(web_client, "GET", "/web/bot")).json()
+            self.assertEqual((state["position"], state["page"], state["found"]), (1, 4, 31))
     async def test_bot_history_reads_existing_messages_and_queues_unique_groups(self):
         from parser_search_bot import HISTORY_BATCH, HISTORY_PROVIDER
 
@@ -1333,6 +1477,29 @@ class MetadataTests(unittest.TestCase):
 
 
 class TelegramAdapterTests(unittest.IsolatedAsyncioTestCase):
+    async def test_independent_modules_share_the_session_lock(self):
+        from telegram_service import guarded_telegram_read, serialized_telegram_session
+
+        entered, release, write_entered = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+        @guarded_telegram_read
+        async def read(_phone):
+            entered.set()
+            await release.wait()
+
+        @serialized_telegram_session
+        async def write(_phone):
+            write_entered.set()
+
+        async with asyncio.TaskGroup() as tasks:
+            tasks.create_task(read("123456"))
+            await entered.wait()
+            tasks.create_task(write("+123456"))
+            await asyncio.sleep(0)
+            self.assertFalse(write_entered.is_set())
+            release.set()
+        self.assertTrue(write_entered.is_set())
+
     async def test_bot_recovers_reserved_query_from_sqlite_without_sending(self):
         from parser_search_bot import BotProtocolError, CHANNEL_BUTTONS, GROUP_BUTTONS, callback, emoji_labels, page_numbers, search_page
         from parser_web_api import bot_cursor

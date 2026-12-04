@@ -7,10 +7,10 @@ from pydantic import BaseModel, Field, field_validator, model_validator
 from sqlalchemy import func, or_, select, update
 from sqlalchemy.dialects.sqlite import insert
 
-from automation_control import automation_allowed
+from automation_control import account_restricted, automation_allowed
 from group_discovery_models import AUTOMATIC_PRESET, NATIVE_BATCH, SEARCH_BOT, WEB_VERIFICATION, DiscoveredGroup, GroupSearchEvent, GroupSearchMatch, GroupSearchPreset, GroupSearchRun
 from group_discovery_telegram import GroupSearchInterrupted, discover_public_groups
-from models import CoordinatorTask, CoordinatorTaskActivity, TelegramAccount, TelegramAccountAvailability
+from models import CoordinatorRestriction, CoordinatorTask, CoordinatorTaskActivity, TelegramAccount, TelegramAccountAvailability
 from parser_catalog import CATALOG, lookup_usernames, search as search_catalog
 from parser_service import write_transaction
 from parser_targets import TARGET_GROUPS, TargetCriteria, assess
@@ -137,6 +137,34 @@ async def eligible_account(db, account_id):
     return await db.scalar(eligible_accounts().where(TelegramAccount.id == account_id))
 
 
+async def rank_parser_accounts(db, pool, runs, blocked=()):
+    from coordinator_service import account_task_load
+
+    candidates = (await db.execute(eligible_accounts().with_only_columns(
+        TelegramAccount.id, account_task_load(TelegramAccount.id, ("pending", "running")).label("assigned"),
+        account_task_load(TelegramAccount.id, ("completed",)).label("completed"),
+    ).where(
+        TelegramAccount.id.in_(pool), TelegramAccount.id.not_in(blocked),
+        ~account_restricted(TelegramAccount.id, now().replace(tzinfo=None)),
+    ))).all()
+    load = dict.fromkeys((row.id for row in candidates), 0)
+    for run in runs:
+        if run.account_id in load:
+            load[run.account_id] += len(run.queries) - run.position
+    return [row.id for row in sorted(candidates, key=lambda row: (load[row.id], row.assigned, row.completed, row.id))]
+
+
+def recoverable_parser_retry():
+    return select(CoordinatorTask.id).where(
+        CoordinatorTask.id == GroupSearchRun.task_id, CoordinatorTask.status == "pending",
+        CoordinatorTask.last_error == "rate_limit", CoordinatorTask.account_id == GroupSearchRun.account_id,
+        select(CoordinatorRestriction.subject_id).where(
+            CoordinatorRestriction.scope == "account", CoordinatorRestriction.subject_id == GroupSearchRun.account_id,
+            CoordinatorRestriction.task_id == CoordinatorTask.id,
+        ).correlate(GroupSearchRun, CoordinatorTask).exists(),
+    ).correlate(GroupSearchRun).exists()
+
+
 async def native_observations(db, run):
     observations = run.counters.get("group_observations")
     if observations is not None:
@@ -210,6 +238,7 @@ class GroupDiscovery:
     async def recover(self, db):
         recovered = await db.scalars(update(GroupSearchRun).where(
             GroupSearchRun.status == "running",
+            ~recoverable_parser_retry(),
             func.coalesce(func.json_extract(GroupSearchRun.filters, "$._bot_schedule.enabled"), False).is_(False),
         )
                                      .values(status="paused").returning(GroupSearchRun))
@@ -249,6 +278,7 @@ class GroupDiscovery:
                                        NATIVE_BATCH: f"scheduled:{run.id}:{run.started_at}"}
         runs = await db.scalars(select(GroupSearchRun).outerjoin(CoordinatorTask, GroupSearchRun.task_id == CoordinatorTask.id)
             .where(GroupSearchRun.status == "running",
+                   ~account_restricted(GroupSearchRun.account_id, timestamp.replace(tzinfo=None)),
                    (GroupSearchRun.task_id.is_(None)) | CoordinatorTask.status.in_(("failed", "completed"))).order_by(
             func.coalesce(func.json_extract(GroupSearchRun.counters, "$.dispatched_at"), GroupSearchRun.started_at),
             GroupSearchRun.id,

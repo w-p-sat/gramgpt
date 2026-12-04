@@ -16,13 +16,13 @@ from sqlalchemy import func, select, true, update
 
 from automation_control import automation_allowed, coordinator_pause_condition
 from group_discovery_models import AUTOMATIC_PRESET, BOT_HISTORY, SEARCH_BOT, WEB_VERIFICATION, DiscoveredGroup, GroupSearchEvent, GroupSearchPreset, GroupSearchRun
-from group_discovery_service import ACTIVE, SearchFilters, SearchOptions, add_event, eligible_account, eligible_accounts, latest_native_batch, native_observations, new_run
+from group_discovery_service import ACTIVE, SearchFilters, SearchOptions, add_event, eligible_account, eligible_accounts, latest_native_batch, native_observations, new_run, rank_parser_accounts, recoverable_parser_retry
 from group_discovery_telegram import GroupSearchInterrupted
 from parser_search_bot import BOT_PROVIDER, HISTORY_PROVIDER, BotProtocolError, my_quota, prepare_dialog, read_history_batch, resumable, search_page
 from parser_catalog import CATALOG, import_rows, iter_target_catalog, lookup_usernames
 from parser_dispatch import run_periodic
 from parser_service import write_transaction
-from models import CoordinatorControl, CoordinatorTask, CoordinatorTaskActivity, TelegramAccount, TelegramAccountAvailability
+from models import CoordinatorControl, CoordinatorRestriction, CoordinatorTask, CoordinatorTaskActivity, TelegramAccount, TelegramAccountAvailability
 from parser_source_api import control_verification
 from parser_web_providers import KEYLESS, PROVIDERS, UNAVAILABLE, username
 from parser_web_search import (
@@ -415,7 +415,7 @@ class HistoryStart(BaseModel):
 
 async def bot_cooldown(db):
     pause = await db.scalar(select(CoordinatorControl).where(
-        coordinator_pause_condition(), CoordinatorControl.pause_reason == "rate_limit",
+        coordinator_pause_condition(), CoordinatorControl.paused_until > now().replace(tzinfo=None),
     ))
     return pause.paused_until.replace(tzinfo=timezone.utc) if pause and pause.paused_until else None
 
@@ -457,6 +457,11 @@ def router(path=WEB_DB, sessions=None, *, dispatch_ready=None):
                 retry_at = await bot_cooldown(db)
                 if retry_at:
                     execution.update(wait_reason="telegram_cooldown", retry_at=retry_at)
+                else:
+                    restriction = await db.get(CoordinatorRestriction, ("account", run.account_id, ""))
+                    if restriction and not restriction.recovered_at:
+                        execution.update(wait_reason="account_cooldown",
+                                         retry_at=restriction.retry_at.replace(tzinfo=timezone.utc))
             return {**stats, **execution, "id": run.id if run else None, "state": run.status if run else "stopped",
                     "position": run.position if run else 0, "queries": len(run.queries) if run else 0,
                     "keyword": run.queries[run.position] if run and run.position < len(run.queries) else None,
@@ -828,22 +833,40 @@ def router(path=WEB_DB, sessions=None, *, dispatch_ready=None):
         return await read_verification_stats(period=period)
 
     @api.get("/verification/accounts")
-    async def verification_account_stats(period: StatisticsPeriod = "24h"):
+    async def verification_account_stats(period: StatisticsPeriod = "24h", all_accounts: bool = False):
         config = await asyncio.to_thread(verification_state, path)
         identifiers = verification_accounts(json.loads(config["options"]))
-        if not sessions or not identifiers:
+        if not sessions:
             return []
         at = now().replace(tzinfo=None)
         since = statistics_since(period)
         activity_period = () if since is None else (CoordinatorTaskActivity.occurred_at >= since.replace(tzinfo=None),)
         async with sessions() as db:
+            if all_accounts:
+                identifiers = list(await db.scalars(select(TelegramAccount.id)
+                                   .where(TelegramAccount.status == "connected").order_by(TelegramAccount.id)))
+            if not identifiers:
+                return []
+            restrictions = {row.subject_id: row for row in await db.scalars(select(CoordinatorRestriction).where(
+                CoordinatorRestriction.scope == "account", CoordinatorRestriction.recovered_at.is_(None),
+                CoordinatorRestriction.subject_id.in_(identifiers),
+            ))}
+            workload = {row.account_id: row for row in (await db.execute(select(
+                CoordinatorTask.account_id,
+                func.count().filter(CoordinatorTask.status == "pending").label("pending"),
+                func.max(CoordinatorTask.id).filter(CoordinatorTask.status == "running").label("active_id"),
+                func.max(CoordinatorTask.task_type).filter(CoordinatorTask.status == "running").label("active_type"),
+                func.count().filter(CoordinatorTask.status == "completed").label("completed"),
+            ).where(CoordinatorTask.account_id.in_(identifiers)).group_by(CoordinatorTask.account_id))).all()}
             runs = list(await db.scalars(select(GroupSearchRun).where(
                 GroupSearchRun.account_id.in_(identifiers), GroupSearchRun.status.in_(ACTIVE),
             )))
-            retry_tasks = dict((await db.execute(select(CoordinatorTask.account_id, func.max(CoordinatorTask.available_at))
-                         .where(CoordinatorTask.account_id.in_(identifiers), CoordinatorTask.task_type == "group_search",
-                                CoordinatorTask.last_error == "rate_limit", CoordinatorTask.available_at > at)
-                         .group_by(CoordinatorTask.account_id))).all())
+            retry_tasks = {}
+            for task in await db.scalars(select(CoordinatorTask).where(
+                CoordinatorTask.account_id.in_(identifiers), CoordinatorTask.available_at > at,
+                CoordinatorTask.last_error.in_(("rate_limit", "flood_wait", "slow_mode")),
+            ).order_by(CoordinatorTask.available_at.desc(), CoordinatorTask.id.desc())):
+                retry_tasks.setdefault(task.account_id, task)
             running_ids = set(await db.scalars(select(CoordinatorTask.id).where(
                 CoordinatorTask.account_id.in_(identifiers), CoordinatorTask.task_type == "group_search",
                 CoordinatorTask.status == "running",
@@ -879,7 +902,7 @@ def router(path=WEB_DB, sessions=None, *, dispatch_ready=None):
             ready_ids = set(await db.scalars(eligible_accounts().with_only_columns(TelegramAccount.id)
                                            .where(TelegramAccount.id.in_(identifiers))))
             states = {row.id: row for row in (await db.execute(select(
-                TelegramAccount.id, TelegramAccount.name, TelegramAccount.status,
+                TelegramAccount.id, TelegramAccount.name, TelegramAccount.status, TelegramAccount.enabled,
                 TelegramAccountAvailability.state, TelegramAccountAvailability.checked_at,
             ).select_from(TelegramAccount).outerjoin(TelegramAccountAvailability)
                 .where(TelegramAccount.id.in_(identifiers)))).all()}
@@ -896,7 +919,10 @@ def router(path=WEB_DB, sessions=None, *, dispatch_ready=None):
             for account in identifiers:
                 assigned = runs_by_account.get(account, ())
                 ready = account in ready_ids
-                retry = retry_tasks.get(account)
+                restriction = restrictions.get(account)
+                retry_task = retry_tasks.get(account)
+                retry = restriction.retry_at if restriction else retry_task.available_at if retry_task else None
+                load = workload.get(account)
                 counts = stats.get(account)
                 metrics = measured.get(account)
                 state = states.get(account)
@@ -915,8 +941,9 @@ def router(path=WEB_DB, sessions=None, *, dispatch_ready=None):
                     "unauthorized": "Потрібно повторно авторизувати акаунт Telegram.",
                     "account_unavailable": "Перевірте доступність і стан авторизації акаунта.",
                 }.get(event.category if event else None, "Пошукове завдання призупинено.")
-                results.append({"id": account, "state": "rate_limit" if retry else "unavailable" if not ready
-                                else "running" if any(run.task_id in running_ids for run in assigned)
+                results.append({"id": account, "state": "disabled" if state and not state.enabled
+                                else "rate_limit" if retry else "unavailable" if not ready
+                                else "running" if load and load.active_id
                                 else "waiting" if any(run.status == "running" for run in assigned)
                                 else "paused" if assigned else "ready",
                                 "assigned": sum(len(run.queries) - run.position for run in assigned),
@@ -933,6 +960,13 @@ def router(path=WEB_DB, sessions=None, *, dispatch_ready=None):
                                 "authorization": state.status if state else None,
                                 "availability": state.state if state else None,
                                 "task_kind": task_kind,
+                                "active_task_id": load.active_id if load else None,
+                                "active_task_type": load.active_type if load else None,
+                                "pending_tasks": load.pending if load else 0,
+                                "completed_tasks": load.completed if load else 0,
+                                "restriction_reason": (restriction.reason if restriction else
+                                                       retry_task.last_error if retry_task else None),
+                                "recovery_pending": bool(restriction and restriction.retry_at <= at),
                                 "retry_at": retry.replace(tzinfo=timezone.utc) if retry else None,
                                 "last_limited_at": last_limits[account].replace(tzinfo=timezone.utc)
                                 if account in last_limits else None,
@@ -1237,10 +1271,10 @@ async def run_bot_page(db, task_id, run, phone, target, filters, *, path=None, c
             if history:
                 links, cursor = await read_history_batch(phone, cursor, can_continue)
             else:
-                if not cursor.get("inflight") and not cursor.get("phase"):
+                if not cursor.get("inflight"):
                     service_blocked, unresolved = await unresolved_bot_words(db, path)
                     await db.rollback()
-                    if service_blocked or keyword.casefold() in unresolved:
+                    if service_blocked or (not cursor.get("phase") and keyword.casefold() in unresolved):
                         raise BotProtocolError("service_limit" if service_blocked else "previous_unconfirmed_action")
                 links, cursor = await search_page(phone, keyword, cursor, reserve, can_continue, prepare=prepare,
                                                   authorize_action=authorize_action, observe_quota=observe_quota)
@@ -1507,9 +1541,7 @@ async def reconcile(sessions, path, catalog, *, batch_limit=10):
         if slots <= 0:
             return
         blocked = verification_busy_accounts(runs, options.get("preset_id"))
-        ready = set(await db.scalars(eligible_accounts().with_only_columns(TelegramAccount.id)
-                                     .where(TelegramAccount.id.in_(accounts))))
-        available = [account for account in accounts if account in ready and account not in blocked]
+        available = await rank_parser_accounts(db, accounts, runs, blocked)
         if not available:
             return
         checked = {query[1:].lower() for run in runs for query in run.queries if query.startswith("@")}
@@ -1545,12 +1577,8 @@ async def reconcile(sessions, path, catalog, *, batch_limit=10):
                 fresh_catalog = (name for name in catalog_names if name in catalog_set)
                 names = [name for pair in zip_longest(names, fresh_catalog) for name in pair if name is not None]
         if len(available) > slots:
-            last_runs = dict((await db.execute(select(GroupSearchRun.account_id, func.max(GroupSearchRun.id))
-                .where(GroupSearchRun.account_id.in_(available),
-                       func.json_extract(GroupSearchRun.filters, "$." + WEB_VERIFICATION).is_(True))
-                .group_by(GroupSearchRun.account_id))).all())
             required = {owners[name] for name in names if name in owners}
-            available.sort(key=lambda account: (account not in required, last_runs.get(account, 0)))
+            available.sort(key=lambda account: account not in required)
             available = available[:slots]
         for account, names in distribute_candidates(available, names, owners).items():
             if not names:
@@ -1599,16 +1627,23 @@ async def worker(sessions, path=WEB_DB, catalog=CATALOG, *, get_settings=None):
     await asyncio.to_thread(init, path)
     current = await asyncio.to_thread(verification_state, path)
     batches = await asyncio.to_thread(verification_batches, path, current)
-    if current["state"] == "running" and (current["run_id"] or batches):
+    retrying = set()
+    if batches:
+        async with sessions() as db:
+            retrying = set(await db.scalars(select(GroupSearchRun.id).where(
+                GroupSearchRun.id.in_([run_id for run_id, _ in batches]),
+                GroupSearchRun.status == "running", recoverable_parser_retry(),
+            )))
+    if current["state"] == "running" and (current["run_id"] or batches) and not retrying:
         await asyncio.to_thread(verification_state, path, "paused")
     for run_id, started_at in batches:
-        if run_id == current["run_id"]:
+        if run_id == current["run_id"] or run_id in retrying:
             continue
         async with sessions() as db:
             batch = await db.get(GroupSearchRun, run_id)
         if batch and batch.started_at == started_at:
             await control_verification(sessions, run_id, "pause")
-    if current["run_id"]:
+    if current["run_id"] and current["run_id"] not in retrying:
         async with sessions() as db:
             run = await db.get(GroupSearchRun, current["run_id"])
             legacy = run and not current["run_started_at"]
