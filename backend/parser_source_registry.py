@@ -163,6 +163,10 @@ def save_findings(db, name, findings, auto_licensed=False):
             continue
         restricted = any(word in finding.declared_license.lower() for word in ("-nc", "noncommercial", "non-commercial", "all rights reserved"))
         kind = source_kind(name, finding.file, finding.username, finding.format, finding.declared_license)
+        if kind == "telegram_reference" and db.execute(
+                "SELECT 1 FROM source WHERE provider=? AND username=? AND file='' AND format='link' LIMIT 1",
+                (name, finding.username)).fetchone():
+            continue
         initial = "unavailable" if restricted else "rejected" if kind == "telegram_reference" else "review"
         key = db.execute("""INSERT INTO source(provider,title,page,file,format,username,declared_license,found_at,state)
                             VALUES(?,?,?,?,?,?,?,?,?)""",

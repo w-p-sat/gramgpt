@@ -300,12 +300,20 @@ class GroupDiscovery:
                 cached = cached.where(func.json_extract(DiscoveredGroup.metadata_json, "$.checked_account_id") == account_id)
             recent = set(await db.scalars(cached))
         criteria = filters.model_dump()
+        search_metrics = dict.fromkeys(("cached", "owned_elsewhere", "filtered"), 0)
 
         def inspect_candidate(peer_id, title, name, kind):
-            if peer_id in recent or owners.get(name.lower(), account_id) != account_id:
+            if peer_id in recent:
+                search_metrics["cached"] += 1
+                return False
+            if owners.get(name.lower(), account_id) != account_id:
+                search_metrics["owned_elsewhere"] += 1
                 return False
             outcome, _ = assess({"title": title, "username": name, "kind": kind}, target, criteria, public=True)
-            return outcome not in {"irrelevant", "rejected"}
+            if outcome in {"irrelevant", "rejected"}:
+                search_metrics["filtered"] += 1
+                return False
+            return True
 
         def needs_details(snapshot):
             language, _ = thematic_fields(snapshot["title"], None)
@@ -379,6 +387,7 @@ class GroupDiscovery:
                     **({"diagnose": diagnose} if direct else {}),
                     **({"global_groups": True} if target and target.telegram_search == "global" and not direct and not expected else {}),
                     **({"inspect_candidate": inspect_candidate} if coordinated and target else {}),
+                    **({"search_metrics": search_metrics} if coordinated else {}),
                     **({"needs_details": needs_details} if target and not filters.check_rights else {}),
                     **({"catalog_usernames": [row["username"] for row in candidates]} if candidates and not direct else {}),
                 )
@@ -511,6 +520,7 @@ class GroupDiscovery:
                        "target_irrelevant", "target_rejected")
         counts["query_metrics"] = {**counts.get("query_metrics", {}), str(position): {
             "at": now().isoformat(),
+            **({"telegram": search_metrics} if "returned" in search_metrics else {}),
             **{key: counts.get(key, 0) - run.counters.get(key, 0) for key in metric_keys},
         }}
         add_event(db, run, "query_completed")

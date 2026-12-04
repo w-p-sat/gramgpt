@@ -1203,20 +1203,24 @@ class TelegramAdapterTests(unittest.IsolatedAsyncioTestCase):
 
         fake = AsyncMock()
         fake.is_user_authorized.return_value = True
-        fake.get_messages.return_value = [
-            SimpleNamespace(id=32, out=False, raw_text="Группы\n1/1\nAstronomy · @sky_group",
-                            buttons=[], get_entities_text=lambda _: []),
-        ]
+        intermediate = SimpleNamespace(id=31, out=False, raw_text="Channels\n@not_a_group",
+                                       buttons=[], get_entities_text=lambda _: [])
+        confirmed = SimpleNamespace(id=31, out=False, raw_text="Группы\n1/1\nAstronomy · @sky_group",
+                                    buttons=[], get_entities_text=lambda _: [])
+        fake.get_messages.side_effect = [[intermediate], [confirmed], [intermediate]]
         reserve = AsyncMock()
         checkpoint = {"phase": "filter", "pages": 0, "inflight": True,
                       "pending": {"action": "filter", "threshold": 31}}
-        with patch("parser_search_bot.TelegramClient", return_value=fake):
+        with (patch("parser_search_bot.TelegramClient", return_value=fake),
+              patch("parser_search_bot.REPLY_POLL_INTERVAL", 0)):
             links, next_state = await search_page("000971", "fixture", checkpoint, reserve, AsyncMock(return_value=True))
-            fake.get_messages.return_value[0].raw_text = "Channels\n@not_a_group"
-            with self.assertRaisesRegex(BotProtocolError, "group_filter_unconfirmed"):
+            with patch("parser_search_bot.REPLY_TIMEOUT", 1), patch("parser_search_bot.REPLY_POLL_INTERVAL", 2), \
+                    self.assertRaisesRegex(BotProtocolError, "group_filter_unconfirmed"):
                 await search_page("000971", "fixture", checkpoint, reserve, AsyncMock(return_value=True))
         fake.send_message.assert_not_awaited()
-        self.assertEqual(reserve.await_args.args[0]["response"]["id"], 32)
+        fake.assert_not_awaited()
+        self.assertEqual(fake.get_messages.await_count, 3)
+        self.assertTrue(reserve.await_args.args[0]["response"]["edited"])
         self.assertEqual([link["url"] for link in links], ["https://t.me/sky_group"])
         self.assertEqual((next_state["pages"], next_state["total_pages"]), (1, 1))
         for variant in ("➡️", "➡︎", "→", "➜"):
@@ -1246,10 +1250,13 @@ class TelegramAdapterTests(unittest.IsolatedAsyncioTestCase):
     async def test_global_search_sets_groups_only(self):
         client = AsyncMock(return_value=SimpleNamespace(chats=[]))
         client.is_user_authorized.return_value = True
+        metrics = {}
         with patch("group_discovery_telegram.TelegramClient", return_value=client):
-            self.assertEqual(await discover_public_groups("000001", query="Synthetic topic", global_groups=True), [])
+            self.assertEqual(await discover_public_groups("000001", query="Synthetic topic", global_groups=True,
+                                                         search_metrics=metrics), [])
         self.assertIsInstance(client.await_args.args[0], SearchGlobalRequest)
         self.assertTrue(client.await_args.args[0].groups_only)
+        self.assertEqual(metrics, {"returned": 0, "excluded": 0})
 
     async def test_search_uses_public_metadata_only(self):
         entity = Channel(123, "Synthetic", None, now(), megagroup=True, left=True, access_hash=42, username="synthetic",

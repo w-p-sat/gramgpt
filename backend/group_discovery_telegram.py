@@ -107,11 +107,14 @@ async def inspect_channel(client, entity, check_rights, needs_details=None):
 async def discover_public_groups(
     phone, *, query=None, username=None, limit=20, kinds=("supergroup",), check_rights=True, can_continue=None,
     catalog_usernames=(), diagnose=None, global_groups=False, inspect_candidate=None, needs_details=None,
+    search_metrics=None,
 ):
     client = TelegramClient(
         str(get_session_path(phone)), TELEGRAM_API_ID, TELEGRAM_API_HASH,
         receive_updates=False, flood_sleep_threshold=0, request_retries=0,
     )
+    if search_metrics is not None:
+        search_metrics["excluded"] = 0
     try:
         await client.connect()
         if not await client.is_user_authorized():
@@ -152,6 +155,8 @@ async def discover_public_groups(
                                                            offset_peer=InputPeerEmpty(), offset_id=0, limit=limit))
             else:
                 result = await client(SearchRequest(q=query, limit=limit))
+            if search_metrics is not None:
+                search_metrics["returned"] = len(result.chats)
             candidates = []
             for name in catalog_usernames:
                 if can_continue and not await can_continue():
@@ -167,14 +172,21 @@ async def discover_public_groups(
         public = {}
         for entity in entities:
             if not isinstance(entity, Channel) or not active_username(entity):
+                if search_metrics is not None:
+                    search_metrics["excluded"] += 1
                 continue
             if not entity.megagroup and not entity.broadcast:
+                if search_metrics is not None:
+                    search_metrics["excluded"] += 1
                 continue
             kind = "supergroup" if entity.megagroup else "channel"
+            if username is None and kind not in kinds:
+                if search_metrics is not None:
+                    search_metrics["excluded"] += 1
+                continue
             if inspect_candidate and not inspect_candidate(get_peer_id(entity), entity.title, active_username(entity), kind):
                 continue
-            if username is not None or kind in kinds:
-                public[get_peer_id(entity)] = entity
+            public[get_peer_id(entity)] = entity
         snapshots = []
         for entity in list(public.values())[:limit]:
             if can_continue and not await can_continue():

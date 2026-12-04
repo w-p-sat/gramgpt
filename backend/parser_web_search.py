@@ -138,7 +138,7 @@ def init(path=WEB_DB):
             db.execute("BEGIN IMMEDIATE")
             if "free_account" not in {row["name"] for row in db.execute("PRAGMA table_info(engine)")}:
                 db.execute("ALTER TABLE engine ADD COLUMN free_account INTEGER NOT NULL DEFAULT 0")
-                db.execute("UPDATE engine SET free_account=1 WHERE enabled=1 AND secret IS NOT NULL")
+                db.executemany("UPDATE engine SET enabled=0 WHERE id=?", ((provider,) for provider in PROVIDERS if provider not in KEYLESS))
             db.executemany("INSERT OR IGNORE INTO engine(id,cap) VALUES(?,?)",
                            ((key, provider[1]) for key, provider in PROVIDERS.items()))
             # A reservation may have reached the upstream before a restart. Do not send it again in this cycle.
@@ -223,14 +223,17 @@ def status(path=WEB_DB):
         config["options"] = json.loads(config["options"])
         caps = provider_caps(config["options"])
         preset_id = config["options"].get("preset_id")
+        instant = now()
         engines = []
         for row in db.execute("SELECT * FROM engine ORDER BY id"):
             name, maximum, period, terms = PROVIDERS[row["id"]]
             used = usage(db, row["id"])
-            remaining = max(0, row["cap"] - used)
-            if caps is not None:
-                remaining = min(remaining, max(0, caps.get(row["id"], 0) - preset_usage(db, row["id"], preset_id)))
-            if row["status"] in {"quota", "local_quota"} and row["retry_after"] and row["retry_after"] > now().isoformat():
+            local_remaining = max(0, row["cap"] - used)
+            preset_cap = caps.get(row["id"], 0) if caps is not None else None
+            used_by_preset = preset_usage(db, row["id"], preset_id) if preset_cap is not None else None
+            preset_remaining = max(0, preset_cap - used_by_preset) if preset_cap is not None else None
+            remaining = min(local_remaining, preset_remaining) if preset_remaining is not None else local_remaining
+            if row["status"] in {"quota", "local_quota"} and row["retry_after"] and row["retry_after"] > instant.isoformat():
                 remaining = 0
             elif row["id"] == "tavily" and row["remaining_remote"] is not None:
                 remaining = min(remaining, max(0, row["remaining_remote"]))
@@ -246,6 +249,12 @@ def status(path=WEB_DB):
                             "enabled": bool(row["enabled"]), "has_key": row["secret"] is not None, "cap": row["cap"],
                             "free_account": bool(row["free_account"]),
                             "used": used, "remaining": remaining, "status": row["status"], "new_groups": new,
+                            "local_remaining": local_remaining, "preset_cap": preset_cap, "preset_used": used_by_preset,
+                            "preset_remaining": preset_remaining, "local_reset_at": quota_reset(row["id"], instant) if period == "month" else None,
+                            "reported_remote_remaining": row["remaining_remote"] if row["status"] != "local_quota" else None,
+                            "retry_after": row["retry_after"],
+                            "next_retry_at": row["retry_after"] if row["retry_after"]
+                            and instant.isoformat() < row["retry_after"] < "9999" else None,
                             "last_success_at": last_ok, "errors": errors,
                             "found_candidates": found, "duplicates": duplicates, "verified_groups": verified})
         scan = current_scan(db, config["options"])
@@ -261,13 +270,13 @@ def status(path=WEB_DB):
                     AND state IN ('pending','sending') ORDER BY position LIMIT 1""", (scan["id"], key)).fetchone()
                 progress[key] = {"processed": totals.get("done", 0), "cached": totals.get("cached", 0),
                                  "interrupted": totals.get("interrupted", 0),
+                                 **({"deferred_by_quota": totals["preset_quota"]} if totals.get("preset_quota") else {}),
                                  "remaining": totals.get("pending", 0) + totals.get("sending", 0),
                                  "current": current[0].removeprefix("site:t.me ") if current else None}
             else:
                 planned = choices_for(key, config["options"])
                 progress[key] = {"processed": 0, "cached": 0, "interrupted": 0,
                                  "remaining": len(planned), "current": planned[0].removeprefix("site:t.me ") if planned else None}
-            engine["retry_after"] = db.execute("SELECT retry_after FROM engine WHERE id=?", (key,)).fetchone()[0]
         return {**config, "engines": engines, "progress": progress,
                 "waiting_for_cycle": bool(config["state"] == "running" and config["next_at"]
                                           and config["next_at"] > now().isoformat()
@@ -803,7 +812,7 @@ def engine_tick(path, catalog, row, scan_id, at, options, selected, target, caps
             return
         if usage(db, provider) >= row["cap"]:
             with db:
-                update_engine(db, provider, "local_quota", remaining=0, until=quota_reset(provider, at))
+                update_engine(db, provider, "local_quota", until=quota_reset(provider, at))
             return
         if caps is not None and preset_usage(db, provider, preset_id) >= caps[provider]:
             with db:

@@ -160,15 +160,20 @@ function EngineForm({ engine, save, busy, accountRequired, progress, checkUsage 
     <p>{engine.enabled ? 'Підключено' : accountRequired && !engine.has_key ? 'Потрібен API-ключ' : 'Вимкнено'} ·
       Кандидатів в історії {engine.found_candidates ?? 0} · Перевірених імен груп {engine.verified_groups ?? 0} ·
       Повторів {engine.duplicates ?? 0}</p>
-    <p>{labels[engine.status]} · Використано тут: {engine.used} · Залишок ліміту: {engine.remaining}
-      {' · '}Вперше додано в каталог: {engine.new_groups} · {engine.period === 'month' ? 'місячний ліміт' : 'загальний ліміт'}</p>
+    <p>{labels[engine.status]} · Вперше додано в каталог: {engine.new_groups}</p>
+    <p>Локальний ліміт GramGPT · використано {engine.used}/{engine.cap} · залишок {engine.local_remaining}
+      {engine.local_reset_at ? ` · оновлення ${dateLabel(engine.local_reset_at)}` : ' · без планового оновлення'}</p>
+    {engine.preset_cap != null && <p>Ліміт пресету GramGPT · використано {engine.preset_used}/{engine.preset_cap}
+      {' · '}залишок {engine.preset_remaining}</p>}
+    <p>Зовнішній залишок · {engine.reported_remote_remaining == null
+      ? 'невідомий' : `останнє значення ${engine.reported_remote_remaining}`}</p>
+    {engine.next_retry_at && <p>Наступна спроба джерела · {dateLabel(engine.next_retry_at)}</p>}
     <p>Остання успішна операція {dateLabel(engine.last_success_at)} · Помилки {engine.errors ?? 0}</p>
     {progress && <p>Опрацьовано: {progress.processed} · Уже виконані раніше: {progress.cached}
       {' · '}Залишилося: {progress.remaining}
+      {progress.deferred_by_quota > 0 && ` · відкладено через ліміт пресету: ${progress.deferred_by_quota}`}
       {progress.interrupted > 0 && ' · Перервано: ' + progress.interrupted}
-      {progress.current && <><br />Поточне або наступне слово: {progress.current}</>}
-      {progress.remaining > 0 && engine.retry_after && engine.retry_after.slice(0, 4) !== '9999' &&
-        <><br />Наступна спроба джерела: {dateLabel(engine.retry_after)}</>}</p>}
+      {progress.current && <><br />Поточне або наступне слово: {progress.current}</>}</p>}
     <div className="group-search-row">
       <label><input type="checkbox" checked={enabled} onChange={event => setEnabled(event.target.checked)} /> Увімкнути</label>
       <label className="group-search-field">Ліміт запитів<input type="number" required min={1} max={engine.maximum}

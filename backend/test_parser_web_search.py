@@ -27,10 +27,18 @@ class WebSearchTests(unittest.TestCase):
     def test_paid_provider_confirmation_survives_restart_and_key_replacement_requires_confirmation(self):
         with patch("parser_web_search.protect", return_value=b"ciphertext"):
             engine_config("exa", True, 3, "synthetic", False, True, self.db)
+            init(self.db)
+            self.assertTrue(next(engine for engine in status(self.db)["engines"] if engine["id"] == "exa")["free_account"])
             with closing(connect(self.db)) as db, db:
                 db.execute("ALTER TABLE engine DROP COLUMN free_account")
             init(self.db)
-            self.assertTrue(next(engine for engine in status(self.db)["engines"] if engine["id"] == "exa")["free_account"])
+            legacy = next(engine for engine in status(self.db)["engines"] if engine["id"] == "exa")
+            self.assertTrue(legacy["has_key"])
+            self.assertFalse(legacy["free_account"])
+            self.assertFalse(legacy["enabled"])
+            with self.assertRaises(ValueError):
+                engine_config("exa", True, 3, None, False, None, self.db)
+            engine_config("exa", True, 3, None, False, True, self.db)
             with closing(connect(self.db)) as db, db:
                 db.execute("UPDATE engine SET status='rate_limited',retry_after='2099-01-01' WHERE id='exa'")
             engine_config("exa", True, 4, None, False, None, self.db)
@@ -202,6 +210,10 @@ class WebSearchTests(unittest.TestCase):
         ])
         tick(self.db, self.catalog, urls=urls)
         tick(self.db, self.catalog, urls=urls)
+        quota = next(engine for engine in status(self.db)["engines"] if engine["id"] == "wikimedia")
+        self.assertEqual((quota["local_remaining"], quota["preset_used"], quota["preset_remaining"]), (4, 1, 0))
+        self.assertIsNone(quota["reported_remote_remaining"])
+        self.assertIsNotNone(quota["local_reset_at"])
         urls.assert_called_once_with("wikimedia", "site:t.me телескоп", "")
         self.assertEqual(pending(self.db, self.catalog, options),
                          ["sky_club", "recipes_forum", "sky_channel", "sky_sales", "unknown_kind"])

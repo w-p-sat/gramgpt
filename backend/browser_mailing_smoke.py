@@ -603,8 +603,23 @@ async def exercise_target_presets(page, base, fixture, web, catalog, downloads, 
     await page.click("04. Пошук через інтернет")
     await control("01", "Почати пошук")
     await page.wait("fetch('/api/group-search/web/history').then(r=>r.json()).then(x=>x.items.some(i=>i.status==='ok'&&i.provider==='wikimedia'))")
-    await control("01", "Пауза")
-    await page.wait("fetch('/api/group-search/web/settings').then(r=>r.json()).then(x=>x.state==='paused')")
+    await page.evaluate("""(() => {
+        window.stabilityFetch = window.fetch;
+        window.fetch = (input, ...args) => {
+            const url = new URL(input instanceof Request ? input.url : input, location.href);
+            if (url.pathname === '/api/group-search/runs' && url.searchParams.get('active_only') === 'true'
+                && url.searchParams.get('limit') === '50') {
+                return Promise.reject(new Error('Synthetic native status failure'));
+            }
+            return window.stabilityFetch(input, ...args);
+        };
+    })()""")
+    try:
+        await control("01", "Пауза")
+        await page.contains("Synthetic native status failure")
+        await page.wait("fetch('/api/group-search/web/settings').then(r=>r.json()).then(x=>x.state==='paused')")
+    finally:
+        await page.evaluate("window.fetch = window.stabilityFetch")
     await control("01", "Продовжити")
     await page.wait("fetch('/api/group-search/web/settings').then(r=>r.json()).then(x=>x.state==='running')")
     await control("01", "Зупинити")

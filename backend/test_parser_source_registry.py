@@ -33,7 +33,9 @@ class SourceRegistryTests(unittest.TestCase):
     def test_links_without_catalog_files_are_screened_and_logged(self):
         with closing(connect(self.registry)) as db, db:
             save_findings(db, "wikimedia", [Finding("Reference", "https://en.wikipedia.org/?curid=42",
-                                                      "", "link", username="sample_group")])
+                                                      "", "link", username="sample_group"),
+                                           Finding("Same reference", "https://en.wikipedia.org/?curid=43",
+                                                   "", "link", username="sample_group")])
             db.execute("UPDATE source SET state='review' WHERE username='sample_group'")
         init(self.registry)
         init(self.registry)

@@ -402,7 +402,7 @@ def router(path=WEB_DB, sessions=None, *, dispatch_ready=None):
             cursor = await asyncio.to_thread(bot_cursor, path, bot_token(run, position=0 if history else None)) if run else {}
             dialog = await asyncio.to_thread(bot_cursor, path, f"bot-dialog:{run.account_id}") if run else {}
             execution = {}
-            if history and run and run.status == "running":
+            if run and run.status == "running":
                 task = await db.get(CoordinatorTask, run.task_id) if run.task_id else None
                 if dispatch_ready is not None and not dispatch_ready():
                     execution["wait_reason"] = "coordinator_not_running"

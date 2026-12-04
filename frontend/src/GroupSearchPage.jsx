@@ -304,52 +304,54 @@ export default function GroupSearchPage({ apiUrl }) {
       const webEnabled = cfg.engines.some(engine => engine.enabled && engine.id in target.providers)
       const native = target.telegram_search !== 'disabled'
       const verifies = Boolean(cfg.options.verification_account)
-      const nativeRuns = await request(route(root + '/runs', { preset_id: activePreset, active_only: true, limit: 50 }))
       const turnOn = action === 'start' || action === 'resume'
-      if (turnOn && (native || verifies || botEnabled)) {
-        const { automation, running: dispatching } = await request('coordinator/status')
+      const coordinatorState = turnOn ? await request('coordinator/status').catch(() => null) : null
+      if (coordinatorState?.automation.emergency_stopped) throw new Error('Автоматизацію заблоковано аварійною зупинкою.')
+      async function prepareCoordinator() {
+        if (!turnOn) return
+        const { automation, running: dispatching } = coordinatorState ?? await request('coordinator/status')
         if (automation.emergency_stopped) throw new Error('Пошук Telegram заблоковано аварійною зупинкою.')
         if (!automation.enabled) {
           if (!window.confirm('Увімкнути координатор GramGPT для пошуку та перевірки? Інші погоджені завдання теж можуть виконуватися.')) {
-            return 'Запуск скасовано.'
+            throw new Error('Запуск завдань координатора скасовано.')
           }
           await request('coordinator/automation', json('PUT', { enabled: true }))
         }
         if (!dispatching) await request('coordinator/start', { method: 'POST' })
       }
-      const verification = verifies || !turnOn ? await request(root + '/web/verification') : null
-      const operations = []
-      if (turnOn && native && !nativeRuns.length) {
-        operations.push(send(`presets/${activePreset}/run?coordinated=true`))
-      }
-      for (const nativeRun of nativeRuns) {
-        if (action === 'stop' || (action === 'pause' && nativeRun.status === 'running') ||
-            (turnOn && nativeRun.status === 'paused')) {
-          operations.push(send(`runs/${nativeRun.id}/${turnOn ? 'resume' : action}`))
-        }
-      }
-      if ((action === 'start' || action === 'resume') ? webEnabled : cfg.state !== 'stopped') {
-        operations.push(send(`web/control/${action === 'resume' ? 'start' : action}`))
-      }
-      const catalogs = !turnOn ? await request(root + '/sources/settings') : null
-      if (turnOn ? target.catalog_search : catalogs.state !== 'stopped') {
-        operations.push(send(`sources/control/${action === 'resume' ? 'start' : action}`))
-      }
-      if (turnOn && botEnabled) operations.push(send('web/bot/start', {
-        authorized: true, pages: Number(botPages), initialization_evidence: botInitializationEvidence.trim() || null,
-      }))
-      if (!turnOn && ['running', 'paused'].includes(bot.data?.state)) operations.push(send(`web/bot/${action}`))
-      if (verification) {
-        const { state } = verification
-        const next = turnOn ? { stopped: 'start', paused: 'resume' }[state]
-          : action === 'pause' && state === 'running' || action === 'stop' && state !== 'stopped' ? action : null
-        if (next) operations.push(send(`web/verification/${next}`))
-      }
-      if (action === 'start' && !operations.length && !nativeRuns.length) {
+      if (action === 'start' && !(native || verifies || botEnabled || webEnabled || target.catalog_search)) {
         throw new Error('Увімкніть джерело пошуку в активному пресеті.')
       }
+      const coordinatorReady = turnOn && (native || verifies || botEnabled) ? prepareCoordinator() : Promise.resolve()
+      const operations = []
+      if (native || !turnOn) operations.push(coordinatorReady.then(async () => {
+        const runs = await request(route(root + '/runs', { preset_id: activePreset, active_only: true, limit: 50 }))
+        if (turnOn && !runs.length) return send(`presets/${activePreset}/run?coordinated=true`)
+        const changes = await Promise.allSettled(runs
+          .filter(run => action === 'stop' || run.status === (turnOn ? 'paused' : 'running'))
+          .map(run => send(`runs/${run.id}/${turnOn ? 'resume' : action}`)))
+        const errors = changes.filter(result => result.status === 'rejected').map(result => result.reason.message)
+        if (errors.length) throw new Error(errors.join(' · '))
+      }))
+      if (turnOn ? webEnabled : cfg.state !== 'stopped') {
+        operations.push(send(`web/control/${action === 'resume' ? 'start' : action}`))
+      }
+      if (turnOn && target.catalog_search) operations.push(send('sources/control/start'))
+      if (!turnOn) operations.push(request(root + '/sources/settings').then(catalogs =>
+        catalogs.state !== 'stopped' ? send(`sources/control/${action}`) : null))
+      if (turnOn && botEnabled) operations.push(coordinatorReady.then(() => send('web/bot/start', {
+        authorized: true, pages: Number(botPages), initialization_evidence: botInitializationEvidence.trim() || null,
+      })))
+      if (!turnOn) operations.push(request(root + '/web/bot').then(({ state }) =>
+        ['running', 'paused'].includes(state) ? send(`web/bot/${action}`) : null))
+      if (verifies || !turnOn) operations.push(coordinatorReady.then(async () => {
+        const { state } = await request(root + '/web/verification')
+        const next = turnOn ? { stopped: 'start', paused: 'resume' }[state]
+          : action === 'pause' && state === 'running' || action === 'stop' && state !== 'stopped' ? action : null
+        if (next) await send(`web/verification/${next}`)
+      }))
       const failures = (await Promise.allSettled(operations)).filter(result => result.status === 'rejected')
-      if (failures.length) throw new Error(failures.map(result => result.reason.message).join(' · '))
+      if (failures.length) throw new Error([...new Set(failures.map(result => result.reason.message))].join(' · '))
       return 'Стан пошуку оновлено.'
     })
   }
@@ -507,8 +509,14 @@ export default function GroupSearchPage({ apiUrl }) {
       {message?.text && <p role={message.error ? 'alert' : 'status'}>{message.text}</p>}
       <dl className="group-search-metrics">
         <div><dt>Внутрішній пошук</dt><dd>{progress ? `${displayStatus(progress.status)} · ${progress.completed}/${progress.total}` : 'Очікує запуску'}</dd></div>
-        <div><dt>@en_SearchBot</dt><dd>{bot.data?.error || bot.data?.uncertain ? 'Потрібна ручна перевірка' :
-          botEnabled ? displayStatus(bot.data?.state ?? 'stopped') : 'Потрібне підтвердження дозволу'}</dd></div>
+        <div><dt>@en_SearchBot</dt><dd>{({
+          coordinator_not_running: 'Диспетчер зупинено',
+          automation_disabled: 'Автоматизацію вимкнено',
+          coordinator_paused: 'Координатор на паузі',
+          waiting_for_task: 'Очікує завдання координатора',
+        }[bot.data?.wait_reason] ?? (bot.data?.state === 'running' && bot.data?.uncertain ? 'Перевіряє відповідь'
+          : bot.data?.error || bot.data?.uncertain ? 'Потрібна ручна перевірка'
+            : botEnabled ? displayStatus(bot.data?.state ?? 'stopped') : 'Потрібне підтвердження дозволу'))}</dd></div>
         <div><dt>Вебпошук</dt><dd>{webSettings.data?.waiting_for_cycle ? `Очікує циклу · ${dateLabel(webSettings.data.next_at)}`
           : displayStatus(webSettings.data?.state)}</dd></div>
         <div><dt>Каталоги</dt><dd>{sourceSettings.data?.waiting_for_cycle
@@ -686,6 +694,11 @@ export default function GroupSearchPage({ apiUrl }) {
         <progress aria-label="Прогрес пошуку" value={progress.completed} max={progress.total} />
         <dl className="group-search-metrics">{summaryCounts.map(([key, label]) =>
           <div key={key}><dt>{label}</dt><dd>{progress[key]}</dd></div>)}</dl>
+        {progress.telegram_diagnostics ? <p>Відповіді Telegram за {progress.telegram_diagnostics.queries} запитами ·
+          об’єктів {progress.telegram_diagnostics.returned} · непридатних типів або непублічних {progress.telegram_diagnostics.excluded} ·
+          у кеші {progress.telegram_diagnostics.cached} · призначено іншому акаунту {progress.telegram_diagnostics.owned_elsewhere} ·
+          відсіяно за пресетом {progress.telegram_diagnostics.filtered}</p>
+          : progress.completed > 0 && <p>У цьому циклі кількість об’єктів до фільтрації не збережена.</p>}
       </>}
       {run && !activePreset && <>
         <p>{displayStatus(run.status)} · {run.position}/{run.queries.length}

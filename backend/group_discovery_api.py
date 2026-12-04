@@ -355,6 +355,8 @@ def group_discovery_router(get_db, web_path=None, *, get_settings=None):
                        if any(run.status == state for run in runs)), "completed")
         end = now() if status in ACTIVE else datetime.fromisoformat(max(
             (run.finished_at or run.started_at) for run in runs))
+        observed = [metric["telegram"] for run in runs for metric in run.counters.get("query_metrics", {}).values()
+                    if "telegram" in metric]
         return {
             "status": status, "batches": [{"id": run.id, "status": run.status} for run in runs],
             "completed": sum(run.position for run in runs), "total": sum(len(run.queries) for run in runs),
@@ -362,6 +364,10 @@ def group_discovery_router(get_db, web_path=None, *, get_settings=None):
             "unique": len(identities), "duplicates": sum(run.counters.get("duplicates", 0) for run in runs),
             "targets": sum(verdict in TARGET_GROUPS for verdict in verdicts),
             "rejected": sum(verdict in {"irrelevant", "rejected"} for verdict in verdicts), "queued": queued,
+            "telegram_diagnostics": {"queries": len(observed), **{
+                key: sum(row.get(key, 0) for row in observed)
+                for key in ("returned", "excluded", "cached", "owned_elsewhere", "filtered")
+            }} if observed else None,
         }
 
     @router.post("/runs", status_code=201)

@@ -22,6 +22,8 @@ BOT_PROVIDER = "en_searchbot_auto"
 HISTORY_PROVIDER = "en_searchbot_history"
 HISTORY_BATCH = 30
 ACTION_DELAY = 5
+REPLY_TIMEOUT = 20
+REPLY_POLL_INTERVAL = 2
 NEXT_PAGE = {"next", "next page", "далее", "следующая", "следующая страница", "вперёд", "вперед",
              "→", "➡", "➜", "➝", "➔", "⟶", "⟹", "»", "›", "▶", "⏩", "⏭"}
 GROUP_BUTTONS = {"👥", "groups", "группы", "групи", "👥 groups", "👥 группы", "👥 групи"}
@@ -276,7 +278,8 @@ async def search_page(phone, keyword, cursor, reserve, can_continue, *, prepare=
         action = pending["action"]
         threshold = pending.get("threshold")
         lower_bound = threshold - 1 if threshold else pending["after"]
-        async with asyncio.timeout(20):
+        previous_diagnostic = cursor.get("response")
+        async with asyncio.timeout(REPLY_TIMEOUT) as reply_timeout:
             while True:
                 if not await can_continue():
                     raise GroupSearchInterrupted
@@ -311,7 +314,7 @@ async def search_page(phone, keyword, cursor, reserve, can_continue, *, prepare=
                     response = {"id": incoming.id, "buttons": len(buttons(incoming)),
                                 "group_buttons": len(group_buttons),
                                 "channel_buttons": len(callback_matches(incoming, CHANNEL_BUTTONS, icons)),
-                                "page": current}
+                                "page": current, "edited": incoming.id == threshold}
                     confirmed = groups_applied(incoming, icons)
                     if action == "query" and not confirmed:
                         error = None
@@ -343,10 +346,16 @@ async def search_page(phone, keyword, cursor, reserve, can_continue, *, prepare=
                 if len(candidates) == 1 and error is None:
                     return candidates[0]
                 if response:
-                    await reserve({**cursor, "inflight": True, "pending": pending,
-                                   "response": {**response, "candidates": len(candidates)}})
+                    diagnostic = {**response, "candidates": len(candidates)}
+                    if diagnostic != previous_diagnostic:
+                        await reserve({**cursor, "inflight": True, "pending": pending, "response": diagnostic})
+                        previous_diagnostic = diagnostic
+                    if (action == "filter" and not candidates and error == "group_filter_unconfirmed"
+                            and reply_timeout.when() - asyncio.get_running_loop().time() > REPLY_POLL_INTERVAL):
+                        await asyncio.sleep(REPLY_POLL_INTERVAL)
+                        continue
                     raise BotProtocolError("ambiguous_reply" if candidates else error)
-                await asyncio.sleep(2)
+                await asyncio.sleep(REPLY_POLL_INTERVAL)
 
 
 def resumable(cursor):
