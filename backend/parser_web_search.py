@@ -694,7 +694,8 @@ def candidate_audit(path, target, filters, *, queued_names=None, catalog_evidenc
                 else:
                     category, reason = assess(item, target, filters, public=True)
                 if (queued_names is not None and row["name"]
-                        and (row["name"] in queued_names or previous == ("review", "target_missing_evidence"))
+                        and (row["name"] in queued_names or previous == ("review", "target_missing_evidence")
+                             or (row["outcome"], row["reason"]) == ("target_review", "target_missing_evidence"))
                         and (category, reason) == ("review", "target_missing_evidence")):
                     category, reason = "candidate", "awaiting_telegram"
                 if category == "candidate":

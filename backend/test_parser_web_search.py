@@ -147,16 +147,28 @@ class WebSearchTests(unittest.TestCase):
         with closing(connect(self.db)) as db, db:
             request_id = db.execute("INSERT INTO request(provider,query,at,cycle,status) VALUES('wikimedia','fixture',?,'fixture','ok')",
                                     (now().isoformat(),)).lastrowid
-            capture(db, request_id, ["https://t.me/sky_fixture"], {}, target=target, filters={})
-        # A stored review for another preset does not qualify as a decision for this one.
-        with closing(connect(self.db)) as db, db:
-            db.execute("DELETE FROM web_target_decision WHERE request_id=?", (request_id,))
-        self.assertEqual(pending(self.db, self.catalog, options), [])
+            capture(db, request_id, ["https://t.me/sky_fixture", "https://t.me/first_fixture"],
+                    {}, target=target, filters={})
+        self.assertEqual(pending(self.db, self.catalog, options), ["first_fixture", "sky_fixture"])
         import_rows(self.catalog, [{"username": "sky_fixture", "title": "Astronomy discussion",
                                     "type": "group", "language": "en"}], source_details("tgsonar"))
-        self.assertEqual(pending(self.db, self.catalog, options), ["sky_fixture"])
+        self.assertEqual(pending(self.db, self.catalog, options), ["sky_fixture", "first_fixture"])
         self.assertEqual(read_web_findings(self.db, target, {}), {})
-        self.assertEqual(pending(self.db, self.catalog, options), ["sky_fixture"])
+        self.assertEqual(pending(self.db, self.catalog, options), ["sky_fixture", "first_fixture"])
+
+    def test_archived_missing_metadata_is_dispatched_without_a_current_preset_decision(self):
+        target = TargetCriteria(keywords=["astronomy"])
+        options = {"target": target.model_dump()}
+        with closing(connect(self.db)) as db, db:
+            request_id = db.execute("INSERT INTO request(provider,query,at,cycle,status) VALUES('wikimedia','fixture',?,'fixture','ok')",
+                                    (now().isoformat(),)).lastrowid
+            capture(db, request_id, ["https://t.me/sky_archive", "https://t.me/sky_channel"],
+                    {}, target=target, filters={})
+            db.execute("DELETE FROM web_target_decision WHERE request_id=?", (request_id,))
+            db.execute("UPDATE web_candidate SET outcome='channel',reason='telegram_broadcast_channel' WHERE name='sky_channel'")
+        self.assertEqual(pending(self.db, self.catalog, options), ["sky_archive"])
+        self.assertEqual(pending(self.db, self.catalog, options), ["sky_archive"])
+        self.assertEqual(read_web_findings(self.db, target, {}), {})
 
     def test_metadata_priority_and_channel_cache_preserve_pending(self):
         target = TargetCriteria(keywords=["astronomy"], languages=["en"])
