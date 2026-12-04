@@ -1008,6 +1008,14 @@ class GroupDiscoveryTests(unittest.IsolatedAsyncioTestCase):
                 await self.api(web_client, "POST", "/web/bot/start", json={"authorized": True, "pages": 1, "schedule": grant})
                 result = await self.api(web_client, "GET", "/web/bot")
                 self.assertEqual(result.json()["schedule"]["remaining"], 6)
+            run_id = result.json()["id"]
+            await self.api(web_client, "POST", "/web/bot/pause")
+            self.assertFalse((await self.api(web_client, "GET", "/web/bot")).json()["schedule"]["enabled"])
+            resumed = await self.api(web_client, "POST", "/web/bot/start", json={"authorized": True, "pages": 1})
+            state = (await self.api(web_client, "GET", "/web/bot")).json()
+            self.assertEqual(resumed.json()["id"], run_id)
+            self.assertEqual((state["state"], state["schedule"]["enabled"], state["schedule"]["remaining"]),
+                             ("running", True, 6))
             async with self.sessions() as db:
                 await db.execute(update(GroupSearchRun).values(status="completed", finished_at=instant.isoformat()))
                 await db.commit()

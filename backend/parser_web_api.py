@@ -535,6 +535,10 @@ def router(path=WEB_DB, sessions=None, *, dispatch_ready=None):
                     if grant:
                         schedule = await bot_schedule_grant(db, path, existing, grant)
                         existing.filters = {**existing.filters, "_bot_schedule": schedule}
+                    saved_schedule = existing.filters.get("_bot_schedule")
+                    restore_schedule = bool(not history and not grant and existing.status == "paused"
+                                            and saved_schedule and saved_schedule.get("page_cost_ceiling")
+                                            and now() < datetime.fromisoformat(saved_schedule["valid_until"]))
                     manual = {"bot_start_unconfirmed", "bot_start_pending", "bot_manual_action",
                               "bot_initialization_permission_required"}
                     if checkpoint.get("error") in manual and not checkpoint.get("inflight"):
@@ -560,10 +564,12 @@ def router(path=WEB_DB, sessions=None, *, dispatch_ready=None):
                         raise HTTPException(409, "Бот повідомив про обмеження доступу. Перевірте діалог вручну.")
                     elif checkpoint.get("blocked") or (checkpoint.get("inflight") and not resumable(checkpoint)):
                         raise HTTPException(409, "Дію не можна повторити. Пропустіть поточне слово.")
+                    if restore_schedule:
+                        existing.filters = {**existing.filters, "_bot_schedule": {**saved_schedule, "enabled": True}}
                     if existing.status == "stopped":
                         existing.status, existing.finished_at = "paused", None
                         await db.commit()
-                    elif grant:
+                    elif grant or restore_schedule:
                         await db.commit()
                 else:
                     words = ["Історія @en_SearchBot"] if history else list(dict.fromkeys(

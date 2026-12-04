@@ -6,6 +6,7 @@ import gc
 import io
 import json
 import os
+import sqlite3
 import subprocess
 import sys
 import unittest
@@ -54,6 +55,7 @@ class ChromePage:
         self.socket = socket
         self.sequence = 0
         self.pending = {}
+        self.dialogs = 0
         self.reader = asyncio.create_task(self.read())
 
     async def read(self):
@@ -64,6 +66,7 @@ class ChromePage:
                 if future is not None and not future.done():
                     future.set_result(message)
             elif message.get("method") == "Page.javascriptDialogOpening":
+                self.dialogs += 1
                 asyncio.create_task(self.call("Page.handleJavaScriptDialog", accept=True))
 
     async def call(self, method, **params):
@@ -787,20 +790,73 @@ async def exercise_bot_export(page, base, fixture, web, downloads):
     print("Chrome 03: ambiguous reply diagnostics, skip control and TXT download with two unique usernames.", flush=True)
 
 
+async def exercise_parser_start_copy(page, base, fixture, web, catalog):
+    from parser_web_api import pending, recent_checked_group
+    from parser_web_search import active_target, status
+    from group_discovery_models import DiscoveredGroup
+    from group_discovery_service import now
+    from sqlalchemy import select
+
+    options = status(web)["options"]
+    preset = options["preset_id"]
+    scope_path = Path(__file__).resolve().parents[1] / "data/backups/parser_queue_audit_87fbfbb/decisions.json"
+    scope = {name for name, item in json.loads(scope_path.read_text(encoding="utf-8")).items()
+             if item["effective_decision"] == "review"}
+    target, filters = active_target(web)
+    async with fixture.sessions() as db:
+        groups = await db.scalars(select(DiscoveredGroup).where(DiscoveredGroup.username.is_not(None)))
+        checked = {row.username.lower() for row in groups
+                   if recent_checked_group(row, target, options["verification_account"], now(), filters)}
+    queue = set(pending(web, catalog, options, checked=checked, limit=None)) & scope
+    assert len(queue) == 492
+    await page.call("Page.enable")
+    await page.call("Page.navigate", url=base + "/index.html")
+    await page.click("Парсер")
+    for block in range(1, 8):
+        await page.wait(f"[...document.querySelectorAll('summary')].some(e=>e.textContent.startsWith('{block:02}.'))")
+    async def export():
+        result = await page.evaluate(rf"""fetch('/api/group-search/presets/{preset}/usernames', {{
+            method: 'POST', headers: {{'Content-Type':'application/json'}}, body: '{{"scope":"preset"}}'
+        }}).then(r => r.text()).then(text => text.trim().split('\n'))""")
+        assert len(result) == len(set(result)) == 89
+        return set(result)
+    before = await export()
+    selector = """[...document.querySelectorAll('summary')].find(e=>e.textContent.startsWith('01.')).parentElement"""
+    click = f"[...({selector}).querySelectorAll('button')].find(b=>b.textContent==='Почати пошук' && !b.disabled)"
+    await page.wait(f"Boolean({click})")
+    await page.evaluate(f"void setTimeout(()=>({click}).click(),0)")
+    for route, field in (("coordinator/status", "running"), ("group-search/web/settings", "state"),
+                         ("group-search/sources/settings", "state"), ("group-search/web/verification", "state")):
+        value = "true" if field == "running" else "'running'"
+        await page.wait(f"fetch('/api/{route}').then(r=>r.json()).then(data=>data.{field}==={value})")
+    await page.wait(f"fetch('/api/group-search/runs?preset_id={preset}&active_only=true').then(r=>r.json()).then(rows=>rows.some(r=>r.status==='running'))")
+    await page.contains("Бот повідомив про обмеження доступу")
+    assert page.dialogs == 0
+    bot = await page.request("group-search/web/bot")
+    assert (bot["state"], bot["page"], bot["total_pages"]) == ("paused", 2, 11)
+    assert await export() == before
+    with closing(sqlite3.connect(web)) as db:
+        queued = {row[0] for row in db.execute("SELECT username FROM pending")}
+    assert queue <= queued
+    print("Chrome 01–07: one Start, dispatcher/native/web/catalog/verification running, bot blocked, 89 TXT and 492 candidates retained.",
+          flush=True)
+
+
 async def run(dist, fixture):
     async with asyncio.timeout(240):
         base = "http://127.0.0.1:18783"
         if not any(base in asset.read_text(encoding="utf-8") for asset in (dist / "assets").glob("index-*.js")):
             raise RuntimeError(f"Build frontend with VITE_API_URL={base} for the isolated browser test")
         target_presets = {"--target-presets", "--target-exports"}.intersection(sys.argv)
-        if target_presets or {"--candidate-verification", "--bot-export"}.intersection(sys.argv):
+        parser_copy = "--parser-start-copy" in sys.argv
+        if target_presets or parser_copy or {"--candidate-verification", "--bot-export"}.intersection(sys.argv):
             from parser_web_api import router as web_router
             web = fixture.db_path.with_name("web_search.db")
             catalog = fixture.db_path.with_name("source_catalog.db")
             original_routes = main.app.router.routes[:]
             main.app.include_router(web_router(web, fixture.sessions,
                                                dispatch_ready=lambda: main.account_coordinator.dispatch_running))
-            if target_presets:
+            if target_presets or parser_copy:
                 from group_discovery_api import group_discovery_router
                 from parser_source_api import router as source_router
                 from unittest.mock import patch
@@ -809,6 +865,40 @@ async def run(dist, fixture):
                 main.app.include_router(source_router(fixture.db_path.with_name("source_registry.db"),
                                                        catalog, fixture.sessions))
             main.app.router.routes[:] = main.app.router.routes[len(original_routes):] + original_routes
+        release_search = asyncio.Event()
+        if parser_copy:
+            from backup_sqlite import copy_database
+            from unittest.mock import patch
+            from parser_web_api import bot_cursor
+            from parser_web_search import control
+            from parser_source_registry import control as source_control
+            source = Path(__file__).resolve().parents[1] / "data"
+            registry = fixture.db_path.with_name("source_registry.db")
+            for name, destination in (("gramgpt.db", fixture.db_path), ("parser_v3_web.db", web),
+                                      ("parser_v3.db", catalog), ("parser_v3_sources.db", registry)):
+                copy_database(source / name, destination)
+            control("paused", web)
+            source_control("pause", registry)
+            from parser_web_api import verification_state
+            verification_state(web, "paused")
+            with closing(sqlite3.connect(fixture.db_path)) as db, db:
+                db.execute("UPDATE automation_control SET enabled=0 WHERE id=1 AND emergency_stopped=0")
+                db.execute("INSERT INTO coordinator_control(id,pause_reason,paused_until) VALUES(1,'manual',NULL) "
+                           "ON CONFLICT(id) DO UPDATE SET pause_reason='manual',paused_until=NULL")
+                run_id, stamp, position = db.execute("SELECT id,started_at,position FROM group_search_runs WHERE id=31").fetchone()
+                schedule = {"id": "browser-fixture", "enabled": False, "page_cost_ceiling": 8, "remaining": 100,
+                            "interval": 60, "valid_until": "2099-01-01T00:00:00+00:00", "evidence": "https://example.test/permission"}
+                db.execute("UPDATE group_search_runs SET filters=json_set(filters,'$._bot_schedule',json(?)) WHERE id=?",
+                           (json.dumps(schedule), run_id))
+            token = f"bot:{run_id}:{stamp}:{position}"
+            cursor = bot_cursor(web, token)
+            bot_cursor(web, token, {**cursor, "blocked": True, "error": "service_limit"})
+            async def hold_search(*args):
+                await release_search.wait()
+            fixture.enterContext(patch("group_discovery_service.GroupDiscovery.search_task", side_effect=hold_search))
+            fixture.enterContext(patch("parser_web_api.tick"))
+            fixture.enterContext(patch("parser_source_api.tick"))
+            fixture.enterContext(patch("parser_search_bot.TelegramClient", side_effect=AssertionError("External client forbidden")))
         main.app.mount("/", StaticFiles(directory=dist, html=True))
         server = uvicorn.Server(uvicorn.Config(main.app, host="127.0.0.1", port=18783, log_level="warning"))
         task = asyncio.create_task(server.serve())
@@ -820,8 +910,9 @@ async def run(dist, fixture):
                 await task
                 raise RuntimeError("Isolated API unavailable")
             async with AsyncClient(base_url=base, timeout=20 if "--benchmark" in sys.argv else 5) as client:
-                await fixture.seed(client, 101, approve=False)
-                video = await seed_catalog(fixture, client)
+                if not parser_copy:
+                    await fixture.seed(client, 101, approve=False)
+                    video = await seed_catalog(fixture, client)
                 from unittest.mock import AsyncMock, patch
                 from telegram_service import AccountDialog
                 dialogs = AsyncMock(return_value=[
@@ -849,7 +940,9 @@ async def run(dist, fixture):
                     page = ChromePage(socket)
                     try:
                         await page.call("Emulation.setTimezoneOverride", timezoneId="UTC")
-                        if "--bot-export" in sys.argv:
+                        if parser_copy:
+                            await exercise_parser_start_copy(page, base, fixture, web, catalog)
+                        elif "--bot-export" in sys.argv:
                             await exercise_bot_export(page, base, fixture, web, downloads)
                             fixture.sender.assert_not_awaited()
                         elif target_presets:
@@ -897,6 +990,7 @@ async def run(dist, fixture):
                         page.reader.cancel()
                         await asyncio.gather(page.reader, return_exceptions=True)
         finally:
+            release_search.set()
             if chrome is not None and chrome.poll() is None:
                 chrome.terminate()
                 await asyncio.to_thread(chrome.wait)

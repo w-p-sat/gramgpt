@@ -306,24 +306,30 @@ export default function GroupSearchPage({ apiUrl }) {
       const native = target.telegram_search !== 'disabled'
       const verifies = Boolean(cfg.options.verification_account)
       const turnOn = action === 'start' || action === 'resume'
+      const savedBot = turnOn && verifies ? await request(root + '/web/bot').catch(() => null) : null
+      const savedGrant = savedBot?.schedule
+      const resumeBot = savedBot?.state === 'paused' && savedGrant?.confirmed
+        && Date.parse(savedGrant.valid_until) > Date.now()
       const coordinatorState = turnOn ? await request('coordinator/status').catch(() => null) : null
       if (coordinatorState?.automation.emergency_stopped) throw new Error('Автоматизацію заблоковано аварійною зупинкою.')
       async function prepareCoordinator() {
         if (!turnOn) return
-        const { automation, running: dispatching } = coordinatorState ?? await request('coordinator/status')
+        let current = coordinatorState ?? await request('coordinator/status')
+        const { automation } = current
         if (automation.emergency_stopped) throw new Error('Пошук Telegram заблоковано аварійною зупинкою.')
         if (!automation.enabled) {
-          if (!window.confirm('Увімкнути координатор GramGPT для пошуку та перевірки? Інші погоджені завдання теж можуть виконуватися.')) {
-            throw new Error('Запуск завдань координатора скасовано.')
-          }
           await request('coordinator/automation', json('PUT', { enabled: true }))
         }
-        if (!dispatching) await request('coordinator/start', { method: 'POST' })
+        if (!current.running) current = await request('coordinator/start', { method: 'POST' })
+        if (current.paused) {
+          if (current.pause_reason === 'rate_limit') throw new Error('Ще діє обмеження Telegram.')
+          await request('coordinator/resume', { method: 'POST' })
+        }
       }
       if (action === 'start' && !(native || verifies || botEnabled || webEnabled || target.catalog_search)) {
         throw new Error('Увімкніть джерело пошуку в активному пресеті.')
       }
-      const coordinatorReady = turnOn && (native || verifies || botEnabled) ? prepareCoordinator() : Promise.resolve()
+      const coordinatorReady = turnOn && (native || verifies || botEnabled || resumeBot) ? prepareCoordinator() : Promise.resolve()
       const operations = []
       if (native || !turnOn) operations.push(coordinatorReady.then(async () => {
         const runs = await request(route(root + '/runs', { preset_id: activePreset, active_only: true, limit: 50 }))
@@ -340,8 +346,9 @@ export default function GroupSearchPage({ apiUrl }) {
       if (turnOn && target.catalog_search) operations.push(send('sources/control/start'))
       if (!turnOn) operations.push(request(root + '/sources/settings').then(catalogs =>
         catalogs.state !== 'stopped' ? send(`sources/control/${action}`) : null))
-      if (turnOn && botEnabled) operations.push(coordinatorReady.then(() => send('web/bot/start', {
-        authorized: true, pages: Number(botPages), initialization_evidence: botInitializationEvidence.trim() || null,
+      if (turnOn && (botEnabled || resumeBot)) operations.push(coordinatorReady.then(() => send('web/bot/start', {
+        authorized: true, pages: resumeBot ? savedBot.page_limit : Number(botPages),
+        initialization_evidence: botInitializationEvidence.trim() || null,
         ...(botSchedule ? { schedule: {
           evidence: botSchedule.evidence,
           valid_until: new Date(botSchedule.until).toISOString(),
@@ -357,8 +364,13 @@ export default function GroupSearchPage({ apiUrl }) {
           : action === 'pause' && state === 'running' || action === 'stop' && state !== 'stopped' ? action : null
         if (next) await send(`web/verification/${next}`)
       }))
-      const failures = (await Promise.allSettled(operations)).filter(result => result.status === 'rejected')
-      if (failures.length) throw new Error([...new Set(failures.map(result => result.reason.message))].join(' · '))
+      const results = await Promise.allSettled(operations)
+      const failures = results.filter(result => result.status === 'rejected')
+      if (failures.length) {
+        const message = [...new Set(failures.map(result => result.reason.message))].join(' · ')
+        if (failures.length === results.length) throw new Error(message)
+        return `Доступні джерела оновлено. ${message}`
+      }
       return 'Стан пошуку оновлено.'
     })
   }
