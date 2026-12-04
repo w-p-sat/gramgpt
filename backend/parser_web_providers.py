@@ -79,8 +79,9 @@ def username(url, *, allow_bot=False):
 def tavily_available(key, get=read):
     result = get("https://api.tavily.com/usage", {"Authorization": "Bearer " + key})
     account = result["account"]
+    paygo_limit = account.get("paygo_limit")
     if (str(account.get("current_plan", "")).casefold() not in {"researcher", "free"}
-            or "paygo_limit" not in account or account["paygo_limit"] not in (None, 0)
+            or type(paygo_limit) not in (int, float) or paygo_limit != 0
             or account.get("paygo_usage", -1) != 0
             or account.get("plan_limit") != 1000):
         raise QuotaError("Безкоштовний план Tavily без оплати понад ліміт не підтверджено")

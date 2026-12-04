@@ -258,11 +258,10 @@ class WebSearchTests(unittest.TestCase):
         payload = {"key": {"usage": 24, "limit": 25}, "account": {"current_plan": "Researcher",
                    "plan_limit": 1000, "plan_usage": 60, "paygo_limit": 0, "paygo_usage": 0}}
         self.assertEqual(tavily_available(key, Mock(return_value=payload)), 1)
-        payload["account"]["paygo_limit"] = None
-        self.assertEqual(tavily_available(key, Mock(return_value=payload)), 1)
-        payload["account"]["paygo_limit"] = 1
-        with self.assertRaises(QuotaError):
-            tavily_available(key, Mock(return_value=payload))
+        for limit in (None, 1, False):
+            with self.subTest(limit=limit), self.assertRaises(QuotaError):
+                payload["account"]["paygo_limit"] = limit
+                tavily_available(key, Mock(return_value=payload))
         del payload["account"]["paygo_limit"]
         with self.assertRaises(QuotaError):
             tavily_available(key, Mock(return_value=payload))
