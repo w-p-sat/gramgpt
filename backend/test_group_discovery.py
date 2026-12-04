@@ -158,6 +158,55 @@ class GroupDiscoveryTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((state["state"], state["position"], state["keyword"]), ("paused", 1, "second"))
             self.assertEqual(bot_cursor(web, token), {"inflight": True})
 
+    async def test_bot_resume_reports_coordinator_cooldown_without_touching_checkpoint(self):
+        from group_discovery_models import AUTOMATIC_PRESET, SEARCH_BOT
+        from group_discovery_service import SearchOptions, new_run
+        from parser_web_api import bot_token
+
+        web = self.db_path.with_name("web_search.db")
+        app = FastAPI()
+        app.include_router(web_router(web, self.sessions))
+        async with self.backend() as (client, _), fixtures.AsyncClient(
+            transport=fixtures.ASGITransport(app=app), base_url="http://test",
+        ) as web_client:
+            await self.seed()
+            preset = (await self.api(client, "POST", "/presets", 201, json={
+                "name": "Bot fixture", "account_id": 1, "queries": ["first", "second"],
+                "target": {"keywords": ["first", "second"]},
+            })).json()
+            await self.api(web_client, "POST", f"/web/preset/{preset['id']}")
+            until = now() + timedelta(hours=2)
+            async with self.sessions() as db:
+                run = await new_run(db, SearchOptions(account_id=1, queries=["first", "second"]))
+                run.status, run.position = "paused", 1
+                run.filters = {**run.filters, AUTOMATIC_PRESET: preset["id"], SEARCH_BOT: 10}
+                db.add(CoordinatorControl(id=1, pause_reason="rate_limit", paused_until=until.replace(tzinfo=None)))
+                await db.commit()
+                run_id, token = run.id, bot_token(run)
+            checkpoint = {"phase": "groups", "page": 3, "pages": 3, "total_pages": 11, "message": 20}
+            bot_cursor(web, token, checkpoint)
+            bot_cursor(web, "bot-dialog:1", {"ready": True})
+            control_web("running", web)
+            state = (await self.api(web_client, "GET", "/web/bot")).json()
+            self.assertEqual((state["id"], state["state"], state["position"], state["page"], state["wait_reason"]),
+                             (run_id, "paused", 1, 3, "telegram_cooldown"))
+            self.assertIsNotNone(state["retry_at"])
+            self.assertFalse(state["action_permission_confirmed"])
+            payload = {"authorized": True, "pages": 10}
+            denied = await self.api(web_client, "POST", "/web/bot/start", 409, json=payload)
+            self.assertIn("Курсор бота збережено", denied.json()["detail"])
+            self.assertEqual(bot_cursor(web, token), checkpoint)
+            with closing(connect(web)) as db:
+                self.assertEqual(db.execute("SELECT state FROM config").fetchone()[0], "running")
+                self.assertEqual(db.execute("SELECT count(*) FROM request").fetchone()[0], 0)
+            async with self.sessions() as db:
+                await db.execute(update(CoordinatorControl).values(paused_until=(now() - timedelta(seconds=1)).replace(tzinfo=None)))
+                await db.commit()
+            resumed = await self.api(web_client, "POST", "/web/bot/start", json=payload)
+            self.assertEqual(resumed.json()["id"], run_id)
+            self.assertEqual(bot_cursor(web, token), checkpoint)
+            self.assertEqual((await self.api(web_client, "GET", "/web/bot")).json()["state"], "running")
+
     async def test_stopped_bot_recovers_original_pending_action(self):
         from group_discovery_models import AUTOMATIC_PRESET, SEARCH_BOT
         from group_discovery_service import SearchOptions, new_run

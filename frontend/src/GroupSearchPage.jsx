@@ -67,6 +67,9 @@ const labels = {
 const known = value => value == null ? 'Невідомо' : value
 const right = value => value == null ? 'Невідомо' : value ? 'Дозволено' : 'Заборонено'
 const displayStatus = key => labels[key] ?? 'Невідомо'
+const telegramDeadline = until => until
+  ? `${new Date(until).toLocaleString('uk-UA', { timeZone: 'Europe/Kyiv' })} за Києвом` : 'невідомого часу'
+const botCooldown = until => `Telegram обмежив дії до ${telegramDeadline(until)}. Курсор бота збережено.`
 const canUseAccount = account => account?.enabled && account.status === 'connected'
   && ['available', 'unknown', undefined].includes(account.availability?.state)
 const counts = [['found', 'Знайдено'], ['new', 'Нові'], ['open', 'Типові права дозволяють текст'], ['closed', 'Публікацію обмежено'],
@@ -322,7 +325,9 @@ export default function GroupSearchPage({ apiUrl }) {
         }
         if (!current.running) current = await request('coordinator/start', { method: 'POST' })
         if (current.paused) {
-          if (current.pause_reason === 'rate_limit') throw new Error('Ще діє обмеження Telegram.')
+          if (current.pause_reason === 'rate_limit' && current.paused_until) {
+            throw new Error(botCooldown(current.paused_until))
+          }
           await request('coordinator/resume', { method: 'POST' })
         }
       }
@@ -532,6 +537,7 @@ export default function GroupSearchPage({ apiUrl }) {
           coordinator_not_running: 'Диспетчер зупинено',
           automation_disabled: 'Автоматизацію вимкнено',
           coordinator_paused: 'Координатор на паузі',
+          telegram_cooldown: `Обмеження Telegram до ${telegramDeadline(bot.data?.retry_at)}`,
           waiting_for_task: 'Очікує завдання координатора',
         }[bot.data?.wait_reason] ?? (bot.data?.state === 'running' && bot.data?.uncertain ? 'Перевіряє відповідь'
           : bot.data?.error || bot.data?.uncertain ? 'Потрібна ручна перевірка'
@@ -762,7 +768,7 @@ export default function GroupSearchPage({ apiUrl }) {
         <Field label="Підтверджена верхня межа переглядів за дію"><input type="number" min="1" max="100"
           value={botSchedule.pageCost} onChange={event => setBotSchedule({ ...botSchedule, pageCost: event.target.value })} /></Field>
       </>}
-      {bot.data?.quota && <p>Остання відповідь My · пошуків {bot.data.quota.searches.join('/')} ·
+      {bot.data?.quota && <p>Остання збережена відповідь My · пошуків {bot.data.quota.searches.join('/')} ·
         переглядів {bot.data.quota.pages_viewed.join('/')}</p>}
       {bot.data?.schedule && <p>Розклад бота · доступно для наступних циклів {bot.data.schedule.remaining} дій
         {bot.data.schedule.next_at ? ` · наступний цикл ${dateLabel(bot.data.schedule.next_at)}`
@@ -787,6 +793,14 @@ export default function GroupSearchPage({ apiUrl }) {
         Знайдено унікальних імен {bot.data.found} · Нових груп {bot.data.new_groups} · Повторів {bot.data.duplicates}</p>}
       {bot.data?.keyword && <p>Поточне слово: {bot.data.keyword} · Сторінка {bot.data.page}/{bot.data.total_pages ?? 'невідомо'}
         {' · '}Ліміт {bot.data.page_limit}</p>}
+      {bot.data?.wait_reason === 'telegram_cooldown' && <p role="status">
+        {botCooldown(bot.data.retry_at)} Після завершення обмеження натисніть «Продовжити».
+      </p>}
+      {bot.data?.state === 'paused' && bot.data.dialog_ready && !bot.data.uncertain
+        && bot.data.action_permission_confirmed === false && !bot.data.error && <p role="status">
+        Для наступної нової дії потрібні чинне підтвердження дозволу сервісу, підтверджена межа переглядів за дію
+        та свіжа відповідь My. Галочка підключає бота до запуску.
+      </p>}
       {bot.data?.uncertain && <p role="status">Очікується підтвердження останньої дії. Повторне надсилання заблоковано.</p>}
       {bot.data?.error && <p role="status">{{
         unconfirmed_action: 'Немає даних для безпечного відновлення попередньої дії.',

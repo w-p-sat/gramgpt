@@ -413,6 +413,13 @@ class HistoryStart(BaseModel):
     authorized: Literal[True]
 
 
+async def bot_cooldown(db):
+    pause = await db.scalar(select(CoordinatorControl).where(
+        coordinator_pause_condition(), CoordinatorControl.pause_reason == "rate_limit",
+    ))
+    return pause.paused_until.replace(tzinfo=timezone.utc) if pause and pause.paused_until else None
+
+
 def router(path=WEB_DB, sessions=None, *, dispatch_ready=None):
     api = APIRouter(prefix="/api/group-search/web", tags=["Parser V3"])
 
@@ -433,6 +440,7 @@ def router(path=WEB_DB, sessions=None, *, dispatch_ready=None):
             cursor = await asyncio.to_thread(bot_cursor, path, bot_token(run, position=0 if history else None)) if run else {}
             dialog = await asyncio.to_thread(bot_cursor, path, f"bot-dialog:{run.account_id}") if run else {}
             quota = await asyncio.to_thread(bot_cursor, path, f"bot-quota:{run.account_id}") if run and not history else {}
+            schedule = bot_schedule_status(run) if run and not history else None
             execution = {}
             if run and run.status == "running":
                 task = await db.get(CoordinatorTask, run.task_id) if run.task_id else None
@@ -445,6 +453,10 @@ def router(path=WEB_DB, sessions=None, *, dispatch_ready=None):
                 else:
                     execution["wait_reason"] = None if task and task.status == "running" else "waiting_for_task"
                 execution["task_state"] = task.status if task else None
+            if run and not history and run.status in ACTIVE:
+                retry_at = await bot_cooldown(db)
+                if retry_at:
+                    execution.update(wait_reason="telegram_cooldown", retry_at=retry_at)
             return {**stats, **execution, "id": run.id if run else None, "state": run.status if run else "stopped",
                     "position": run.position if run else 0, "queries": len(run.queries) if run else 0,
                     "keyword": run.queries[run.position] if run and run.position < len(run.queries) else None,
@@ -458,7 +470,8 @@ def router(path=WEB_DB, sessions=None, *, dispatch_ready=None):
                     "error": cursor.get("error") or ("unconfirmed_action" if cursor.get("inflight") and not resumable(cursor) else None),
                     "uncertain": bool(cursor.get("inflight")),
                     "can_skip": not history and can_skip_bot_word(run, cursor),
-                    "schedule": bot_schedule_status(run) if run and not history else None}
+                    "schedule": schedule,
+                    "action_permission_confirmed": bool(schedule and schedule["confirmed"] and schedule["valid_until"] > now())}
 
     @api.get("/bot/usernames")
     async def bot_usernames():
@@ -514,6 +527,9 @@ def router(path=WEB_DB, sessions=None, *, dispatch_ready=None):
                 if (not await db.scalar(select(automation_allowed(allow_paused=True)))
                         or not await eligible_account(db, account)):
                     raise HTTPException(409, "Увімкніть координатор і виберіть доступний акаунт")
+                if not history and (retry_at := await bot_cooldown(db)):
+                    local = retry_at.astimezone(ZoneInfo("Europe/Kyiv"))
+                    raise HTTPException(409, f"Telegram обмежив дії до {local:%d.%m.%Y %H:%M:%S} за Києвом. Курсор бота збережено.")
                 existing = await db.scalar(bot_runs(history=history).where(GroupSearchRun.status.in_(ACTIVE)).limit(1))
                 if not existing and not history:
                     stopped = await displayed_bot_run(db)
