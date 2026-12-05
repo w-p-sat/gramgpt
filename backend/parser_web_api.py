@@ -64,10 +64,29 @@ def verification_state(path, state=None):
                              JOIN config c ON c.id=v.id WHERE v.id=1""").fetchone()
 
 
-def verification_busy_accounts(runs, preset_id):
+def verification_busy_accounts(runs, preset_id, *, idle_failures=(), live_tasks=None):
     return {run.account_id for run in runs
-            if not (run.status == "paused" and run.task_id is None and run.filters.get(SEARCH_BOT))
+            if not (run.status == "paused"
+                    and (run.task_id is None or live_tasks is not None and run.task_id not in live_tasks)
+                    and (run.filters.get(SEARCH_BOT) or idle_failures and run.id in idle_failures))
             and (run.filters.get(WEB_VERIFICATION) or run.filters.get(AUTOMATIC_PRESET) != (preset_id or -1))}
+
+
+async def verification_reservations(db, runs, preset_id):
+    paused_searches = [run.id for run in runs if run.status == "paused"
+                       and not run.filters.get(WEB_VERIFICATION) and not run.filters.get(SEARCH_BOT)]
+    latest = select(func.max(GroupSearchEvent.id)).where(
+        GroupSearchEvent.run_id.in_(paused_searches),
+    ).group_by(GroupSearchEvent.run_id)
+    idle_failures = set(await db.scalars(select(GroupSearchEvent.run_id).where(
+        GroupSearchEvent.id.in_(latest),
+        GroupSearchEvent.category.in_(("permanent", "failed", "timeout", "unavailable")),
+    ))) if paused_searches else set()
+    task_ids = [run.task_id for run in runs if run.status == "paused" and run.task_id is not None]
+    live_tasks = set(await db.scalars(select(CoordinatorTask.id).where(
+        CoordinatorTask.id.in_(task_ids), CoordinatorTask.status.in_(("pending", "running")),
+    ))) if task_ids else set()
+    return verification_busy_accounts(runs, preset_id, idle_failures=idle_failures, live_tasks=live_tasks)
 
 
 def queue_audit(path, db, target, filters, catalog, findings):
@@ -1144,7 +1163,7 @@ def router(path=WEB_DB, sessions=None, *, dispatch_ready=None):
                         if not ready:
                             idle_reason = "Серед вибраних акаунтів немає готових до перевірки."
                         elif not any(run.status == "running" and run.filters.get(WEB_VERIFICATION) for run in runs):
-                            if ready <= verification_busy_accounts(runs, options.get("preset_id")):
+                            if ready <= await verification_reservations(db, runs, options.get("preset_id")):
                                 idle_reason = "Готові акаунти зайняті або мають призупинені пошукові завдання."
                             else:
                                 idle_reason = "Очікування призначення. Кандидати з попереднім призначенням очікують свого акаунта."
@@ -2319,15 +2338,21 @@ async def reconcile(sessions, path, catalog, *, batch_limit=10):
         if not await db.scalar(select(automation_allowed())):
             return
         runs = list(await db.scalars(select(GroupSearchRun).where(GroupSearchRun.status.in_(ACTIVE))))
-        verification_runs = [run for run in runs if run.filters.get(WEB_VERIFICATION)]
-        slots = batch_limit - sum(run.status == "running" for run in verification_runs)
+        running_accounts = {run.account_id for run in runs
+                            if run.status == "running" and run.filters.get(WEB_VERIFICATION)}
+        ready_running = list(await db.scalars(eligible_accounts().with_only_columns(TelegramAccount.id).where(
+            TelegramAccount.id.in_(running_accounts),
+            ~account_restricted(TelegramAccount.id, now().replace(tzinfo=None)),
+        ))) if running_accounts else []
+        slots = batch_limit - len(ready_running)
         if slots <= 0:
             return
-        blocked = verification_busy_accounts(runs, options.get("preset_id"))
+        blocked = await verification_reservations(db, runs, options.get("preset_id"))
         available = await rank_parser_accounts(db, accounts, runs, blocked)
         if not available:
             return
-        checked = {query[1:].lower() for run in runs for query in run.queries if query.startswith("@")}
+        checked = {query[1:].lower() for run in runs if run.status == "running" or run.filters.get(WEB_VERIFICATION)
+                   for query in run.queries if query.startswith("@")}
         if target:
             instant = now()
             recent = await db.scalars(select(DiscoveredGroup).where(

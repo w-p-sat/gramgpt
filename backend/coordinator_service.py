@@ -13,6 +13,7 @@ from uuid import uuid4
 
 from sqlalchemy import and_, case, delete, func, literal, or_, select, update
 from sqlalchemy.dialects.sqlite import insert
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm import aliased
 from pydantic import AwareDatetime, BaseModel, Field, StrictBool
@@ -726,6 +727,13 @@ class AccountCoordinator:
                     await handler(db, task)
             except Exception as error:
                 await db.rollback()
+                if task.task_type == "group_search" and task.module == "verification":
+                    cause = error.orig if isinstance(error, OperationalError) else error
+                    code = getattr(cause, "sqlite_errorcode", None)
+                    if isinstance(cause, sqlite3.OperationalError) and code is not None and (
+                        code & 0xFF
+                    ) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+                        error = TimeoutError("Temporary SQLite lock")
                 await self.fail_task(db, task.id, attempt=task.attempts, error=error)
             else:
                 await self.finish_task(db, task.id, attempt=task.attempts, success=True)

@@ -1206,6 +1206,44 @@ class GroupDiscoveryTests(unittest.IsolatedAsyncioTestCase):
         manual = SimpleNamespace(account_id=3, status="paused", task_id=None, filters={})
         self.assertEqual(verification_busy_accounts([paused, claimed, manual], 3), {2, 3})
 
+    async def test_verification_dispatches_while_existing_batch_is_rate_limited(self):
+        from group_discovery_models import WEB_VERIFICATION
+        from group_discovery_service import SearchOptions, add_event, new_run
+        from parser_web_api import verification_state
+        from parser_web_search import verification_owners
+
+        web = self.catalog.with_name("verification_recovery.db")
+        init_web(web)
+        configure_web({"verification_accounts": [1, 2]}, web)
+        verification_state(web, "running")
+        async with self.backend():
+            await self.seed()
+            async with self.sessions() as db:
+                db.add(TelegramAccount(id=2, name="Fixture 2", phone="000002", status="connected"))
+                await db.flush()
+                waiting = await new_run(db, SearchOptions(account_id=1, queries=["@already_assigned"]))
+                waiting.filters = {**waiting.filters, WEB_VERIFICATION: True}
+                failed = await new_run(db, SearchOptions(account_id=2, queries=["old search"]))
+                failed.status = "paused"
+                add_event(db, failed, "permanent")
+                db.add(CoordinatorRestriction(scope="account", subject_id=1, operation="", reason="rate_limit",
+                                              retry_at=(now() + timedelta(hours=1)).replace(tzinfo=None)))
+                await db.commit()
+            with closing(connect(web)) as local, local:
+                local.execute("""INSERT INTO request(id,provider,query,at,cycle,status)
+                    VALUES(1,'wikimedia','fixture',?,'fixture','ok')""", (now().isoformat(),))
+                local.execute("INSERT INTO pending(request_id,username) VALUES(1,'new_candidate')")
+                local.execute("INSERT INTO verification_owner VALUES('already_assigned',1)")
+            await reconcile(self.sessions, web, self.catalog, batch_limit=1)
+            await reconcile(self.sessions, web, self.catalog, batch_limit=1)
+            self.assertEqual(verification_owners(web), {"already_assigned": 1, "new_candidate": 2})
+            async with self.sessions() as db:
+                runs = list(await db.scalars(select(GroupSearchRun).order_by(GroupSearchRun.id)))
+                self.assertEqual([(run.account_id, run.status, run.queries) for run in runs], [
+                    (1, "running", ["@already_assigned"]), (2, "paused", ["old search"]),
+                    (2, "running", ["@new_candidate"]),
+                ])
+
     async def test_web_worker_retains_enabled_idle_verification_on_startup(self):
         from parser_web_api import verification_state
         web = self.catalog.with_name("idle_verification.db")
