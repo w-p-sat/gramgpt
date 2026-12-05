@@ -15,7 +15,7 @@ from fastapi import APIRouter, HTTPException, Query
 from pydantic import AwareDatetime, BaseModel, Field, HttpUrl, PositiveInt, SecretStr, StrictBool, field_validator
 from sqlalchemy import func, select, true, update
 
-from automation_control import automation_allowed, coordinator_pause_condition
+from automation_control import account_restricted, automation_allowed, coordinator_pause_condition
 from group_discovery_models import AUTOMATIC_PRESET, BOT_HISTORY, SEARCH_BOT, WEB_VERIFICATION, DiscoveredGroup, GroupSearchEvent, GroupSearchPreset, GroupSearchRun
 from group_discovery_service import ACTIVE, SearchFilters, SearchOptions, add_event, eligible_account, eligible_accounts, latest_native_batch, native_observations, new_run, rank_parser_accounts, recoverable_parser_retry
 from group_discovery_telegram import GroupSearchInterrupted
@@ -714,11 +714,30 @@ def router(path=WEB_DB, sessions=None, *, dispatch_ready=None):
         words = bot_words(options)
         if not words or any(word.startswith("/") for word in words):
             raise HTTPException(422, "Пресет не містить дозволених пошукових фраз")
+        if sessions is None:
+            raise HTTPException(503, "Координатор недоступний")
+        async with sessions() as db:
+            active_owners = set(await db.scalars(select(GroupSearchRun.account_id).where(
+                func.json_extract(GroupSearchRun.filters, "$." + SEARCH_BOT).is_not(None),
+                GroupSearchRun.status.in_(ACTIVE))))
+            allocation_pool = []
+            unavailable = {}
+            for account in pool:
+                try:
+                    await require_bot_recipient(db, path, options.get("preset_id"), account,
+                                                active_owners | set(allocation_pool))
+                except HTTPException as error:
+                    unavailable[account] = error.detail
+                else:
+                    allocation_pool.append(account)
+        assignments = {account: words[index::len(allocation_pool)]
+                       for index, account in enumerate(allocation_pool)}
         results = []
-        for index, account in enumerate(pool):
-            assigned = words[index::len(pool)]
-            if not assigned:
+        for account in pool:
+            if account in unavailable:
+                results.append({"account_id": account, "error": unavailable[account]})
                 continue
+            assigned = assignments[account]
             try:
                 result = await start_bot_run(data.pages, history=False, check_permissions=True, account_id=account,
                                              assigned=assigned, repeat=data.repeat, expected_selection=(options.get("preset_id"), pool))
@@ -856,21 +875,22 @@ def router(path=WEB_DB, sessions=None, *, dispatch_ready=None):
                     elif grant or restore_schedule or check_permissions:
                         await db.commit()
                 else:
-                    words = ["Історія @en_SearchBot"] if history else assigned or bot_words(options)
+                    words = ["Історія @en_SearchBot"] if history else (
+                        bot_words(options) if assigned is None else assigned)
                     if not words or any(word.startswith("/") for word in words):
-                        raise HTTPException(422, "Пресет не містить пошукових запитів")
+                        raise HTTPException(409, "Немає незалежних фраз для цього акаунта")
                     if not history:
                         service_blocked, unresolved = await unresolved_bot_words(db, path, account)
-                        other_runs = await db.scalars(bot_runs().where(
-                            GroupSearchRun.account_id != account, GroupSearchRun.status.in_(ACTIVE)))
-                        assigned_elsewhere = {word.casefold() for other in other_runs
-                                              for word in other.queries[other.position:]}
+                        if service_blocked or await db.scalar(select(account_restricted(account, now().replace(tzinfo=None)))):
+                            raise HTTPException(409, "Акаунт має обмеження Telegram або Search Bot")
+                        other_runs = list(await db.scalars(bot_runs().where(
+                            GroupSearchRun.account_id != account, GroupSearchRun.status.in_(ACTIVE))))
                         completed = await completed_bot_words(db, path, preset_id)
-                        words = [word for word in words if word.casefold() not in completed | assigned_elsewhere]
+                        words = [word for word in words if word.casefold() not in completed | unresolved]
+                        words = await claim_bot_words(db, path, preset_id, words, other_runs,
+                                                      allow_transfer=expected_selection is not None)
                         if not words:
                             raise HTTPException(409, "Фрази вже опрацьовано або закріплено за активним запуском бота")
-                        if service_blocked or any(word.casefold() in unresolved for word in words):
-                            raise HTTPException(409, "Є непідтверджена дія або обмеження попереднього запуску бота. Перевірте діалог вручну.")
                     run = await new_run(db, SearchOptions(
                         account_id=account, queries=words, target=TargetCriteria.model_validate(options["target"]),
                         filters=SearchFilters.model_validate(options.get("target_filters", {})),
@@ -1442,6 +1462,10 @@ async def schedule_documented_bot_runs(sessions, path, options, pool):
                 latest.counters = {**latest.counters, "bot_quota_retry": checkpoint["quota_checked_at"]}
                 add_event(db, latest, "running")
                 continue
+            other_runs = list(await db.scalars(bot_runs().where(
+                GroupSearchRun.account_id != account, GroupSearchRun.status.in_(ACTIVE))))
+            if await claim_bot_words(db, path, preset_id, assigned, other_runs, allow_transfer=False) != assigned:
+                continue
             run = await new_run(db, SearchOptions(account_id=account, queries=assigned,
                                 target=TargetCriteria.model_validate(options["target"]),
                                 filters=SearchFilters.model_validate(options.get("target_filters", {}))))
@@ -1680,6 +1704,72 @@ def store_bot_page(path, catalog, token, keyword, links, cursor, target, filters
 
 def bot_token(run, *, position=None):
     return f"bot:{run.id}:{run.started_at}:{run.position if position is None else position}"
+
+
+def bot_run_checkpoints(path, prefix):
+    with closing(connect(path)) as db:
+        return {int(row[0][len(prefix):]): json.loads(row[1]) for row in db.execute(
+            "SELECT token,state FROM bot_search_cursor WHERE token LIKE ?", (prefix + "%",))}
+
+
+async def claim_bot_words(db, path, preset_id, words, other_runs, *, allow_transfer):
+    """Reserve new work inside the same core SQLite write transaction as new_run."""
+    wanted = {word.casefold() for word in words}
+    claims = {}
+    for source in other_runs:
+        positions = [(index, word.casefold()) for index, word in enumerate(source.queries)
+                     if index >= source.position and word.casefold() in wanted]
+        if not positions:
+            continue
+        transferable = allow_transfer and source.filters.get(AUTOMATIC_PRESET) == preset_id and not source.filters.get(
+            "_bot_schedule")
+        protected = len(source.queries)
+        if transferable and not await db.scalar(select(account_restricted(
+                source.account_id, now().replace(tzinfo=None)))):
+            prefix = bot_token(source, position=0).rsplit(":", 1)[0] + ":"
+            checkpoints = await asyncio.to_thread(bot_run_checkpoints, path, prefix)
+            limited = {"service_limit", "telegram_flood_wait", "bot_quota_exhausted"}
+            current = checkpoints.get(source.position, {})
+            if (current.get("error") not in limited
+                    and not any(state.get("error") == "service_limit" for state in checkpoints.values())):
+                # The worker may hold the current cursor outside its transaction. An
+                # existing later checkpoint also pins all earlier indices.
+                protected = max(source.position, max(checkpoints, default=-1)) + 1
+        for index, word in positions:
+            claims.setdefault(word, []).append((source, index, index >= protected))
+    transfers = {}
+    chosen = []
+    for word in words:
+        owners = claims.get(word.casefold(), [])
+        if not owners:
+            chosen.append(word)
+        elif len(owners) == 1 and owners[0][2]:
+            source, index, _ = owners[0]
+            transfers.setdefault(source, set()).add(index)
+            chosen.append(word)
+    for source, indices in transfers.items():
+        source.queries = [word for index, word in enumerate(source.queries) if index not in indices]
+    return chosen
+
+
+async def require_bot_recipient(db, path, preset_id, account, owners):
+    eligible = await eligible_account(db, account)
+    if not eligible:
+        raise HTTPException(409, "Акаунт недоступний")
+    if await db.scalar(select(account_restricted(account, now().replace(tzinfo=None)))):
+        raise HTTPException(409, "Акаунт має обмеження Telegram або Search Bot")
+    service_blocked, _ = await unresolved_bot_words(db, path, account)
+    if service_blocked:
+        raise HTTPException(409, "Акаунт має обмеження Telegram або Search Bot")
+    try:
+        shared = await duplicate_bot_session(db, eligible, owners)
+    except sqlite3.Error as error:
+        raise HTTPException(409, "Не вдалося перевірити незалежність сесії Telegram") from error
+    if shared:
+        raise HTTPException(409, "Вибрані записи використовують ту саму авторизацію Telegram")
+    settings = await asyncio.to_thread(bot_cursor, path, bot_settings_key(preset_id, account))
+    if not settings.get("user_confirmed"):
+        raise HTTPException(409, "Збережіть підтвердження автоматизації Search Bot")
 
 
 def unresolved_bot_cursors(path):
