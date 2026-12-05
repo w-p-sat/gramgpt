@@ -245,6 +245,7 @@ class GroupDiscovery:
         recovered = await db.scalars(update(GroupSearchRun).where(
             GroupSearchRun.status == "running",
             ~recoverable_parser_retry(),
+            func.coalesce(func.json_extract(GroupSearchRun.filters, "$._bot_use_settings"), False).is_(False),
             func.coalesce(func.json_extract(GroupSearchRun.filters, "$._bot_schedule.enabled"), False).is_(False),
         )
                                      .values(status="paused").returning(GroupSearchRun))

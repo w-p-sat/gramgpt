@@ -9,7 +9,8 @@ from telethon.helpers import add_surrogate, del_surrogate
 from telethon.tl.custom.messagebutton import MessageButton
 from telethon.tl.functions.messages import GetCustomEmojiDocumentsRequest
 from telethon.tl.types import (
-    DocumentAttributeCustomEmoji, InlineButtonTypeCallback, InlineButtonTypeUrl, MessageEntityTextUrl, ReplyInlineMarkup,
+    ButtonTypeDefault, DocumentAttributeCustomEmoji, InlineButtonTypeCallback, InlineButtonTypeUrl, MessageEntityTextUrl,
+    ReplyInlineMarkup, ReplyKeyboardHide, ReplyKeyboardMarkup,
 )
 
 from parser_web_providers import username
@@ -37,8 +38,10 @@ SERVICE_LIMIT = re.compile(
     r"\s*(?:⚠\ufe0f?\s*)?(?:captcha|premium|payment|rate limit|try again later|капча|подписка|оплата|лимит|слишком много)\b",
     re.I,
 )
-SERVICE_COMMANDS = {"/more", "👤my", "🔏privacy and terms", "❓help"}
-QUOTA_COUNTER = re.compile(r"(?im)^\s*(searches|pages viewed)\s*:\s*(\d{1,4})\s*/\s*(\d{1,4})\s*$")
+MY_BUTTONS = {"my", "👤my", "👤 my"}
+SERVICE_COMMANDS = {"/more", "🔏privacy and terms", "❓help"} | MY_BUTTONS
+QUOTA_COUNTER = re.compile(r"(?im)^\s*(?:daily[ \t]+)?(searches|pages viewed)\s*:\s*(\d{1,4})\s*/\s*(\d{1,4})\s*$")
+SUBSCRIPTION = re.compile(r"(?im)^\s*(?:subscription(?: status)?|plan)\s*:\s*([^\r\n]{1,60})$")
 
 
 def my_quota(message):
@@ -50,12 +53,67 @@ def my_quota(message):
         return None
     if any(not 0 <= used <= limit or limit == 0 for used, limit in counts.values()):
         return None
-    return {"message_id": message.id, "searches": list(counts["searches"]), "pages_viewed": list(counts["pages viewed"])}
+    observation = {"message_id": message.id, "searches": list(counts["searches"]),
+                   "pages_viewed": list(counts["pages viewed"])}
+    if received := getattr(message, "date", None):
+        observation["received_at"] = received.isoformat()
+    if subscription := SUBSCRIPTION.search(message.raw_text or ""):
+        observation["subscription"] = subscription[1].strip()
+    return observation
+
+
+def service_limited(message):
+    return not message.out and any(SERVICE_LIMIT.match(line) for line in (message.raw_text or "").splitlines()[:2])
+
+
+async def refresh_quota(client, peer, reserve, can_continue, *, pending_after=None):
+    from group_discovery_telegram import GroupSearchInterrupted
+
+    messages = await client.get_messages(peer, limit=10)
+    if not messages:
+        raise BotProtocolError("bot_quota_refresh_required")
+    incoming = next((message for message in messages if not message.out), None)
+    if incoming and not my_quota(incoming) and service_limited(incoming):
+        raise BotProtocolError("service_limit")
+    markup = next((message.reply_markup for message in messages if not message.out and isinstance(
+        getattr(message, "reply_markup", None), (ReplyKeyboardMarkup, ReplyKeyboardHide),
+    )), None)
+    checkpoint = pending_after
+    if checkpoint is None and isinstance(markup, ReplyKeyboardMarkup):
+        labels = [button.text for row in markup.rows for button in row.buttons
+                  if isinstance(button_type(button), ButtonTypeDefault) and label(button.text) in MY_BUTTONS]
+        if len(labels) == 1:
+            if not await can_continue():
+                raise GroupSearchInterrupted()
+            checkpoint = max(message.id for message in messages)
+            if await reserve(checkpoint):
+                try:
+                    await client.send_message(peer, labels[0], parse_mode=None)
+                except FloodWaitError:
+                    # The reserved command has an explicit rejection and did not execute.
+                    await reserve(checkpoint, rejected=True)
+                    raise
+    if checkpoint is None:
+        raise BotProtocolError("bot_quota_keyboard_missing")
+    try:
+        async with asyncio.timeout(REPLY_TIMEOUT):
+            while True:
+                if not await can_continue():
+                    raise GroupSearchInterrupted()
+                latest = await client.get_messages(peer, limit=1)
+                if latest and latest[0].id > checkpoint and (observation := my_quota(latest[0])):
+                    return observation
+                if latest and service_limited(latest[0]):
+                    raise BotProtocolError("service_limit")
+                await asyncio.sleep(REPLY_POLL_INTERVAL)
+    except TimeoutError:
+        pass
+    raise BotProtocolError("bot_quota_refresh_required")
 
 
 def buttons(message):
     markup = getattr(message, "reply_markup", None)
-    if isinstance(markup, ReplyInlineMarkup):
+    if isinstance(markup, (ReplyInlineMarkup, ReplyKeyboardMarkup)):
         return [button for row in markup.rows for button in row.buttons]
     return [button for row in (message.buttons or []) for button in row]
 
@@ -86,7 +144,7 @@ async def prepare_dialog(client, peer, state, save, can_continue, *, permitted, 
         for message in messages:
             if not message.out and (groups_applied(message) or re.search(
                     r"(?i)\b(?:enter (?:a |your )?query|введіть запит|введите запрос)\b", message.raw_text or "")
-                    or callback(message, GROUP_BUTTONS, await emoji_labels(client, message))):
+                    or navigation_button(message, GROUP_BUTTONS, await emoji_labels(client, message))):
                 return True
         return False
 
@@ -142,6 +200,18 @@ def callback_matches(message, labels, icons=None):
 
 def callback(message, labels, icons=None):
     matches = callback_matches(message, labels, icons)
+    return matches[0] if len(matches) == 1 else None
+
+
+def navigation_matches(message, labels, icons=None):
+    if isinstance(getattr(message, "reply_markup", None), ReplyKeyboardMarkup):
+        return [button for button in buttons(message) if isinstance(button_type(button), ButtonTypeDefault)
+                and label(button.text) in labels]
+    return callback_matches(message, labels, icons)
+
+
+def navigation_button(message, labels, icons=None):
+    matches = navigation_matches(message, labels, icons)
     return matches[0] if len(matches) == 1 else None
 
 
@@ -280,12 +350,15 @@ async def search_page(phone, keyword, cursor, reserve, can_continue, *, prepare=
                     raise BotProtocolError("message_changed")
         if not pending:
             if previous:
-                button = callback(previous, GROUP_BUTTONS if action == "filter" else NEXT_PAGE,
-                                  await emoji_labels(client, previous))
+                button = navigation_button(previous, GROUP_BUTTONS if action == "filter" else NEXT_PAGE,
+                                           await emoji_labels(client, previous))
                 if button is None:
                     raise BotProtocolError("group_filter_missing" if action == "filter" else "pagination_changed")
             pending = {"action": action}
-            if previous:
+            if previous and isinstance(button_type(button), ButtonTypeDefault):
+                latest = await client.get_messages(peer, limit=1)
+                pending.update(after=max((message.id for message in latest), default=0), reply_text=button.text)
+            elif previous:
                 pending["threshold"] = previous.id
                 pending["signature"] = signature(previous)
             else:
@@ -297,12 +370,12 @@ async def search_page(phone, keyword, cursor, reserve, can_continue, *, prepare=
                 raise GroupSearchInterrupted
             await reserve({**cursor, "inflight": True, "pending": pending})
             try:
-                if previous:
+                if previous and "reply_text" not in pending:
                     if not hasattr(button, "click"):
                         button = MessageButton(client, button, peer, peer, previous.id)
                     await button.click()
                 else:
-                    sent = await client.send_message(peer, keyword, parse_mode=None)
+                    sent = await client.send_message(peer, pending.get("reply_text", keyword), parse_mode=None)
                     pending = {**pending, "threshold": sent.id}
                     await reserve({**cursor, "inflight": True, "pending": pending})
             except FloodWaitError:
@@ -320,7 +393,7 @@ async def search_page(phone, keyword, cursor, reserve, can_continue, *, prepare=
                                  if message.id > lower_bound), key=lambda message: message.id)
                 outgoing = [message for message in window if message.out
                             and label(message.raw_text or "") not in SERVICE_COMMANDS]
-                if threshold is None and len(outgoing) == 1 and outgoing[0].raw_text == keyword:
+                if threshold is None and len(outgoing) == 1 and outgoing[0].raw_text == pending.get("reply_text", keyword):
                     threshold = outgoing[0].id
                     pending = {**pending, "threshold": threshold}
                     await reserve({**cursor, "inflight": True, "pending": pending})
@@ -349,7 +422,7 @@ async def search_page(phone, keyword, cursor, reserve, can_continue, *, prepare=
                     if any(SERVICE_LIMIT.match(line) for line in text.splitlines()[:2]):
                         raise BotProtocolError("service_limit")
                     icons = await emoji_labels(client, incoming)
-                    group_buttons = callback_matches(incoming, GROUP_BUTTONS, icons)
+                    group_buttons = navigation_matches(incoming, GROUP_BUTTONS, icons)
                     current, reported_total = page_numbers(incoming)
                     confirmed = groups_applied(incoming, icons)
                     if not (current or group_buttons or confirmed or EMPTY_RESULTS.search(text)
@@ -357,7 +430,7 @@ async def search_page(phone, keyword, cursor, reserve, can_continue, *, prepare=
                         continue
                     response = {"id": incoming.id, "buttons": len(buttons(incoming)),
                                 "group_buttons": len(group_buttons),
-                                "channel_buttons": len(callback_matches(incoming, CHANNEL_BUTTONS, icons)),
+                                "channel_buttons": len(navigation_matches(incoming, CHANNEL_BUTTONS, icons)),
                                 "page": current, "edited": incoming.id == threshold}
                     if action == "query" and not confirmed:
                         error = None
@@ -383,7 +456,8 @@ async def search_page(phone, keyword, cursor, reserve, can_continue, *, prepare=
                         raise BotProtocolError("ambiguous_reply")
                     error = None
                     total = reported_total or prior.get("total_pages")
-                    more = (not reported_total or current < reported_total) and callback(incoming, NEXT_PAGE, icons) is not None
+                    more = (not reported_total or current < reported_total) and navigation_button(
+                        incoming, NEXT_PAGE, icons) is not None
                     blocked = not more and bool(total and (current or pages + 1) < total)
                     page_count = pages + len(group_chain) + 1
                     group_chain.append((links, {"phase": "groups", "pages": page_count, "page": current or expected,
@@ -410,4 +484,6 @@ async def search_page(phone, keyword, cursor, reserve, can_continue, *, prepare=
 
 def resumable(cursor):
     pending = cursor.get("pending") or {}
-    return bool(pending.get("threshold") or (pending.get("action") == "query" and "after" in pending))
+    return bool(pending.get("threshold") or (
+        "after" in pending and (pending.get("action") == "query" or pending.get("reply_text"))
+    ))

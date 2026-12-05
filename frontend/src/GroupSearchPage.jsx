@@ -1,4 +1,5 @@
 import AccountPicker from './AccountPicker'
+import SearchBotSettings from './SearchBotSettings'
 import { useCallback, useState } from 'react'
 import { dateLabel, json, route, useData } from './mailingData'
 import './groupSearch.css'
@@ -46,6 +47,9 @@ function targetPayload(draft) {
   }
 }
 
+const botActions = {
+  start: 'Ініціалізація діалогу', query: 'Пошукова фраза', filter: 'Застосування фільтра груп', next: 'Наступна сторінка',
+}
 const root = 'group-search'
 const pageSize = 25
 const defaults = {
@@ -137,7 +141,7 @@ export default function GroupSearchPage({ apiUrl }) {
   const [period, setPeriod] = useState({ since: '', until: '' })
   const [botEnabled, setBotEnabled] = useState(false)
   const [botHistoryAllowed, setBotHistoryAllowed] = useState(false)
-  const [botPages, setBotPages] = useState(10)
+  const [botFeedback, setBotFeedback] = useState(null)
   const [botInitializationEvidence, setBotInitializationEvidence] = useState('')
   const [botSchedule, setBotSchedule] = useState(null)
   const [botExportFeedback, setBotExportFeedback] = useState(null)
@@ -193,6 +197,7 @@ export default function GroupSearchPage({ apiUrl }) {
     : root + '/runs?limit=1', revision, 1500)
   const summary = useData(request, activePreset ? `${root}/presets/${activePreset}/search-summary` : null, revision, 1500)
   const bot = useData(request, root + '/web/bot', revision, 5000)
+  const botSettings = useData(request, root + '/web/bot/settings', revision)
   const botHistory = useData(request, root + '/web/bot/history', revision, 5000)
   const run = latest.data?.[0]
   const progress = summary.data
@@ -251,6 +256,37 @@ export default function GroupSearchPage({ apiUrl }) {
   function send(path, data = {}, method = 'POST') {
     return request(root + '/' + path, json(method, data))
   }
+  function botPayload(saved) {
+    if (botSchedule && (!botSchedule.evidence.trim().startsWith('https://')
+      || !Number.isFinite(Date.parse(botSchedule.until)) || Number(botSchedule.actions) < 1)) {
+      throw new Error('Для розкладу вкажіть HTTPS-джерело, строк чинності та кількість дозволених дій.')
+    }
+    return {
+      authorized: true, check_permissions: true, pages: saved?.page_limit ?? botSettings.data?.pages ?? 10,
+      initialization_evidence: botInitializationEvidence.trim() || null,
+      ...(botSchedule ? { schedule: {
+        evidence: botSchedule.evidence.trim(),
+        valid_until: new Date(botSchedule.until).toISOString(),
+        actions: Number(botSchedule.actions),
+        page_cost_ceiling: botSchedule.pageCost ? Number(botSchedule.pageCost) : null,
+      } } : {}),
+    }
+  }
+  function controlBot(action) {
+    perform(async () => {
+      const start = action === 'start'
+      if (start) {
+        const state = await request('coordinator/status')
+        if (!state.automation.enabled || state.automation.emergency_stopped) {
+          throw new Error('Для запуску Search Bot потрібна увімкнена автоматизація координатора.')
+        }
+        if (!state.running) throw new Error('Запустіть координатор у блоці 02.')
+      }
+      const result = await send(`web/bot/${action}`, start ? botPayload(bot.data) : {})
+      return start ? `Запуск №${result.id} передано координатору.`
+        : action === 'pause' ? 'Пошук через бота призупинено.' : 'Пошук через бота зупинено.'
+    }, setBotFeedback)
+  }
   function controlSearch(action) {
     perform(async () => {
       const cfg = await request(root + '/web/settings')
@@ -304,16 +340,8 @@ export default function GroupSearchPage({ apiUrl }) {
       if (turnOn && target.catalog_search) operations.push(send('sources/control/start'))
       if (!turnOn) operations.push(request(root + '/sources/settings').then(catalogs =>
         catalogs.state !== 'stopped' ? send(`sources/control/${action}`) : null))
-      if (turnOn && (botEnabled || resumeBot)) operations.push(coordinatorReady.then(() => send('web/bot/start', {
-        authorized: true, pages: resumeBot ? savedBot.page_limit : Number(botPages),
-        initialization_evidence: botInitializationEvidence.trim() || null,
-        ...(botSchedule ? { schedule: {
-          evidence: botSchedule.evidence,
-          valid_until: new Date(botSchedule.until).toISOString(),
-          actions: Number(botSchedule.actions),
-          page_cost_ceiling: botSchedule.pageCost ? Number(botSchedule.pageCost) : null,
-        } } : {}),
-      })))
+      if (turnOn && (botEnabled || resumeBot)) operations.push(coordinatorReady.then(() =>
+        send('web/bot/start', botPayload(savedBot))))
       if (!turnOn) operations.push(request(root + '/web/bot').then(({ state, schedule }) =>
         ['running', 'paused'].includes(state) || schedule?.enabled ? send(`web/bot/${action}`) : null))
       if (resumeHistory) operations.push(coordinatorReady.then(() => send('web/bot/history/start', { authorized: true })))
@@ -723,7 +751,23 @@ export default function GroupSearchPage({ apiUrl }) {
       <p>@en_SearchBot використовує запити активного пресету.</p>
       <button type="button" disabled={!webSettings.data} onClick={() => setShowAccounts('bot_account')}>Вибрати акаунт бота</button>
       {botAccount && <span> · {accounts.data?.find(item => item.id === botAccount)?.name ?? `№${botAccount}`}</span>}
-      <Check label="Сервіс дозволив автоматизацію · підключити @en_SearchBot до запуску" checked={botEnabled} onChange={setBotEnabled} />
+      <Check label="Долучити @en_SearchBot до загальної команди запуску" checked={botEnabled} onChange={setBotEnabled} />
+      <div className="group-search-row">
+        <button type="button" disabled={busy || bot.data?.state === 'running'}
+          onClick={() => controlBot('start')}>{bot.data?.state === 'paused' ? 'Продовжити' : 'Почати'}</button>
+        <button type="button" disabled={busy || bot.data?.state !== 'running'} onClick={() => controlBot('pause')}>Пауза</button>
+        <button type="button" disabled={busy || !['running', 'paused'].includes(bot.data?.state)}
+          onClick={() => controlBot('stop')}>Зупинити</button>
+        <button type="button" onClick={reload}>Оновити стан</button>
+      </div>
+      {botFeedback?.text && <p role={botFeedback.error ? 'alert' : 'status'}>{botFeedback.text}</p>}
+      {botSettings.error && <p role="alert">{botSettings.error}</p>}
+      {botSettings.data?.account_id && <SearchBotSettings
+        key={`${botSettings.data.preset_id}:${botSettings.data.account_id}:${botSettings.data.updated_at ?? ''}`}
+        settings={botSettings.data} actions={botActions} busy={busy} onSave={values => perform(async () => {
+          await send('web/bot/settings', values, 'PUT')
+          return 'Налаштування Search Bot збережено.'
+        }, setBotFeedback)} />}
       {botEnabled && <Check label="Повторювати за розкладом пресету" checked={Boolean(botSchedule)}
         onChange={enabled => setBotSchedule(enabled ? { evidence: '', until: '', actions: '', pageCost: '' } : null)} />}
       {botEnabled && botSchedule && <>
@@ -737,7 +781,10 @@ export default function GroupSearchPage({ apiUrl }) {
           value={botSchedule.pageCost} onChange={event => setBotSchedule({ ...botSchedule, pageCost: event.target.value })} /></Field>
       </>}
       {bot.data?.quota && <p>Остання збережена відповідь My · пошуків {bot.data.quota.searches.join('/')} ·
-        переглядів {bot.data.quota.pages_viewed.join('/')}</p>}
+        переглядів {bot.data.quota.pages_viewed.join('/')} · залишок {bot.data.quota.searches[1] - bot.data.quota.searches[0]}
+        {' пошуків і '}{bot.data.quota.pages_viewed[1] - bot.data.quota.pages_viewed[0]} переглядів
+        {' · '}{bot.data.quota.received_at ? dateLabel(bot.data.quota.received_at) : 'Час відповіді невідомий'}</p>}
+      {bot.data?.quota && <p>Підписка · {bot.data.quota.subscription ?? 'Статус невідомий'}</p>}
       {bot.data?.schedule && <p>Розклад бота · доступно для наступних циклів {bot.data.schedule.remaining} дій
         {bot.data.schedule.next_at ? ` · наступний цикл ${dateLabel(bot.data.schedule.next_at)}`
           : !bot.data.schedule.enabled ? ' · призупинено'
@@ -755,8 +802,10 @@ export default function GroupSearchPage({ apiUrl }) {
         {bot.data.response.page != null && ` · сторінка ${bot.data.response.page}`}</p>}
       {bot.data?.response?.messages != null && <p>Повідомлень у діалозі після контрольної точки {bot.data.response.messages} ·
         вихідних {bot.data.response.outgoing}</p>}
-      <Field label="Дозволена кількість сторінок на запит"><input type="number" min="1" max="50" value={botPages}
-        onChange={event => setBotPages(event.target.value)} /></Field>
+      {bot.data?.id && <p>Запуск №{bot.data.id} · акаунт №{bot.data.account_id} · пресет №{bot.data.preset_id}
+        {' · '}Кандидатів у черзі {bot.data.queued}</p>}
+      {bot.data?.last_action_at && <p>Останній успішний етап · {dateLabel(bot.data.last_action_at)}</p>}
+      {bot.data?.next_action && <p>Наступна дія · {botActions[bot.data.next_action]}</p>}
       {bot.data && <p>{displayStatus(bot.data.state)} · Запити {bot.data.position}/{bot.data.queries} ·
         Знайдено унікальних імен {bot.data.found} · Нових груп {bot.data.new_groups} · Повторів {bot.data.duplicates}</p>}
       {bot.data?.keyword && <p>Поточне слово: {bot.data.keyword} · Сторінка {bot.data.page}/{bot.data.total_pages ?? 'невідомо'}
@@ -787,7 +836,9 @@ export default function GroupSearchPage({ apiUrl }) {
         service_limit: 'Бот повідомив про обмеження доступу.',
         bot_grant_expired: 'Строк підтвердженої квоти минув. Курсор збережено.',
         bot_action_permission_required: 'Для нової дії потрібні дозвіл сервісу й підтверджена верхня межа переглядів за дію.',
+        bot_user_confirmation_required: 'Підтвердження користувача вимкнено. Курсор збережено.',
         bot_quota_refresh_required: 'Після попередньої дії потрібна нова відповідь My. Курсор збережено.',
+        bot_quota_keyboard_missing: 'Не знайдено однозначної кнопки My. Курсор збережено.',
         bot_quota_exhausted: 'За останньою відповіддю My залишку недостатньо для безпечної дії.',
         bot_initialization_permission_required: 'Для автоматичного Start вкажіть підтвердження дозволу сервісу або запустіть бота вручну.',
         bot_manual_action: 'Діалог існує, але пошук недоступний. Перевірте його вручну.',
@@ -983,7 +1034,7 @@ export default function GroupSearchPage({ apiUrl }) {
           <td>{offset + index + 1}</td><td>{row.title}</td><td>{row.username ? '@' + row.username : '—'}</td>
           <td>{row.link ? <a href={row.link} target="_blank" rel="noreferrer">Відкрити в Telegram</a> : '—'}</td>
           {[row.id, known(row.members), displayStatus(row.kind), displayStatus(row.language), known(row.geography),
-            right(row.rights.text), right(row.rights.photo), right(row.rights.video), right(row.rights.link_previews),
+            right(row.rights?.text), right(row.rights?.photo), right(row.rights?.video), right(row.rights?.link_previews),
             row.slow_mode == null ? 'Невідомо' : `${row.slow_mode} с`, displayStatus(row.status),
             dateLabel(row.first_seen_at), dateLabel(row.checked_at)].map((value, column) => <td key={column}>{value}</td>)}
           <td><button type="button" onClick={() => setFocus(row.id)}>Деталі</button>{row.link &&

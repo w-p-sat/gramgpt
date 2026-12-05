@@ -98,6 +98,7 @@ class ChromePage:
         except TimeoutError:
             context = await self.evaluate("""JSON.stringify({
                 feedback: [...document.querySelectorAll('[role=alert], [role=status]')].map(node => node.textContent),
+                errors: window.smokeErrors,
                 view: document.body.innerText.slice(-2200)
             })""")
             raise AssertionError(f"Missing {expression}\n{context}") from None
@@ -766,20 +767,22 @@ async def exercise_target_presets(page, base, fixture, web, catalog, downloads, 
 
 
 async def exercise_bot_export(page, base, fixture, web, downloads):
-    from group_discovery_models import SEARCH_BOT, DiscoveredGroup
+    from group_discovery_models import AUTOMATIC_PRESET, SEARCH_BOT, DiscoveredGroup
     from group_discovery_service import SearchOptions, new_run
     from parser_search_bot import BOT_PROVIDER, HISTORY_PROVIDER
     from parser_targets import TargetCriteria
     from parser_web_api import bot_cursor, bot_token
     from parser_web_search import capture, configure, connect, init, now
+    from unittest.mock import AsyncMock, patch
 
     await page.call("Browser.setDownloadBehavior", behavior="allow", downloadPath=str(downloads))
     init(web)
-    configure({"target": TargetCriteria(keywords=["astronomy"]).model_dump()}, web)
+    configure({"preset_id": 1, "verification_account": 1,
+               "target": TargetCriteria(keywords=["astronomy"]).model_dump()}, web)
     async with fixture.sessions() as db:
         run = await new_run(db, SearchOptions(account_id=1, queries=["astronomy"]))
         run.status = "stopped"
-        run.filters = {**run.filters, SEARCH_BOT: 10}
+        run.filters = {**run.filters, SEARCH_BOT: 10, AUTOMATIC_PRESET: 1}
         token = bot_token(run)
         await db.commit()
     bot_cursor(web, token, {"inflight": True, "pending": {"action": "query", "threshold": 41},
@@ -795,10 +798,19 @@ async def exercise_bot_export(page, base, fixture, web, downloads):
     await page.click("Парсер")
     await page.click("03. Пошук через Telegram-ботів")
     await page.contains("Не вдалося однозначно пов’язати відповідь із поточним пошуком.")
+    await page.evaluate("""window.smokeErrors = [];
+        window.addEventListener('error', event => window.smokeErrors.push(event.error?.stack ?? event.message));
+        window.addEventListener('unhandledrejection', event => window.smokeErrors.push(String(event.reason)));""")
     await page.contains("фільтрів каналів 1")
     await page.contains("Пропустити поточне слово")
+    await page.fill("Я підтверджую дозвіл на автоматизацію Search Bot", True)
+    await page.click("Зберегти налаштування бота")
+    await page.contains("Підтвердження користувача збережено.")
+    assert (await page.request("group-search/web/bot/settings"))["user_confirmed"] is True
+    await page.click("Оновити стан")
+    await page.contains("Підтвердження користувача збережено.")
     await page.evaluate("""[...document.querySelectorAll('label')]
-        .find(label => label.textContent.includes('підключити @en_SearchBot до запуску'))
+        .find(label => label.textContent.includes('Долучити @en_SearchBot до загальної команди запуску'))
         .querySelector('input').click()""")
     await page.contains("Повторювати за розкладом пресету")
     await page.evaluate("""[...document.querySelectorAll('label')]
@@ -843,7 +855,26 @@ async def exercise_bot_export(page, base, fixture, web, downloads):
     content_type = await page.evaluate("""fetch('/api/group-search/web/bot/usernames')
         .then(response => response.headers.get('content-type'))""")
     assert content_type == "text/plain; charset=utf-8"
-    print("Chrome 03: ambiguous reply diagnostics, skip control and TXT download with two unique usernames.", flush=True)
+    await page.evaluate("""[...document.querySelectorAll('label')]
+        .find(label => label.textContent.includes('Повторювати за розкладом пресету'))
+        ?.querySelector('input').click()""")
+    fixture.enterContext(patch("group_discovery_service.GroupDiscovery.search_task", new_callable=AsyncMock))
+    for path, body in (("automation", {"enabled": True}), ("start", None)):
+        method = "PUT" if body else "POST"
+        assert await page.evaluate(f"""fetch('/api/coordinator/{path}', {{
+            method: {json.dumps(method)}, headers: {{'Content-Type':'application/json'}},
+            body: {json.dumps(json.dumps(body) if body else None)}
+        }}).then(r => r.ok)""")
+    for title, state in (("Почати", "running"), ("Пауза", "paused"), ("Продовжити", "running"), ("Зупинити", "stopped")):
+        button = f"""[...([...document.querySelectorAll('summary')].find(
+            item => item.textContent.includes('Пошук через Telegram-ботів'))
+            ?.parentElement.querySelectorAll('button') ?? [])]
+            .find(item => item.textContent === {json.dumps(title)} && !item.disabled)"""
+        await page.wait(f"Boolean({button})")
+        await page.evaluate(f"({button}).click()")
+        await page.wait(f"""fetch('/api/group-search/web/bot').then(r=>r.json()).then(data=>
+            data.id === {run.id} && data.state === {json.dumps(state)})""")
+    print("Chrome 03: settings persistence, start/pause/resume/stop, diagnostics, and TXT with two unique usernames.", flush=True)
 
 
 async def exercise_parser_start_copy(page, base, fixture, web, catalog):

@@ -11,14 +11,14 @@ from weakref import WeakValueDictionary
 from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, HTTPException, Query
-from pydantic import AwareDatetime, BaseModel, Field, HttpUrl, PositiveInt, SecretStr, field_validator
+from pydantic import AwareDatetime, BaseModel, Field, HttpUrl, PositiveInt, SecretStr, StrictBool, field_validator
 from sqlalchemy import func, select, true, update
 
 from automation_control import automation_allowed, coordinator_pause_condition
 from group_discovery_models import AUTOMATIC_PRESET, BOT_HISTORY, SEARCH_BOT, WEB_VERIFICATION, DiscoveredGroup, GroupSearchEvent, GroupSearchPreset, GroupSearchRun
 from group_discovery_service import ACTIVE, SearchFilters, SearchOptions, add_event, eligible_account, eligible_accounts, latest_native_batch, native_observations, new_run, rank_parser_accounts, recoverable_parser_retry
 from group_discovery_telegram import GroupSearchInterrupted
-from parser_search_bot import BOT_PROVIDER, HISTORY_PROVIDER, BotProtocolError, my_quota, prepare_dialog, read_history_batch, resumable, search_page
+from parser_search_bot import BOT_PROVIDER, HISTORY_PROVIDER, BotProtocolError, my_quota, prepare_dialog, read_history_batch, refresh_quota, resumable, search_page, service_limited
 from parser_catalog import CATALOG, import_rows, iter_target_catalog, lookup_usernames
 from parser_dispatch import run_periodic
 from parser_service import write_transaction
@@ -399,6 +399,7 @@ class BotScheduleGrant(BaseModel):
 
 class BotStart(BaseModel):
     authorized: Literal[True]
+    check_permissions: bool = False
     pages: int = Field(ge=1, le=50)
     initialization_evidence: HttpUrl | None = None
     schedule: BotScheduleGrant | None = None
@@ -415,6 +416,52 @@ class HistoryStart(BaseModel):
     authorized: Literal[True]
 
 
+class BotActionGrant(BaseModel):
+    evidence: HttpUrl
+    valid_until: AwareDatetime
+    page_cost: dict[Literal["query", "filter", "next"], Annotated[int, Field(ge=0, le=100, strict=True)]] = Field(default_factory=dict)
+    search_cost: dict[Literal["query", "filter", "next"], Annotated[int, Field(ge=0, le=10, strict=True)]] = Field(default_factory=dict)
+    free_initialization: StrictBool = False
+    free_quota_refresh: StrictBool = False
+
+    @field_validator("evidence")
+    @classmethod
+    def https_evidence(cls, value):
+        if value.scheme != "https":
+            raise ValueError("Потрібне HTTPS-посилання на умови сервісу")
+        return value
+
+
+class BotSettings(BaseModel):
+    user_confirmed: StrictBool
+    pages: int = Field(ge=1, le=50)
+    grant: BotActionGrant | None = None
+
+
+def bot_settings_key(preset_id, account):
+    return f"bot-settings:{preset_id}:{account}"
+
+
+def current_action_grant(settings):
+    grant = settings.get("grant")
+    return grant if grant and now() < datetime.fromisoformat(grant["valid_until"]) else None
+
+
+def documented_action(grant, action):
+    if not grant:
+        return False
+    if action == "start":
+        return grant.get("free_initialization", False)
+    return action in grant["page_cost"] and action in grant.get("search_cost", {})
+
+
+def bot_action(cursor, dialog):
+    if cursor.get("done") or cursor.get("inflight"):
+        return None
+    return {"filter": "filter", "groups": "next"}.get(cursor.get("phase"),
+            "query" if dialog.get("ready") else "start")
+
+
 async def bot_cooldown(db):
     pause = await db.scalar(select(CoordinatorControl).where(
         coordinator_pause_condition(), CoordinatorControl.paused_until > now().replace(tzinfo=None),
@@ -424,6 +471,28 @@ async def bot_cooldown(db):
 
 def router(path=WEB_DB, sessions=None, *, dispatch_ready=None):
     api = APIRouter(prefix="/api/group-search/web", tags=["Parser V3"])
+
+    async def bot_selection():
+        options = (await asyncio.to_thread(status, path))["options"]
+        return options.get("preset_id"), options.get("bot_account") or options.get("verification_account")
+
+    @api.get("/bot/settings")
+    async def get_bot_settings():
+        preset, account = await bot_selection()
+        values = await asyncio.to_thread(bot_cursor, path, bot_settings_key(preset, account)) if preset and account else {}
+        return {"preset_id": preset, "account_id": account, "user_confirmed": False, "pages": 10, "grant": None, **values}
+
+    @api.put("/bot/settings")
+    async def save_bot_settings(data: BotSettings):
+        async with verification_lock(path):
+            preset, account = await bot_selection()
+            if not preset or not account:
+                raise HTTPException(409, "Застосуйте пресет і виберіть акаунт Search Bot")
+            values = data.model_dump(mode="json")
+            values["updated_at"] = now().isoformat()
+            values["confirmation_source"] = "operator" if data.user_confirmed else None
+            await asyncio.to_thread(bot_cursor, path, bot_settings_key(preset, account), values)
+        return {"preset_id": preset, "account_id": account, **values}
 
     @api.get("/bot")
     async def bot_status():
@@ -443,6 +512,12 @@ def router(path=WEB_DB, sessions=None, *, dispatch_ready=None):
             dialog = await asyncio.to_thread(bot_cursor, path, f"bot-dialog:{run.account_id}") if run else {}
             quota = await asyncio.to_thread(bot_cursor, path, f"bot-quota:{run.account_id}") if run and not history else {}
             schedule = bot_schedule_status(run) if run and not history else None
+            settings = (await asyncio.to_thread(bot_cursor, path, bot_settings_key(
+                run.filters.get(AUTOMATIC_PRESET), run.account_id)) if run and not history else {})
+            action = bot_action(cursor, dialog)
+            grant = current_action_grant(settings)
+            permission = bool(documented_action(grant, action)
+                              or (schedule and schedule["confirmed"] and schedule["valid_until"] > now()))
             execution = {}
             if run and run.status == "running":
                 task = await db.get(CoordinatorTask, run.task_id) if run.task_id else None
@@ -465,6 +540,10 @@ def router(path=WEB_DB, sessions=None, *, dispatch_ready=None):
                         execution.update(wait_reason="account_cooldown",
                                          retry_at=restriction.retry_at.replace(tzinfo=timezone.utc))
             return {**stats, **execution, "id": run.id if run else None, "state": run.status if run else "stopped",
+                    "account_id": run.account_id if run else None,
+                    "preset_id": run.filters.get(AUTOMATIC_PRESET) if run else None,
+                    "next_action": action, "last_action_at": cursor.get("last_action_at"),
+                    "user_confirmed": settings.get("user_confirmed", False),
                     "position": run.position if run else 0, "queries": len(run.queries) if run else 0,
                     "keyword": run.queries[run.position] if run and run.position < len(run.queries) else None,
                     "page": cursor.get("page", cursor.get("pages", 0)), "total_pages": cursor.get("total_pages"),
@@ -478,7 +557,7 @@ def router(path=WEB_DB, sessions=None, *, dispatch_ready=None):
                     "uncertain": bool(cursor.get("inflight")),
                     "can_skip": not history and can_skip_bot_word(run, cursor),
                     "schedule": schedule,
-                    "action_permission_confirmed": bool(schedule and schedule["confirmed"] and schedule["valid_until"] > now())}
+                    "action_permission_confirmed": permission}
 
     @api.get("/bot/usernames")
     async def bot_usernames():
@@ -513,13 +592,14 @@ def router(path=WEB_DB, sessions=None, *, dispatch_ready=None):
 
     @api.post("/bot/start")
     async def start_bot(data: BotStart):
-        return await start_bot_run(data.pages, history=False, evidence=data.initialization_evidence, grant=data.schedule)
+        return await start_bot_run(data.pages, history=False, evidence=data.initialization_evidence, grant=data.schedule,
+                                   check_permissions=data.check_permissions)
 
     @api.post("/bot/history/start")
     async def start_history(data: HistoryStart):
         return await start_bot_run(1, history=True)
 
-    async def start_bot_run(pages, *, history, evidence=None, grant=None):
+    async def start_bot_run(pages, *, history, evidence=None, grant=None, check_permissions=False):
         if sessions is None:
             raise HTTPException(503, "Координатор недоступний")
         if history and dispatch_ready is not None and not dispatch_ready():
@@ -545,8 +625,22 @@ def router(path=WEB_DB, sessions=None, *, dispatch_ready=None):
                             and stopped.position < len(stopped.queries)
                             and stopped.filters.get(AUTOMATIC_PRESET) == preset_id and stopped.account_id == account):
                         saved = await asyncio.to_thread(bot_cursor, path, bot_token(stopped))
-                        if saved.get("inflight"):
+                        if saved or stopped.position:
                             existing = stopped
+                if check_permissions and not history:
+                    settings = await asyncio.to_thread(bot_cursor, path, bot_settings_key(preset_id, account))
+                    if not settings.get("user_confirmed"):
+                        raise HTTPException(409, "Збережіть підтвердження автоматизації Search Bot")
+                    document = current_action_grant(settings)
+                    cursor = await asyncio.to_thread(bot_cursor, path, bot_token(existing)) if existing else {}
+                    dialog = await asyncio.to_thread(bot_cursor, path, f"bot-dialog:{account}")
+                    action = bot_action(cursor, dialog)
+                    scheduled = bot_schedule_status(existing) if existing else None
+                    if (action and not grant and not (scheduled and scheduled["confirmed"] and scheduled["valid_until"] > now())
+                            and not documented_action(document, action)
+                            and not (document and action == "start" and documented_action(document, "query"))):
+                        raise HTTPException(409, "Для наступної дії бракує чинних умов сервісу або підтвердженої межі витрати квоти")
+                    pages = settings["pages"]
                 if existing:
                     if existing.filters.get(AUTOMATIC_PRESET) != preset_id or existing.account_id != account:
                         raise HTTPException(409, "Завершіть попередній запуск бота")
@@ -566,7 +660,9 @@ def router(path=WEB_DB, sessions=None, *, dispatch_ready=None):
                     manual = {"bot_start_unconfirmed", "bot_start_pending", "bot_manual_action",
                               "bot_initialization_permission_required"}
                     if checkpoint.get("error") in manual and not checkpoint.get("inflight"):
-                        await asyncio.to_thread(bot_cursor, path, bot_token(existing), {})
+                        checkpoint.pop("blocked", None)
+                        checkpoint.pop("error", None)
+                        await asyncio.to_thread(bot_cursor, path, bot_token(existing), checkpoint)
                         if evidence:
                             existing.filters = {**existing.filters, "_bot_initialization_evidence": str(evidence)}
                             await db.commit()
@@ -575,11 +671,14 @@ def router(path=WEB_DB, sessions=None, *, dispatch_ready=None):
                         checkpoint.pop("blocked", None)
                         checkpoint.pop("error", None)
                         await asyncio.to_thread(bot_cursor, path, bot_token(existing), checkpoint)
-                    elif checkpoint.get("error") == "bot_grant_expired" and grant:
+                    elif ((checkpoint.get("error") == "bot_grant_expired" and (grant or check_permissions))
+                          or (checkpoint.get("error") == "bot_user_confirmation_required" and check_permissions
+                              and resumable(checkpoint))):
                         checkpoint.pop("blocked", None)
                         checkpoint.pop("error", None)
                         await asyncio.to_thread(bot_cursor, path, bot_token(existing), checkpoint)
-                    elif checkpoint.get("error") in {"bot_quota_refresh_required", "bot_quota_exhausted",
+                    elif checkpoint.get("error") in {"bot_quota_refresh_required", "bot_quota_exhausted", "bot_quota_keyboard_missing",
+                                                     "bot_user_confirmation_required",
                                                      "bot_action_permission_required"} and not checkpoint.get("inflight"):
                         checkpoint.pop("blocked", None)
                         checkpoint.pop("error", None)
@@ -588,12 +687,14 @@ def router(path=WEB_DB, sessions=None, *, dispatch_ready=None):
                         raise HTTPException(409, "Бот повідомив про обмеження доступу. Перевірте діалог вручну.")
                     elif checkpoint.get("blocked") or (checkpoint.get("inflight") and not resumable(checkpoint)):
                         raise HTTPException(409, "Дію не можна повторити. Пропустіть поточне слово.")
+                    if check_permissions:
+                        existing.filters = {**existing.filters, "_bot_use_settings": True}
                     if restore_schedule:
                         existing.filters = {**existing.filters, "_bot_schedule": {**saved_schedule, "enabled": True}}
                     if existing.status == "stopped":
                         existing.status, existing.finished_at = "paused", None
                         await db.commit()
-                    elif grant or restore_schedule:
+                    elif grant or restore_schedule or check_permissions:
                         await db.commit()
                 else:
                     words = ["Історія @en_SearchBot"] if history else list(dict.fromkeys(
@@ -610,6 +711,8 @@ def router(path=WEB_DB, sessions=None, *, dispatch_ready=None):
                         filters=SearchFilters.model_validate(options.get("target_filters", {})),
                     ))
                     run.filters = {**run.filters, AUTOMATIC_PRESET: preset_id, SEARCH_BOT: pages}
+                    if check_permissions:
+                        run.filters = {**run.filters, "_bot_use_settings": True}
                     if grant:
                         run.filters = {**run.filters, "_bot_schedule": await bot_schedule_grant(db, path, run, grant)}
                     if evidence and not history:
@@ -1118,6 +1221,10 @@ async def schedule_bot_run(sessions, path):
         ready = await asyncio.to_thread(bot_cursor, path, f"bot-dialog:{latest.account_id}")
         if not ready.get("ready"):
             return
+        if latest.filters.get("_bot_use_settings"):
+            settings = await asyncio.to_thread(bot_cursor, path, bot_settings_key(options["preset_id"], latest.account_id))
+            if not settings.get("user_confirmed"):
+                return
         blocked, unresolved = await unresolved_bot_words(db, path)
         if blocked or unresolved.intersection(word.casefold() for word in current_words):
             return
@@ -1128,6 +1235,8 @@ async def schedule_bot_run(sessions, path):
                             filters=SearchFilters.model_validate(options.get("target_filters", {}))))
         run.filters = {**run.filters, AUTOMATIC_PRESET: latest.filters[AUTOMATIC_PRESET],
                        SEARCH_BOT: latest.filters[SEARCH_BOT], "_bot_schedule": grant}
+        if latest.filters.get("_bot_use_settings"):
+            run.filters = {**run.filters, "_bot_use_settings": True}
         await db.commit()
 
 
@@ -1173,7 +1282,7 @@ def bot_cursor(path, token, state=None):
         return json.loads(row[0]) if row else {}
 
 
-def record_bot_quota(path, token, observation, *, ceiling=None, action=None):
+def record_bot_quota(path, token, observation, *, ceiling=None, action=None, search_ceiling=None):
     with closing(connect(path)) as db, db:
         db.execute("BEGIN IMMEDIATE")
         row = db.execute("SELECT state FROM bot_search_cursor WHERE token=?", (token,)).fetchone()
@@ -1181,31 +1290,71 @@ def record_bot_quota(path, token, observation, *, ceiling=None, action=None):
         previous = state.get("observation", {})
         if observation["message_id"] > previous.get("message_id", 0):
             state["observation"] = observation
+        if observation["message_id"] > state.get("refresh_after", observation["message_id"]):
+            state.pop("refresh_after", None)
         if action:
             if (observation != state.get("observation") or
                     observation["message_id"] <= state.get("reserved_after", 0)):
                 raise BotProtocolError("bot_quota_refresh_required")
             searches, search_limit = observation["searches"]
             pages, page_limit = observation["pages_viewed"]
-            if (search_limit, page_limit) != (10, 100):
+            subscription = observation.get("subscription", "").casefold()
+            if (search_limit, page_limit) != (10, 100) or subscription not in ("", "free", "free plan"):
                 raise BotProtocolError("bot_action_permission_required")
-            if (action == "query" and searches >= search_limit) or page_limit - pages < ceiling:
+            search_ceiling = int(action == "query") if search_ceiling is None else search_ceiling
+            if search_limit - searches < search_ceiling or page_limit - pages < ceiling:
                 raise BotProtocolError("bot_quota_exhausted")
             state["reserved_after"] = observation["message_id"]
         db.execute("INSERT OR REPLACE INTO bot_search_cursor VALUES(?,?)", (token, json.dumps(state)))
 
 
-async def authorize_bot_action(client, peer, action, path, token, grant):
+def reserve_quota_refresh(path, token, message_id, *, rejected=False):
+    with closing(connect(path)) as db, db:
+        db.execute("BEGIN IMMEDIATE")
+        row = db.execute("SELECT state FROM bot_search_cursor WHERE token=?", (token,)).fetchone()
+        state = json.loads(row[0]) if row else {}
+        if rejected:
+            if state.get("refresh_after") != message_id:
+                return False
+            state.pop("refresh_after")
+        elif "refresh_after" in state:
+            return False
+        else:
+            state["refresh_after"] = message_id
+        db.execute("INSERT OR REPLACE INTO bot_search_cursor VALUES(?,?)", (token, json.dumps(state)))
+        return True
+
+
+async def authorize_bot_action(client, peer, action, path, token, grant, *, can_continue=None):
+    search_ceiling = None
+    if grant and "page_cost" in grant:
+        if action == "start" and grant.get("free_initialization"):
+            return
+        ceiling = grant["page_cost"].get(action)
+        search_ceiling = grant.get("search_cost", {}).get(action)
+        if search_ceiling is None:
+            raise BotProtocolError("bot_action_permission_required")
+    else:
+        ceiling = (grant or {}).get("page_cost_ceiling")
+    if ceiling is None:
+        raise BotProtocolError("bot_action_permission_required")
     latest = await client.get_messages(peer, limit=1)
     observation = my_quota(latest[0]) if latest else None
+    if latest and not observation and service_limited(latest[0]):
+        raise BotProtocolError("service_limit")
     if observation:
         await asyncio.to_thread(record_bot_quota, path, token, observation)
-    if not grant or not grant.get("page_cost_ceiling"):
-        raise BotProtocolError("bot_action_permission_required")
+    previous = await asyncio.to_thread(bot_cursor, path, token)
+    if (can_continue and grant.get("free_quota_refresh")
+            and (not observation or observation["message_id"] <= previous.get("reserved_after", 0))):
+        async def reserve(checkpoint, *, rejected=False):
+            return await asyncio.to_thread(reserve_quota_refresh, path, token, checkpoint, rejected=rejected)
+        observation = await refresh_quota(client, peer, reserve, can_continue, pending_after=previous.get("refresh_after"))
+        await asyncio.to_thread(record_bot_quota, path, token, observation)
     if not observation:
         raise BotProtocolError("bot_quota_refresh_required")
     await asyncio.to_thread(record_bot_quota, path, token, observation,
-                            ceiling=grant["page_cost_ceiling"], action=action)
+                            ceiling=ceiling, action=action, search_ceiling=search_ceiling)
 
 
 def store_bot_page(path, catalog, token, keyword, links, cursor, target, filters, provider=BOT_PROVIDER):
@@ -1255,7 +1404,9 @@ async def run_bot_page(db, task_id, run, phone, target, filters, *, path=None, c
     quota_token = f"bot-quota:{run.account_id}"
     initialization_permitted = bool(run.filters.get("_bot_initialization_evidence"))
     grant = run.filters.get("_bot_schedule")
-    deadline = datetime.fromisoformat(grant["valid_until"]) if grant else None
+    use_settings = run.filters.get("_bot_use_settings", False)
+    settings_token = bot_settings_key(run.filters.get(AUTOMATIC_PRESET), run.account_id)
+    deadline = datetime.fromisoformat(grant["valid_until"]) if grant and not use_settings else None
     await db.rollback()
 
     async def can_continue():
@@ -1266,6 +1417,10 @@ async def run_bot_page(db, task_id, run, phone, target, filters, *, path=None, c
             GroupSearchRun.status == "running", automation_allowed(),
         ))
         await db.rollback()
+        if active and use_settings:
+            current = await asyncio.to_thread(bot_cursor, path, settings_token)
+            if not current.get("user_confirmed"):
+                raise BotProtocolError("bot_user_confirmation_required")
         return active is not None
 
     async def reserve(state):
@@ -1275,14 +1430,37 @@ async def run_bot_page(db, task_id, run, phone, target, filters, *, path=None, c
         await asyncio.to_thread(record_bot_quota, path, quota_token, observation)
 
     async def authorize_action(client, peer, action):
-        await authorize_bot_action(client, peer, action, path, quota_token, grant)
+        document = None
+        if use_settings:
+            current = await asyncio.to_thread(bot_cursor, path, settings_token)
+            if not current.get("user_confirmed"):
+                raise BotProtocolError("bot_user_confirmation_required")
+            document = current_action_grant(current)
+        if documented_action(document, action):
+            async def document_is_current():
+                if not await can_continue():
+                    return False
+                current = await asyncio.to_thread(bot_cursor, path, settings_token)
+                if current_action_grant(current) != document or not current.get("user_confirmed"):
+                    raise BotProtocolError("bot_action_permission_required")
+                return True
+
+            await authorize_bot_action(client, peer, action, path, quota_token, document, can_continue=document_is_current)
+            if not await document_is_current():
+                raise GroupSearchInterrupted()
+        else:
+            if grant and now() >= datetime.fromisoformat(grant["valid_until"]):
+                raise BotProtocolError("bot_grant_expired")
+            await authorize_bot_action(client, peer, action, path, quota_token, grant)
 
     async def prepare(client, peer):
         async def save(state):
             await asyncio.to_thread(bot_cursor, path, dialog_token, state)
 
         state = await asyncio.to_thread(bot_cursor, path, dialog_token)
-        await prepare_dialog(client, peer, state, save, can_continue, permitted=initialization_permitted,
+        document = current_action_grant(await asyncio.to_thread(bot_cursor, path, settings_token)) if use_settings else None
+        await prepare_dialog(client, peer, state, save, can_continue,
+                             permitted=initialization_permitted or bool(document and document["free_initialization"]),
                              authorize_action=authorize_action)
 
     cursor = await asyncio.to_thread(bot_cursor, path, token)
@@ -1308,6 +1486,8 @@ async def run_bot_page(db, task_id, run, phone, target, filters, *, path=None, c
                 cursor.pop("error", None)
                 cursor.update(done=True, limited=True)
             history_step = "history_store"
+            if not history:
+                cursor["last_action_at"] = now().isoformat()
             await asyncio.to_thread(store_bot_page, path, catalog, token, keyword, links, cursor, target, filters,
                                     HISTORY_PROVIDER if history else BOT_PROVIDER)
             if cursor.get("blocked"):

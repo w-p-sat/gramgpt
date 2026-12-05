@@ -56,6 +56,61 @@ def snapshot(group_id, name, rights):
 
 
 class GroupDiscoveryTests(unittest.IsolatedAsyncioTestCase):
+    async def test_bot_settings_separate_operator_confirmation_and_current_action_permission(self):
+        from group_discovery_models import AUTOMATIC_PRESET, SEARCH_BOT
+        from parser_web_api import bot_token
+
+        web = self.catalog.with_name("bot_settings.db")
+        init_web(web)
+        app = FastAPI()
+        app.include_router(web_router(web, self.sessions))
+        async with self.backend() as (client, _), fixtures.AsyncClient(
+            transport=fixtures.ASGITransport(app=app), base_url="http://test",
+        ) as web_client:
+            await self.seed()
+            preset = (await self.api(client, "POST", "/presets", 201, json={
+                "name": "Bot fixture", "account_id": 1, "queries": ["first", "second"],
+                "target": {"keywords": ["first", "second"]},
+            })).json()
+            await self.api(web_client, "POST", f"/web/preset/{preset['id']}")
+            async with self.sessions() as db:
+                run = GroupSearchRun(id=31, account_id=1, queries=["first", "second"], status="paused", position=1,
+                                     started_at=now().isoformat(),
+                                     filters={SEARCH_BOT: 10, AUTOMATIC_PRESET: preset["id"]})
+                db.add(run)
+                await db.commit()
+                token = bot_token(run)
+            checkpoint = {"phase": "groups", "page": 3, "pages": 3, "total_pages": 11}
+            bot_cursor(web, token, checkpoint)
+            bot_cursor(web, "bot-dialog:1", {"ready": True})
+            payload = {"authorized": True, "check_permissions": True, "pages": 1}
+            await self.api(web_client, "POST", "/web/bot/start", 409, json=payload)
+            settings = {"user_confirmed": True, "pages": 1, "grant": None}
+            await self.api(web_client, "PUT", "/web/bot/settings", json=settings)
+            no_grant = (await self.api(web_client, "GET", "/web/bot")).json()
+            self.assertTrue(no_grant["user_confirmed"])
+            self.assertFalse(no_grant["action_permission_confirmed"])
+            await self.api(web_client, "POST", "/web/bot/start", 409, json=payload)
+            settings["grant"] = {"evidence": "https://example.test/permission",
+                                 "valid_until": (now() + timedelta(hours=1)).isoformat(),
+                                 "page_cost": {"next": 0}, "search_cost": {"next": 0}}
+            await self.api(web_client, "PUT", "/web/bot/settings", json=settings)
+            init_web(web)
+            saved = (await self.api(web_client, "GET", "/web/bot/settings")).json()
+            self.assertEqual(saved["confirmation_source"], "operator")
+            self.assertEqual(saved["grant"]["page_cost"], {"next": 0})
+            resumed = await self.api(web_client, "POST", "/web/bot/start", json=payload)
+            self.assertEqual(resumed.json(), {"id": 31})
+            self.assertEqual(bot_cursor(web, token), checkpoint)
+            async with self.sessions() as db:
+                await GroupDiscovery(fixtures.main.account_coordinator).recover(db)
+            running = (await self.api(web_client, "GET", "/web/bot")).json()
+            self.assertEqual((running["state"], running["position"], running["page"], running["page_limit"]),
+                             ("running", 1, 3, 10))
+            await self.api(web_client, "POST", "/web/bot/pause")
+            await self.api(web_client, "POST", "/web/bot/stop")
+            self.assertEqual(bot_cursor(web, token), checkpoint)
+            self.assertEqual((await self.api(web_client, "POST", "/web/bot/start", json=payload)).json(), {"id": 31})
     async def test_roleless_module_accounts_survive_preset_switches(self):
         web = self.catalog.with_name("module_accounts.db")
         init_web(web)
@@ -1505,6 +1560,61 @@ class MetadataTests(unittest.TestCase):
 
 
 class TelegramAdapterTests(unittest.IsolatedAsyncioTestCase):
+    async def test_reply_keyboard_next_can_resume_without_repeating_the_button_text(self):
+        from parser_search_bot import search_page, signature
+        from telethon.tl.types import ButtonTypeDefault, ReplyKeyboardMarkup
+
+        markup = ReplyKeyboardMarkup([KeyboardButtonRow([KeyboardButton("➡️", ButtonTypeDefault())])])
+        first = SimpleNamespace(id=31, out=False, raw_text="Groups\n👥 @first_group\nPage 1/2",
+                                reply_markup=markup, get_entities_text=lambda _: [])
+        outgoing = SimpleNamespace(id=32, out=True, raw_text="➡️")
+        second = SimpleNamespace(id=33, out=False, raw_text="Groups\n👥 @second_group\nPage 2/2",
+                                 buttons=[], get_entities_text=lambda _: [])
+        fake = AsyncMock()
+        fake.is_user_authorized.return_value = True
+        fake.send_message.return_value = outgoing
+        fake.get_messages.side_effect = [first, [], [first], [outgoing, second]]
+        cursor = {"phase": "groups", "message": 31, "pages": 1, "page": 1, "total_pages": 2,
+                  "signature": signature(first)}
+        reserve = AsyncMock()
+        with patch("parser_search_bot.TelegramClient", return_value=fake), patch("parser_search_bot.ACTION_DELAY", 0):
+            links, page = await search_page("000911", "fixture", cursor, reserve, AsyncMock(return_value=True))
+            self.assertEqual((page["page"], page["done"], links[0]["url"]), (2, True, "https://t.me/second_group"))
+            self.assertEqual(fake.send_message.await_args.args[1], "➡️")
+            pending = reserve.await_args_list[0].args[0]
+            fake.reset_mock()
+            fake.get_messages.side_effect = [[outgoing, second]]
+            _, page = await search_page("000911", "fixture", pending, reserve, AsyncMock(return_value=True))
+            self.assertEqual(page["page"], 2)
+            fake.send_message.assert_not_awaited()
+    async def test_documented_my_refresh_reserves_and_never_reposts_pending_command(self):
+        from parser_web_api import authorize_bot_action, reserve_quota_refresh
+        from telethon.tl.types import ButtonTypeDefault, ReplyKeyboardMarkup
+
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "quota.db"
+            init_web(path)
+            quota_key = "bot-quota:1"
+            keyboard = ReplyKeyboardMarkup([KeyboardButtonRow([KeyboardButton("👤 My", ButtonTypeDefault())])])
+            result = SimpleNamespace(id=40, out=False, raw_text="Groups", reply_markup=keyboard)
+            observation = SimpleNamespace(id=42, out=False, date=now(),
+                                          raw_text="Daily Searches: 1/10\nPages Viewed: 6/100\nSubscription: Free")
+            client = AsyncMock()
+            client.get_messages.side_effect = [[result], [result], [observation]]
+            grant = {"page_cost": {"next": 0}, "search_cost": {"next": 0}, "free_quota_refresh": True}
+            await authorize_bot_action(client, "bot", "next", path, quota_key, grant,
+                                       can_continue=AsyncMock(return_value=True))
+            client.send_message.assert_awaited_once_with("bot", "👤 My", parse_mode=None)
+            self.assertEqual(bot_cursor(path, quota_key)["observation"]["subscription"], "Free")
+            self.assertTrue(reserve_quota_refresh(path, quota_key, 50))
+            self.assertFalse(reserve_quota_refresh(path, quota_key, 51))
+            client.reset_mock()
+            fresh = SimpleNamespace(id=52, out=False, raw_text="Searches: 1/10\nPages Viewed: 7/100")
+            client.get_messages.side_effect = [[result], [result], [fresh]]
+            await authorize_bot_action(client, "bot", "next", path, quota_key, grant,
+                                       can_continue=AsyncMock(return_value=True))
+            client.send_message.assert_not_awaited()
+            self.assertNotIn("refresh_after", bot_cursor(path, quota_key))
     async def test_independent_modules_share_the_session_lock(self):
         from telegram_service import guarded_telegram_read, serialized_telegram_session
 
