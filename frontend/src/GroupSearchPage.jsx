@@ -818,8 +818,9 @@ export default function GroupSearchPage({ apiUrl }) {
       </p>}
       {bot.data?.state === 'paused' && bot.data.dialog_ready && !bot.data.uncertain
         && bot.data.action_permission_confirmed === false && !bot.data.error && <p role="status">
-        Для наступної нової дії потрібні чинне підтвердження дозволу сервісу, підтверджена межа переглядів за дію
-        та свіжа відповідь My. Галочка підключає бота до запуску.
+        {bot.data.next_action === 'next'
+          ? 'Для переходу сторінки потрібні чинний дозвіл сервісу та доступні перегляди за актуальною My.'
+          : 'Для наступної дії потрібні чинний дозвіл сервісу, підтверджені витрати та актуальна My.'}
       </p>}
       {bot.data?.uncertain && <p role="status">Очікується підтвердження останньої дії. Повторне надсилання заблоковано.</p>}
       {bot.data?.error && <p role="status">{{
@@ -834,7 +835,9 @@ export default function GroupSearchPage({ apiUrl }) {
         pagination_missing: 'Бот показує наступну сторінку, але кнопку переходу не розпізнано.',
         service_limit: 'Бот повідомив про обмеження доступу.',
         bot_grant_expired: 'Строк підтвердженої квоти минув. Курсор збережено.',
-        bot_action_permission_required: 'Для нової дії потрібні дозвіл сервісу й підтверджена верхня межа переглядів за дію.',
+        bot_action_permission_required: bot.data.next_action === 'next'
+          ? 'Перехід сторінки потребує чинного дозволу сервісу й доступного безплатного режиму.'
+          : 'Для цієї дії потрібні дозвіл сервісу й підтверджені витрати.',
         bot_user_confirmation_required: 'Підтвердження користувача вимкнено. Курсор збережено.',
         bot_quota_refresh_required: 'Після попередньої дії потрібна нова відповідь My. Курсор збережено.',
         bot_quota_keyboard_missing: 'Не знайдено однозначної кнопки My. Курсор збережено.',

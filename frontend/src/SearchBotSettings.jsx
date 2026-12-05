@@ -42,7 +42,7 @@ export default function SearchBotSettings({ settings, actions, busy, onSave }) {
     </label>
     <fieldset>
       <legend>Умови сервісу для поточного запуску</legend>
-      <p>Вкажіть джерело та заповніть лише документально підтверджені витрати. Порожнє поле залишає дію заблокованою.</p>
+      <p>Пагінація використовує доступний залишок переглядів із My. Для пошуку й фільтра вкажіть підтверджені витрати.</p>
       <div className="group-search-row">
         <label className="group-search-field">HTTPS-джерело умов сервісу
           <input type="url" pattern="https://.+" value={evidence} required={hasGrant} onChange={event => setEvidence(event.target.value)} />
@@ -52,14 +52,14 @@ export default function SearchBotSettings({ settings, actions, busy, onSave }) {
         </label>
       </div>
       <div className="group-search-row">
-        {Object.keys(actions).filter(key => key !== 'start').map(key => <label key={key} className="group-search-field">
+        {Object.keys(actions).filter(key => key === 'query' || key === 'filter').map(key => <label key={key} className="group-search-field">
           {actions[key]} · максимум пошуків
           <input type="number" min="0" max="10" value={searchCost[key] ?? ''}
             onChange={event => setSearchCost(previous => ({ ...previous, [key]: event.target.value }))} />
         </label>)}
       </div>
       <div className="group-search-row">
-        {Object.keys(actions).filter(key => key !== 'start').map(key => <label key={key} className="group-search-field">
+        {Object.keys(actions).filter(key => key === 'query' || key === 'filter').map(key => <label key={key} className="group-search-field">
           {actions[key]} · максимум переглядів
           <input type="number" min="0" max="100" value={cost[key] ?? ''}
             onChange={event => setCost(previous => ({ ...previous, [key]: event.target.value }))} />

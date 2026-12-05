@@ -493,6 +493,8 @@ def documented_action(grant, action):
         return False
     if action == "start":
         return grant.get("free_initialization", False)
+    if action == "next":
+        return bool(grant.get("evidence"))
     return action in grant["page_cost"] and action in grant.get("search_cost", {})
 
 
@@ -737,7 +739,10 @@ def router(path=WEB_DB, sessions=None, *, dispatch_ready=None):
                             and not (scheduled and scheduled["confirmed"] and scheduled["valid_until"] > now())
                             and not documented_action(document, action)
                             and not (document and action == "start" and documented_action(document, "query"))):
-                        raise HTTPException(409, "Для наступної дії бракує чинних умов сервісу або підтвердженої межі витрати квоти")
+                        detail = ("Для переходу сторінки бракує чинного дозволу сервісу"
+                                  if action == "next" else
+                                  "Для наступної дії бракує чинних умов сервісу або підтвердженої межі витрати квоти")
+                        raise HTTPException(409, detail)
                     pages = settings["pages"]
                 if existing:
                     if existing.filters.get(AUTOMATIC_PRESET) != preset_id or existing.account_id != account:
@@ -1471,7 +1476,8 @@ def bot_cursor(path, token, state=None):
         return json.loads(row[0]) if row else {}
 
 
-def record_bot_quota(path, token, observation, *, ceiling=None, action=None, search_ceiling=None):
+def record_bot_quota(path, token, observation, *, ceiling=None, action=None, search_ceiling=None,
+                     live_page_balance=False):
     with closing(connect(path)) as db, db:
         db.execute("BEGIN IMMEDIATE")
         row = db.execute("SELECT state FROM bot_search_cursor WHERE token=?", (token,)).fetchone()
@@ -1488,11 +1494,17 @@ def record_bot_quota(path, token, observation, *, ceiling=None, action=None, sea
             searches, search_limit = observation["searches"]
             pages, page_limit = observation["pages_viewed"]
             subscription = observation.get("subscription", "").casefold()
-            if ((search_ceiling is None and (search_limit, page_limit) != (10, 100))
+            if ((not live_page_balance and search_ceiling is None and (search_limit, page_limit) != (10, 100))
                     or subscription not in ("", "free", "free plan")):
                 raise BotProtocolError("bot_action_permission_required")
-            search_ceiling = int(action == "query") if search_ceiling is None else search_ceiling
-            if search_limit - searches < search_ceiling or page_limit - pages < ceiling:
+            if live_page_balance:
+                # The service accounts for the callback. Require positive capacity without
+                # assigning a local cost to the button.
+                sufficient = pages < page_limit
+            else:
+                search_ceiling = int(action == "query") if search_ceiling is None else search_ceiling
+                sufficient = search_limit - searches >= search_ceiling and page_limit - pages >= ceiling
+            if not sufficient:
                 raise BotProtocolError("bot_quota_exhausted")
             state["reserved_after"] = observation["message_id"]
         db.execute("INSERT OR REPLACE INTO bot_search_cursor VALUES(?,?)", (token, json.dumps(state)))
@@ -1516,17 +1528,18 @@ def reserve_quota_refresh(path, token, message_id, *, rejected=False):
 
 
 async def authorize_bot_action(client, peer, action, path, token, grant, *, can_continue=None):
+    live_page_balance = action == "next" and bool(grant and grant.get("evidence") and "page_cost" in grant)
     search_ceiling = None
     if grant and "page_cost" in grant:
         if action == "start" and grant.get("free_initialization"):
             return
         ceiling = grant["page_cost"].get(action)
         search_ceiling = grant.get("search_cost", {}).get(action)
-        if search_ceiling is None:
+        if search_ceiling is None and not live_page_balance:
             raise BotProtocolError("bot_action_permission_required")
     else:
         ceiling = (grant or {}).get("page_cost_ceiling")
-    if ceiling is None:
+    if ceiling is None and not live_page_balance:
         raise BotProtocolError("bot_action_permission_required")
     latest = await client.get_messages(peer, limit=1)
     observation = my_quota(latest[0]) if latest else None
@@ -1534,7 +1547,7 @@ async def authorize_bot_action(client, peer, action, path, token, grant, *, can_
         raise BotProtocolError("service_limit")
     if observation:
         await asyncio.to_thread(record_bot_quota, path, token, observation)
-    if ceiling == 0 and search_ceiling == 0:
+    if not live_page_balance and ceiling == 0 and search_ceiling == 0:
         return
     previous = await asyncio.to_thread(bot_cursor, path, token)
     if (can_continue and grant.get("free_quota_refresh")
@@ -1546,7 +1559,8 @@ async def authorize_bot_action(client, peer, action, path, token, grant, *, can_
     if not observation:
         raise BotProtocolError("bot_quota_refresh_required")
     await asyncio.to_thread(record_bot_quota, path, token, observation,
-                            ceiling=ceiling, action=action, search_ceiling=search_ceiling)
+                            ceiling=ceiling, action=action, search_ceiling=search_ceiling,
+                            live_page_balance=live_page_balance)
 
 
 def store_bot_page(path, catalog, token, keyword, links, cursor, target, filters, provider=BOT_PROVIDER):

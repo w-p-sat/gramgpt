@@ -1635,6 +1635,30 @@ class MetadataTests(unittest.TestCase):
 
 
 class TelegramAdapterTests(unittest.IsolatedAsyncioTestCase):
+    async def test_pagination_uses_observed_balance_without_a_per_click_ceiling(self):
+        from parser_web_api import authorize_bot_action, documented_action
+        from parser_search_bot import BotProtocolError
+
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "quota.db"
+            init_web(path)
+            client = AsyncMock()
+            client.get_messages.return_value = [SimpleNamespace(
+                id=51, out=False, date=now(), raw_text="Searches: 12/12\nPages Viewed: 149/150")]
+            grant = {"evidence": "https://example.test/permission", "page_cost": {}, "search_cost": {}}
+            self.assertTrue(documented_action(grant, "next"))
+            self.assertFalse(documented_action(grant, "query"))
+            with self.assertRaisesRegex(BotProtocolError, "bot_action_permission_required"):
+                await authorize_bot_action(client, "bot", "next", path, "bot-quota:1", None)
+            await authorize_bot_action(client, "bot", "next", path, "bot-quota:1", grant)
+            with self.assertRaisesRegex(BotProtocolError, "bot_quota_refresh_required"):
+                await authorize_bot_action(client, "bot", "next", path, "bot-quota:1", grant)
+            client.get_messages.return_value = [SimpleNamespace(
+                id=52, out=False, date=now(), raw_text="Searches: 12/12\nPages Viewed: 150/150")]
+            with self.assertRaisesRegex(BotProtocolError, "bot_quota_exhausted"):
+                await authorize_bot_action(client, "bot", "next", path, "bot-quota:1", grant)
+            client.send_message.assert_not_awaited()
+
     async def test_inline_callback_timeout_reads_new_page_without_repeating_click(self):
         from telethon.errors import BotResponseTimeoutError
         from telethon.tl.functions.messages import GetBotCallbackAnswerRequest
