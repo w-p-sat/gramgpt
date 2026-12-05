@@ -375,7 +375,7 @@ async def exercise(page, fixture, base_url, downloads, video):
     print("Chrome: profiles, 100 accounts, access, 200+ records, media, simulation, controls, FloodWait/Slow Mode, review, reports, deduplication, reload.", flush=True)
 
 
-async def check_sections(page, url):
+async def check_sections(page, url, *, buttons=False):
     await page.call("Page.navigate", url=url)
     sections = ("Головна", "Аналітика", "Акаунти", "Канали та чати", "AI-коментування",
                 "Парсер", "Розсилки в чати", "Вакансії", "Кандидати", "Менеджер завдань",
@@ -385,6 +385,8 @@ async def check_sections(page, url):
         await page.click(title)
         heading = "Парсер Telegram-груп" if title == "Парсер" else title
         await page.wait(f"[...document.querySelectorAll('h1,h2')].some(e => e.textContent.trim() === {json.dumps(heading)})")
+        if buttons:
+            assert await page.evaluate("!document.querySelector('button:not(.action-button)')"), title
         assert await page.evaluate(r"""(() => {
           const texts = [...document.querySelectorAll('main input[placeholder], main [title], main [aria-label]')]
             .flatMap(e => ['placeholder', 'title', 'aria-label'].map(attr => e.getAttribute(attr) || ''));
@@ -392,6 +394,136 @@ async def check_sections(page, url):
           return texts.every(t => !/\b(?:CONTROL CENTER|Local Workspace|This module will|Add account|Refresh|No accounts yet|Generate AI Comment|Save Coordinator Settings|By quantity|Working hours|API DISCONNECTED)\b/.test(t));
         })()""")
     print(f"Chrome: {len(sections)} sections at {url}", flush=True)
+
+
+async def exercise_action_feedback(page, base, fixture):
+    from group_discovery_models import DiscoveredGroup
+    from group_discovery_service import now
+    from models import TelegramAccount
+
+    async with fixture.sessions() as db:
+        db.add(TelegramAccount(id=9000, name="Тест авторизації", phone="00009000", status="not_connected"))
+        db.add(DiscoveredGroup(id=-9000, title="Тестова група", search_title="тестова група",
+                               username="fixture_feedback_group", kind="supergroup", status="open",
+                               metadata_json={"id": -9000, "title": "Тестова група", "public_access": True},
+                               first_seen_at=now().isoformat(),
+                               checked_at=now().isoformat()))
+        await db.commit()
+    await page.call("Emulation.setDeviceMetricsOverride", width=1440, height=900, deviceScaleFactor=1, mobile=False)
+    await check_sections(page, base + "/index.html", buttons=True)
+    await page.click("Головна")
+    await page.contains("Оновити статуси")
+    await page.evaluate("""(() => {
+        const fetch = window.fetch.bind(window);
+        window.actionTest = {calls: 0};
+        window.fetch = (input, options) => {
+            const test = window.actionTest;
+            const path = new URL(input, location.href).pathname;
+            if (!test.match || path !== test.match || (options?.method ?? 'GET') !== test.method)
+                return fetch(input, options);
+            test.calls++;
+            return new Promise(resolve => {
+                test.release = () => {
+                    test.match = null;
+                    if (test.reply) resolve(new Response(JSON.stringify(test.reply),
+                        {headers: {'Content-Type': 'application/json'}}));
+                    else if (test.fail) resolve(new Response(JSON.stringify({detail: 'Акаунт тимчасово недоступний.'}),
+                        {status: 409, headers: {'Content-Type': 'application/json'}}));
+                    else resolve(fetch(input, options));
+                };
+            });
+        };
+    })()""")
+
+    async def expect_pending(title, path, method, label, *, fail):
+        setup = {"match": path, "method": method, "calls": 0, "fail": fail, "release": None}
+        await page.evaluate("Object.assign(window.actionTest, " + json.dumps(setup) + ")")
+        await page.wait(f"Boolean([...document.querySelectorAll('button')].find(e=>e.innerText.trim()==={json.dumps(title)} && !e.disabled))")
+        await page.evaluate(f"void (window.actionTarget=[...document.querySelectorAll('button')].find(e=>e.innerText.trim()==={json.dumps(title)} && !e.disabled))")
+        point = await page.evaluate("""(() => {
+            actionTarget.scrollIntoView({block:'center'});
+            const rect=actionTarget.getBoundingClientRect();
+            return {x:rect.x+rect.width/2,y:rect.y+rect.height/2};
+        })()""")
+        for event in ("mousePressed", "mouseReleased"):
+            await page.call("Input.dispatchMouseEvent", type=event, button="left", clickCount=1, **point)
+        await page.wait(f"""actionTarget.dataset.actionState === 'pending' && actionTarget.disabled &&
+                       actionTarget.innerText.trim() === {json.dumps(label)} &&
+                       getComputedStyle(actionTarget.querySelector('.action-button-spinner')).animationName !== 'none'""")
+        await page.evaluate("actionTarget.click()")
+        assert await page.evaluate("actionTest.calls === 1")
+        await page.evaluate("actionTest.release()")
+
+    await expect_pending("Оновити статуси", "/api/account-dashboard", "GET", "Оновлення...", fail=False)
+    await page.wait("actionTarget.dataset.actionState === 'success' && actionTarget.innerText.trim() === 'Оновлено'")
+    await page.wait("!actionTarget.dataset.actionState && actionTarget.innerText.trim() === 'Оновити статуси'")
+    await page.click("Акаунти")
+    await page.click("Додати акаунт")
+    await page.fill("Назва акаунта", "Тест кнопки")
+    await page.fill("Номер телефону", "+49000000001")
+    await expect_pending("Зберегти акаунт", "/api/accounts", "POST", "Збереження...", fail=True)
+    await page.wait("actionTarget.dataset.actionState === 'error' && actionTarget.innerText.includes('Акаунт тимчасово недоступний.')")
+    await page.wait("!actionTarget.dataset.actionState && actionTarget.innerText.trim() === 'Зберегти акаунт'")
+    await page.click("Скасувати")
+    await page.evaluate("""Object.assign(actionTest, {match:'/api/accounts/9000/connect',method:'POST',
+        fail:false, release:null, reply:{status:'code_sent'}})""")
+    await page.click("Підключити")
+    await page.wait("Boolean(actionTest.release)")
+    await page.evaluate("actionTest.release(); actionTest.reply=null")
+    await page.contains("Авторизація в Telegram")
+    await page.fill("Код входу", "12345")
+    await page.wait("Boolean(document.querySelector('input[autocomplete=one-time-code]').closest('form').querySelector('.action-button'))")
+    await page.evaluate("document.querySelector('input[autocomplete=one-time-code]').closest('form').parentElement.querySelector('button').click()")
+    await page.click("AI-коментування")
+    await page.wait("[...document.querySelectorAll('label')].some(e=>e.textContent.includes('Імпортувати JSON'))")
+    await page.evaluate("""(() => {
+        const label = [...document.querySelectorAll('label')].find(e=>e.textContent.includes('Імпортувати JSON'));
+        const input = label.querySelector('input[type=file]');
+        const file = new File([JSON.stringify([{name:'UI fixture',settings:{}}])], 'preset.json', {type:'application/json'});
+        const data = new DataTransfer(); data.items.add(file); input.files = data.files;
+        input.dispatchEvent(new Event('change', {bubbles:true}));
+    })()""")
+    await page.contains("Попередній перегляд імпорту")
+    await page.click("Підтвердити імпорт")
+    await page.wait("!document.body.innerText.includes('Попередній перегляд імпорту')")
+    if await page.evaluate("document.body.innerText.includes('Відкрити список пресетів')"):
+        await page.click("Відкрити список пресетів")
+    await page.click("Застосувати")
+    await page.click("ОК")
+    print("Chrome: account registration, authorization and preset dialogs.", flush=True)
+    await page.click("Розсилки в чати")
+    await page.click("Історія розсилок")
+    await page.wait("Boolean(document.querySelector('dialog[open] .action-button'))")
+    await page.click("Закрити історію розсилок")
+    await page.click("Парсер")
+    journal = ("[...document.querySelectorAll('summary')].find(e=>"
+               "e.innerText.trim()==='Журнал знайдених спільнот і експорт')")
+    await page.wait(f"Boolean({journal})")
+    await page.wait("""(() => {
+        const select = [...document.querySelectorAll('label')]
+            .find(label => label.textContent.startsWith('Показати'))?.querySelector('select');
+        if (!select) return false;
+        select.closest('details').open = true;
+        if (select.value !== 'all') {
+            select.value = 'all';
+            select.dispatchEvent(new Event('change', {bubbles:true}));
+        }
+        return true;
+    })()""")
+    await page.contains("Тестова група")
+    await page.click("Деталі")
+    await page.wait("Boolean(document.querySelector('dialog[open] .action-button'))")
+    await page.click("Закрити")
+    await page.click("Менеджер завдань")
+    assert await page.evaluate("""fetch('/api/coordinator/automation', {
+        method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify({enabled:true})}).then(r=>r.ok)""")
+    await expect_pending("Запустити", "/api/coordinator/start", "POST", "Запуск...", fail=False)
+    await page.wait("actionTarget.dataset.actionState === 'success' && actionTarget.innerText.trim() === 'Запущено'")
+    assert (await page.request("coordinator/status"))["running"]
+    await expect_pending("Зупинити", "/api/coordinator/stop", "POST", "Зупинення...", fail=False)
+    await page.wait("actionTarget.dataset.actionState === 'success' && actionTarget.innerText.trim() === 'Зупинено'")
+    assert not (await page.request("coordinator/status"))["running"]
+    print("Chrome: physical click, pending spinner, duplicate guard, server success, localized modal error and reset.", flush=True)
 
 
 async def check_locale(page, url):
@@ -976,14 +1108,15 @@ async def run(dist, fixture):
             raise RuntimeError(f"Build frontend with VITE_API_URL={base} for the isolated browser test")
         target_presets = {"--target-presets", "--target-exports"}.intersection(sys.argv)
         parser_copy = "--parser-start-copy" in sys.argv
-        if target_presets or parser_copy or {"--candidate-verification", "--bot-export"}.intersection(sys.argv):
+        action_feedback = "--action-feedback" in sys.argv
+        if target_presets or parser_copy or action_feedback or {"--candidate-verification", "--bot-export"}.intersection(sys.argv):
             from parser_web_api import router as web_router
             web = fixture.db_path.with_name("web_search.db")
             catalog = fixture.db_path.with_name("source_catalog.db")
             original_routes = main.app.router.routes[:]
             main.app.include_router(web_router(web, fixture.sessions,
                                                dispatch_ready=lambda: main.account_coordinator.dispatch_running))
-            if target_presets or parser_copy:
+            if target_presets or parser_copy or action_feedback:
                 from group_discovery_api import group_discovery_router
                 from parser_source_api import router as source_router
                 from unittest.mock import patch
@@ -992,6 +1125,22 @@ async def run(dist, fixture):
                 main.app.include_router(source_router(fixture.db_path.with_name("source_registry.db"),
                                                        catalog, fixture.sessions))
             main.app.router.routes[:] = main.app.router.routes[len(original_routes):] + original_routes
+        if action_feedback:
+            from contextlib import asynccontextmanager
+            from unittest.mock import patch
+            from parser_source_registry import init as init_sources
+            from parser_web_search import init as init_web
+
+            init_web(web)
+            init_sources(fixture.db_path.with_name("source_registry.db"))
+
+            @asynccontextmanager
+            async def no_external_worker(*args, **kwargs):
+                yield
+
+            fixture.enterContext(patch("main.parser_web_worker", no_external_worker))
+            fixture.enterContext(patch("main.parser_source_worker", no_external_worker))
+            fixture.enterContext(patch("parser_web_api.CATALOG", catalog))
         release_search = asyncio.Event()
         if parser_copy:
             from backup_sqlite import copy_database
@@ -1071,6 +1220,9 @@ async def run(dist, fixture):
                             await exercise_parser_start_copy(page, base, fixture, web, catalog)
                         elif "--account-dashboard" in sys.argv:
                             await exercise_account_dashboard(page, base, fixture)
+                        elif "--action-feedback" in sys.argv:
+                            await exercise_action_feedback(page, base, fixture)
+                            fixture.sender.assert_not_awaited()
                         elif "--bot-export" in sys.argv:
                             await exercise_bot_export(page, base, fixture, web, downloads)
                             fixture.sender.assert_not_awaited()

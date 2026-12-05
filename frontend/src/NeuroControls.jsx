@@ -1,3 +1,4 @@
+import ActionButton, { ActionForm } from './ActionButton'
 import { useEffect, useState } from 'react'
 import AccountPicker from './AccountPicker'
 
@@ -33,7 +34,7 @@ function HoursForm({ path, initial, request, onSave }) {
       (window, i) => i === index ? { ...window, [field]: value } : window,
     ) }))
   }
-  return <form className="space-y-2" onSubmit={event => { event.preventDefault(); save() }}>
+  return <ActionForm className="space-y-2" onSubmit={event => { event.preventDefault(); return save() }}>
     <label className="flex flex-wrap gap-2 text-sm">Часовий пояс IANA
       <input className={input} required maxLength={64} value={schedule.timezone}
         onChange={event => setSchedule({ ...schedule, timezone: event.target.value })} />
@@ -50,20 +51,20 @@ function HoursForm({ path, initial, request, onSave }) {
         onChange={event => edit(index, 'start', event.target.value)} />
       <input aria-label="Кінець" type="time" required className={input} value={window.end}
         onChange={event => edit(index, 'end', event.target.value)} />
-      <button type="button" className={button} onClick={() => setSchedule(current => ({
+      <ActionButton type="button" className={button} onClick={() => setSchedule(current => ({
         ...current, windows: current.windows.filter((_, i) => i !== index),
-      }))}>Видалити проміжок</button>
+      }))}>Видалити проміжок</ActionButton>
     </div>)}
     <div className="flex flex-wrap gap-2">
-      <button type="button" className={button} disabled={busy || schedule.windows.length >= 28}
+      <ActionButton type="button" className={button} disabled={busy || schedule.windows.length >= 28}
         onClick={() => setSchedule(current => ({
           ...current, windows: [...current.windows, { weekday: 0, start: '09:00', end: '17:00' }],
-        }))}>Додати проміжок</button>
-      <button type="submit" className={button} disabled={busy}>Зберегти графік</button>
-      <button type="button" className={button} disabled={busy} onClick={() => save(true)}>Скинути графік</button>
+        }))}>Додати проміжок</ActionButton>
+      <ActionButton type="submit" className={button} disabled={busy}>Зберегти графік</ActionButton>
+      <ActionButton type="button" className={button} disabled={busy} onClick={() => save(true)}>Скинути графік</ActionButton>
     </div>
     {message && <p role="status" className="text-sm">{message}</p>}
-  </form>
+  </ActionForm>
 }
 
 export function HoursLoader({ path, request, onSave }) {
@@ -106,7 +107,7 @@ function QueueLimits({ settings, request }) {
   }
   const priorities = [['monitoring', 'Моніторинг'], ['ai_analysis', 'AI-аналіз'], ['sync', 'Синхронізація'],
     ['publication', 'Публікації']]
-  return <form className="space-y-3" onSubmit={save}>
+  return <ActionForm className="space-y-3" onSubmit={save}>
     <div className="flex flex-wrap gap-3">{fields.map(([key, label, min, max]) =>
       <label key={key} className="grid gap-1 text-sm">{label}
         <input type="number" required min={min} max={max} className={input} value={values[key]}
@@ -121,9 +122,9 @@ function QueueLimits({ settings, request }) {
           } })} />
       </label>)}
     </fieldset>
-    <button type="submit" className={button} disabled={busy}>Зберегти параметри черги</button>
+    <ActionButton type="submit" className={button} disabled={busy}>Зберегти параметри черги</ActionButton>
     {message && <p role="status">{message}</p>}
-  </form>
+  </ActionForm>
 }
 
 function ScheduleForm({ chats, accounts, request, onSave }) {
@@ -159,7 +160,7 @@ function ScheduleForm({ chats, accounts, request, onSave }) {
       setBusy(false)
     }
   }
-  return <form className="flex flex-wrap items-end gap-3" onSubmit={save}>
+  return <ActionForm className="flex flex-wrap items-end gap-3" onSubmit={save}>
     <label className="grid gap-1 text-sm">Операція
       <select className={input} value={kind} onChange={event => { setKind(event.target.value); setTarget('') }}>
         <option value="monitoring">Моніторинг</option><option value="ai_analysis">AI-аналіз</option>
@@ -167,7 +168,7 @@ function ScheduleForm({ chats, accounts, request, onSave }) {
       </select>
     </label>
     {isSync ? <div>
-      <button type="button" className={button} onClick={() => setPicker(true)}>Вибрати акаунт синхронізації</button>
+      <ActionButton type="button" className={button} onClick={() => setPicker(true)}>Вибрати акаунт синхронізації</ActionButton>
       {target && <span> · {accounts.find(account => account.id === Number(target))?.name}</span>}
     </div> : <label className="grid gap-1 text-sm">Дозволене джерело розкладу
       <select className={input} required value={target} onChange={event => setTarget(event.target.value)}>
@@ -175,9 +176,9 @@ function ScheduleForm({ chats, accounts, request, onSave }) {
         {options.map(([id, title]) => <option key={id} value={id}>{title}</option>)}
       </select>
     </label>}
-    {!isSync && <button type="button" className={button} onClick={() => setPicker(true)}>
+    {!isSync && <ActionButton type="button" className={button} onClick={() => setPicker(true)}>
       {accounts.find(account => account.id === plannedAccount)?.name ?? 'Вибрати акаунт розкладу'}
-    </button>}
+    </ActionButton>}
     {picker && <AccountPicker accounts={accounts} single
       selected={isSync ? target ? [Number(target)] : [] : plannedAccount ? [plannedAccount] : []}
       onConfirm={ids => { if (isSync) setTarget(String(ids[0] ?? '')); else setPlannedAccount(ids[0] ?? null) }}
@@ -191,9 +192,9 @@ function ScheduleForm({ chats, accounts, request, onSave }) {
     </label>
     <label className="flex gap-2 text-sm"><input type="checkbox" checked={enabled}
       onChange={event => setEnabled(event.target.checked)} /> Увімкнути розклад</label>
-    <button className={button} type="submit" disabled={busy || !target}>Зберегти розклад</button>
+    <ActionButton className={button} type="submit" disabled={busy || !target}>Зберегти розклад</ActionButton>
     {message && <p role="status" className="w-full text-sm">{message}</p>}
-  </form>
+  </ActionForm>
 }
 
 export default function NeuroControls({ Section, accounts, request, onSave }) {

@@ -1,3 +1,4 @@
+import ActionButton, { ActionForm } from './ActionButton'
 import { useState } from 'react'
 
 export const vacancyFormInput = 'rounded-lg border border-white/10 bg-[#090b0a] px-3 py-2 text-sm text-white'
@@ -86,7 +87,7 @@ export function VacancyCatalog({ Section, vacancies, request, refresh }) {
         {vacancies.map(item => <option key={item.id} value={item.id}>{item.title} · {vacancyLabels[item.status]}</option>)}
       </select>
     </label>
-    <form className="space-y-3 text-sm text-gray-300" onSubmit={save}>
+    <ActionForm className="space-y-3 text-sm text-gray-300" onSubmit={save}>
       <div className="grid gap-3 md:grid-cols-2">
         {vacancyFields.map(([key, label, max, required]) => {
           const field = {
@@ -101,14 +102,14 @@ export function VacancyCatalog({ Section, vacancies, request, refresh }) {
         })}
       </div>
       <div className="flex flex-wrap gap-2">
-        <button className={primary} type="submit" disabled={state.busy || archived || !dirty}>Зберегти вакансію</button>
+        <ActionButton className={primary} type="submit" disabled={state.busy || archived || !dirty}>Зберегти вакансію</ActionButton>
         {entry && !archived && <>
-          <button className={action} type="button" disabled={state.busy || dirty || !form.valid_until}
-            onClick={() => changeStatus('verify')}>Підтвердити актуальність</button>
-          <button className={action} type="button" disabled={state.busy} onClick={() => changeStatus('archive')}>Архівувати</button>
+          <ActionButton className={action} type="button" disabled={state.busy || dirty || !form.valid_until}
+            onClick={() => changeStatus('verify')}>Підтвердити актуальність</ActionButton>
+          <ActionButton className={action} type="button" disabled={state.busy} onClick={() => changeStatus('archive')}>Архівувати</ActionButton>
         </>}
       </div>
-    </form>
+    </ActionForm>
     <OperationFeedback state={state} />
   </Section>
 }
@@ -135,14 +136,14 @@ export function VacancyImport({ Section, request, refresh }) {
   }
 
   return <Section title="Імпорт вакансій">
-    <form onSubmit={submit} className="grid gap-2 text-sm text-gray-300">
+    <ActionForm onSubmit={submit} className="grid gap-2 text-sm text-gray-300">
       <label className="grid gap-1">
         JSON-масив до 500 вакансій
         <textarea className={vacancyFormInput} value={input} rows={4} required disabled={state.busy}
           onChange={event => setInput(event.target.value)} />
       </label>
-      <button className={primary} type="submit" disabled={state.busy}>Імпортувати вакансії</button>
-    </form>
+      <ActionButton className={primary} type="submit" disabled={state.busy}>Імпортувати вакансії</ActionButton>
+    </ActionForm>
     {invalid && <p role="alert" className="text-sm text-red-300">Введіть JSON-масив із 1–500 записів.</p>}
     {result && <div className="text-sm text-gray-300">
       <p>Додано {result.added}. Дублікатів {result.duplicates}.</p>
@@ -173,7 +174,7 @@ export function SourcePolicyEditor({ Section, chats, policies, request, refresh 
   }
 
   return <Section title="Джерела публікацій">
-    <form onSubmit={save} className="grid gap-3 text-sm text-gray-300">
+    <ActionForm onSubmit={save} className="grid gap-3 text-sm text-gray-300">
       <label className="grid max-w-lg gap-1">Група або канал
         <select required className={vacancyFormInput} value={sourceId} disabled={state.busy}
           onChange={event => selectSource(event.target.value)}>
@@ -203,9 +204,9 @@ export function SourcePolicyEditor({ Section, chats, policies, request, refresh 
             onChange={event => setForm({ ...form, enabled: event.target.checked })} />
           Дозволити рекрутингові публікації
         </label>
-        <button type="submit" className={primary} disabled={state.busy}>Зберегти правила</button>
+        <ActionButton type="submit" className={primary} disabled={state.busy}>Зберегти правила</ActionButton>
       </>}
-    </form>
+    </ActionForm>
     <OperationFeedback state={state} />
   </Section>
 }
@@ -248,7 +249,7 @@ export function DraftPlanner({ Section, vacancies, templates, drafts, policies, 
   }
 
   return <Section title="Чернетки оголошень">
-    <form className="flex flex-wrap items-end gap-3 text-sm text-gray-300" onSubmit={createDraft}>
+    <ActionForm className="flex flex-wrap items-end gap-3 text-sm text-gray-300" onSubmit={createDraft}>
       <label className="grid gap-1">Перевірена вакансія
         <select className={vacancyFormInput} value={vacancyId} disabled={state.busy} required
           onChange={event => setVacancyId(event.target.value)}>
@@ -262,8 +263,8 @@ export function DraftPlanner({ Section, vacancies, templates, drafts, policies, 
           {templates.map(item => <option value={item.id} key={item.id}>{item.name}</option>)}
         </select>
       </label>
-      <button type="submit" className={primary} disabled={state.busy || !selectedVacancy}>Створити чернетку</button>
-    </form>
+      <ActionButton type="submit" className={primary} disabled={state.busy || !selectedVacancy}>Створити чернетку</ActionButton>
+    </ActionForm>
     <label className="grid max-w-lg gap-1 text-sm text-gray-300">Чернетка для публікації
       <select className={vacancyFormInput} value={draftId} disabled={state.busy} onChange={event => {
         setDraftId(event.target.value)
@@ -276,7 +277,7 @@ export function DraftPlanner({ Section, vacancies, templates, drafts, policies, 
       </select>
     </label>
     {draft && <pre className="whitespace-pre-wrap rounded-lg bg-black/20 p-3 text-sm">{draft.text}</pre>}
-    {draft?.current && <form onSubmit={plan} className="grid gap-3 text-sm text-gray-300 sm:grid-cols-2">
+    {draft?.current && <ActionForm onSubmit={plan} className="grid gap-3 text-sm text-gray-300 sm:grid-cols-2">
       <label className="grid gap-1">Погоджене джерело
         <select className={vacancyFormInput} value={sourceId} required disabled={state.busy} onChange={event => {
           setSourceId(event.target.value)
@@ -305,10 +306,10 @@ export function DraftPlanner({ Section, vacancies, templates, drafts, policies, 
           Дозволити фактичну публікацію
         </label>
       </div>}
-      <button type="submit" className={primary} disabled={state.busy || !source || reviewed !== revision || !scheduleTime}>
+      <ActionButton type="submit" className={primary} disabled={state.busy || !source || reviewed !== revision || !scheduleTime}>
         {live ? 'Запланувати публікацію' : 'Запланувати симуляцію'}
-      </button>
-    </form>}
+      </ActionButton>
+    </ActionForm>}
     <OperationFeedback state={state} />
   </Section>
 }

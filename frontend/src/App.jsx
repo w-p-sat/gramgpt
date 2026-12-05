@@ -1,7 +1,9 @@
+import ActionButton, { ActionForm } from './ActionButton'
+import { actionFetch as fetch, failedAction } from './buttonActions'
 import AccountPicker from './AccountPicker'
 import AccountDashboard from './AccountDashboard'
 
-import { lazy, Suspense, useEffect, useRef, useState } from 'react'
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react'
 import { DraftPlanner, SourcePolicyEditor, VacancyCatalog, VacancyImport, vacancyFormInput } from './VacancyWorkflows'
 import CandidatesPage from './CandidatesPage'
 import AnalyticsPage from './AnalyticsPage'
@@ -88,12 +90,12 @@ function Sidebar({ active, setActive, mobileOpen, setMobileOpen }) {
               </div>
             </div>
           </div>
-          <button
+          <ActionButton
             onClick={() => setMobileOpen(false)}
             className="text-gray-500 lg:hidden"
           >
             <X size={20}/>
-          </button>
+          </ActionButton>
         </div>
 
         <div className="flex-1 overflow-y-auto px-4 py-6">
@@ -108,7 +110,7 @@ function Sidebar({ active, setActive, mobileOpen, setMobileOpen }) {
                   const selected = active === item.name
 
                   return (
-                    <button
+                    <ActionButton
                       key={item.name}
                       onClick={() => {
                         setActive(item.name)
@@ -125,7 +127,7 @@ function Sidebar({ active, setActive, mobileOpen, setMobileOpen }) {
                       {selected && (
                         <span className="ml-auto h-1.5 w-1.5 shrink-0 rounded-full bg-[#a3ff12]"/>
                       )}
-                    </button>
+                    </ActionButton>
                   )
                 })}
               </div>
@@ -134,7 +136,7 @@ function Sidebar({ active, setActive, mobileOpen, setMobileOpen }) {
         </div>
 
         <div className="border-t border-white/[0.06] p-4">
-          <button
+          <ActionButton
             onClick={() => setActive('Settings')}
             className={`flex w-full items-center gap-3 rounded-xl px-3 py-3 text-sm ${
               active === 'Settings'
@@ -143,7 +145,7 @@ function Sidebar({ active, setActive, mobileOpen, setMobileOpen }) {
             }`}
           >
             <Settings size={17}/> {pageLabels.Settings}
-          </button>
+          </ActionButton>
 
           <div className="mt-4 flex items-center gap-3 rounded-xl bg-white/[0.03] p-3">
             <div className="flex h-9 w-9 items-center justify-center rounded-full bg-[#a3ff12]/15 text-sm font-bold text-[#a3ff12]">
@@ -259,13 +261,13 @@ function Dashboard({ apiData, apiStatus, setActive }) {
             ].map(action => {
               const Icon = action.icon
               return (
-                <button
+                <ActionButton
                   key={action.label}
                   onClick={() => setActive(action.page)}
                   className="flex items-center gap-3 rounded-xl border border-white/[0.06] bg-white/[0.02] p-4 text-left text-xs text-gray-300 transition hover:border-[#a3ff12]/30 hover:bg-[#a3ff12]/[0.04]"
                 >
                   <Icon size={17} className="text-[#a3ff12]"/>{action.label}
-                </button>
+                </ActionButton>
               )
             })}
           </div>
@@ -381,7 +383,7 @@ function AccountSyncSchedule({ accountId, canSync }) {
   return (
     <div className="space-y-2 border-t border-white/10 pt-4">
       <h3 className="text-sm font-medium text-white">Планова синхронізація</h3>
-      {form && <form onSubmit={save} className="flex flex-wrap items-end gap-3 text-sm text-gray-300">
+      {form && <ActionForm onSubmit={save} className="flex flex-wrap items-end gap-3 text-sm text-gray-300">
         <label className="flex items-center gap-2 py-2">
           <input type="checkbox" checked={form.enabled} disabled={busy || (!canSync && !form.enabled)}
             onChange={event => {
@@ -398,11 +400,11 @@ function AccountSyncSchedule({ accountId, canSync }) {
               setSaved(false)
             }} className="w-40 rounded-lg border border-white/10 bg-black/20 px-3 py-2 text-white" />
         </label>
-        <button type="submit" disabled={busy || (form.enabled && !canSync)}
+        <ActionButton type="submit" disabled={busy || (form.enabled && !canSync)}
           className="rounded-lg bg-[#a3ff12] px-3 py-2 font-semibold text-black disabled:opacity-40">
           Зберегти розклад
-        </button>
-      </form>}
+        </ActionButton>
+      </ActionForm>}
       {form?.enabled && nextRun && <p className="text-xs text-gray-400">Наступний запуск {localDate(nextRun)}</p>}
       {saved && <p role="status" className="text-sm text-gray-300">Розклад збережено.</p>}
       {error && <p role="alert" className="text-sm text-red-300">{error}</p>}
@@ -455,15 +457,15 @@ function AccountChatsPanel({ account, onClose }) {
 
   return (
     <Section title={`Чати акаунта ${account.name}`} badge={
-      <button type="button" aria-label="Закрити список чатів" onClick={onClose} className="text-gray-400 hover:text-white">
+      <ActionButton type="button" aria-label="Закрити список чатів" onClick={onClose} className="text-gray-400 hover:text-white">
         <X size={18} />
-      </button>
+      </ActionButton>
     }>
       <div className="flex flex-wrap items-center gap-3 text-sm text-gray-300">
-        <button type="button" disabled={!canSync || syncing || (!snapshot && !error)} onClick={sync}
+        <ActionButton type="button" disabled={!canSync || syncing || (!snapshot && !error)} onClick={sync}
           className="rounded-xl bg-[#a3ff12] px-3 py-2 font-semibold text-black disabled:opacity-40">
           {syncing ? 'Синхронізація…' : 'Синхронізувати чати'}
-        </button>
+        </ActionButton>
         <span>Остання синхронізація {localDate(snapshot?.last_synced_at)}</span>
       </div>
       {!canSync && <p className="text-sm text-gray-400">Синхронізація потребує підключеного акаунта без чинного обмеження.</p>}
@@ -553,18 +555,18 @@ function SourceImportPanel({ chats, importPath = '/api/chat-sources/import', pag
   }
 
   const content = <>
-      <form onSubmit={submit} className={compact ? 'mailing-import' : 'space-y-3'}>
+      <ActionForm onSubmit={submit} className={compact ? 'mailing-import' : 'space-y-3'}>
         <label htmlFor="source-import" className={compact ? 'sr-only' : 'block text-sm text-gray-300'}>
           Ім’я користувача, публічне посилання t.me або Telegram ID. По одному джерелу на рядок.
         </label>
         <textarea id="source-import" value={input} onChange={event => setInput(event.target.value)}
           rows={compact ? 2 : 4} placeholder={compact ? '@username, t.me/посилання або ID · по одному на рядок' : undefined}
           className="w-full rounded-xl border border-white/10 bg-black/20 p-3 text-sm text-white" />
-        <button type="submit" disabled={saving || (!references && !error) || !input.trim()}
+        <ActionButton type="submit" disabled={saving || (!references && !error) || !input.trim()}
           className="rounded-xl bg-[#a3ff12] px-3 py-2 text-sm font-semibold text-black disabled:opacity-40">
           {saving ? 'Імпорт…' : compact ? 'Додати' : 'Імпортувати'}
-        </button>
-      </form>
+        </ActionButton>
+      </ActionForm>
       {result && <p role="status" className="text-sm text-gray-300">
         Додано {result.added}. Дублікатів {result.duplicates}.
         {result.invalid_rows.length > 0 && ` Перевірте рядки ${result.invalid_rows.join(', ')}.`}
@@ -576,11 +578,11 @@ function SourceImportPanel({ chats, importPath = '/api/chat-sources/import', pag
         </li>)}
       </ul>}
       {paginated && (page > 0 || (references?.length ?? 0) > pageSize) && <div className="flex gap-3 text-sm">
-        <button type="button" disabled={!page} onClick={() => setPage(value => value - 1)}>Попередня</button>
+        <ActionButton type="button" disabled={!page} onClick={() => setPage(value => value - 1)}>Попередня</ActionButton>
         <span>Сторінка {page + 1}</span>
-        <button type="button" disabled={(references?.length ?? 0) <= pageSize} onClick={() => setPage(value => value + 1)}>
+        <ActionButton type="button" disabled={(references?.length ?? 0) <= pageSize} onClick={() => setPage(value => value + 1)}>
           Наступна
-        </button>
+        </ActionButton>
       </div>}
   </>
   return compact ? content : <Section title="Імпорт джерел">{content}</Section>
@@ -1048,15 +1050,15 @@ function AccountsPage() {
           </div>
 
           <div className="flex gap-2">
-            <button
+            <ActionButton
               onClick={loadAccounts}
               disabled={controlsDisabled}
               className="flex items-center gap-2 rounded-xl border border-white/[0.08] px-4 py-2.5 text-xs text-gray-300 hover:bg-white/[0.04]"
             >
               <RefreshCw size={15} /> Оновити
-            </button>
+            </ActionButton>
 
-            <button
+            <ActionButton
               onClick={() => {
                 setError('')
                 setModalOpen(true)
@@ -1064,7 +1066,7 @@ function AccountsPage() {
               className="flex items-center gap-2 rounded-xl bg-[#a3ff12] px-4 py-2.5 text-xs font-bold text-black hover:bg-[#b5ff45]"
             >
               <Plus size={16} /> Додати акаунт
-            </button>
+            </ActionButton>
           </div>
         </div>
 
@@ -1093,18 +1095,18 @@ function AccountsPage() {
         </div>
 
         <div className="mt-4 flex flex-wrap items-center gap-2 rounded-xl border border-white/[0.07] p-3">
-          <button type="button" className={selectionButton} disabled={controlsDisabled || !accounts.length}
-            onClick={() => setSelectedIds(accounts.map(account => account.id))}>Вибрати всі акаунти</button>
-          <button type="button" className={selectionButton} disabled={controlsDisabled || !selectedIds.length}
-            onClick={() => setSelectedIds([])}>Скасувати вибір</button>
+          <ActionButton type="button" className={selectionButton} disabled={controlsDisabled || !accounts.length}
+            onClick={() => setSelectedIds(accounts.map(account => account.id))}>Вибрати всі акаунти</ActionButton>
+          <ActionButton type="button" className={selectionButton} disabled={controlsDisabled || !selectedIds.length}
+            onClick={() => setSelectedIds([])}>Скасувати вибір</ActionButton>
           <span className="mr-auto text-xs text-gray-400" aria-live="polite">Вибрано: {selectedIds.length}</span>
           <select aria-label="Роль для вибраних акаунтів" className={filterClass}
             value={bulkRole} disabled={controlsDisabled || !selectedIds.length} onChange={event => setBulkRole(event.target.value)}>
             <option value="" disabled>Роль для вибраних</option>
             <AccountRoleOptions />
           </select>
-          <button type="button" className={selectionButton}
-            disabled={controlsDisabled || !selectedIds.length || !bulkRole} onClick={applyBulkRole}>Застосувати роль</button>
+          <ActionButton type="button" className={selectionButton}
+            disabled={controlsDisabled || !selectedIds.length || !bulkRole} onClick={applyBulkRole}>Застосувати роль</ActionButton>
         </div>
 
         <div className="mt-4 overflow-x-auto">
@@ -1209,18 +1211,18 @@ function AccountsPage() {
                     </td>
                     <td className="px-3 py-4">
                       <div className="flex items-center justify-end gap-2">
-                        <button type="button" onClick={() => setChatAccountId(account.id)}
+                        <ActionButton type="button" onClick={() => setChatAccountId(account.id)}
                           className="rounded-lg px-2 py-1 text-xs text-gray-300 hover:bg-white/10">
                           Чати
-                        </button>
-                        <button type="button" onClick={() => checkAvailability(account.id)}
+                        </ActionButton>
+                        <ActionButton type="button" onClick={() => checkAvailability(account.id)}
                           disabled={controlsDisabled || account.enabled === false}
                           aria-label={`Перевірити доступність ${account.name}`}
                           className="rounded-lg px-2 py-1 text-xs text-gray-300 hover:bg-white/10 disabled:opacity-40">
                           Перевірити
-                        </button>
+                        </ActionButton>
                         {(account.status !== 'connected' || account.availability?.state === 'unauthorized') && (
-                          <button
+                          <ActionButton
                             onClick={() => connectAccount(account)}
                             disabled={controlsDisabled || account.enabled === false}
                             className="rounded-lg bg-[#a3ff12] px-3 py-2 text-[10px] font-bold text-black hover:bg-[#b5ff45] disabled:opacity-40"
@@ -1229,17 +1231,17 @@ function AccountsPage() {
                               <Smartphone size={13} />
                               Підключити
                             </span>
-                          </button>
+                          </ActionButton>
                         )}
 
-                        <button
+                        <ActionButton
                           onClick={() => deleteAccount(account.id)}
                           disabled={controlsDisabled}
                           className="rounded-lg p-2 text-gray-500 hover:bg-red-400/10 hover:text-red-400"
                           title="Видалити акаунт"
                         >
                           <Trash2 size={16} />
-                        </button>
+                        </ActionButton>
                       </div>
                     </td>
                   </tr>
@@ -1277,15 +1279,15 @@ function AccountsPage() {
                 </p>
               </div>
 
-              <button
+              <ActionButton
                 onClick={() => setModalOpen(false)}
                 className="text-gray-500 hover:text-white"
               >
                 <X size={20} />
-              </button>
+              </ActionButton>
             </div>
 
-            <form onSubmit={addAccount} className="mt-6 space-y-4">
+            <ActionForm onSubmit={addAccount} className="mt-6 space-y-4">
               <div>
                 <label htmlFor="accounts-name" className="mb-2 block text-xs text-gray-400">
                   Назва акаунта
@@ -1323,23 +1325,23 @@ function AccountsPage() {
               )}
 
               <div className="flex gap-3 pt-2">
-                <button
+                <ActionButton
                   type="button"
                   onClick={() => setModalOpen(false)}
                   className="flex-1 rounded-xl border border-white/10 px-4 py-3 text-xs text-gray-300 hover:bg-white/[0.04]"
                 >
                   Скасувати
-                </button>
+                </ActionButton>
 
-                <button
+                <ActionButton
                   type="submit"
                   disabled={saving}
                   className="flex-1 rounded-xl bg-[#a3ff12] px-4 py-3 text-xs font-bold text-black disabled:opacity-50"
                 >
                   {saving ? 'Збереження…' : 'Зберегти акаунт'}
-                </button>
+                </ActionButton>
               </div>
-            </form>
+            </ActionForm>
           </div>
         </div>
       )}
@@ -1358,13 +1360,13 @@ function AccountsPage() {
                 </p>
               </div>
 
-              <button
+              <ActionButton
                 onClick={closeAuthModal}
                 disabled={authLoading}
                 className="text-gray-500 hover:text-white disabled:opacity-40"
               >
                 <X size={20} />
-              </button>
+              </ActionButton>
             </div>
 
             {authStep === 'connecting' && (
@@ -1380,7 +1382,7 @@ function AccountsPage() {
             )}
 
             {authStep === 'code' && (
-              <form onSubmit={verifyCode} className="mt-6 space-y-4">
+              <ActionForm onSubmit={verifyCode} className="mt-6 space-y-4">
                 <div className="rounded-xl border border-[#a3ff12]/10 bg-[#a3ff12]/[0.04] p-3">
                   <p className="text-xs leading-relaxed text-gray-300">
                     Telegram надіслав код входу. Відкрийте застосунок Telegram
@@ -1407,18 +1409,18 @@ function AccountsPage() {
                   <p className="text-xs text-red-400">{authError}</p>
                 )}
 
-                <button
+                <ActionButton
                   type="submit"
                   disabled={authLoading || !authCode.trim()}
                   className="w-full rounded-xl bg-[#a3ff12] px-4 py-3 text-xs font-bold text-black disabled:opacity-50"
                 >
                   {authLoading ? 'Перевірка…' : 'Перевірити код'}
-                </button>
-              </form>
+                </ActionButton>
+              </ActionForm>
             )}
 
             {authStep === 'password' && (
-              <form onSubmit={verifyPassword} className="mt-6 space-y-4">
+              <ActionForm onSubmit={verifyPassword} className="mt-6 space-y-4">
                 <div className="rounded-xl border border-[#a3ff12]/10 bg-[#a3ff12]/[0.04] p-3">
                   <p className="text-xs leading-relaxed text-gray-300">
                     Для цього акаунта Telegram увімкнено двоетапну перевірку.
@@ -1446,14 +1448,14 @@ function AccountsPage() {
                   <p className="text-xs text-red-400">{authError}</p>
                 )}
 
-                <button
+                <ActionButton
                   type="submit"
                   disabled={authLoading || !authPassword}
                   className="w-full rounded-xl bg-[#a3ff12] px-4 py-3 text-xs font-bold text-black disabled:opacity-50"
                 >
                   {authLoading ? 'Перевірка…' : 'Перевірити пароль'}
-                </button>
-              </form>
+                </ActionButton>
+              </ActionForm>
             )}
 
             {authStep === 'success' && (
@@ -1467,12 +1469,12 @@ function AccountsPage() {
                 <p className="mt-2 text-xs text-gray-400">
                   Акаунт успішно авторизовано.
                 </p>
-                <button
+                <ActionButton
                   onClick={closeAuthModal}
                   className="mt-6 w-full rounded-xl bg-[#a3ff12] px-4 py-3 text-xs font-bold text-black"
                 >
                   Готово
-                </button>
+                </ActionButton>
               </div>
             )}
 
@@ -1483,12 +1485,12 @@ function AccountsPage() {
                     {authError || 'Не вдалося підключити Telegram.'}
                   </p>
                 </div>
-                <button
+                <ActionButton
                   onClick={closeAuthModal}
                   className="w-full rounded-xl border border-white/10 px-4 py-3 text-xs text-gray-300 hover:bg-white/[0.04]"
                 >
                   Закрити
-                </button>
+                </ActionButton>
               </div>
             )}
 
@@ -1664,7 +1666,7 @@ function AIAnalysisPanel({ focusedSource, clearFocus }) {
     }>
       {focusedSource && <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[#a3ff12]/30 p-3 text-sm">
         <span>Джерело з Parsers <strong>{focusedSource.title}</strong></span>
-        <button type="button" className="text-[#a3ff12] underline" onClick={clearFocus}>Прибрати виділення</button>
+        <ActionButton type="button" className="text-[#a3ff12] underline" onClick={clearFocus}>Прибрати виділення</ActionButton>
       </div>}
       <fieldset disabled={disabled} className="space-y-3 disabled:opacity-60">
         <Toggle label="Аналізувати нові повідомлення" checked={auto?.enabled ?? false}
@@ -1694,12 +1696,12 @@ function AIAnalysisPanel({ focusedSource, clearFocus }) {
         </fieldset>
       </fieldset>
       <div className="flex flex-wrap gap-2">
-        <button type="button" className={button} disabled={disabled || status.running}
-          onClick={() => change('start')}>Запустити чергу</button>
-        <button type="button" className={button} disabled={disabled || !status.running}
-          onClick={() => change('stop')}>Зупинити чергу</button>
-        <button type="button" className={button} disabled={disabled || !status.paused}
-          onClick={() => change('resume')}>Відновити обробку</button>
+        <ActionButton type="button" className={button} disabled={disabled || status.running}
+          onClick={() => change('start')}>Запустити чергу</ActionButton>
+        <ActionButton type="button" className={button} disabled={disabled || !status.running}
+          onClick={() => change('stop')}>Зупинити чергу</ActionButton>
+        <ActionButton type="button" className={button} disabled={disabled || !status.paused}
+          onClick={() => change('resume')}>Відновити обробку</ActionButton>
       </div>
       <dl className="grid grid-cols-2 gap-2 sm:grid-cols-4">
         {Object.entries({ pending: 'У черзі', processing: 'В обробці', completed: 'Проаналізовано', failed: 'Помилки' })
@@ -1711,9 +1713,9 @@ function AIAnalysisPanel({ focusedSource, clearFocus }) {
           ))}
       </dl>
       {values && (
-        <form className="flex flex-wrap items-end gap-3" onSubmit={event => {
+        <ActionForm className="flex flex-wrap items-end gap-3" onSubmit={event => {
           event.preventDefault()
-          change('settings', Object.fromEntries(Object.entries(values).map(([key, value]) => [key, Number(value)])))
+          return change('settings', Object.fromEntries(Object.entries(values).map(([key, value]) => [key, Number(value)])))
         }}>
           {[
             ['concurrency', 'Паралельність', 1, 32, 1],
@@ -1727,12 +1729,12 @@ function AIAnalysisPanel({ focusedSource, clearFocus }) {
                 onChange={event => setSettings({ ...values, [key]: event.target.value })} />
             </label>
           ))}
-          <button type="submit" className={button} disabled={disabled || !settings}>Зберегти налаштування AI</button>
-        </form>
+          <ActionButton type="submit" className={button} disabled={disabled || !settings}>Зберегти налаштування AI</ActionButton>
+        </ActionForm>
       )}
-      {neuroValues && <form className="space-y-3" onSubmit={event => {
+      {neuroValues && <ActionForm className="space-y-3" onSubmit={event => {
         event.preventDefault()
-        change('neuro-settings', neuroValues)
+        return change('neuro-settings', neuroValues)
       }}>
         <fieldset disabled={disabled} className="space-y-3">
           <label className="grid gap-1 text-sm">Уточнення промпта Gemini для нових класифікацій
@@ -1750,9 +1752,9 @@ function AIAnalysisPanel({ focusedSource, clearFocus }) {
             <textarea className="rounded-xl border border-white/10 bg-black/20 p-2" required maxLength={1000}
               value={neuroValues.draft_text} onChange={event => setNeuroForm({ ...neuroValues, draft_text: event.target.value })} />
           </label>
-          <button type="submit" className={button} disabled={!neuroForm}>Зберегти промпт і чернетки</button>
+          <ActionButton type="submit" className={button} disabled={!neuroForm}>Зберегти промпт і чернетки</ActionButton>
         </fieldset>
-      </form>}
+      </ActionForm>}
       {queue && !neuro && <p role="status" className="text-sm text-gray-400">
         Налаштування промпта й автоматичних чернеток з’являться після оновлення backend.
       </p>}
@@ -1793,9 +1795,9 @@ function AccountRoleSelector({ accounts, publisherAccountId, setPublisherAccount
   ]
   const current = choices.find(item => item.key === picker)
   return <div className="account-bar">
-    {choices.map(item => <button key={item.key} type="button" onClick={() => setPicker(item.key)}>
+    {choices.map(item => <ActionButton key={item.key} type="button" onClick={() => setPicker(item.key)}>
       {item.title} · {accounts.find(account => String(account.id) === item.value)?.name ?? 'Не вибрано'}
-    </button>)}
+    </ActionButton>)}
     {current && <AccountPicker accounts={accounts} single title={current.title}
       selected={current.value ? [Number(current.value)] : []}
       onConfirm={ids => current.set(String(ids[0] ?? ''))} onClose={() => setPicker(null)} />}
@@ -2983,21 +2985,20 @@ useEffect(() => {
       setApplySuccessMessage(data.message)
     } catch (err) {
       setError(uiError(err.message))
+      return failedAction(err)
     }
   }
 
   async function startMonitoring() {
       if (recruiterScenario === 'manual') {
-    window.alert(
-      'Зараз вибрано ручний режим. Для запуску моніторингу зміни сценарій роботи.'
-    )
-    return
+    const message = 'Зараз вибрано ручний режим. Для запуску моніторингу зміни сценарій роботи.'
+    window.alert(message)
+    return failedAction(message)
   }
       if (!recruiterAccountId || !recruiterAccount) {
-              window.alert(
-                'Спочатку виберіть підключений акаунт із роллю рекрутингу або моніторингу'
-              )
-              return
+              const message = 'Спочатку виберіть підключений акаунт із роллю рекрутингу або моніторингу'
+              window.alert(message)
+              return failedAction(message)
             }
     try {
             const keywords = keywordsText
@@ -3050,6 +3051,7 @@ useEffect(() => {
       setApplySuccessMessage(data.message)
     } catch (err) {
       setError(uiError(err.message))
+      return failedAction(err)
     }
   }
 
@@ -3134,7 +3136,7 @@ const commentLengthSelector = (
         ['medium', 'Середній'],
         ['long', 'Довгий']
       ].map(([value, label]) => (
-        <button
+        <ActionButton
           key={value}
           type="button"
           onClick={() => setCommentLength(value)}
@@ -3145,7 +3147,7 @@ const commentLengthSelector = (
           }`}
         >
           {label}
-        </button>
+        </ActionButton>
       ))}
     </div>
   </div>
@@ -3254,7 +3256,7 @@ setGeneratedComments(previous => ({
         <nav className="flex flex-wrap gap-3 text-sm text-[#a3ff12]">
           {[['Accounts', 'Акаунти й ролі'], ['Channels & Chats', 'Каталог і дозволи'],
             ['Task Manager', 'Розклади та зупинка'], ['Analytics', 'Статистика']].map(([page, label]) =>
-            <button key={page} type="button" onClick={() => setActive(page)}>{label}</button>)}
+            <ActionButton key={page} type="button" onClick={() => setActive(page)}>{label}</ActionButton>)}
         </nav>
       </div>
       {applySuccessMessage && (
@@ -3272,12 +3274,12 @@ setGeneratedComments(previous => ({
               {applySuccessMessage}
             </p>
 
-            <button
+            <ActionButton
               onClick={() => setApplySuccessMessage('')}
               className="mt-6 rounded-xl bg-[#a3ff12] px-8 py-2.5 text-sm font-semibold text-black hover:bg-[#b7ff45]"
             >
               ОК
-            </button>
+            </ActionButton>
           </div>
         </div>
       )}
@@ -3289,12 +3291,12 @@ setGeneratedComments(previous => ({
                 Попередній перегляд імпорту
               </h3>
 
-              <button
+              <ActionButton
                 onClick={() => setImportPreview(null)}
                 className="text-gray-400 hover:text-white text-xl"
               >
                 ×
-              </button>
+              </ActionButton>
             </div>
 
             <div className="flex gap-3">
@@ -3331,20 +3333,20 @@ setGeneratedComments(previous => ({
             </div>
 
             <div className="flex gap-2">
-              <button
+              <ActionButton
                 onClick={confirmImportPresets}
                 disabled={importPreview.presets.length === 0}
                 className="flex-1 rounded-xl bg-blue-600 px-4 py-3 text-sm font-medium text-white hover:bg-blue-500 disabled:opacity-40"
               >
                 Підтвердити імпорт
-              </button>
+              </ActionButton>
 
-              <button
+              <ActionButton
                 onClick={() => setImportPreview(null)}
                 className="flex-1 rounded-xl border border-white/10 px-4 py-3 text-sm text-gray-300 hover:bg-white/5"
               >
                 Скасувати
-              </button>
+              </ActionButton>
             </div>
           </div>
         </div>
@@ -3352,23 +3354,23 @@ setGeneratedComments(previous => ({
       {error && (
         <div className="rounded-xl border border-red-400/20 bg-red-400/5 p-3 text-xs text-red-300">
           {error}
-          <button
+          <ActionButton
             onClick={() => setError('')}
             className="ml-3 underline"
           >
             Закрити
-          </button>
+          </ActionButton>
         </div>
       )}
       {importMessage && (
       <div className="rounded-xl border border-green-400/20 bg-green-400/5 p-3 text-xs text-green-300">
       {importMessage}
-      <button
+      <ActionButton
             onClick={() => setImportMessage('')}
             className="ml-3 underline"
           >
             Закрити
-          </button>
+          </ActionButton>
         </div>
       )}
 
@@ -3486,14 +3488,14 @@ setGeneratedComments(previous => ({
       className="min-w-0 flex-1 rounded-xl border border-white/10 bg-[#111827] p-3 text-white outline-none focus:border-[#a3ff12]"
     />
 
-    <button
+    <ActionButton
       type="button"
       onClick={addCoordinatorGroup}
       disabled={addingCoordinatorGroup}
       className="rounded-xl border border-[#a3ff12]/40 px-5 py-3 font-medium text-[#a3ff12] transition hover:bg-[#a3ff12]/10 disabled:opacity-50"
     >
       {addingCoordinatorGroup ? 'Додавання…' : 'Додати групу'}
-    </button>
+    </ActionButton>
   </div>
 
   <p className="mt-3 text-xs text-gray-400">
@@ -3501,13 +3503,13 @@ setGeneratedComments(previous => ({
   </p>
 
 <div className="mt-4 flex items-center gap-3">
-  <button
+  <ActionButton
     type="button"
     onClick={loadCoordinatorActivity}
     className="rounded-xl border border-white/20 bg-white/10 px-4 py-2 text-sm text-white transition hover:bg-white/20"
   >
     Журнал активності
-  </button>
+  </ActionButton>
 
   <span className="text-xs text-gray-400">
     Записів завантажено: {coordinatorActivity.length}
@@ -3594,7 +3596,7 @@ setGeneratedComments(previous => ({
         </div>
 
 
-<button
+<ActionButton
   type="button"
   onClick={() =>
     toggleCoordinatorGroup(group.id, !group.enabled)
@@ -3606,7 +3608,7 @@ setGeneratedComments(previous => ({
   }`}
 >
   {group.enabled ? '● Активна' : '○ Вимкнена'}
-</button>
+</ActionButton>
 
       </div>
     ))
@@ -3616,13 +3618,13 @@ setGeneratedComments(previous => ({
 </div>
 
 
-  <button
+  <ActionButton
   type="button"
   onClick={saveCoordinatorSettings}
   className="mt-5 w-full rounded-xl bg-[#a3ff12] px-4 py-3 font-semibold text-black transition hover:bg-[#baff40]"
 >
   Зберегти налаштування координатора
-</button>
+</ActionButton>
 </div>
         <AccountRoleSelector accounts={accounts} publisherAccountId={publisherAccountId}
           setPublisherAccountId={setPublisherAccountId} recruiterAccountId={recruiterAccountId}
@@ -3667,7 +3669,7 @@ setGeneratedComments(previous => ({
             ['keywords', 'За ключовими словами', 'За ключовими словами'],
             ['all', 'Усі дописи', 'Усі відповідні дописи'],
           ].map(([value, label, description]) => (
-            <button
+            <ActionButton
               key={value}
               onClick={() => setCommentMode(value)}
               className={`rounded-xl border p-4 text-left transition ${
@@ -3682,7 +3684,7 @@ setGeneratedComments(previous => ({
               <span className="mt-1 block text-[11px] text-gray-500">
                 {description}
               </span>
-            </button>
+            </ActionButton>
           ))}
         </div>
 
@@ -3713,33 +3715,33 @@ setGeneratedComments(previous => ({
           </div>
         </Field>
 
-        <button
+        <ActionButton
           onClick={() => {
             const name = window.prompt('Введи назву пресету')
             if (name && name.trim()) {
-              savePreset(name, true)
+              return savePreset(name, true)
             }
           }}
           className={greenButton}
         >
           Зберегти пресет
-        </button>
+        </ActionButton>
         
-        <button
+        <ActionButton
           type="button"
           onClick={saveMonitorSettings}
           className={greenButton}
         >
           Застосувати налаштування
-        </button>
+        </ActionButton>
 
-        <button
+        <ActionButton
           type="button"
           onClick={startMonitoring}
           className={greenButton}
         >
           Запустити моніторинг
-        </button>
+        </ActionButton>
 
         <div className="mt-4 flex items-center gap-3 rounded-xl border border-white/10 bg-white/[0.03] p-4">
           <span
@@ -3804,7 +3806,7 @@ setGeneratedComments(previous => ({
                   <PostClassification result={post.classification} />
 
                     <div className="mt-4 space-y-3">
-                      <button
+                      <ActionButton
                         type="button"
                         onClick={() => generateAIComment(post)}
                         disabled={
@@ -3816,7 +3818,7 @@ setGeneratedComments(previous => ({
                         {generatingCommentId === `${post.channel}:${post.post_id}`
                           ? 'Gemini генерує...'
                           : 'Згенерувати AI-коментар'}
-                      </button>
+                      </ActionButton>
 
                       {generatedComments[`${post.channel}:${post.post_id}`] === '' &&
                         Object.prototype.hasOwnProperty.call(
@@ -3883,13 +3885,13 @@ setGeneratedComments(previous => ({
           )}
         </details>
 
-        <button
+        <ActionButton
           type="button"
           onClick={stopMonitoring}
           className="rounded-xl border border-red-400/30 bg-red-400/10 px-4 py-3 text-xs font-bold text-red-400 transition hover:bg-red-400/20"
         >
           Зупинити моніторинг
-        </button>
+        </ActionButton>
 
       </Section>
 
@@ -3898,7 +3900,7 @@ setGeneratedComments(previous => ({
         description="Параметри обробки дописів"
       >
         <div className="grid gap-3 sm:grid-cols-2">
-          <button
+          <ActionButton
             onClick={() => setWorkMode('quantity')}
             className={`rounded-xl border p-4 text-left ${
               workMode === 'quantity'
@@ -3910,8 +3912,8 @@ setGeneratedComments(previous => ({
             <span className="mt-1 block text-[11px] text-gray-500">
               За кількістю дописів
             </span>
-          </button>
-          <button
+          </ActionButton>
+          <ActionButton
             onClick={() => setWorkMode('time')}
             className={`rounded-xl border p-4 text-left ${
               workMode === 'time'
@@ -3923,7 +3925,7 @@ setGeneratedComments(previous => ({
             <span className="mt-1 block text-[11px] text-gray-500">
               За часовим проміжком
             </span>
-          </button>
+          </ActionButton>
         </div>
 
         <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
@@ -3973,7 +3975,7 @@ setGeneratedComments(previous => ({
             ['existing', 'Наявні дописи'],
             ['both', 'Спочатку наявні, потім нові'],
           ].map(([value, label]) => (
-            <button
+            <ActionButton
               key={value}
               onClick={() => setPostMode(value)}
               className={`rounded-xl border p-3 text-xs font-medium ${
@@ -3983,7 +3985,7 @@ setGeneratedComments(previous => ({
               }`}
             >
               {label}
-            </button>
+            </ActionButton>
           ))}
         </div>
       </Section>
@@ -4017,25 +4019,25 @@ setGeneratedComments(previous => ({
         badge={`${channels.length} channels`}
       >
         <div className="flex flex-wrap gap-2">
-          <button
+          <ActionButton
             onClick={() => setChannelSource('manual')}
             className={channelSource === 'manual' ? greenButton : buttonClass}
           >
             Ручне введення
-          </button>
-          <button
+          </ActionButton>
+          <ActionButton
             onClick={() => setChannelSource('subscriptions')}
             className={
               channelSource === 'subscriptions' ? greenButton : buttonClass
             }
           >
             За підписками акаунта
-          </button>
-          <button
+          </ActionButton>
+          <ActionButton
             
             onClick={() => {
               setChannelSource('database')
-              loadDatabaseChannels()
+              return loadDatabaseChannels()
             }}
 
             className={
@@ -4043,7 +4045,7 @@ setGeneratedComments(previous => ({
             }
           >
             З бази даних
-          </button>
+          </ActionButton>
         </div>
 
         {channelSource === 'database' && selectedChannelId !== null && (
@@ -4097,21 +4099,21 @@ setGeneratedComments(previous => ({
               className={inputClass}
               placeholder={'@channel_one\nhttps://t.me/channel_two'}
             />
-              <button type="button"
+              <ActionButton type="button"
               onClick={validateChannels}
               className={greenButton}
               >
               Перевірити канали
-            </button>
+            </ActionButton>
 
-            <button
+            <ActionButton
               type="button"
               onClick={saveChannelsToDatabase}
               disabled={channelsLoading}
               className={greenButton}
             >
               {channelsLoading ? 'Збереження...' : 'Зберегти канали в базу'}
-            </button>
+            </ActionButton>
 
             {channelValidation && (
               <p className="mt-2 text-xs text-gray-400">
@@ -4150,7 +4152,7 @@ setGeneratedComments(previous => ({
                     <div className="flex items-center justify-between gap-3">
                       <span>@{channel.username}</span>
 
-                      <button
+                      <ActionButton
                         type="button"
                         onClick={() => loadChannelPosts(channel)}
                         disabled={postsLoading}
@@ -4159,15 +4161,15 @@ setGeneratedComments(previous => ({
                         {postsLoading && selectedChannelId === channel.id
                           ? 'Завантаження...'
                           : 'Переглянути дописи'}
-                      </button>
+                      </ActionButton>
 
-                      <button
+                      <ActionButton
                         type="button"
                         onClick={() => deleteDatabaseChannel(channel)}
                         className="rounded-lg border border-red-400/30 px-3 py-1.5 text-xs text-red-400 hover:bg-red-400/10"
                       >
                         Видалити
-                      </button>
+                      </ActionButton>
                     </div>
 
                     </div>
@@ -4182,7 +4184,7 @@ setGeneratedComments(previous => ({
         description="Формат та стиль AI-чернеток"
       >
         <div className="grid gap-3 sm:grid-cols-2">
-          <button
+          <ActionButton
             onClick={() => setPromptMode('ai')}
             className={`rounded-xl border p-4 text-left ${
               promptMode === 'ai'
@@ -4194,8 +4196,8 @@ setGeneratedComments(previous => ({
             <span className="mt-1 block text-[11px] text-gray-500">
               Генерація чернеток за промптом
             </span>
-          </button>
-          <button
+          </ActionButton>
+          <ActionButton
             onClick={() => setPromptMode('custom')}
             className={`rounded-xl border p-4 text-left ${
               promptMode === 'custom'
@@ -4207,7 +4209,7 @@ setGeneratedComments(previous => ({
             <span className="mt-1 block text-[11px] text-gray-500">
               Власний текст інструкції
             </span>
-          </button>
+          </ActionButton>
         </div>
 
         {promptMode === 'ai' ? (
@@ -4240,12 +4242,12 @@ setGeneratedComments(previous => ({
           <span className="text-xs text-gray-400">
             Мої промпти: {myPrompts.length}
           </span>
-          <button onClick={addPrompt} className={buttonClass}>
+          <ActionButton onClick={addPrompt} className={buttonClass}>
             <span className="flex items-center gap-2">
               <Plus size={14} />
               Зберегти мій промпт
             </span>
-          </button>
+          </ActionButton>
         </div>
 
         {myPrompts.map(prompt => (
@@ -4254,7 +4256,7 @@ setGeneratedComments(previous => ({
             className="rounded-xl border border-white/[0.06] p-3 text-xs text-gray-300"
           >
             {prompt.text}
-            <button
+            <ActionButton
               onClick={() =>
                 setMyPrompts(previous =>
                   previous.filter(item => item.id !== prompt.id)
@@ -4263,7 +4265,7 @@ setGeneratedComments(previous => ({
               className="ml-3 text-red-400"
             >
               Прибрати
-            </button>
+            </ActionButton>
           </div>
         ))}
 
@@ -4444,23 +4446,23 @@ setGeneratedComments(previous => ({
             className={`${inputClass} flex-1`}
           />
           <div className="flex flex-wrap gap-2">
-            <button onClick={savePreset} className={greenButton}>
+            <ActionButton onClick={savePreset} className={greenButton}>
               {editingPresetId !== null ? 'Оновити набір налаштувань' : 'Зберегти набір налаштувань'}
-            </button>
+            </ActionButton>
 
-            <button
+            <ActionButton
               onClick={exportPresets}
               className={buttonClass}
             >
               Експортувати JSON
-            </button>
-            <button
+            </ActionButton>
+            <ActionButton
                 onClick={exportSelectedPresets}
                 className={buttonClass}
               >
                 Експортувати вибране
-            </button>
-            <button
+            </ActionButton>
+            <ActionButton
               onClick={toggleAllPresets}
               className={buttonClass}
               disabled={presets.length === 0}
@@ -4468,14 +4470,14 @@ setGeneratedComments(previous => ({
               {presets.length > 0 && selectedPresetIds.length === presets.length
                 ? 'Зняти весь вибір'
                 : 'Вибрати все'}
-            </button>
-            <button
+            </ActionButton>
+            <ActionButton
               onClick={deleteSelectedPresets}
               className="rounded-xl border border-red-400/20 px-3 py-2 text-xs text-red-400"
               disabled={selectedPresetIds.length === 0}
             >
               Delete selected ({selectedPresetIds.length})
-            </button>
+            </ActionButton>
             <label className={`${buttonClass} cursor-pointer`}>
               Імпортувати JSON
               <input
@@ -4488,13 +4490,13 @@ setGeneratedComments(previous => ({
           </div>
         </div>
 
-        <button
+        <ActionButton
           type="button"
           onClick={() => setPresetListOpen(prev => !prev)}
           className={buttonClass}
         >
           {presetListOpen ? 'Згорнути список пресетів' : 'Відкрити список пресетів'}
-        </button>
+        </ActionButton>
 
         {presetListOpen && (presets.length === 0 ? (
           <p className="text-xs text-gray-500">Збережених шаблонів поки немає</p>
@@ -4561,31 +4563,31 @@ setGeneratedComments(previous => ({
                     />
                     Вибрати
                   </label>
-                  <button
+                  <ActionButton
                     onClick={() => applyPreset(preset)}
                     className={buttonClass}
                   >
                     Застосувати
-                  </button>
+                  </ActionButton>
 
-                  <button
+                  <ActionButton
                     onClick={() => editPreset(preset)}
                     className={buttonClass}
                   >
                     Редагувати
-                  </button>
-                  <button
+                  </ActionButton>
+                  <ActionButton
                     onClick={() => duplicatePreset(preset)}
                     className={buttonClass}
                   >
                     Копіювати
-                  </button>
-                  <button
+                  </ActionButton>
+                  <ActionButton
                     onClick={() => deletePreset(preset.id)}
                     className="rounded-xl border border-red-400/20 px-3 py-2 text-xs text-red-400"
                   >
                     Видалити
-                  </button>
+                  </ActionButton>
               </div>
               </div>
             ))}
@@ -4614,12 +4616,12 @@ setGeneratedComments(previous => ({
           ))}
         </div>
 
-        <button onClick={createDraftRun} className={greenButton}>
+        <ActionButton onClick={createDraftRun} className={greenButton}>
           <span className="flex items-center gap-2">
             <Plus size={15} />
             Створити чернетку запуску
           </span>
-        </button>
+        </ActionButton>
         <p className="text-[11px] text-gray-600">
           Створюється лише локальна чернетка конфігурації. Публікація коментарів
           не запускається.
@@ -4695,12 +4697,12 @@ setGeneratedComments(previous => ({
         </div>
 
         <div className="flex flex-wrap gap-2">
-          <button onClick={selectAllAccounts} className={buttonClass}>
+          <ActionButton onClick={selectAllAccounts} className={buttonClass}>
             Додати всі
-          </button>
-          <button onClick={removeAllAccounts} className={buttonClass}>
+          </ActionButton>
+          <ActionButton onClick={removeAllAccounts} className={buttonClass}>
             Прибрати всі
-          </button>
+          </ActionButton>
         </div>
 
         {filteredAccounts.length === 0 ? (
@@ -4744,9 +4746,9 @@ setGeneratedComments(previous => ({
           <p className="text-xs text-gray-400">
             Вибрано акаунтів: {selectedAccounts.length}
           </p>
-          <button onClick={removeAllAccounts} className={buttonClass}>
+          <ActionButton onClick={removeAllAccounts} className={buttonClass}>
             Прибрати всі
-          </button>
+          </ActionButton>
         </div>
 
         {selectedAccounts.length > 0 && (
@@ -4770,7 +4772,7 @@ setGeneratedComments(previous => ({
         title="Перевірка коментарів"
         description="Завантаження коментарів до конкретного публічного допису"
       >
-        <form onSubmit={loadComments} className="space-y-4">
+        <ActionForm onSubmit={loadComments} className="space-y-4">
           <Field label="Акаунт Telegram">
             <select
               value={accountId}
@@ -4795,14 +4797,14 @@ setGeneratedComments(previous => ({
             />
           </Field>
 
-          <button
+          <ActionButton
             type="submit"
             disabled={loadingComments || !accountId || !postLink.trim()}
             className={greenButton}
           >
             {loadingComments ? 'Завантаження...' : 'Завантажити коментарі'}
-          </button>
-        </form>
+          </ActionButton>
+        </ActionForm>
 
         {comments.length > 0 && (
           <div className="space-y-2">
@@ -4906,10 +4908,10 @@ function TaskCalendar({ schedules, accountNames, offset, loading, changeOffset, 
                 </span>
                 <span className={`col-start-2 sm:col-start-auto ${schedule.enabled ? 'text-[#a3ff12]' : 'text-gray-400'}`}>
                   {schedule.enabled ? 'Заплановано' : schedule.next_run_at ? 'Вимкнено' : 'Додано до черги'}
-                  {schedule.next_run_at && <button type="button" disabled={loading}
+                  {schedule.next_run_at && <ActionButton type="button" disabled={loading}
                     className="ml-2 underline disabled:opacity-40" onClick={() => onChangeEnabled(schedule)}>
                     {schedule.enabled ? 'Вимкнути' : 'Увімкнути'}
-                  </button>}
+                  </ActionButton>}
                 </span>
               </li>
             ))}
@@ -4918,10 +4920,10 @@ function TaskCalendar({ schedules, accountNames, offset, loading, changeOffset, 
       ))}
       {(offset > 0 || schedules.length === calendarPageSize) && (
         <div className="flex gap-3 text-sm">
-          <button type="button" onClick={() => changeOffset(offset - calendarPageSize)}
-            disabled={loading || offset === 0} className="text-[#a3ff12] disabled:opacity-40">Попередня сторінка</button>
-          <button type="button" onClick={() => changeOffset(offset + calendarPageSize)}
-            disabled={loading || schedules.length < calendarPageSize} className="text-[#a3ff12] disabled:opacity-40">Наступна сторінка</button>
+          <ActionButton type="button" onClick={() => changeOffset(offset - calendarPageSize)}
+            disabled={loading || offset === 0} className="text-[#a3ff12] disabled:opacity-40">Попередня сторінка</ActionButton>
+          <ActionButton type="button" onClick={() => changeOffset(offset + calendarPageSize)}
+            disabled={loading || schedules.length < calendarPageSize} className="text-[#a3ff12] disabled:opacity-40">Наступна сторінка</ActionButton>
         </div>
       )}
     </Section>
@@ -5022,14 +5024,14 @@ function CoordinatorPage() {
             Загальна автоматизація
           </label>
           {automation.emergency_stopped ? (
-            <button type="button" disabled={busy} className={buttonClass} onClick={() => command('reset-emergency')}>
+            <ActionButton type="button" disabled={busy} className={buttonClass} onClick={() => command('reset-emergency')}>
               Скинути аварійну зупинку
-            </button>
+            </ActionButton>
           ) : (
-            <button type="button" disabled={busy} onClick={() => command('emergency-stop')}
+            <ActionButton type="button" disabled={busy} onClick={() => command('emergency-stop')}
               className="rounded-xl border border-red-400/30 bg-red-400/10 px-3 py-2 text-sm text-red-200 disabled:opacity-40">
               Аварійна зупинка
-            </button>
+            </ActionButton>
           )}
         </div>}
         <div className="flex flex-wrap items-center gap-2">
@@ -5037,10 +5039,10 @@ function CoordinatorPage() {
             {automation?.emergency_stopped ? 'Аварійно зупинено' :
               status ? status.paused ? 'На паузі' : status.running ? 'Працює' : 'Зупинено' : 'Завантаження…'}
           </span>
-          <button type="button" className={buttonClass} disabled={busy || !automation?.enabled || status.running} onClick={() => command('start')}>Запустити</button>
-          <button type="button" className={buttonClass} disabled={busy || !status?.running} onClick={() => command('stop')}>Зупинити</button>
-          <button type="button" className={buttonClass} disabled={busy || !automation?.enabled || status.paused} onClick={() => command('pause')}>Пауза</button>
-          <button type="button" className={buttonClass} disabled={busy || !automation?.enabled || !status.paused || cooldown} onClick={() => command('resume')}>Відновити</button>
+          <ActionButton type="button" className={buttonClass} disabled={busy || !automation?.enabled || status.running} onClick={() => command('start')}>Запустити</ActionButton>
+          <ActionButton type="button" className={buttonClass} disabled={busy || !status?.running} onClick={() => command('stop')}>Зупинити</ActionButton>
+          <ActionButton type="button" className={buttonClass} disabled={busy || !automation?.enabled || status.paused} onClick={() => command('pause')}>Пауза</ActionButton>
+          <ActionButton type="button" className={buttonClass} disabled={busy || !automation?.enabled || !status.paused || cooldown} onClick={() => command('resume')}>Відновити</ActionButton>
         </div>
         {status?.pause_reason === 'rate_limit' && <p className="text-sm text-amber-300">
           Обмеження Telegram до {localDate(status.paused_until)}
@@ -5193,7 +5195,7 @@ function TemplateEditor({ vacancies, onSaved }) {
           {templates.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}
         </select>
       </label>
-      <form className="grid gap-3 text-sm text-gray-300" onSubmit={save}>
+      <ActionForm className="grid gap-3 text-sm text-gray-300" onSubmit={save}>
         <label className="grid max-w-sm gap-1">
           Назва шаблону
           <input required maxLength={120} className={vacancyFormInput} value={form.name} disabled={busy}
@@ -5208,11 +5210,11 @@ function TemplateEditor({ vacancies, onSaved }) {
             }} />
         </label>
         <p className="break-words text-xs text-gray-400">Поля вакансії {templateFields.map(field => `{${field}}`).join(', ')}</p>
-        <button type="submit" disabled={busy || current}
+        <ActionButton type="submit" disabled={busy || current}
           className="w-fit rounded-lg bg-[#a3ff12] px-3 py-2 font-semibold text-black disabled:opacity-40">
           Зберегти шаблон
-        </button>
-      </form>
+        </ActionButton>
+      </ActionForm>
       {form.id && <div className="flex flex-wrap items-end gap-3 text-sm text-gray-300">
         <label className="grid gap-1">
           Вакансія для перегляду
@@ -5224,8 +5226,8 @@ function TemplateEditor({ vacancies, onSaved }) {
             {vacancies.map(item => <option key={item.id} value={item.id}>{item.title}</option>)}
           </select>
         </label>
-        <button type="button" disabled={busy || !vacancyId || !current} onClick={showPreview}
-          className="rounded-lg border border-white/10 px-3 py-2 disabled:opacity-40">Переглянути</button>
+        <ActionButton type="button" disabled={busy || !vacancyId || !current} onClick={showPreview}
+          className="rounded-lg border border-white/10 px-3 py-2 disabled:opacity-40">Переглянути</ActionButton>
       </div>}
       {preview && <pre className="whitespace-pre-wrap rounded-lg bg-black/20 p-3 text-sm">{preview}</pre>}
       {error && <p role="alert" className="text-sm text-red-300">{error}</p>}
@@ -5282,8 +5284,8 @@ function PublicationCalendar({ revision }) {
             <div className="flex items-center gap-3 text-xs text-gray-300">
               {plan.dry_run && <span>Симуляція</span>}
               <span>{publicationLabels[plan.status]}</span>
-              {plan.status === 'planned' && <button type="button" onClick={() => cancel(plan.id)} disabled={cancelling !== null}
-                className="rounded-lg border border-white/10 px-2 py-1 disabled:opacity-40">Скасувати</button>}
+              {plan.status === 'planned' && <ActionButton type="button" onClick={() => cancel(plan.id)} disabled={cancelling !== null}
+                className="rounded-lg border border-white/10 px-2 py-1 disabled:opacity-40">Скасувати</ActionButton>}
             </div>
           </li>
         ))}
@@ -5297,30 +5299,34 @@ function VacancyAdminPage() {
   const [catalog, setCatalog] = useState({ vacancies: [], templates: [], drafts: [], chats: [], policies: [] })
   const [revision, setRevision] = useState(0)
   const [loadError, setLoadError] = useState(false)
+  const [calendarRevision, setCalendarRevision] = useState(0)
   const refresh = () => setRevision(value => value + 1)
 
-  useEffect(() => {
-    const controller = new AbortController()
-    Promise.all([
+  const load = useCallback(signal => Promise.all([
       'vacancies?limit=200', 'publication-templates?limit=200', 'publication-drafts?limit=200',
       'chats', 'publication-sources?limit=200',
-    ].map(path => vacancyRequest(path, { signal: controller.signal })))
+    ].map(path => vacancyRequest(path, { signal })))
       .then(([vacancies, templates, drafts, chats, policies]) => {
-        if (!controller.signal.aborted) {
+        if (!signal?.aborted) {
           setCatalog({ vacancies, templates, drafts, chats, policies })
           setLoadError(false)
         }
-      }).catch(() => {
-        if (!controller.signal.aborted) setLoadError(true)
-      })
+      }).catch(error => {
+        if (!signal?.aborted) setLoadError(true)
+        if (!signal) throw error
+      }), [])
+  useEffect(() => {
+    const controller = new AbortController()
+    load(controller.signal)
     return () => controller.abort()
-  }, [revision])
+  }, [load, revision])
 
   return (
     <div className="space-y-4">
       <div className="flex flex-wrap items-center justify-end gap-3">
         {loadError && <p role="alert" className="text-sm text-red-300">Не вдалося оновити дані розділу вакансій.</p>}
-        <button type="button" onClick={refresh} className="rounded-lg border border-white/10 px-3 py-2 text-sm">Оновити дані</button>
+        <ActionButton type="button" onClick={() => { setCalendarRevision(value => value + 1); return load() }}
+          className="rounded-lg border border-white/10 px-3 py-2 text-sm">Оновити дані</ActionButton>
       </div>
       <VacancyCatalog Section={Section} vacancies={catalog.vacancies} request={vacancyRequest} refresh={refresh} />
       <VacancyImport Section={Section} request={vacancyRequest} refresh={refresh} />
@@ -5328,7 +5334,7 @@ function VacancyAdminPage() {
       <SourcePolicyEditor Section={Section} chats={catalog.chats} policies={catalog.policies} request={vacancyRequest} refresh={refresh} />
       <DraftPlanner Section={Section} vacancies={catalog.vacancies} templates={catalog.templates} drafts={catalog.drafts}
         policies={catalog.policies} request={vacancyRequest} refresh={refresh} />
-      <PublicationCalendar revision={revision} />
+      <PublicationCalendar revision={revision + calendarRevision} />
     </div>
   )
 }
@@ -5395,7 +5401,7 @@ export default function App() {
       <div className="min-w-0 flex-1">
         <header className="sticky top-0 z-30 flex h-[76px] items-center justify-between border-b border-white/[0.06] bg-[#090b0a]/90 px-5 backdrop-blur-xl lg:px-8">
           <div className="flex items-center gap-3">
-            <button aria-label="Відкрити меню" onClick={() => setMobileOpen(true)} className="text-gray-400 lg:hidden"><Menu size={21}/></button>
+            <ActionButton aria-label="Відкрити меню" onClick={() => setMobileOpen(true)} className="text-gray-400 lg:hidden"><Menu size={21}/></ActionButton>
             <div>
               <div className="text-sm font-semibold text-white">{pageLabels[active] ?? active}</div>
               <div className="mt-1 text-[10px] text-gray-500">GramGPT / {pageLabels[active] ?? active}</div>
@@ -5408,9 +5414,9 @@ export default function App() {
               <span className={`h-1.5 w-1.5 rounded-full ${apiStatus ? 'bg-[#a3ff12]' : 'bg-red-400'}`}/>
               {apiStatus ? 'API ПІДКЛЮЧЕНО' : 'API НЕДОСТУПНИЙ'}
             </div>
-            <button aria-label="Сповіщення" className="relative rounded-xl border border-white/[0.07] p-2.5 text-gray-400 hover:text-white">
+            <ActionButton aria-label="Сповіщення" className="relative rounded-xl border border-white/[0.07] p-2.5 text-gray-400 hover:text-white">
               <Bell size={17}/>
-            </button>
+            </ActionButton>
             <div className="hidden h-8 w-8 items-center justify-center rounded-full bg-[#a3ff12]/15 text-xs font-bold text-[#a3ff12] sm:flex">G</div>
           </div>
         </header>

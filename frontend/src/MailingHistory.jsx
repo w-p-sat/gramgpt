@@ -1,3 +1,4 @@
+import ActionButton, { ActionForm } from './ActionButton'
 import { useState } from 'react'
 import { button, grid, input, root, route, json, useData, statuses, errors, dateLabel } from './mailingData'
 import { Field, Feedback, PanePages } from './MailingControls'
@@ -7,18 +8,18 @@ const planStates = ['planned', 'processing', 'published', 'simulated', 'cancelle
 
 function Reconcile({ row, request, perform }) {
   const [id, setId] = useState('')
-  return <form className="flex flex-wrap items-end gap-2" onSubmit={event => {
+  return <ActionForm className="flex flex-wrap items-end gap-2" onSubmit={event => {
     event.preventDefault()
     if (!window.confirm('Підтвердити вже знайдену в групі публікацію за цим ID?')) return
-    perform(async () => {
+    return perform(async () => {
       await request(`${root}/plans/${row.plan_id}/confirm-outcome`, json('POST', { telegram_message_id: Number(id) }))
       return 'Результат звірки збережено.'
     })
   }}>
     <Field label="ID знайденого повідомлення"><input className={input} type="number" min="1" max={Number.MAX_SAFE_INTEGER}
       required value={id} onChange={e => setId(e.target.value)} /></Field>
-    <button className={button}>Підтвердити публікацію</button>
-  </form>
+    <ActionButton className={button}>Підтвердити публікацію</ActionButton>
+  </ActionForm>
 }
 
 export function TaskTable({ rows, chats, accounts, request, perform }) {
@@ -35,13 +36,13 @@ export function TaskTable({ rows, chats, accounts, request, perform }) {
           : row.telegram_message_id || dateLabel(row.finished_at)}
           {!!row.deleted_confirmed_at && <small className="block text-amber-200">Видалення підтверджено {dateLabel(row.deleted_confirmed_at)}</small>}
           {row.status === 'published' && !row.dry_run && row.account_id && row.telegram_message_id && !row.deleted_confirmed_at &&
-            <button type="button" className={button + ' block mt-1'} onClick={() => {
+            <ActionButton type="button" className={button + ' block mt-1'} onClick={() => {
               if (!window.confirm('Перевірити наявність цього повідомлення в Telegram?')) return
-              perform(async () => {
+              return perform(async () => {
                 const result = await request(`${root}/plans/${row.plan_id}/verify-deletion`, json('POST', { confirm: true }))
                 return result.deleted_confirmed_at ? 'Видалення підтверджено.' : 'Публікація все ще доступна.'
               })
-            }}>Перевірити видалення</button>}
+            }}>Перевірити видалення</ActionButton>}
         </td>
       </tr>)}</tbody>
     </table>
@@ -121,7 +122,7 @@ export function History({ Section, apiUrl, request, revision, chats, accounts, p
   }
   return <div className="space-y-4">
     <Section title={calendar ? 'Календар публікацій' : 'Історія завдань'}>
-      <form className="space-y-3" onSubmit={apply}>
+      <ActionForm className="space-y-3" onSubmit={apply}>
         <div className={grid}>
           <Field label={calendar ? 'Пошук у календарі' : 'Пошук у завданнях'}><input className={input} maxLength={120} placeholder="Кампанія, група або акаунт" value={query} onChange={e => setQuery(e.target.value)} /></Field>
           <Field label="Стан завдання"><select className={input} value={filters.status ?? ''} onChange={e => filter('status', e.target.value)}>
@@ -136,12 +137,12 @@ export function History({ Section, apiUrl, request, revision, chats, accounts, p
           <Field label="Початок періоду"><input type="datetime-local" className={input} value={from} onChange={e => setFrom(e.target.value)} /></Field>
           <Field label="Кінець періоду, виключно"><input type="datetime-local" className={input} min={from || undefined} value={until} onChange={e => setUntil(e.target.value)} /></Field>
         </div>
-        <button className={button}>{calendar ? 'Відфільтрувати календар' : 'Застосувати пошук і період'}</button>
-      </form>
+        <ActionButton className={button}>{calendar ? 'Відфільтрувати календар' : 'Застосувати пошук і період'}</ActionButton>
+      </ActionForm>
       <Feedback result={result} />
-      {filters.run_id && <button type="button" className={button} onClick={() => filter('run_id', '')}>
+      {filters.run_id && <ActionButton type="button" className={button} onClick={() => filter('run_id', '')}>
         Скинути фільтр запуску №{filters.run_id}
-      </button>}
+      </ActionButton>}
       {result.data && <TaskTable rows={result.data} chats={chats} accounts={accounts} request={request} perform={perform} />}
       <PanePages page={page} size={size} length={result.data?.length ?? 0} onPage={setPage} />
       {!calendar && <div className="mt-3 flex gap-2">{['csv', 'xlsx'].map(format => <a key={format} className={button}
@@ -161,7 +162,7 @@ export function History({ Section, apiUrl, request, revision, chats, accounts, p
           <small className="block text-gray-400">Акаунтів {run.options.account_ids?.length ?? 0} · груп {run.options.chat_ids?.length ?? 0}
             {' · '}матеріалів {run.total}</small>
           <Counts counts={run.counts} />
-          <button type="button" className={button} onClick={() => filter('run_id', run.id)}>Показати завдання запуску №{run.id}</button>
+          <ActionButton type="button" className={button} onClick={() => filter('run_id', run.id)}>Показати завдання запуску №{run.id}</ActionButton>
         </div>)}
         <PanePages page={runsPage} size={size} length={runs.data?.length ?? 0} onPage={setRunsPage} />
       </Section>

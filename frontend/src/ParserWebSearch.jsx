@@ -1,3 +1,5 @@
+import ActionButton, { ActionForm } from './ActionButton'
+import { failedAction } from './buttonActions'
 import { useState } from 'react'
 import { dateLabel, json, route, useData } from './mailingData'
 
@@ -80,9 +82,9 @@ export function CandidateVerification({ request, presetRevision, period = 'all' 
         : data.state === 'running' && !data.eligible_queued
           ? (data.queued ? 'Очікування придатних кандидатів' : 'Очікування нових кандидатів') : labels[data.state]}</strong>
       <div className="group-search-row">
-        {verificationActions.map(([action, label, state]) => <button key={action} type="button"
+        {verificationActions.map(([action, label, state]) => <ActionButton key={action} type="button"
           disabled={busy || (state ? data.state !== state : data.state === 'stopped')}
-          onClick={() => control(action)}>{label}</button>)}
+          onClick={() => control(action)}>{label}</ActionButton>)}
       </div>
       {data.retry_at ? <p>Обмеження Telegram до {dateLabel(data.retry_at)}</p>
         : data.idle_reason ? <p role="status">{data.idle_reason}</p>
@@ -157,9 +159,9 @@ function EngineForm({ engine, save, busy, accountRequired, progress, checkUsage 
   const [key, setKey] = useState('')
   const [freeAccount, setFreeAccount] = useState(engine.free_account ?? false)
   const [freeCredits, setFreeCredits] = useState('')
-  return <form onSubmit={event => {
+  return <ActionForm onSubmit={event => {
     event.preventDefault()
-    save(engine.id, { enabled, cap: Number(cap), key: key.trim() || null, free_account: freeAccount,
+    return save(engine.id, { enabled, cap: Number(cap), key: key.trim() || null, free_account: freeAccount,
       free_credits: !freeAccount || freeCredits === '' ? null : Number(freeCredits) }, () => { setKey(''); setFreeCredits('') })
   }}>
     <h3><a href={engine.terms} target="_blank" rel="noreferrer">{engine.name}</a></h3>
@@ -198,15 +200,15 @@ function EngineForm({ engine, save, busy, accountRequired, progress, checkUsage 
             onChange={event => setFreeCredits(event.target.value)} />
         </label>
       </>}
-      <button disabled={busy}>Зберегти джерело</button>
-      {engine.id === 'tavily' && engine.has_key && <button type="button" disabled={busy} onClick={checkUsage}>
+      <ActionButton disabled={busy}>Зберегти джерело</ActionButton>
+      {engine.id === 'tavily' && engine.has_key && <ActionButton type="button" disabled={busy} onClick={checkUsage}>
         Перевірити квоту
-      </button>}
-      {engine.has_key && <button type="button" disabled={busy} onClick={() => {
-        save(engine.id, { enabled: false, cap: Number(cap), remove: true }, () => { setKey(''); setEnabled(false); setFreeAccount(false) })
-      }}>Видалити ключ</button>}
+      </ActionButton>}
+      {engine.has_key && <ActionButton type="button" disabled={busy} onClick={() => {
+        return save(engine.id, { enabled: false, cap: Number(cap), remove: true }, () => { setKey(''); setEnabled(false); setFreeAccount(false) })
+      }}>Видалити ключ</ActionButton>}
     </div>
-  </form>
+  </ActionForm>
 }
 
 export default function ParserWebSearch({ request, accounts, presetRevision }) {
@@ -230,7 +232,7 @@ export default function ParserWebSearch({ request, accounts, presetRevision }) {
       await request(root + path, json(method, data))
       after?.()
       setRevision(value => value + 1)
-    } catch (failure) { setError(failure.message) }
+    } catch (failure) { setError(failure.message); return failedAction(failure) }
     finally { setBusy(false) }
   }
 
@@ -244,17 +246,17 @@ export default function ParserWebSearch({ request, accounts, presetRevision }) {
       <p>Наступний цикл: {config.next_at ? dateLabel(config.next_at) : config.cycle_active
         ? 'після завершення поточного циклу' : 'ще не заплановано'}</p>
       <div className="group-search-row">
-        <button type="button" disabled={busy || config.state === 'running' || !config.engines.some(engine =>
+        <ActionButton type="button" disabled={busy || config.state === 'running' || !config.engines.some(engine =>
           engine.enabled && (!config.options.target || engine.id in config.options.target.providers))}
-          onClick={() => send('/control/start', 'POST', {})}>Запустити</button>
-        <button type="button" disabled={busy || config.state !== 'running'}
-          onClick={() => send('/control/pause', 'POST', {})}>Пауза</button>
-        <button type="button" disabled={busy || config.state === 'stopped'}
-          onClick={() => send('/control/stop', 'POST', {})}>Зупинити</button>
+          onClick={() => send('/control/start', 'POST', {})}>Запустити</ActionButton>
+        <ActionButton type="button" disabled={busy || config.state !== 'running'}
+          onClick={() => send('/control/pause', 'POST', {})}>Пауза</ActionButton>
+        <ActionButton type="button" disabled={busy || config.state === 'stopped'}
+          onClick={() => send('/control/stop', 'POST', {})}>Зупинити</ActionButton>
       </div>
-      <form onSubmit={event => {
+      <ActionForm onSubmit={event => {
         event.preventDefault()
-        send('/settings', 'PUT', { ...form, minutes: Number(form.minutes),
+        return send('/settings', 'PUT', { ...form, minutes: Number(form.minutes),
           verification_account: Number(form.verification_account) || null }, () => setEdit(null))
       }}>
         <div className="group-search-filters">
@@ -282,8 +284,8 @@ export default function ParserWebSearch({ request, accounts, presetRevision }) {
           </select></label>}
         </div>
         {(!config.options.target || form.verification_accounts == null) &&
-          <button disabled={busy || !edit}>{config.options.target ? 'Зберегти акаунт' : 'Зберегти розклад і запити'}</button>}
-      </form>
+          <ActionButton disabled={busy || !edit}>{config.options.target ? 'Зберегти акаунт' : 'Зберегти розклад і запити'}</ActionButton>}
+      </ActionForm>
       <p>Common Crawl шукає точні URL у вебархіві. Для додавання груп потрібен акаунт і дозвіл на перевірку через координатор.
         {' · '}Очікують підтвердження: {config.pending}</p>
       {config.engines.map(engine => <EngineForm key={engine.id} engine={engine} busy={busy} accountRequired={!config.keyless.includes(engine.id)}
@@ -292,7 +294,7 @@ export default function ParserWebSearch({ request, accounts, presetRevision }) {
       <ul>{Object.entries(config.unavailable).map(([name, reason]) => <li key={name}>{name} · {reason}</li>)}</ul>
     </>}
     <h3>Діагностика кандидатів</h3>
-    {auditId && <button type="button" onClick={() => setAuditId(null)}>Показати всі запити</button>}
+    {auditId && <ActionButton type="button" onClick={() => setAuditId(null)}>Показати всі запити</ActionButton>}
     {audit.error && <p role="alert">{audit.error}</p>}
     {audit.data && <>
       <dl className="group-search-metrics">
@@ -319,13 +321,13 @@ export default function ParserWebSearch({ request, accounts, presetRevision }) {
       <thead><tr><th>Час</th><th>Джерело</th><th>Запит або випуск архіву</th><th>Результат</th><th>Кандидати</th><th>Нові групи</th></tr></thead>
       <tbody>{history.data?.items.map(item => <tr key={item.id}><td>{dateLabel(item.at)}</td>
         <td>{config?.engines.find(engine => engine.id === item.provider)?.name ?? item.provider}</td>
-        <td>{item.query}</td><td>{labels[item.status]}</td><td><button type="button"
-          onClick={() => setAuditId(item.id)} aria-label={'Причини для запиту №' + item.id}>{item.count}</button></td>
+        <td>{item.query}</td><td>{labels[item.status]}</td><td><ActionButton type="button"
+          onClick={() => setAuditId(item.id)} aria-label={'Причини для запиту №' + item.id}>{item.count}</ActionButton></td>
         <td>{item.new_groups}</td></tr>)}</tbody>
     </table></div>
     <div className="group-search-row">
-      <button type="button" disabled={!offset} onClick={() => setOffset(value => value - 25)}>Назад</button>
-      <button type="button" disabled={history.data?.items.length !== 25} onClick={() => setOffset(value => value + 25)}>Далі</button>
+      <ActionButton type="button" disabled={!offset} onClick={() => setOffset(value => value - 25)}>Назад</ActionButton>
+      <ActionButton type="button" disabled={history.data?.items.length !== 25} onClick={() => setOffset(value => value + 25)}>Далі</ActionButton>
     </div>
   </details>
 }

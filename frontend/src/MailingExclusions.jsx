@@ -1,3 +1,4 @@
+import ActionButton, { ActionForm } from './ActionButton'
 import { useState } from 'react'
 import { button, input, json, root, route, useData, dateLabel } from './mailingData'
 import { Feedback, Field, PanePages } from './MailingControls'
@@ -47,20 +48,20 @@ export default function MailingExclusions({ apiUrl, request, revision, perform, 
       </label>
       {['txt', 'csv'].map(format => <a key={format} className={button}
         href={`${apiUrl}/api/${route(path + '/export', { ...filters, format })}`}>Експорт {format.toUpperCase()}</a>)}
-      <button className={button} type="button" disabled={busy} onClick={() => {
+      <ActionButton className={button} type="button" disabled={busy} onClick={() => {
         if (window.confirm('Очистити весь чорний список груп? Погодження залишаться відкликаними.')) {
-          perform(async () => { await request(path, { method: 'DELETE' }); setPage(0); return 'Чорний список очищено.' })
+          return perform(async () => { await request(path, { method: 'DELETE' }); setPage(0); return 'Чорний список очищено.' })
         }
-      }}>Очистити все</button>
+      }}>Очистити все</ActionButton>
     </div>
-    <form className="flex flex-wrap items-end gap-2" onSubmit={e => { e.preventDefault(); perform(() => add(entries)) }}>
+    <ActionForm className="flex flex-wrap items-end gap-2" onSubmit={e => { e.preventDefault(); return perform(() => add(entries)) }}>
       <Field label="Групи для виключення"><textarea className={input} rows={2} maxLength={32000} value={entries}
         onChange={e => setEntries(e.target.value)} placeholder="@username, t.me/посилання або ID" /></Field>
       <Field label="Причина нового виключення"><select className={input} value={newReason} onChange={e => setNewReason(e.target.value)}>
         {Object.entries(reasons).map(([key, label]) => <option key={key} value={key}>{label}</option>)}
       </select></Field>
-      <button className={button} disabled={busy || !entries.trim()}>До чорного списку</button>
-    </form>
+      <ActionButton className={button} disabled={busy || !entries.trim()}>До чорного списку</ActionButton>
+    </ActionForm>
     <Feedback result={result} />
     {result.data && <div className="mailing-exclusions-table overflow-x-auto"><table className="w-full text-left text-sm">
       <thead className="text-gray-400"><tr>{['Група', 'Причина', 'Додано', 'Дії'].map(title => <th key={title} scope="col" className="p-2">{title}</th>)}</tr></thead>
@@ -68,7 +69,7 @@ export default function MailingExclusions({ apiUrl, request, revision, perform, 
         <td className="p-2">{row.title}<small className="block text-gray-400">{row.username && `@${row.username} · `}{row.chat_id}</small></td>
         <td className="p-2">{reasons[row.reason]}</td>
         <td className="p-2">{dateLabel(row.created_at)}</td>
-        <td className="p-2"><button className={button} type="button" disabled={busy} onClick={() => remove(row)}>Вилучити</button></td>
+        <td className="p-2"><ActionButton className={button} type="button" disabled={busy} onClick={() => remove(row)}>Вилучити</ActionButton></td>
       </tr>)}
       {!result.data.length && <tr><td colSpan={4} className="mailing-preview-placeholder">
         {query || reason ? 'Груп за цими умовами немає.' : 'Чорний список порожній.'}

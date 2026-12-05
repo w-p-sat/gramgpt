@@ -1,3 +1,5 @@
+import ActionButton, { ActionForm } from './ActionButton'
+import { actionFetch as fetch, failedAction } from './buttonActions'
 import AccountPicker from './AccountPicker'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { BarChart3, Ban, CalendarClock, Eye, Hash, MessageSquare, Play, ShieldCheck, SlidersHorizontal, Users, X } from 'lucide-react'
@@ -75,7 +77,7 @@ function Profiles({ Section, request, revision, profile, onSelect, perform, dirt
     </div>
     <Feedback result={list} />
     <div className="my-3 grid gap-2 sm:grid-cols-2">
-      {list.data?.map(row => <button type="button" key={row.id} onClick={() => choose(row)}
+      {list.data?.map(row => <ActionButton type="button" key={row.id} onClick={() => choose(row)}
         className={(profile?.id === row.id ? primary : button) + ' text-left'}>
         <strong className="block">{row.name}</strong>
         <small className="text-gray-300">{row.enabled ? 'Увімкнено' : 'Вимкнено'} · {row.dry_run ? 'Тестовий режим' : 'Реальний режим'}
@@ -83,30 +85,30 @@ function Profiles({ Section, request, revision, profile, onSelect, perform, dirt
         <small className="block text-gray-400">
           Створено {dateLabel(row.created_at)} · Змінено {dateLabel(row.updated_at)}
         </small>
-      </button>)}
+      </ActionButton>)}
     </div>
     {!list.data?.length && <p className="text-sm text-gray-400">Кампаній за цими умовами немає.</p>}
     <PanePages page={page} size={size} length={list.data?.length ?? 0} onPage={setPage} />
     <div className="mt-3 flex flex-wrap items-end gap-2">
-      <button type="button" className={primary} onClick={() => choose(null)}>Новий профіль</button>
+      <ActionButton type="button" className={primary} onClick={() => choose(null)}>Новий профіль</ActionButton>
       {profile && <>
         <Field label="Назва копії"><input className={input} value={copyName} maxLength={120} onChange={e => setCopyName(e.target.value)} /></Field>
-        <button type="button" className={button} disabled={!copyName.trim()} onClick={() => {
+        <ActionButton type="button" className={button} disabled={!copyName.trim()} onClick={() => {
           if (dirty && !window.confirm('Відкинути незбережені зміни й скопіювати збережений профіль?')) return
-          perform(async () => {
+          return perform(async () => {
             onSelect(await request(`${root}/profiles/${profile.id}/copy`, json('POST', { name: copyName.trim() })))
             setCopyName('')
             return 'Вимкнену тестову копію створено.'
           })
-        }}>Копіювати профіль</button>
-        <button type="button" className={button} onClick={() => {
+        }}>Копіювати профіль</ActionButton>
+        <ActionButton type="button" className={button} onClick={() => {
           if (!window.confirm('Архівувати профіль зі збереженням історії?')) return
-          perform(async () => {
+          return perform(async () => {
             await request(`${root}/profiles/${profile.id}`, { method: 'DELETE' })
             onSelect(null)
             return 'Профіль архівовано.'
           })
-        }}>Архівувати профіль</button>
+        }}>Архівувати профіль</ActionButton>
       </>}
     </div>
   </Section>
@@ -122,10 +124,10 @@ function Templates({ request, perform, revision, selected, onSelect, vacancyId, 
   const [fallback, setFallback] = useState(false)
   return <div className="space-y-3">
     <div className="mailing-segments" role="group" aria-label="Підготовка повідомлення">
-      <button type="button" className={mode === 'template' ? primary : button} aria-pressed={mode === 'template'}
-        onClick={() => setMode('template')}>Мій текст / шаблон</button>
-      <button type="button" className={mode === 'ai' ? primary : button} aria-pressed={mode === 'ai'}
-        onClick={() => setMode('ai')}>AI-підготовка тексту</button>
+      <ActionButton type="button" className={mode === 'template' ? primary : button} aria-pressed={mode === 'template'}
+        onClick={() => setMode('template')}>Мій текст / шаблон</ActionButton>
+      <ActionButton type="button" className={mode === 'ai' ? primary : button} aria-pressed={mode === 'ai'}
+        onClick={() => setMode('ai')}>AI-підготовка тексту</ActionButton>
     </div>
     {mode === 'ai' && <div className="space-y-2 rounded-xl border border-white/10 p-3">
       <Field label="Тон оголошення"><select className={input} value={tone} onChange={e => setTone(e.target.value)}>
@@ -138,9 +140,9 @@ function Templates({ request, perform, revision, selected, onSelect, vacancyId, 
       </Field>
       <Check label="У разі помилки використати вибраний шаблон" checked={fallback && Boolean(selected)}
         disabled={!selected} onChange={setFallback} />
-      <button type="button" className={button} disabled={!vacancyId || busy} onClick={() => {
+      <ActionButton type="button" className={button} disabled={!vacancyId || busy} onClick={() => {
         if (!window.confirm('Передати перевірені поля вакансії та введені вимоги до Gemini для створення чернетки?')) return
-        perform(async () => {
+        return perform(async () => {
           const draft = await request('publication-drafts', json('POST', {
             vacancy_id: vacancyId, tone, instruction, fallback_template_id: fallback && selected ? selected : null,
           }))
@@ -148,7 +150,7 @@ function Templates({ request, perform, revision, selected, onSelect, vacancyId, 
           return draft.fallback_used ? 'Gemini недоступний. Чернетку створено із запасного шаблону.'
             : 'Чернетку створено. Перевірте її перед збереженням шаблону.'
         })
-      }}>Створити AI-чернетку</button>
+      }}>Створити AI-чернетку</ActionButton>
       {generated?.vacancy_id === vacancyId && <TemplateForm key={generated.id} initialBody={generated.text}
         request={request} perform={perform} onSelect={id => { onSelect(id); setMode('template') }} />}
     </div>}
@@ -170,18 +172,18 @@ function TemplateForm({ item, initialBody, request, perform, onSelect }) {
   const [name, setName] = useState(item?.name ?? '')
   const [body, setBody] = useState(item?.body ?? initialBody?.replaceAll('{', '{{').replaceAll('}', '}}') ?? '')
   function save(method) {
-    perform(async () => {
+    return perform(async () => {
       const saved = await request(method === 'PUT' ? `publication-templates/${item.id}` : 'publication-templates', json(method, { name, body }))
       onSelect(saved.id)
       return 'Шаблон збережено.'
     })
   }
-  return <form className="space-y-2" onSubmit={event => { event.preventDefault(); save(item ? 'PUT' : 'POST') }}>
+  return <ActionForm className="space-y-2" onSubmit={event => { event.preventDefault(); return save(item ? 'PUT' : 'POST') }}>
     <Field label="Назва шаблону"><input className={input} required maxLength={120} value={name} onChange={e => setName(e.target.value)} /></Field>
     <Field label="Текст шаблону"><textarea className={input} required rows={5} maxLength={4000} value={body} onChange={e => setBody(e.target.value)} /></Field>
     <p className="text-xs text-gray-400">Поля вакансії для підстановки {'{title}, {country}, {city}, {salary}, {terms}, {description}, {source}, {valid_until}'}</p>
-    <button className={button}>{item ? 'Оновити спільний шаблон' : 'Створити шаблон'}</button>
-  </form>
+    <ActionButton className={button}>{item ? 'Оновити спільний шаблон' : 'Створити шаблон'}</ActionButton>
+  </ActionForm>
 }
 
 function FormattedText({ source, fallback }) {
@@ -322,19 +324,19 @@ function ExtraMaterials({ form, chats, request, revision, onChange, profile, dir
   }
   return <div className="space-y-3">
     {values.length > 0 && <p className="text-sm text-gray-300">Додаткових матеріалів {values.length}</p>}
-    <button type="button" className={button + ' mailing-add-message'} disabled={!room || !groups.length}
+    <ActionButton type="button" className={button + ' mailing-add-message'} disabled={!room || !groups.length}
       onClick={() => onChange([...values, { chat_id: '', vacancy_id: '', template_id: '', scheduled_at: '', media_id: null }])}>
       Додати повідомлення
-    </button>
+    </ActionButton>
     {values.map((material, index) => <details key={index} className="space-y-3 rounded-xl border border-white/10 p-3">
       <summary className="cursor-pointer font-medium">Матеріал {index + 1} · {groups.find(group => group.id === material.chat_id)?.title ?? 'Виберіть групу'}</summary>
       <div className="flex flex-wrap gap-2">
-        <button type="button" className={button} disabled={index === 0} onClick={() => move(index, -1)}>Вище</button>
-        <button type="button" className={button} disabled={index === values.length - 1} onClick={() => move(index, 1)}>Нижче</button>
-        <button type="button" className={button} disabled={!room}
-          onClick={() => onChange([...values, { ...material, vacancy_id: '' }])}>Копіювати</button>
-        <button type="button" className={button} onClick={() => onChange(values.filter((_, offset) => offset !== index))}>Видалити</button>
-        <button type="button" className={button} disabled={!profile || dirty} onClick={async () => {
+        <ActionButton type="button" className={button} disabled={index === 0} onClick={() => move(index, -1)}>Вище</ActionButton>
+        <ActionButton type="button" className={button} disabled={index === values.length - 1} onClick={() => move(index, 1)}>Нижче</ActionButton>
+        <ActionButton type="button" className={button} disabled={!room}
+          onClick={() => onChange([...values, { ...material, vacancy_id: '' }])}>Копіювати</ActionButton>
+        <ActionButton type="button" className={button} onClick={() => onChange(values.filter((_, offset) => offset !== index))}>Видалити</ActionButton>
+        <ActionButton type="button" className={button} disabled={!profile || dirty} onClick={async () => {
           const key = `${profile.revision}:${material.chat_id}:${material.vacancy_id}`
           try {
             const result = await request(route(`${root}/profiles/${profile.id}/preview`, {
@@ -344,7 +346,7 @@ function ExtraMaterials({ form, chats, request, revision, onChange, profile, dir
           } catch (error) {
             setPreview({ key, error: uiError(error.message) })
           }
-        }}>Переглянути матеріал</button>
+        }}>Переглянути матеріал</ActionButton>
       </div>
       <MaterialFields material={material} groups={groups} request={request} revision={revision}
         change={(field, value) => replace(index, { ...material, [field]: value })} />
@@ -360,9 +362,9 @@ function DialoguePresetForm({ preset, builtins, request, perform, onSaved }) {
   const [name, setName] = useState(preset?.name ?? '')
   const [base, setBase] = useState(preset?.base_preset ?? 'recruiter')
   const [instruction, setInstruction] = useState(preset?.instruction ?? '')
-  return <form className="space-y-2 rounded-lg border border-white/10 p-2" onSubmit={event => {
+  return <ActionForm className="space-y-2 rounded-lg border border-white/10 p-2" onSubmit={event => {
     event.preventDefault()
-    perform(async () => {
+    return perform(async () => {
       const endpoint = root + '/dialogue-presets/custom' + (preset ? `/${preset.id}` : '')
       const saved = await request(endpoint, json(preset ? 'PUT' : 'POST', { name, base_preset: base, instruction }))
       onSaved(saved.id)
@@ -376,10 +378,10 @@ function DialoguePresetForm({ preset, builtins, request, perform, onSaved }) {
     </select></Field>
     <Field label="Власний промпт"><textarea className={input} required maxLength={1000}
       value={instruction} onChange={e => setInstruction(e.target.value)} /></Field>
-    <button className={primary} type="submit" disabled={!name.trim() || !instruction.trim()}>
+    <ActionButton className={primary} type="submit" disabled={!name.trim() || !instruction.trim()}>
       {preset ? 'Зберегти зміни пресету' : 'Створити AI-пресет'}
-    </button>
-  </form>
+    </ActionButton>
+  </ActionForm>
 }
 
 function NeuroDialogues({ value, onChange, request, revision, profile, dirty, openCandidates, perform }) {
@@ -392,9 +394,9 @@ function NeuroDialogues({ value, onChange, request, revision, profile, dirty, op
   return <div className="space-y-3">
     <div className="mailing-segments" role="group" aria-label="Режим нейродіалогів">
       {[['off', 'Вимкнено'], ['text', 'Текст'], ['ai', 'AI-діалоги']].map(([mode, label]) =>
-        <button key={mode} type="button" className={button} aria-pressed={value.mode === mode}
+        <ActionButton key={mode} type="button" className={button} aria-pressed={value.mode === mode}
           aria-label={mode === 'ai' ? 'Режим AI-діалогів' : undefined}
-          onClick={() => { edit('mode', mode); setEditing(false) }}>{label}</button>)}
+          onClick={() => { edit('mode', mode); setEditing(false) }}>{label}</ActionButton>)}
     </div>
     {value.mode === 'text' && <>
       <CatalogPicker request={request} revision={revision} path={root + '/profiles'} params={{ dialogue_mode: 'text' }}
@@ -425,17 +427,17 @@ function NeuroDialogues({ value, onChange, request, revision, profile, dirty, op
       </select></Field>
       <PanePages page={page} size={25} length={extras.data?.length ?? 0} onPage={setPage} />
       <div className="flex flex-wrap gap-2">
-        <button type="button" className={button} onClick={() => setEditing('new')}>Новий власний пресет</button>
-        <button type="button" className={button} disabled={!custom} onClick={() => setEditing('existing')}>Редагувати пресет</button>
-        <button type="button" className={button} disabled={!custom} onClick={() => {
+        <ActionButton type="button" className={button} onClick={() => setEditing('new')}>Новий власний пресет</ActionButton>
+        <ActionButton type="button" className={button} disabled={!custom} onClick={() => setEditing('existing')}>Редагувати пресет</ActionButton>
+        <ActionButton type="button" className={button} disabled={!custom} onClick={() => {
           if (!window.confirm('Архівувати цей AI-пресет? Інші профілі мають вибрати заміну.')) return
-          perform(async () => {
+          return perform(async () => {
             await request(`${root}/dialogue-presets/custom/${custom.id}`, { method: 'DELETE' })
             edit('custom_preset_id', null)
             setEditing(false)
             return 'AI-пресет архівовано.'
           })
-        }}>Архівувати AI-пресет</button>
+        }}>Архівувати AI-пресет</ActionButton>
       </div>
       {!!editing && (editing !== 'existing' || custom) && <DialoguePresetForm
         key={editing === 'new' ? 'new' : custom.id} preset={editing === 'existing' ? custom : null}
@@ -448,8 +450,8 @@ function NeuroDialogues({ value, onChange, request, revision, profile, dirty, op
     {value.mode !== 'off' && <details className="mailing-subpanel">
       <summary>Робота зі зверненнями</summary>
       <p className="text-sm text-gray-400">Чернетки створює оператор лише для добровільних вхідних звернень.</p>
-      <button type="button" className={button} disabled={!profile || dirty}
-        onClick={() => openCandidates({ id: profile.id, mode: value.mode, name: profile.name })}>Відкрити кандидатів</button>
+      <ActionButton type="button" className={button} disabled={!profile || dirty}
+        onClick={() => openCandidates({ id: profile.id, mode: value.mode, name: profile.name })}>Відкрити кандидатів</ActionButton>
     </details>}
   </div>
 }
@@ -484,9 +486,9 @@ function EditorPreview({ profile, form, chats, request, dirty, accounts, apiUrl,
     <Field label="Джерело попереднього перегляду"><select className={input} value={chosen} onChange={e => setChat(e.target.value)}>
       <option value="">Вибрати групу</option>{form.chat_ids.map(id => <option key={id} value={id}>{chats.find(item => item.telegram_chat_id === id)?.title ?? id}</option>)}
     </select></Field>
-    <button type="button" className={button} disabled={!endpoint} onClick={() => setRefresh(value => value + 1)}>
+    <ActionButton type="button" className={button} disabled={!endpoint} onClick={() => setRefresh(value => value + 1)}>
       Переглянути матеріал і правила
-    </button>
+    </ActionButton>
     {current?.error && <p role="alert" className="text-sm text-red-300">{current.error}</p>}
     <Preview value={current?.data} accounts={accounts} apiUrl={apiUrl} />
   </div>
@@ -507,14 +509,14 @@ function Control({ Section, profile, dirty, request, revision, perform, chats, a
     setConfirmed(false)
     setRecruiters(false)
     setApprovedMaterials([])
-    perform(async () => {
+    return perform(async () => {
       setSimulation(await request(`${root}/profiles/${profile.id}/simulate`, { method: 'POST' }))
       return 'Симуляцію завершено.'
     })
   }
   function start() {
     if (!window.confirm(live ? 'Підтвердити погоджену публікацію для вибраних груп?' : 'Запланувати тестовий запуск без надсилання?')) return
-    perform(async () => {
+    return perform(async () => {
       await request(`${root}/profiles/${profile.id}/start`, json('POST', live ? {
         confirm_publish: confirmed, confirm_recruiters: recruiters, approval_token: simulation.approval_token,
         approved_materials: approvedMaterials,
@@ -525,19 +527,19 @@ function Control({ Section, profile, dirty, request, revision, perform, chats, a
   }
   function control(command) {
     if (command === 'stop' && !window.confirm('Зупинити цей запуск і скасувати його заплановані завдання?')) return
-    perform(async () => { await request(`${root}/runs/${current.id}/${command}`, { method: 'POST' }); return 'Стан запуску оновлено.' })
+    return perform(async () => { await request(`${root}/runs/${current.id}/${command}`, { method: 'POST' }); return 'Стан запуску оновлено.' })
   }
   return <div className="space-y-4">
     <Fold id="mailing-new-run" title="Новий запуск">
       {!profile ? <p>Виберіть або збережіть профіль кампанії.</p> : <>
         <p className="text-sm text-gray-300">{profile.name} · {profile.enabled ? 'Увімкнено' : 'Вимкнено'} · {live ? 'Реальний режим' : 'Тестовий режим'}</p>
         <div className="flex flex-wrap gap-2">
-          <button type="button" className={button} disabled={dirty || busy} onClick={simulate}>Симулювати кампанію</button>
-          <button type="button" className={primary} disabled={busy || !canRun || !simulation?.eligible
+          <ActionButton type="button" className={button} disabled={dirty || busy} onClick={simulate}>Симулювати кампанію</ActionButton>
+          <ActionButton type="button" className={primary} disabled={busy || !canRun || !simulation?.eligible
             || (live && (!confirmed || !recruiters || !coordinator?.automation?.enabled || coordinator?.paused ||
               (separateApprovals && approvedMaterials.length !== simulation.sources.length)))} onClick={start}>
             {live ? 'Запланувати підтверджену публікацію' : 'Запланувати тестовий запуск'}
-          </button>
+          </ActionButton>
         </div>
         {!dirty && <Preview value={simulation} accounts={accounts} apiUrl={apiUrl} />}
         {!dirty && live && simulation?.eligible && <div className="space-y-2">
@@ -560,9 +562,9 @@ function Control({ Section, profile, dirty, request, revision, perform, chats, a
         <progress aria-label="Прогрес кампанії" className="w-full accent-[#a3ff12]" value={current.processed} max={Math.max(current.total, 1)} />
         <Counts counts={current.counts} />
         {active.includes(current.status) && <div className="flex flex-wrap gap-2">
-          {current.status === 'running' ? <button type="button" className={button} disabled={busy} onClick={() => control('pause')}>Пауза кампанії</button>
-            : <button type="button" className={button} disabled={busy} onClick={() => control('resume')}>Відновити кампанію</button>}
-          <button type="button" className={button} disabled={busy} onClick={() => control('stop')}>Зупинити кампанію</button>
+          {current.status === 'running' ? <ActionButton type="button" className={button} disabled={busy} onClick={() => control('pause')}>Пауза кампанії</ActionButton>
+            : <ActionButton type="button" className={button} disabled={busy} onClick={() => control('resume')}>Відновити кампанію</ActionButton>}
+          <ActionButton type="button" className={button} disabled={busy} onClick={() => control('stop')}>Зупинити кампанію</ActionButton>
         </div>}
         {tasks.data && <TaskTable rows={tasks.data} chats={chats} accounts={accounts} request={request} perform={perform} />}
         <RunJournal key={current.id} request={request} revision={revision} runId={current.id} />
@@ -578,7 +580,7 @@ function HistoryDialog({ onClose, historyProps }) {
     className="m-auto max-h-[90vh] w-[min(94vw,66rem)] overflow-y-auto rounded-xl border p-4 text-white backdrop:bg-black/70">
     <div className="mb-3 flex items-center justify-between">
       <h2 id="mailing-history-title" className="font-semibold">Історія розсилок</h2>
-      <button className={button} type="button" aria-label="Закрити історію розсилок" onClick={() => ref.current.close()}><X size={16} aria-hidden="true" /></button>
+      <ActionButton className={button} type="button" aria-label="Закрити історію розсилок" onClick={() => ref.current.close()}><X size={16} aria-hidden="true" /></ActionButton>
     </div>
     <History {...historyProps} />
   </dialog>
@@ -641,13 +643,14 @@ export default function ChatMailingsPage({ SourceImportPanel, apiUrl, openCandid
       if (message) setResult({ message })
     } catch (error) {
       setResult({ error: uiError(error.message) })
+      return failedAction(error)
     } finally {
       setBusy(false)
       setRevision(current => current + 1)
     }
   }
   async function save() {
-    await perform(async () => {
+    return perform(async () => {
       const payload = profilePayload(form)
       if (!payload) throw new Error('Заповніть назву, акаунти, групи, матеріали та коректний час публікацій.')
       select(await request(profile ? `${root}/profiles/${profile.id}` : root + '/profiles', json(profile ? 'PUT' : 'POST', payload)))
@@ -656,7 +659,7 @@ export default function ChatMailingsPage({ SourceImportPanel, apiUrl, openCandid
   }
   function dispatch(path, message, confirm) {
     if (confirm && !window.confirm(confirm)) return
-    perform(async () => { await request(`coordinator/${path}`, { method: 'POST' }); return message })
+    return perform(async () => { await request(`coordinator/${path}`, { method: 'POST' }); return message })
   }
   function openSchedule() {
     const panel = document.getElementById('mailing-calendar')
@@ -678,7 +681,7 @@ export default function ChatMailingsPage({ SourceImportPanel, apiUrl, openCandid
     <div className="mailing-card mailing-account-strip">
       <div className="mailing-card-header">
         <h2 className="mailing-heading"><Users aria-hidden="true" />Акаунти <span className="mailing-count">{form.account_ids.length}</span></h2>
-        <button className={button} type="button" onClick={() => setAccountPicker(true)}>Вибрати акаунти</button>
+        <ActionButton className={button} type="button" onClick={() => setAccountPicker(true)}>Вибрати акаунти</ActionButton>
       </div>
       <div className="mailing-profile-strip">
         <Fold id="mailing-profiles" title="Заготовки запуску" Icon={CalendarClock}>
@@ -691,7 +694,7 @@ export default function ChatMailingsPage({ SourceImportPanel, apiUrl, openCandid
             }} />
           </Section>
         </Fold>
-        <button type="button" className={primary} onClick={save} disabled={busy || !dirty}>Зберегти профіль</button>
+        <ActionButton type="button" className={primary} onClick={save} disabled={busy || !dirty}>Зберегти профіль</ActionButton>
       </div>
       {(profile || dirty) && <p className="mailing-profile-state">{profile?.name ?? 'Нова заготовка'}{dirty ? ' · Незбережені зміни' : ''}</p>}
     </div>
@@ -707,13 +710,13 @@ export default function ChatMailingsPage({ SourceImportPanel, apiUrl, openCandid
           : status.paused ? (status.pause_reason === 'rate_limit' ? `Обмеження Telegram до ${dateLabel(status.paused_until)}` : 'Координатор на паузі')
             : status.running ? 'Координатор працює' : 'Координатор зупинено'} · {status.automation.enabled ? 'Автоматизація увімкнена' : 'Автоматизація вимкнена'}</p>
         <div className="mt-2 flex flex-wrap gap-2">
-          {status.automation.emergency_stopped && <button type="button" className={button} disabled={busy} onClick={() => dispatch('reset-emergency', 'Аварійне блокування скинуто.', 'Скинути глобальне аварійне блокування?')}>Скинути аварійне блокування</button>}
-          {!status.automation.emergency_stopped && !status.automation.enabled && <button type="button" className={button} disabled={busy} onClick={() => {
+          {status.automation.emergency_stopped && <ActionButton type="button" className={button} disabled={busy} onClick={() => dispatch('reset-emergency', 'Аварійне блокування скинуто.', 'Скинути глобальне аварійне блокування?')}>Скинути аварійне блокування</ActionButton>}
+          {!status.automation.emergency_stopped && !status.automation.enabled && <ActionButton type="button" className={button} disabled={busy} onClick={() => {
             if (!window.confirm('Увімкнути спільну автоматизацію GramGPT? Раніше погоджені завдання можуть відновитися після запуску координатора.')) return
-            perform(async () => { await request('coordinator/automation', json('PUT', { enabled: true })); return 'Спільну автоматизацію увімкнено.' })
-          }}>Увімкнути спільну автоматизацію</button>}
-          {!status.running && status.automation.enabled && <button type="button" className={button} disabled={busy} onClick={() => dispatch('start', 'Координатор запущено.', 'Запустити спільний координатор GramGPT?')}>Запустити координатор</button>}
-          {status.paused && <button type="button" className={button} disabled={busy} onClick={() => dispatch('resume', 'Координатор відновлено.')}>Відновити координатор</button>}
+            return perform(async () => { await request('coordinator/automation', json('PUT', { enabled: true })); return 'Спільну автоматизацію увімкнено.' })
+          }}>Увімкнути спільну автоматизацію</ActionButton>}
+          {!status.running && status.automation.enabled && <ActionButton type="button" className={button} disabled={busy} onClick={() => dispatch('start', 'Координатор запущено.', 'Запустити спільний координатор GramGPT?')}>Запустити координатор</ActionButton>}
+          {status.paused && <ActionButton type="button" className={button} disabled={busy} onClick={() => dispatch('resume', 'Координатор відновлено.')}>Відновити координатор</ActionButton>}
         </div>
       </>}
     </Fold>
@@ -726,7 +729,7 @@ export default function ChatMailingsPage({ SourceImportPanel, apiUrl, openCandid
         <div className="mailing-card mailing-options">
           <Check label="Пропускати некритичні помилки" checked={form.skip_noncritical_errors}
             onChange={value => edit('skip_noncritical_errors', value)} />
-          <button type="button" className="mailing-text-action" onClick={openSchedule}>Календар погоджених кампаній</button>
+          <ActionButton type="button" className="mailing-text-action" onClick={openSchedule}>Календар погоджених кампаній</ActionButton>
         </div>
         <Section title="Попередній перегляд" Icon={Eye}>
       <EditorPreview key={profile?.id} profile={profile} form={form} chats={catalog} request={request}
@@ -802,14 +805,14 @@ export default function ChatMailingsPage({ SourceImportPanel, apiUrl, openCandid
         <ul>{missing.map(([field, label]) => <li key={field}>{label}</li>)}</ul>
       </div>}
       <div className="flex flex-wrap gap-2">
-        <button type="button" className={button} onClick={openSchedule}>Налаштувати розклад</button>
-        <button type="button" className={button + ' text-red-200'} disabled={busy || !status || status.automation.emergency_stopped}
-          onClick={() => dispatch('emergency-stop', 'Глобальну аварійну зупинку активовано.', 'Аварійно зупинити автоматизацію всього GramGPT?')}>Аварійна зупинка</button>
+        <ActionButton type="button" className={button} onClick={openSchedule}>Налаштувати розклад</ActionButton>
+        <ActionButton type="button" className={button + ' text-red-200'} disabled={busy || !status || status.automation.emergency_stopped}
+          onClick={() => dispatch('emergency-stop', 'Глобальну аварійну зупинку активовано.', 'Аварійно зупинити автоматизацію всього GramGPT?')}>Аварійна зупинка</ActionButton>
       </div>
       <Control key={`${profile?.id}:${profile?.revision}`} {...historyProps} profile={profile} dirty={dirty} busy={busy} coordinator={status} history={history} />
     </Fold>
     <Fold id="mailing-history" title="Статистика" Icon={BarChart3}
-      action={<button type="button" className={button + ' mailing-fold-action'} onClick={() => setShowHistory(true)}>Історія розсилок</button>}>
+      action={<ActionButton type="button" className={button + ' mailing-fold-action'} onClick={() => setShowHistory(true)}>Історія розсилок</ActionButton>}>
       <p className="text-sm text-gray-400">{currentRun ? `Запуск №${currentRun.id} · ${statuses[currentRun.status]}` : 'Статистика вибраного профілю з’явиться після запуску.'}</p>
       <dl className="mailing-metrics">
         {[['Цілі', currentRun?.total], ['Доставлено', currentRun?.counts.published],

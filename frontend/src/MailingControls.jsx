@@ -1,3 +1,4 @@
+import ActionButton from './ActionButton'
 import { useState } from 'react'
 import { button, input, route, useData } from './mailingData'
 
@@ -17,11 +18,11 @@ export function CatalogPicker({ request, revision, path, params, label, placehol
     </select></Field>
     <Feedback result={result} />
     <div className="flex flex-wrap items-center gap-2 text-sm">
-      <button type="button" className={button} aria-label={`Попередня сторінка — ${label}`} disabled={!page}
-        onClick={() => setPage(page - 1)}>Попередня</button>
+      <ActionButton type="button" className={button} aria-label={`Попередня сторінка — ${label}`} disabled={!page}
+        onClick={() => setPage(page - 1)}>Попередня</ActionButton>
       <span>Сторінка {page + 1}</span>
-      <button type="button" className={button} aria-label={`Наступна сторінка — ${label}`} disabled={(result.data?.length ?? 0) <= size}
-        onClick={() => setPage(page + 1)}>Наступна</button>
+      <ActionButton type="button" className={button} aria-label={`Наступна сторінка — ${label}`} disabled={(result.data?.length ?? 0) <= size}
+        onClick={() => setPage(page + 1)}>Наступна</ActionButton>
     </div>
   </div>
 }
@@ -41,9 +42,9 @@ export function Check({ label, checked, onChange, disabled }) {
 }
 export function PanePages({ page, size, length, onPage }) {
   return <div className="flex items-center gap-3 text-sm text-gray-400">
-    <button type="button" className={button} disabled={!page} onClick={() => onPage(page - 1)}>Попередня</button>
+    <ActionButton type="button" className={button} disabled={!page} onClick={() => onPage(page - 1)}>Попередня</ActionButton>
     <span>Сторінка {page + 1}</span>
-    <button type="button" className={button} disabled={length < size} onClick={() => onPage(page + 1)}>Наступна</button>
+    <ActionButton type="button" className={button} disabled={length < size} onClick={() => onPage(page + 1)}>Наступна</ActionButton>
   </div>
 }
 const days = ['Понеділок', 'Вівторок', 'Середа', 'Четвер', 'П’ятниця', 'Субота', 'Неділя']
@@ -65,11 +66,11 @@ export function Hours({ title, value, onChange }) {
         </select>
         {['start', 'end'].map((field, i) => <input key={field} type="time" aria-label={i ? 'Кінець' : 'Початок'} required
           className={input} value={entry[field]} onChange={event => edit(index, field, event.target.value)} />)}
-        <button type="button" className={button} onClick={() => onChange({ ...value, windows: value.windows.filter((_, i) => i !== index) })}>Видалити проміжок</button>
+        <ActionButton type="button" className={button} onClick={() => onChange({ ...value, windows: value.windows.filter((_, i) => i !== index) })}>Видалити проміжок</ActionButton>
       </div>)}
-      <button type="button" className={button} disabled={value.windows.length >= 28} onClick={() => onChange({
+      <ActionButton type="button" className={button} disabled={value.windows.length >= 28} onClick={() => onChange({
         ...value, windows: [...value.windows, { weekday: 0, start: '09:00', end: '18:00' }],
-      })}>Додати проміжок</button>
+      })}>Додати проміжок</ActionButton>
     </>}
   </fieldset>
 }
