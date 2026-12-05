@@ -1635,6 +1635,42 @@ class MetadataTests(unittest.TestCase):
 
 
 class TelegramAdapterTests(unittest.IsolatedAsyncioTestCase):
+    async def test_inline_callback_timeout_reads_new_page_without_repeating_click(self):
+        from telethon.errors import BotResponseTimeoutError
+        from telethon.tl.functions.messages import GetBotCallbackAnswerRequest
+        from parser_search_bot import is_service_command, search_page, signature
+
+        markup = ReplyInlineMarkup([KeyboardButtonRow([
+            KeyboardButton("➡️", InlineButtonTypeCallback(b"next")),
+        ])])
+        first = SimpleNamespace(id=40, out=False, raw_text="Groups\n@first_group\nPage 4/5",
+                                reply_markup=markup, get_entities_text=lambda _: [])
+        my = SimpleNamespace(id=41, out=True, raw_text="👤\u200b\u00a0 My")
+        second = SimpleNamespace(id=42, out=False, raw_text="Groups\n@second_group\nPage 5/5",
+                                 buttons=[], get_entities_text=lambda _: [])
+        fake = AsyncMock()
+        fake.is_user_authorized.return_value = True
+        fake.get_input_entity.return_value = "bot"
+        fake.get_messages.side_effect = [first, [my], [first, my, second]]
+        fake.side_effect = BotResponseTimeoutError(request=None)
+        cursor = {"phase": "groups", "message": 40, "pages": 4, "page": 4,
+                  "total_pages": 5, "signature": signature(first)}
+        reserve = AsyncMock()
+        authorize = AsyncMock()
+        with patch("parser_search_bot.TelegramClient", return_value=fake), patch("parser_search_bot.ACTION_DELAY", 0):
+            links, page = await search_page("000911", "fixture", cursor, reserve, AsyncMock(return_value=True),
+                                            authorize_action=authorize)
+        self.assertTrue(is_service_command("👤My"))
+        self.assertFalse(is_service_command("my search"))
+        self.assertEqual((page["page"], page["done"], links[0]["url"]), (5, True, "https://t.me/second_group"))
+        fake.assert_awaited_once()
+        request = fake.await_args.args[0]
+        self.assertIsInstance(request, GetBotCallbackAnswerRequest)
+        self.assertEqual((request.peer, request.msg_id, request.data), ("bot", 40, b"next"))
+        authorize.assert_awaited_once_with(fake, "bot", "next")
+        self.assertEqual(reserve.await_args.args[0]["pending"]["threshold"], 40)
+        fake.send_message.assert_not_awaited()
+
     async def test_pending_query_waits_for_group_filter_to_appear(self):
         from parser_search_bot import search_page
         from telethon.tl.types import InlineButtonTypeCallback, ReplyInlineMarkup

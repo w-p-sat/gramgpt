@@ -5,10 +5,9 @@ import sqlite3
 import unicodedata
 from contextlib import asynccontextmanager, closing
 
-from telethon.errors import FloodWaitError
+from telethon.errors import BotResponseTimeoutError, FloodWaitError
 from telethon.helpers import add_surrogate, del_surrogate
-from telethon.tl.custom.messagebutton import MessageButton
-from telethon.tl.functions.messages import GetCustomEmojiDocumentsRequest
+from telethon.tl.functions.messages import GetBotCallbackAnswerRequest, GetCustomEmojiDocumentsRequest
 from telethon.tl.types import (
     ButtonTypeDefault, DocumentAttributeCustomEmoji, InlineButtonTypeCallback, InlineButtonTypeUrl, MessageEntityTextUrl,
     ReplyInlineMarkup, ReplyKeyboardHide, ReplyKeyboardMarkup,
@@ -50,8 +49,8 @@ SERVICE_LIMIT = re.compile(
     r"\s*(?:⚠\ufe0f?\s*)?(?:captcha|premium|payment|rate limit|try again later|капча|подписка|оплата|лимит|слишком много)\b",
     re.I,
 )
-MY_BUTTONS = {"my", "👤my", "👤 my"}
-SERVICE_COMMANDS = {"/more", "🔏privacy and terms", "❓help"} | MY_BUTTONS
+MY_BUTTONS = {"my", "👤my"}
+SERVICE_COMMANDS = {"/more", "🔏privacy and terms", "❓help"}
 QUOTA_COUNTER = re.compile(r"(?im)^\s*(?:daily[ \t]+)?(searches|pages viewed)\s*:\s*(\d{1,4})\s*/\s*(\d{1,4})\s*$")
 SUBSCRIPTION = re.compile(r"(?im)^\s*(?:subscription(?: status)?|plan)\s*:\s*([^\r\n]{1,60})$")
 
@@ -93,7 +92,7 @@ async def refresh_quota(client, peer, reserve, can_continue, *, pending_after=No
     checkpoint = pending_after
     if checkpoint is None and isinstance(markup, ReplyKeyboardMarkup):
         labels = [button.text for row in markup.rows for button in row.buttons
-                  if isinstance(button_type(button), ButtonTypeDefault) and label(button.text) in MY_BUTTONS]
+                  if isinstance(button_type(button), ButtonTypeDefault) and is_my(button.text)]
         if len(labels) == 1:
             if not await can_continue():
                 raise GroupSearchInterrupted()
@@ -112,11 +111,17 @@ async def refresh_quota(client, peer, reserve, can_continue, *, pending_after=No
             while True:
                 if not await can_continue():
                     raise GroupSearchInterrupted()
-                latest = await client.get_messages(peer, limit=1)
-                if latest and latest[0].id > checkpoint and (observation := my_quota(latest[0])):
-                    return observation
-                if latest and service_limited(latest[0]):
-                    raise BotProtocolError("service_limit")
+                latest = await client.get_messages(peer, limit=10)
+                for message in latest:
+                    if message.id <= checkpoint:
+                        continue
+                    if observation := my_quota(message):
+                        return observation
+                    if (message.out and not is_service_command(message.raw_text or "")) or (
+                            not message.out and page_numbers(message)[0]):
+                        raise BotProtocolError("bot_quota_refresh_required")
+                    if service_limited(message):
+                        raise BotProtocolError("service_limit")
                 await asyncio.sleep(REPLY_POLL_INTERVAL)
     except TimeoutError:
         pass
@@ -201,6 +206,17 @@ def label(value):
     value = unicodedata.normalize("NFKC", value)
     return "".join(char for char in value if unicodedata.category(char) != "Cf"
                    and not 0xFE00 <= ord(char) <= 0xFE0F and not 0xE0100 <= ord(char) <= 0xE01EF).strip().casefold()
+
+
+def is_my(text):
+    normalized = label(text)
+    if normalized.startswith("👤"):
+        normalized = "👤" + normalized[1:].lstrip()
+    return normalized in MY_BUTTONS
+
+
+def is_service_command(text):
+    return is_my(text) or label(text) in SERVICE_COMMANDS
 
 
 def callback_matches(message, labels, icons=None):
@@ -350,10 +366,12 @@ async def search_page(phone, keyword, cursor, reserve, can_continue, *, prepare=
             if action != "query":
                 previous = await client.get_messages(peer, ids=cursor["message"])
                 later = await client.get_messages(peer, limit=51, min_id=cursor["message"])
-                if len(later) >= 51 or any(message.out and label(message.raw_text or "") not in SERVICE_COMMANDS
-                                           for message in later):
-                    raise BotProtocolError("ambiguous_reply")
                 edited = previous and cursor["signature"] not in (signature(previous), signature(previous, include_icons=False))
+                same_page_chain = (action == "next" and edited and cursor.get("total_pages")
+                                   and page_numbers(previous) == (cursor.get("page", pages) + 1, cursor["total_pages"]))
+                if len(later) >= 51 or (not same_page_chain and any(
+                        message.out and not is_service_command(message.raw_text or "") for message in later)):
+                    raise BotProtocolError("ambiguous_reply")
                 if edited or any(not message.out and page_numbers(message)[0] for message in later):
                     baseline = signature(previous) if previous and not edited else cursor["signature"]
                     pending = {"action": action, "threshold": cursor["message"], "signature": baseline}
@@ -383,9 +401,12 @@ async def search_page(phone, keyword, cursor, reserve, can_continue, *, prepare=
             await reserve({**cursor, "inflight": True, "pending": pending})
             try:
                 if previous and "reply_text" not in pending:
-                    if not hasattr(button, "click"):
-                        button = MessageButton(client, button, peer, peer, previous.id)
-                    await button.click()
+                    try:
+                        await client(GetBotCallbackAnswerRequest(peer=peer, msg_id=previous.id,
+                                                                 data=button_type(button).data))
+                    except BotResponseTimeoutError:
+                        # The callback may have executed. Reconcile history against the reservation.
+                        pass
                 else:
                     sent = await client.send_message(peer, pending.get("reply_text", keyword), parse_mode=None)
                     pending = {**pending, "threshold": sent.id}
@@ -404,15 +425,22 @@ async def search_page(phone, keyword, cursor, reserve, can_continue, *, prepare=
                 window = sorted((message for message in await client.get_messages(peer, limit=51, min_id=lower_bound)
                                  if message.id > lower_bound), key=lambda message: message.id)
                 outgoing = [message for message in window if message.out
-                            and label(message.raw_text or "") not in SERVICE_COMMANDS]
+                            and not is_service_command(message.raw_text or "")]
                 if threshold is None and len(outgoing) == 1 and outgoing[0].raw_text == pending.get("reply_text", keyword):
                     threshold = outgoing[0].id
                     pending = {**pending, "threshold": threshold}
                     await reserve({**cursor, "inflight": True, "pending": pending})
                 if len(window) >= 51 or any(message.id != threshold for message in outgoing):
-                    await reserve({**cursor, "inflight": True, "pending": pending,
-                                   "response": {"messages": len(window), "outgoing": len(outgoing)}})
-                    raise BotProtocolError("ambiguous_reply")
+                    same_edit = next((message for message in window if message.id == threshold and not message.out
+                                      and action == "next" and cursor.get("total_pages")
+                                      and page_numbers(message) == (cursor.get("page", pages) + 1, cursor["total_pages"])
+                                      and signature(message) != pending.get("signature")), None)
+                    if same_edit and len(window) < 51:
+                        window = [same_edit]
+                    else:
+                        await reserve({**cursor, "inflight": True, "pending": pending,
+                                       "response": {"messages": len(window), "outgoing": len(outgoing)}})
+                        raise BotProtocolError("ambiguous_reply")
                 candidates = []
                 group_chain = []
                 response = None
