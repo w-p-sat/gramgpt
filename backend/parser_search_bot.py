@@ -485,7 +485,8 @@ async def search_page(phone, keyword, cursor, reserve, can_continue, *, prepare=
                 latest = await client.get_messages(peer, limit=1)
                 pending["after"] = max((message.id for message in latest), default=0)
             if authorize_action:
-                await authorize_action(client, peer, action, inline_next=action == "next" and "signature" in pending)
+                operation = "query" if action == "query" else f"inline_{action}" if "signature" in pending else None
+                await authorize_action(client, peer, action, quota_operation=operation)
             if not await can_continue():
                 raise GroupSearchInterrupted
             await reserve({**cursor, "inflight": True, "pending": pending})
@@ -570,14 +571,16 @@ async def search_page(phone, keyword, cursor, reserve, can_continue, *, prepare=
                         if len(group_buttons) == 1:
                             candidates.append(([], {"phase": "filter", "pages": 0, "message": incoming.id, "signature": digest}))
                         elif EMPTY_RESULTS.search(text) and not extract(incoming):
-                            candidates.append(([], {"pages": 0, "total_pages": 0, "done": True}))
+                            candidates.append(([], {"pages": 0, "total_pages": 0, "done": True,
+                                                    "message": incoming.id, "signature": digest}))
                         else:
                             error = "group_filter_missing"
                         continue
                     empty = bool((action == "filter" and EMPTY_RESULTS.search(text)
                                   or re.search(r"(?im)^\s*no groups found\b", text)) and not extract(incoming))
                     if empty:
-                        candidates.append(([], {"pages": pages, "total_pages": pages, "done": True}))
+                        candidates.append(([], {"pages": pages, "total_pages": pages, "done": True,
+                                                "message": incoming.id, "signature": digest}))
                         continue
                     links = extract(incoming, marked_only=not confirmed)
                     only_marked = current and links and {link["url"] for link in links} == {

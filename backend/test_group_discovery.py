@@ -1652,6 +1652,53 @@ class MetadataTests(unittest.TestCase):
 
 
 class TelegramAdapterTests(unittest.IsolatedAsyncioTestCase):
+    async def test_measured_query_and_filter_reuse_my_across_confirmed_dialog_results(self):
+        from parser_web_api import authorize_bot_action, confirm_bot_quota_sample, record_bot_quota
+        from parser_search_bot import BotProtocolError, signature
+
+        def quota(number, searches, pages):
+            return {"message_id": number, "searches": [searches, 10], "pages_viewed": [pages, 100]}
+
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "quota.db"
+            init_web(path)
+            token = "bot-quota:9"
+            samples = [
+                (quota(40, 3, 12), "query", "query"),
+                (quota(42, 4, 12), "filter", "inline_filter"),
+                (quota(44, 4, 13), "query", "query"),
+                (quota(46, 5, 13), "filter", "inline_filter"),
+            ]
+            for observation, action, operation in samples:
+                record_bot_quota(path, token, observation, action=action, live_page_balance=True,
+                                 operation=operation, checkpoint=("word", {}))
+                confirm_bot_quota_sample(path, token, "word")
+            latest_my = quota(48, 5, 14)
+            record_bot_quota(path, token, latest_my)
+            self.assertEqual(bot_cursor(path, token)["observed_costs"], {
+                "query": {"cost": [1, 0], "count": 2}, "inline_filter": {"cost": [0, 1], "count": 2},
+            })
+            client = AsyncMock()
+            client.get_messages.return_value = [SimpleNamespace(
+                id=48, out=False, raw_text="Searches: 5/10\nPages Viewed: 14/100")]
+            observation, options = await authorize_bot_action(
+                client, "bot", "query", path, token, None,
+                native_action=True, defer_reservation=True, quota_operation="query",
+            )
+            record_bot_quota(path, token, observation, checkpoint=("next-word", {}), **options)
+            reply = SimpleNamespace(id=50, out=False, raw_text="Choose groups", buttons=[])
+            confirm_bot_quota_sample(path, token, "next-word", {"message": 50, "signature": signature(reply)})
+            client.get_messages.return_value = [reply]
+            await authorize_bot_action(client, "bot", "filter", path, token, None,
+                                       native_action=True, quota_operation="inline_filter")
+            self.assertEqual(bot_cursor(path, token)["local_spend"], [1, 1])
+            self.assertEqual(bot_cursor(path, token)["observation"], latest_my)
+            client.send_message.assert_not_awaited()
+            client.get_messages.return_value = [SimpleNamespace(id=51, out=True, raw_text="Other request")]
+            with self.assertRaisesRegex(BotProtocolError, "bot_quota_refresh_required"):
+                await authorize_bot_action(client, "bot", "query", path, token, None,
+                                           native_action=True, quota_operation="query")
+
     async def test_uncommitted_action_reuses_my_and_only_one_writer_can_refresh(self):
         from parser_web_api import authorize_bot_action, record_bot_quota, reserve_quota_refresh
         from parser_search_bot import my_quota
@@ -1698,7 +1745,7 @@ class TelegramAdapterTests(unittest.IsolatedAsyncioTestCase):
             path = Path(directory) / "quota.db"
             init_web(path)
             token = "bot-quota:1"
-            params = {"action": "next", "live_page_balance": True, "inline_next": True}
+            params = {"action": "next", "live_page_balance": True, "operation": "inline_next"}
             for message, pages in ((50, 90), (52, 92)):
                 record_bot_quota(path, token, quota(message, pages), checkpoint=("page", {}), **params)
                 confirm_bot_quota_sample(path, token, "page")
@@ -1921,7 +1968,7 @@ class TelegramAdapterTests(unittest.IsolatedAsyncioTestCase):
         request = fake.await_args.args[0]
         self.assertIsInstance(request, GetBotCallbackAnswerRequest)
         self.assertEqual((request.peer, request.msg_id, request.data), ("bot", 40, b"next"))
-        authorize.assert_awaited_once_with(fake, "bot", "next", inline_next=True)
+        authorize.assert_awaited_once_with(fake, "bot", "next", quota_operation="inline_next")
         self.assertEqual(reserve.await_args.args[0]["pending"]["threshold"], 40)
         fake.send_message.assert_not_awaited()
 
