@@ -22,6 +22,7 @@ BOT = "@en_SearchBot"
 BOT_PROVIDER = "en_searchbot_auto"
 HISTORY_PROVIDER = "en_searchbot_history"
 HISTORY_BATCH = 30
+KEYBOARD_LOOKBACK = 100
 
 
 def session_authorizations(phone):
@@ -50,7 +51,7 @@ SERVICE_LIMIT = re.compile(
     re.I,
 )
 MY_BUTTONS = {"my", "👤my"}
-SERVICE_COMMANDS = {"/more", "🔏privacy and terms", "❓help"}
+SERVICE_COMMANDS = {"/start", "/more", "🔏privacy and terms", "❓help"}
 QUOTA_COUNTER = re.compile(r"(?im)^\s*(?:daily[ \t]+)?(searches|pages viewed)\s*:\s*(\d{1,4})\s*/\s*(\d{1,4})\s*$")
 SUBSCRIPTION = re.compile(r"(?im)^\s*(?:subscription(?: status)?|plan)\s*:\s*([^\r\n]{1,60})$")
 
@@ -80,26 +81,37 @@ def service_limited(message):
 async def refresh_quota(client, peer, reserve, can_continue, *, pending_after=None):
     from group_discovery_telegram import GroupSearchInterrupted
 
-    messages = await client.get_messages(peer, limit=10)
+    messages = await client.get_messages(peer, limit=KEYBOARD_LOOKBACK)
     if not messages:
         raise BotProtocolError("bot_quota_refresh_required")
     incoming = next((message for message in messages if not message.out), None)
     if incoming and not my_quota(incoming) and service_limited(incoming):
         raise BotProtocolError("service_limit")
-    markup = next((message.reply_markup for message in messages if not message.out and isinstance(
+    keyboard = next((message for message in messages if not message.out and isinstance(
         getattr(message, "reply_markup", None), (ReplyKeyboardMarkup, ReplyKeyboardHide),
     )), None)
     checkpoint = pending_after
-    if checkpoint is None and isinstance(markup, ReplyKeyboardMarkup):
-        labels = [button.text for row in markup.rows for button in row.buttons
-                  if isinstance(button_type(button), ButtonTypeDefault) and is_my(button.text)]
-        if len(labels) == 1:
+    if checkpoint is None:
+        labels = [button.text for button in buttons(keyboard)
+                  if isinstance(button_type(button), ButtonTypeDefault) and is_my(button.text)
+                  ] if keyboard and isinstance(keyboard.reply_markup, ReplyKeyboardMarkup) else []
+        inline = [button for button in buttons(incoming) if is_my(button.text)
+                  and isinstance(kind := button_type(button), InlineButtonTypeCallback)
+                  and not kind.requires_password and isinstance(kind.data, bytes)
+                  ] if incoming and not labels and isinstance(getattr(incoming, "reply_markup", None), ReplyInlineMarkup) else []
+        if len(labels) == 1 or len(inline) == 1:
             if not await can_continue():
                 raise GroupSearchInterrupted()
             checkpoint = max(message.id for message in messages)
             if await reserve(checkpoint):
                 try:
-                    await client.send_message(peer, labels[0], parse_mode=None)
+                    if labels:
+                        await client.send_message(peer, labels[0], parse_mode=None)
+                    else:
+                        await client(GetBotCallbackAnswerRequest(peer=peer, msg_id=incoming.id,
+                                                                 data=button_type(inline[0]).data))
+                except BotResponseTimeoutError:
+                    pass
                 except FloodWaitError:
                     # The reserved command has an explicit rejection and did not execute.
                     await reserve(checkpoint, rejected=True)
@@ -159,13 +171,16 @@ class BotProtocolError(ValueError):
 async def prepare_dialog(client, peer, state, save, can_continue, *, permitted, authorize_action=None):
     async def has_search_prompt(messages):
         for message in messages:
+            if not message.out and isinstance(getattr(message, "reply_markup", None), ReplyKeyboardMarkup):
+                if any(is_my(button.text) for button in buttons(message)):
+                    return True
             if not message.out and (groups_applied(message) or re.search(
                     r"(?i)\b(?:enter (?:a |your )?query|введіть запит|введите запрос)\b", message.raw_text or "")
                     or navigation_button(message, GROUP_BUTTONS, await emoji_labels(client, message))):
                 return True
         return False
 
-    messages = await client.get_messages(peer, limit=10)
+    messages = await client.get_messages(peer, limit=KEYBOARD_LOOKBACK)
     latest = next((message for message in messages if not message.out), None)
     if latest and any(SERVICE_LIMIT.match(line) for line in (latest.raw_text or "").splitlines()[:2]):
         raise BotProtocolError("service_limit")
@@ -176,7 +191,7 @@ async def prepare_dialog(client, peer, state, save, can_continue, *, permitted, 
         return
     if state.get("start_reserved"):
         raise BotProtocolError("bot_start_unconfirmed")
-    if messages:
+    if messages and not permitted:
         raise BotProtocolError("bot_manual_action")
     if not permitted:
         raise BotProtocolError("bot_initialization_permission_required")

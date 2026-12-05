@@ -167,7 +167,7 @@ class GroupDiscoveryTests(unittest.IsolatedAsyncioTestCase):
             await self.api(web_client, "PUT", "/web/bot/settings", json=settings)
             no_grant = (await self.api(web_client, "GET", "/web/bot")).json()
             self.assertTrue(no_grant["user_confirmed"])
-            self.assertFalse(no_grant["action_permission_confirmed"])
+            self.assertTrue(no_grant["action_permission_confirmed"])
             await self.api(web_client, "POST", "/web/bot/start", 409, json=payload)
             checkpoint.update(message=42, signature="fixture")
             bot_cursor(web, token, checkpoint)
@@ -558,6 +558,7 @@ class GroupDiscoveryTests(unittest.IsolatedAsyncioTestCase):
     async def test_search_bot_persists_pages_deduplicates_and_exports(self):
         from parser_search_bot import BOT_PROVIDER
         from parser_web_api import bot_cursor, bot_token
+        from telethon.tl.types import ButtonTypeDefault, ReplyKeyboardMarkup
 
         web = self.db_path.with_name("web_search.db")
         app = FastAPI()
@@ -577,8 +578,12 @@ class GroupDiscoveryTests(unittest.IsolatedAsyncioTestCase):
                                 buttons=[], get_entities_text=lambda _: [])
         fake = AsyncMock()
         fake.is_user_authorized.return_value = True
-        fake.send_message.side_effect = [SimpleNamespace(id=21), SimpleNamespace(id=25)]
-        fake.get_messages.side_effect = [[menu], [], [menu], menu, [], [first], first, [], [second],
+        ready = SimpleNamespace(id=20, out=False, raw_text="Menu",
+                                reply_markup=ReplyKeyboardMarkup([KeyboardButtonRow([
+                                    KeyboardButton("👤My", ButtonTypeDefault()),
+                                ])]))
+        fake.send_message.side_effect = [SimpleNamespace(id=19), SimpleNamespace(id=21), SimpleNamespace(id=25)]
+        fake.get_messages.side_effect = [[], [ready], [], [menu], menu, [], [first], first, [], [second],
                                          [second], [second], [empty]]
 
         async with self.backend() as (client, _), fixtures.AsyncClient(
@@ -590,6 +595,7 @@ class GroupDiscoveryTests(unittest.IsolatedAsyncioTestCase):
             preset = (await self.api(client, "POST", "/presets", 201, json=body)).json()
             await self.api(web_client, "POST", f"/web/preset/{preset['id']}")
             await self.api(web_client, "POST", "/web/bot/start", 422, json={"authorized": False, "pages": 10})
+            self.assertEqual((await self.api(web_client, "POST", "/web/bot/accounts/confirm")).json(), {"confirmed": 1})
             with (
                 patch("parser_web_api.WEB_DB", web),
                 patch("parser_web_api.CATALOG", self.catalog),
@@ -597,17 +603,19 @@ class GroupDiscoveryTests(unittest.IsolatedAsyncioTestCase):
                 patch("parser_search_bot.ACTION_DELAY", 0),
             ):
                 with patch("parser_web_api.authorize_bot_action", new_callable=AsyncMock):
-                    await self.api(web_client, "POST", "/web/bot/start", json={"authorized": True, "pages": 10})
+                    await self.api(web_client, "POST", "/web/bot/start",
+                                   json={"authorized": True, "check_permissions": True, "pages": 10})
                     await client.post("/api/coordinator/start")
                     async with asyncio.timeout(24):
                         while (await self.api(web_client, "GET", "/web/bot")).json()["state"] != "completed":
                             await asyncio.sleep(.1)
-            self.assertEqual([call.args[1] for call in fake.send_message.await_args_list], ["astronomy", "stars"])
+            self.assertEqual([call.args[1] for call in fake.send_message.await_args_list], ["/start", "astronomy", "stars"])
             self.assertEqual([(call.args[0].msg_id, call.args[0].data) for call in fake.await_args_list],
                              [(22, b"fixture-group"), (22, b"fixture-next")])
             await self.api(web_client, "GET", "/web/bot/usernames", 204)
             state = (await self.api(web_client, "GET", "/web/bot")).json()
             self.assertEqual((state["found"], state["duplicates"], state["position"]), (2, 1, 2))
+            self.assertEqual(state["new_groups"], 2)
             self.assertEqual((state["totals"]["found"], state["totals"]["duplicates"], state["totals"]["queued"]),
                              (2, 1, 2))
             async with self.sessions() as db:
@@ -1644,8 +1652,53 @@ class MetadataTests(unittest.TestCase):
 
 
 class TelegramAdapterTests(unittest.IsolatedAsyncioTestCase):
+    async def test_reply_keyboard_survives_more_than_ten_inline_responses(self):
+        from parser_search_bot import KEYBOARD_LOOKBACK, refresh_quota
+        from telethon.tl.types import ButtonTypeDefault, ReplyKeyboardHide, ReplyKeyboardMarkup
+
+        keyboard = SimpleNamespace(id=20, out=False, raw_text="Menu",
+                                   reply_markup=ReplyKeyboardMarkup([KeyboardButtonRow([
+                                       KeyboardButton("👤My", ButtonTypeDefault()),
+                                   ])]))
+        messages = [SimpleNamespace(id=number, out=False, raw_text="Advertisement", buttons=[])
+                    for number in range(34, 20, -1)]
+        quota = SimpleNamespace(id=36, out=False, date=now(),
+                                raw_text="Searches: 0/10\nPages Viewed: 4/100")
+        client = AsyncMock()
+        client.get_messages.side_effect = [[*messages, keyboard], [quota]]
+        result = await refresh_quota(client, "bot", AsyncMock(return_value=True), AsyncMock(return_value=True))
+        self.assertEqual(result["pages_viewed"], [4, 100])
+        self.assertEqual(client.get_messages.await_args_list[0].kwargs["limit"], KEYBOARD_LOOKBACK)
+        client.send_message.assert_awaited_once_with("bot", "👤My", parse_mode=None)
+        client.reset_mock()
+        hide = SimpleNamespace(id=35, out=False, raw_text="", reply_markup=ReplyKeyboardHide())
+        client.get_messages.side_effect = [[hide, *messages, keyboard]]
+        from parser_search_bot import BotProtocolError
+        with self.assertRaisesRegex(BotProtocolError, "bot_quota_keyboard_missing"):
+            await refresh_quota(client, "bot", AsyncMock(return_value=True), AsyncMock(return_value=True))
+        client.send_message.assert_not_awaited()
+
+    async def test_start_initializes_from_reply_keyboard_and_is_not_repeated(self):
+        from parser_search_bot import prepare_dialog
+        from telethon.tl.types import ButtonTypeDefault, ReplyKeyboardMarkup
+
+        menu = SimpleNamespace(id=12, out=False, raw_text="Menu",
+                               reply_markup=ReplyKeyboardMarkup([KeyboardButtonRow([
+                                   KeyboardButton("👤My", ButtonTypeDefault()),
+                               ])]))
+        client = AsyncMock()
+        client.get_messages.side_effect = [[], [menu], [menu]]
+        save, allowed, authorize = AsyncMock(), AsyncMock(return_value=True), AsyncMock()
+        with patch("parser_search_bot.ACTION_DELAY", 0):
+            await prepare_dialog(client, "bot", {}, save, allowed, permitted=True, authorize_action=authorize)
+            await prepare_dialog(client, "bot", {"start_reserved": True}, save, allowed, permitted=True,
+                                 authorize_action=authorize)
+        client.send_message.assert_awaited_once_with("bot", "/start", parse_mode=None)
+        authorize.assert_awaited_once_with(client, "bot", "start")
+        self.assertEqual(save.await_args.args[0], {"ready": True})
+
     async def test_native_pagination_refreshes_my_with_saved_confirmation_only(self):
-        from parser_web_api import authorize_bot_action, native_pagination_allowed
+        from parser_web_api import authorize_bot_action, native_bot_action_allowed
         from telethon.tl.types import ButtonTypeDefault, ReplyKeyboardMarkup
 
         with TemporaryDirectory() as directory:
@@ -1660,11 +1713,11 @@ class TelegramAdapterTests(unittest.IsolatedAsyncioTestCase):
             settings = {"user_confirmed": True}
             await authorize_bot_action(client, "bot", "next", path, "bot-quota:1", None,
                                        can_continue=AsyncMock(return_value=True),
-                                       native_pagination=native_pagination_allowed(settings, "next"))
+                                       native_action=native_bot_action_allowed(settings, "next"))
             client.send_message.assert_awaited_once_with("bot", "👤My", parse_mode=None)
             self.assertEqual(bot_cursor(path, "bot-quota:1")["reserved_after"], 42)
-            self.assertFalse(native_pagination_allowed(settings, "query"))
-            self.assertFalse(native_pagination_allowed({}, "next"))
+            self.assertTrue(native_bot_action_allowed(settings, "query"))
+            self.assertFalse(native_bot_action_allowed({}, "next"))
 
     async def test_pagination_uses_observed_balance_without_a_per_click_ceiling(self):
         from parser_web_api import authorize_bot_action, documented_action

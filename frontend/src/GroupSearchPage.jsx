@@ -751,9 +751,15 @@ export default function GroupSearchPage({ apiUrl }) {
     <details><summary>03. Пошук через Telegram-ботів</summary>
       <p>@en_SearchBot використовує запити активного пресету.</p>
       <button type="button" disabled={!webSettings.data} onClick={() => setShowAccounts('bot_accounts')}>Вибрати акаунти бота</button>
+      {botAccounts.length > 1 && <button type="button" disabled={busy || botPoolState.data?.every(row => row.user_confirmed)}
+        onClick={() => perform(async () => {
+          const result = await send('web/bot/accounts/confirm')
+          return `Дозвіл на автоматизацію збережено для ${result.confirmed} акаунтів.`
+        }, setBotFeedback)}>Підтвердити автоматизацію для всіх вибраних</button>}
       {botPoolState.error && <p role="status">{botPoolState.error}</p>}
       {botPoolState.data?.length > 0 && <table>
-        <thead><tr><th>Акаунт</th><th>Стан</th><th>Фрази</th><th>Сторінка</th><th>Залишок за My</th></tr></thead>
+        <thead><tr><th>Акаунт</th><th>Стан</th><th>Фрази</th><th>Сторінка</th><th>Залишок за My</th>
+          <th>Сьогодні</th><th>За весь час</th></tr></thead>
         <tbody>{botPoolState.data.map(row => <tr key={row.account_id}>
           <td><button type="button" onClick={() => setBotDetailsAccount(row.account_id)}>{row.name}</button></td>
           <td>{row.retry_at ? `Обмеження до ${dateLabel(row.retry_at)}`
@@ -762,6 +768,9 @@ export default function GroupSearchPage({ apiUrl }) {
           <td>{row.position}/{row.queries}</td><td>{row.page || '—'}</td>
           <td>{row.quota ? `${row.quota.searches[1] - row.quota.searches[0]} пошуків · ${row.quota.pages_viewed[1] - row.quota.pages_viewed[0]} переглядів`
             : 'Невідомо'}{row.quota?.received_at && <small className="block">{dateLabel(row.quota.received_at)}</small>}</td>
+          {[row.today, row.all_time].map((counts, index) => <td key={index}>{counts
+            ? `${counts.found} імен · ${counts.new_groups} кандидатів · ${counts.duplicates} повторів · ${counts.phrases} фраз`
+            : '—'}</td>)}
         </tr>)}</tbody>
       </table>}
       {botAccounts.length > 0 && <Field label="Стан і дозволи акаунта">
@@ -816,7 +825,7 @@ export default function GroupSearchPage({ apiUrl }) {
       {bot.data?.last_action_at && <p>Останній успішний етап · {dateLabel(bot.data.last_action_at)}</p>}
       {bot.data?.next_action && <p>Наступна дія · {botActions[bot.data.next_action]}</p>}
       {bot.data && <p>{displayStatus(bot.data.state)} · Запити {bot.data.position}/{bot.data.queries} ·
-        Знайдено унікальних імен {bot.data.found} · Нових груп {bot.data.new_groups} · Повторів {bot.data.duplicates}</p>}
+        Знайдено унікальних імен {bot.data.found} · Нових кандидатів {bot.data.new_groups} · Повторів {bot.data.duplicates}</p>}
       {bot.data?.totals && <p>Усі запуски й імпорт історії · Унікальних імен {bot.data.totals.found} ·
         Нових кандидатів {bot.data.totals.new_groups} · Повторів {bot.data.totals.duplicates} ·
         Зараз у черзі {bot.data.totals.queued}</p>}
@@ -831,9 +840,7 @@ export default function GroupSearchPage({ apiUrl }) {
       </p>}
       {bot.data?.state === 'paused' && bot.data.dialog_ready && !bot.data.uncertain
         && bot.data.action_permission_confirmed === false && !bot.data.error && <p role="status">
-        {bot.data.next_action === 'next'
-          ? 'Для переходу сторінки потрібні збережене підтвердження користувача й доступні перегляди за My.'
-          : 'Для наступної дії потрібні чинний дозвіл сервісу, підтверджені витрати та актуальна My.'}
+        Для наступної дії потрібні збережене підтвердження користувача й доступна квота за My.
       </p>}
       {bot.data?.uncertain && <p role="status">Очікується підтвердження останньої дії. Повторне надсилання заблоковано.</p>}
       {bot.data?.error && <p role="status">{{
@@ -850,7 +857,7 @@ export default function GroupSearchPage({ apiUrl }) {
         bot_grant_expired: 'Строк підтвердженої квоти минув. Курсор збережено.',
         bot_action_permission_required: bot.data.next_action === 'next'
           ? 'Бот має підтвердити доступність безплатного режиму для переходу.'
-          : 'Для цієї дії потрібні дозвіл сервісу й підтверджені витрати.',
+          : 'Бот має підтвердити доступність безплатного режиму для дії.',
         bot_user_confirmation_required: 'Підтвердження користувача вимкнено. Курсор збережено.',
         bot_quota_refresh_required: 'Після попередньої дії потрібна нова відповідь My. Курсор збережено.',
         bot_quota_keyboard_missing: 'Не знайдено однозначної кнопки My. Курсор збережено.',

@@ -498,8 +498,8 @@ def documented_action(grant, action):
     return action in grant["page_cost"] and action in grant.get("search_cost", {})
 
 
-def native_pagination_allowed(settings, action):
-    return action == "next" and settings.get("user_confirmed", False)
+def native_bot_action_allowed(settings, action):
+    return action in {"start", "query", "filter", "next"} and settings.get("user_confirmed", False)
 
 
 def bot_action(cursor, dialog):
@@ -564,9 +564,12 @@ def router(path=WEB_DB, sessions=None, *, dispatch_ready=None):
                 select(CoordinatorRestriction).where(CoordinatorRestriction.scope == "account",
                     CoordinatorRestriction.subject_id.in_(pool), CoordinatorRestriction.recovered_at.is_(None)))}
             runs = {}
+            run_ids = {account: [] for account in pool}
             for run in await db.scalars(bot_runs().where(GroupSearchRun.account_id.in_(pool)).order_by(
                     GroupSearchRun.status.in_(ACTIVE).desc(), GroupSearchRun.id.desc())):
                 runs.setdefault(run.account_id, run)
+                run_ids[run.account_id].append(run.id)
+            today = now().astimezone(ZoneInfo("Europe/Kyiv")).replace(hour=0, minute=0, second=0, microsecond=0)
             rows = []
             for account in pool:
                 run = runs.get(account)
@@ -578,8 +581,21 @@ def router(path=WEB_DB, sessions=None, *, dispatch_ready=None):
                              "user_confirmed": bool(settings.get("user_confirmed")),
                              "position": run.position if run else 0, "queries": len(run.queries) if run else 0,
                              "page": cursor.get("page", 0), "quota": quota.get("observation"),
+                             "today": await asyncio.to_thread(bot_stats, path, None, run_ids=run_ids[account],
+                                                              since=today.astimezone(timezone.utc).isoformat()),
+                             "all_time": await asyncio.to_thread(bot_stats, path, None, run_ids=run_ids[account]),
                              "retry_at": limited.get(account)})
             return rows
+
+    @api.post("/bot/accounts/confirm")
+    async def confirm_bot_pool():
+        async with verification_lock(path):
+            options = (await asyncio.to_thread(status, path))["options"]
+            preset, pool = options.get("preset_id"), bot_accounts(options)
+            if not preset or not pool:
+                raise HTTPException(409, "Застосуйте пресет і виберіть акаунти Search Bot")
+            await asyncio.to_thread(confirm_bot_accounts, path, preset, pool)
+        return {"confirmed": len(pool)}
 
     @api.get("/bot/history")
     async def history_status(account_id: PositiveInt | None = None):
@@ -603,7 +619,7 @@ def router(path=WEB_DB, sessions=None, *, dispatch_ready=None):
                     if run.status == "completed" and run.finished_at:
                         next_cycle_at = datetime.fromisoformat(run.finished_at) + timedelta(minutes=preset.interval_minutes)
                     elif run.status == "paused" and (
-                        native_pagination_allowed(settings, bot_action(cursor, dialog))
+                        native_bot_action_allowed(settings, bot_action(cursor, dialog))
                         or (current_action_grant(settings) or {}).get("free_quota_refresh")
                     ):
                         next_cycle_at = bot_quota_retry_at(cursor, preset.interval_minutes)
@@ -611,7 +627,7 @@ def router(path=WEB_DB, sessions=None, *, dispatch_ready=None):
                 run.filters.get(AUTOMATIC_PRESET), run.account_id)) if run and not history else {})
             action = bot_action(cursor, dialog)
             grant = current_action_grant(settings)
-            permission = bool(native_pagination_allowed(settings, action) or documented_action(grant, action)
+            permission = bool(native_bot_action_allowed(settings, action) or documented_action(grant, action)
                               or (schedule and schedule["confirmed"] and schedule["valid_until"] > now()))
             execution = {}
             if run and run.status == "running":
@@ -775,9 +791,11 @@ def router(path=WEB_DB, sessions=None, *, dispatch_ready=None):
                     # checks the dialog before asking for permission to perform another action.
                     can_read_saved_page = cursor.get("phase") in {"filter", "groups"} and (
                         cursor.get("message") and cursor.get("signature"))
+                    if cursor.get("phase") in {"filter", "groups"} and not can_read_saved_page and not cursor.get("inflight"):
+                        raise HTTPException(409, "У збереженого курсора бракує ID або підпису повідомлення")
                     if (action and not can_read_saved_page and not grant
                             and not (scheduled and scheduled["confirmed"] and scheduled["valid_until"] > now())
-                            and not native_pagination_allowed(settings, action) and not documented_action(document, action)
+                            and not native_bot_action_allowed(settings, action) and not documented_action(document, action)
                             and not (document and action == "start" and documented_action(document, "query"))):
                         detail = ("Для переходу сторінки бракує чинного дозволу сервісу"
                                   if action == "next" else
@@ -1398,11 +1416,11 @@ async def schedule_documented_bot_runs(sessions, path, options, pool):
             if latest.status == "paused":
                 due_at = bot_quota_retry_at(checkpoint, preset.interval_minutes)
                 action = {"filter": "filter", "groups": "next"}.get(checkpoint.get("phase"), "query")
-                may_refresh = native_pagination_allowed(settings, action) or (
+                may_refresh = native_bot_action_allowed(settings, action) or (
                     documented_action(grant, action) and grant.get("free_quota_refresh"))
                 if not due_at or not may_refresh:
                     continue
-            elif latest.finished_at and documented_action(grant, "query"):
+            elif latest.finished_at and (native_bot_action_allowed(settings, "query") or documented_action(grant, "query")):
                 due_at = datetime.fromisoformat(latest.finished_at) + timedelta(minutes=preset.interval_minutes)
             else:
                 continue
@@ -1500,15 +1518,41 @@ def can_skip_bot_word(run, cursor):
                 and (cursor.get("inflight") or cursor.get("error")))
 
 
-def bot_stats(path, run_id, provider=BOT_PROVIDER, additional_provider=None):
+def confirm_bot_accounts(path, preset, pool):
+    with closing(connect(path)) as db, db:
+        db.execute("BEGIN IMMEDIATE")
+        for account in pool:
+            token = bot_settings_key(preset, account)
+            row = db.execute("SELECT state FROM bot_search_cursor WHERE token=?", (token,)).fetchone()
+            settings = json.loads(row[0]) if row else {"pages": 10, "grant": None}
+            settings.update(user_confirmed=True, confirmation_source="operator", updated_at=now().isoformat())
+            db.execute("INSERT OR REPLACE INTO bot_search_cursor VALUES(?,?)", (token, json.dumps(settings)))
+
+
+def bot_stats(path, run_id, provider=BOT_PROVIDER, additional_provider=None, *, run_ids=None, since=None):
+    scope = ["r.provider IN (?,?)", "r.cycle LIKE ?"]
+    params = [provider, additional_provider, "bot:%" if run_id is None else f"bot:{run_id}:%"]
+    if run_ids is not None:
+        scope.append("EXISTS (SELECT 1 FROM json_each(?) j WHERE r.cycle LIKE 'bot:' || j.value || ':%')")
+        params.append(json.dumps(run_ids))
+    if since:
+        scope.append("r.at >= ?")
+        params.append(since)
     with closing(connect(path)) as db:
-        row = db.execute("""SELECT count(DISTINCT c.fingerprint), coalesce(sum(c.added),0),
+        row = db.execute(f"""SELECT count(DISTINCT c.fingerprint),
+            count(DISTINCT CASE WHEN c.duplicate=0 AND (c.added=1 OR EXISTS (
+                SELECT 1 FROM web_target_decision d WHERE d.request_id=c.request_id
+                AND d.fingerprint=c.fingerprint AND d.category='candidate')) THEN c.fingerprint END),
             coalesce(sum(c.duplicate),0), count(DISTINCT p.username)
             FROM request r JOIN web_candidate c ON c.request_id=r.id
             LEFT JOIN pending p ON p.request_id=r.id AND p.username=c.name COLLATE NOCASE
-            WHERE r.provider IN (?,?) AND r.cycle LIKE ?""",
-                         (provider, additional_provider, "bot:%" if run_id is None else f"bot:{run_id}:%")).fetchone()
-    return dict(zip(("found", "new_groups", "duplicates", "queued"), row))
+            WHERE {" AND ".join(scope)}""", params).fetchone()
+        phrases = 0 if run_ids is None else db.execute("""SELECT count(*) FROM bot_search_cursor c
+            WHERE json_extract(c.state,'$.done') AND EXISTS (
+                SELECT 1 FROM json_each(?) j WHERE c.token LIKE 'bot:' || j.value || ':%')
+            AND (? IS NULL OR json_extract(c.state,'$.last_action_at') >= ?)""",
+            (json.dumps(run_ids), since, since)).fetchone()[0]
+    return {**dict(zip(("found", "new_groups", "duplicates", "queued"), row)), "phrases": phrases}
 
 
 def bot_identifiers(path):
@@ -1553,7 +1597,7 @@ def record_bot_quota(path, token, observation, *, ceiling=None, action=None, sea
             if live_page_balance:
                 # The service accounts for the callback. Require positive capacity without
                 # assigning a local cost to the button.
-                sufficient = pages < page_limit
+                sufficient = pages < page_limit and (action != "query" or searches < search_limit)
             else:
                 search_ceiling = int(action == "query") if search_ceiling is None else search_ceiling
                 sufficient = search_limit - searches >= search_ceiling and page_limit - pages >= ceiling
@@ -1581,9 +1625,10 @@ def reserve_quota_refresh(path, token, message_id, *, rejected=False):
 
 
 async def authorize_bot_action(client, peer, action, path, token, grant, *, can_continue=None,
-                               native_pagination=False):
-    native_pagination = action == "next" and native_pagination
-    live_page_balance = native_pagination or (action == "next" and bool(
+                               native_action=False):
+    if native_action and action == "start":
+        return
+    live_page_balance = native_action or (action == "next" and bool(
         grant and grant.get("evidence") and "page_cost" in grant))
     ceiling = None
     search_ceiling = None
@@ -1607,7 +1652,7 @@ async def authorize_bot_action(client, peer, action, path, token, grant, *, can_
     if not live_page_balance and ceiling == 0 and search_ceiling == 0:
         return
     previous = await asyncio.to_thread(bot_cursor, path, token)
-    if (can_continue and (native_pagination or (grant or {}).get("free_quota_refresh"))
+    if (can_continue and (native_action or (grant or {}).get("free_quota_refresh"))
             and (not observation or observation["message_id"] <= previous.get("reserved_after", 0))):
         async def reserve(checkpoint, *, rejected=False):
             return await asyncio.to_thread(reserve_quota_refresh, path, token, checkpoint, rejected=rejected)
@@ -1714,9 +1759,9 @@ async def run_bot_page(db, task_id, run, phone, target, filters, *, path=None, c
             if not current.get("user_confirmed"):
                 raise BotProtocolError("bot_user_confirmation_required")
             document = current_action_grant(current)
-            if native_pagination_allowed(current, action):
+            if native_bot_action_allowed(current, action):
                 await authorize_bot_action(client, peer, action, path, quota_token, document,
-                                           can_continue=can_continue, native_pagination=True)
+                                           can_continue=can_continue, native_action=True)
                 return
         if documented_action(document, action):
             async def document_is_current():
@@ -1740,9 +1785,11 @@ async def run_bot_page(db, task_id, run, phone, target, filters, *, path=None, c
             await asyncio.to_thread(bot_cursor, path, dialog_token, state)
 
         state = await asyncio.to_thread(bot_cursor, path, dialog_token)
-        document = current_action_grant(await asyncio.to_thread(bot_cursor, path, settings_token)) if use_settings else None
+        current = await asyncio.to_thread(bot_cursor, path, settings_token) if use_settings else {}
+        document = current_action_grant(current)
         await prepare_dialog(client, peer, state, save, can_continue,
-                             permitted=initialization_permitted or bool(document and document["free_initialization"]),
+                             permitted=(initialization_permitted or native_bot_action_allowed(current, "start")
+                                        or bool(document and document["free_initialization"])),
                              authorize_action=authorize_action)
 
     cursor = await asyncio.to_thread(bot_cursor, path, token)
