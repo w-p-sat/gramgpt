@@ -88,7 +88,8 @@ class GroupDiscoveryTests(unittest.IsolatedAsyncioTestCase):
             payload = {"authorized": True, "check_permissions": True, "pages": 2, "repeat": True}
             with patch("parser_web_api.session_authorizations", return_value={b"shared fixture authorization"}):
                 duplicate = (await self.api(web_client, "POST", "/web/bot/start", json=payload)).json()
-            self.assertTrue(all("авторизацію" in row["error"] for row in duplicate["accounts"]))
+            self.assertIn("id", duplicate["accounts"][0])
+            self.assertIn("авторизацію", duplicate["accounts"][1]["error"])
             result = (await self.api(web_client, "POST", "/web/bot/start", json=payload)).json()
             self.assertIn("id", result["accounts"][0])
             self.assertIn("error", result["accounts"][1])
@@ -124,6 +125,14 @@ class GroupDiscoveryTests(unittest.IsolatedAsyncioTestCase):
                 await schedule_bot_run(self.sessions, web)
                 async with self.sessions() as db:
                     self.assertEqual(await db.scalar(select(func.count()).select_from(GroupSearchRun)), 4)
+                    previous = await db.scalar(select(GroupSearchRun).where(GroupSearchRun.account_id == 1)
+                                               .order_by(GroupSearchRun.id))
+                    bot_cursor(web, bot_token(previous, position=1), {"done": True})
+            later = (await self.api(web_client, "POST", "/web/bot/start", json={**payload, "repeat": False})).json()
+            async with self.sessions() as db:
+                first = await db.get(GroupSearchRun, later["accounts"][0]["id"])
+                second = await db.get(GroupSearchRun, later["accounts"][1]["id"])
+                self.assertEqual((first.queries, second.queries), (["astronomy"], ["stars"]))
 
     async def test_bot_settings_separate_operator_confirmation_and_current_action_permission(self):
         from group_discovery_models import AUTOMATIC_PRESET, SEARCH_BOT

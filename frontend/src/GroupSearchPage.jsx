@@ -199,6 +199,7 @@ export default function GroupSearchPage({ apiUrl }) {
     : root + '/runs?limit=1', revision, 1500)
   const summary = useData(request, activePreset ? `${root}/presets/${activePreset}/search-summary` : null, revision, 1500)
   const bot = useData(request, route(root + '/web/bot', { account_id: botDetail }), revision, 5000)
+  const botPoolState = useData(request, botAccounts.length ? root + '/web/bot/accounts' : null, revision, 5000)
   const botSettingsPath = route('web/bot/settings', { account_id: botDetail })
   const botSettings = useData(request, root + '/' + botSettingsPath, revision)
   const botHistory = useData(request, route(root + '/web/bot/history', { account_id: botDetail }), revision, 5000)
@@ -233,7 +234,7 @@ export default function GroupSearchPage({ apiUrl }) {
   const resetSelection = () => { setIds([]); setAll(false); setOffset(0) }
   const chooseAccounts = async ids => {
     await request(root + '/web/settings', json('PUT', {
-      ...webSettings.data.options, [showAccounts]: ids,
+      ...(showAccounts === 'bot_accounts' ? {} : webSettings.data.options), [showAccounts]: ids,
     }))
     if (showAccounts === 'native_accounts') {
       const primary = ids[0] ?? 0
@@ -677,9 +678,8 @@ export default function GroupSearchPage({ apiUrl }) {
       </table></div>}
       <Pager offset={accountPage} total={accountStats.data?.length ?? 0} setOffset={setAccountStatsOffset} />
     </Card>
-    {showAccounts && <AccountPicker accounts={accounts.data ?? []}
-      selected={showAccounts === 'native_accounts' ? nativeAccounts
-        : showAccounts === 'bot_accounts' ? botAccounts : selectedAccounts}
+    {showAccounts && showAccounts !== 'bot_accounts' && <AccountPicker accounts={accounts.data ?? []}
+      selected={showAccounts === 'native_accounts' ? nativeAccounts : selectedAccounts}
       onConfirm={chooseAccounts} onClose={() => setShowAccounts(null)} />}
     <Card title="Керування пошуком">
       <div className="group-search-row">
@@ -751,6 +751,19 @@ export default function GroupSearchPage({ apiUrl }) {
     <details><summary>03. Пошук через Telegram-ботів</summary>
       <p>@en_SearchBot використовує запити активного пресету.</p>
       <button type="button" disabled={!webSettings.data} onClick={() => setShowAccounts('bot_accounts')}>Вибрати акаунти бота</button>
+      {botPoolState.error && <p role="status">{botPoolState.error}</p>}
+      {botPoolState.data?.length > 0 && <table>
+        <thead><tr><th>Акаунт</th><th>Стан</th><th>Фрази</th><th>Сторінка</th><th>Залишок за My</th></tr></thead>
+        <tbody>{botPoolState.data.map(row => <tr key={row.account_id}>
+          <td><button type="button" onClick={() => setBotDetailsAccount(row.account_id)}>{row.name}</button></td>
+          <td>{row.retry_at ? `Обмеження до ${dateLabel(row.retry_at)}`
+            : row.state === 'ready' ? (row.user_confirmed ? 'Готовий' : 'Очікує підтвердження користувача')
+              : row.state === 'unavailable' ? 'Недоступний' : displayStatus(row.state)}</td>
+          <td>{row.position}/{row.queries}</td><td>{row.page || '—'}</td>
+          <td>{row.quota ? `${row.quota.searches[1] - row.quota.searches[0]} пошуків · ${row.quota.pages_viewed[1] - row.quota.pages_viewed[0]} переглядів`
+            : 'Невідомо'}{row.quota?.received_at && <small className="block">{dateLabel(row.quota.received_at)}</small>}</td>
+        </tr>)}</tbody>
+      </table>}
       {botAccounts.length > 0 && <Field label="Стан і дозволи акаунта">
         <select value={botDetail} onChange={event => setBotDetailsAccount(Number(event.target.value))}>
           {botAccounts.map(id => <option key={id} value={id}>
@@ -1064,5 +1077,8 @@ export default function GroupSearchPage({ apiUrl }) {
       <p>Пишуть лише адміністратори: {detail.data.admins_only == null ? 'Невідомо' : detail.data.admins_only ? 'Так' : 'Ні'}</p>
     </>}</Modal>}
     </details>
+    {showAccounts === 'bot_accounts' && <AccountPicker
+      title="Вибрати акаунти бота" accounts={(accounts.data ?? []).filter(item => item.status === 'connected')}
+      selected={botAccounts} onConfirm={chooseAccounts} onClose={() => setShowAccounts(null)} />}
   </div>
 }

@@ -548,6 +548,39 @@ def router(path=WEB_DB, sessions=None, *, dispatch_ready=None):
     async def bot_status(account_id: PositiveInt | None = None):
         return await source_status(False, account_id)
 
+    @api.get("/bot/accounts")
+    async def bot_pool_status():
+        if sessions is None:
+            raise HTTPException(503, "Координатор недоступний")
+        options = (await asyncio.to_thread(status, path))["options"]
+        pool = bot_accounts(options)
+        if not pool:
+            return []
+        async with sessions() as db:
+            accounts = {row.id: row for row in await db.scalars(select(TelegramAccount).where(TelegramAccount.id.in_(pool)))}
+            ready = set(await db.scalars(eligible_accounts().with_only_columns(TelegramAccount.id)
+                                         .where(TelegramAccount.id.in_(pool))))
+            limited = {row.subject_id: row.retry_at.replace(tzinfo=timezone.utc) for row in await db.scalars(
+                select(CoordinatorRestriction).where(CoordinatorRestriction.scope == "account",
+                    CoordinatorRestriction.subject_id.in_(pool), CoordinatorRestriction.recovered_at.is_(None)))}
+            runs = {}
+            for run in await db.scalars(bot_runs().where(GroupSearchRun.account_id.in_(pool)).order_by(
+                    GroupSearchRun.status.in_(ACTIVE).desc(), GroupSearchRun.id.desc())):
+                runs.setdefault(run.account_id, run)
+            rows = []
+            for account in pool:
+                run = runs.get(account)
+                cursor = await asyncio.to_thread(bot_cursor, path, bot_token(run)) if run else {}
+                quota = await asyncio.to_thread(bot_cursor, path, f"bot-quota:{account}")
+                settings = await asyncio.to_thread(bot_cursor, path, bot_settings_key(options.get("preset_id"), account))
+                rows.append({"account_id": account, "name": accounts[account].name if account in accounts else f"№{account}",
+                             "state": "unavailable" if account not in ready else run.status if run else "ready",
+                             "user_confirmed": bool(settings.get("user_confirmed")),
+                             "position": run.position if run else 0, "queries": len(run.queries) if run else 0,
+                             "page": cursor.get("page", 0), "quota": quota.get("observation"),
+                             "retry_at": limited.get(account)})
+            return rows
+
     @api.get("/bot/history")
     async def history_status(account_id: PositiveInt | None = None):
         return await source_status(True, account_id)
@@ -707,7 +740,7 @@ def router(path=WEB_DB, sessions=None, *, dispatch_ready=None):
                     func.json_extract(GroupSearchRun.filters, "$." + SEARCH_BOT).is_not(None),
                     GroupSearchRun.status.in_(ACTIVE))))
                 try:
-                    same_session = await duplicate_bot_session(db, eligible, {*pool, *active_owners})
+                    same_session = await duplicate_bot_session(db, eligible, active_owners)
                 except sqlite3.Error as error:
                     raise HTTPException(409, "Не вдалося перевірити незалежність сесії Telegram") from error
                 if same_session:
@@ -810,11 +843,15 @@ def router(path=WEB_DB, sessions=None, *, dispatch_ready=None):
                         raise HTTPException(422, "Пресет не містить пошукових запитів")
                     if not history:
                         service_blocked, unresolved = await unresolved_bot_words(db, path, account)
-                        names = {word.casefold() for word in words}
                         other_runs = await db.scalars(bot_runs().where(
                             GroupSearchRun.account_id != account, GroupSearchRun.status.in_(ACTIVE)))
-                        unresolved.update(word.casefold() for other in other_runs for word in other.queries)
-                        if service_blocked or names & unresolved:
+                        assigned_elsewhere = {word.casefold() for other in other_runs
+                                              for word in other.queries[other.position:]}
+                        completed = await completed_bot_words(db, path, preset_id)
+                        words = [word for word in words if word.casefold() not in completed | assigned_elsewhere]
+                        if not words:
+                            raise HTTPException(409, "Фрази вже опрацьовано або закріплено за активним запуском бота")
+                        if service_blocked or any(word.casefold() in unresolved for word in words):
                             raise HTTPException(409, "Є непідтверджена дія або обмеження попереднього запуску бота. Перевірте діалог вручну.")
                     run = await new_run(db, SearchOptions(
                         account_id=account, queries=words, target=TargetCriteria.model_validate(options["target"]),
@@ -897,10 +934,12 @@ def router(path=WEB_DB, sessions=None, *, dispatch_ready=None):
     async def save(data: Options):
         async with verification_lock(path):
             current = (await asyncio.to_thread(status, path))["options"]
-            options = data.model_dump() if current.get("preset_id") is None else dict(current)
-            pool = data.verification_accounts
-            options.update(verification_accounts=pool, verification_account=(pool[0] if pool else None)
-                           if pool is not None else data.verification_account)
+            options = ({**current, **data.model_dump(exclude_unset=True)}
+                       if current.get("preset_id") is None else dict(current))
+            if {"verification_accounts", "verification_account"} & data.model_fields_set:
+                pool = data.verification_accounts
+                options.update(verification_accounts=pool, verification_account=(pool[0] if pool else None)
+                               if pool is not None else data.verification_account)
             for key in ("native_accounts", "bot_account", "bot_accounts"):
                 if key in data.model_fields_set:
                     options[key] = getattr(data, key)
@@ -915,9 +954,10 @@ def router(path=WEB_DB, sessions=None, *, dispatch_ready=None):
                     existing = set(await db.scalars(select(TelegramAccount.id).where(TelegramAccount.id.in_(identifiers))))
                     if existing != identifiers:
                         raise HTTPException(422, "Один або кілька акаунтів не знайдено")
-                    active = await db.scalar(bot_runs().where(GroupSearchRun.status.in_(ACTIVE)).limit(1))
-                    if active and bot_accounts(options) != bot_accounts(current):
-                        raise HTTPException(409, "Завершіть активний запуск бота перед зміною його акаунта")
+                    owners = set(await db.scalars(bot_runs().with_only_columns(GroupSearchRun.account_id)
+                                                  .where(GroupSearchRun.status.in_(ACTIVE))))
+                    if owners - set(bot_accounts(options)):
+                        raise HTTPException(409, "Залиште у виборі акаунти з активними запусками бота")
             keys = ("verification_accounts", "verification_account", "native_accounts", "bot_account", "bot_accounts")
             if preset := options.get("preset_id"):
                 options["account_defaults"] = current.get("account_defaults", {key: current.get(key) for key in keys})
@@ -1340,6 +1380,9 @@ async def schedule_documented_bot_runs(sessions, path, options, pool):
         preset = await db.get(GroupSearchPreset, preset_id)
         if not preset or not preset.interval_minutes:
             return
+        active_owners = set(await db.scalars(select(GroupSearchRun.account_id).where(
+            func.json_extract(GroupSearchRun.filters, "$." + SEARCH_BOT).is_not(None),
+            GroupSearchRun.status.in_(ACTIVE))))
         for index, account in enumerate(pool):
             latest = await displayed_bot_run(db, account_id=account)
             assigned = words[index::len(pool)]
@@ -1369,7 +1412,7 @@ async def schedule_documented_bot_runs(sessions, path, options, pool):
             if not eligible:
                 continue
             try:
-                if await duplicate_bot_session(db, eligible, pool):
+                if await duplicate_bot_session(db, eligible, active_owners):
                     continue
             except sqlite3.Error:
                 continue
@@ -1386,6 +1429,7 @@ async def schedule_documented_bot_runs(sessions, path, options, pool):
                                 filters=SearchFilters.model_validate(options.get("target_filters", {}))))
             run.filters = {**run.filters, AUTOMATIC_PRESET: preset_id, SEARCH_BOT: settings["pages"],
                            "_bot_use_settings": True, "_bot_repeat": True}
+            active_owners.add(account)
         await db.commit()
 
 
@@ -1612,6 +1656,22 @@ async def unresolved_bot_words(db, path, account_id=None):
                     service_blocked = True
                 words.add(word.casefold())
     return service_blocked, words
+
+
+def completed_bot_tokens(path):
+    with closing(connect(path)) as db:
+        return {row[0] for row in db.execute("""SELECT token FROM bot_search_cursor
+            WHERE token LIKE 'bot:%' AND json_extract(state,'$.done')""")}
+
+
+async def completed_bot_words(db, path, preset_id):
+    tokens = await asyncio.to_thread(completed_bot_tokens, path)
+    if not tokens:
+        return set()
+    runs = await db.scalars(bot_runs().where(
+        func.json_extract(GroupSearchRun.filters, "$." + AUTOMATIC_PRESET) == preset_id))
+    return {word.casefold() for run in runs for position, word in enumerate(run.queries)
+            if bot_token(run, position=position) in tokens}
 
 
 async def run_bot_page(db, task_id, run, phone, target, filters, *, path=None, catalog=None):

@@ -877,6 +877,44 @@ async def exercise_bot_export(page, base, fixture, web, downloads):
         await page.wait(f"""fetch('/api/group-search/web/bot').then(r=>r.json()).then(data=>
             data.id === {run.id} && data.state === {json.dumps(state)})""")
     print("Chrome 03: settings persistence, start/pause/resume/stop, diagnostics, and TXT with two unique usernames.", flush=True)
+    from models import TelegramAccount
+    from group_discovery_models import GroupSearchRun
+    async with fixture.sessions() as db:
+        account = await db.get(TelegramAccount, 8)
+        account.name, account.status, account.enabled = "Другий акаунт Search Bot", "connected", True
+        existing = await db.get(GroupSearchRun, run.id)
+        existing.status = "paused"
+        await db.commit()
+    bot_cursor(web, token, {"phase": "groups", "page": 5, "pages": 5, "total_pages": 11})
+    await page.call("Page.navigate", url=base + "/index.html")
+    await page.click("Парсер")
+    await page.click("03. Пошук через Telegram-ботів")
+    point = await page.wait("""(() => {
+        const button = [...document.querySelectorAll('button')]
+            .find(item => item.innerText.trim() === 'Вибрати акаунти бота' && !item.disabled);
+        if (!button) return null;
+        button.scrollIntoView({block: 'center'});
+        const rect = button.getBoundingClientRect();
+        return rect.width && rect.height ? {x: rect.x + rect.width / 2, y: rect.y + rect.height / 2} : null;
+    })()""")
+    for event in ("mousePressed", "mouseReleased"):
+        await page.call("Input.dispatchMouseEvent", type=event, button="left", clickCount=1, **point)
+    await page.wait("Boolean(document.querySelector('dialog[open][aria-label=\"Вибрати акаунти бота\"]'))")
+    await page.fill("Назва, номер, ID або username", "Другий акаунт Search Bot")
+    await page.contains("Другий акаунт Search Bot")
+    await page.fill("Назва, номер, ID або username", "")
+    await page.click("Вибрати всі")
+    await page.click("Зберегти акаунти")
+    await page.wait("!document.querySelector('dialog[open]')")
+    init(web)
+    await page.call("Page.navigate", url=base + "/index.html")
+    await page.click("Парсер")
+    await page.click("03. Пошук через Telegram-ботів")
+    await page.contains("Другий акаунт Search Bot")
+    state = await page.request("group-search/web/bot/accounts")
+    assert {row["account_id"] for row in state} >= {1, 8}
+    assert next(row for row in state if row["account_id"] == 1)["page"] == 5
+    print("Chrome 03: modal click with block 02 closed, select all, persisted selection and preserved page.", flush=True)
 
 
 async def exercise_parser_start_copy(page, base, fixture, web, catalog):
