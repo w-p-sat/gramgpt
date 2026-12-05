@@ -42,7 +42,7 @@ export default function SearchBotSettings({ settings, actions, busy, onSave }) {
     </label>
     <fieldset>
       <legend>Умови сервісу для поточного запуску</legend>
-      <p>Пагінація використовує доступний залишок переглядів із My. Для пошуку й фільтра вкажіть підтверджені витрати.</p>
+      <p>Для пагінації програма автоматично читає залишок із кнопки My. Для пошуку й фільтра вкажіть підтверджені витрати.</p>
       <div className="group-search-row">
         <label className="group-search-field">HTTPS-джерело умов сервісу
           <input type="url" pattern="https://.+" value={evidence} required={hasGrant} onChange={event => setEvidence(event.target.value)} />
@@ -71,7 +71,7 @@ export default function SearchBotSettings({ settings, actions, busy, onSave }) {
       </label>
       <label className="group-search-check"><input type="checkbox" checked={refresh}
         onChange={event => setRefresh(event.target.checked)} />
-        Умови дозволяють автоматично запитувати My без витрати квоти
+        Умови дозволяють запитувати My для пошуку й фільтра без витрати квоти
       </label>
     </fieldset>
     <button className="group-search-primary" type="submit" disabled={busy}>Зберегти налаштування бота</button>

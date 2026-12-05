@@ -819,7 +819,7 @@ export default function GroupSearchPage({ apiUrl }) {
       {bot.data?.state === 'paused' && bot.data.dialog_ready && !bot.data.uncertain
         && bot.data.action_permission_confirmed === false && !bot.data.error && <p role="status">
         {bot.data.next_action === 'next'
-          ? 'Для переходу сторінки потрібні чинний дозвіл сервісу та доступні перегляди за актуальною My.'
+          ? 'Для переходу сторінки потрібні збережене підтвердження користувача й доступні перегляди за My.'
           : 'Для наступної дії потрібні чинний дозвіл сервісу, підтверджені витрати та актуальна My.'}
       </p>}
       {bot.data?.uncertain && <p role="status">Очікується підтвердження останньої дії. Повторне надсилання заблоковано.</p>}
@@ -836,7 +836,7 @@ export default function GroupSearchPage({ apiUrl }) {
         service_limit: 'Бот повідомив про обмеження доступу.',
         bot_grant_expired: 'Строк підтвердженої квоти минув. Курсор збережено.',
         bot_action_permission_required: bot.data.next_action === 'next'
-          ? 'Перехід сторінки потребує чинного дозволу сервісу й доступного безплатного режиму.'
+          ? 'Бот має підтвердити доступність безплатного режиму для переходу.'
           : 'Для цієї дії потрібні дозвіл сервісу й підтверджені витрати.',
         bot_user_confirmation_required: 'Підтвердження користувача вимкнено. Курсор збережено.',
         bot_quota_refresh_required: 'Після попередньої дії потрібна нова відповідь My. Курсор збережено.',

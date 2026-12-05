@@ -498,6 +498,10 @@ def documented_action(grant, action):
     return action in grant["page_cost"] and action in grant.get("search_cost", {})
 
 
+def native_pagination_allowed(settings, action):
+    return action == "next" and settings.get("user_confirmed", False)
+
+
 def bot_action(cursor, dialog):
     if cursor.get("done") or cursor.get("inflight"):
         return None
@@ -565,13 +569,16 @@ def router(path=WEB_DB, sessions=None, *, dispatch_ready=None):
                 if preset and preset.interval_minutes:
                     if run.status == "completed" and run.finished_at:
                         next_cycle_at = datetime.fromisoformat(run.finished_at) + timedelta(minutes=preset.interval_minutes)
-                    elif run.status == "paused" and (current_action_grant(settings) or {}).get("free_quota_refresh"):
+                    elif run.status == "paused" and (
+                        native_pagination_allowed(settings, bot_action(cursor, dialog))
+                        or (current_action_grant(settings) or {}).get("free_quota_refresh")
+                    ):
                         next_cycle_at = bot_quota_retry_at(cursor, preset.interval_minutes)
             settings = (await asyncio.to_thread(bot_cursor, path, bot_settings_key(
                 run.filters.get(AUTOMATIC_PRESET), run.account_id)) if run and not history else {})
             action = bot_action(cursor, dialog)
             grant = current_action_grant(settings)
-            permission = bool(documented_action(grant, action)
+            permission = bool(native_pagination_allowed(settings, action) or documented_action(grant, action)
                               or (schedule and schedule["confirmed"] and schedule["valid_until"] > now()))
             execution = {}
             if run and run.status == "running":
@@ -737,7 +744,7 @@ def router(path=WEB_DB, sessions=None, *, dispatch_ready=None):
                         cursor.get("message") and cursor.get("signature"))
                     if (action and not can_read_saved_page and not grant
                             and not (scheduled and scheduled["confirmed"] and scheduled["valid_until"] > now())
-                            and not documented_action(document, action)
+                            and not native_pagination_allowed(settings, action) and not documented_action(document, action)
                             and not (document and action == "start" and documented_action(document, "query"))):
                         detail = ("Для переходу сторінки бракує чинного дозволу сервісу"
                                   if action == "next" else
@@ -1348,7 +1355,9 @@ async def schedule_documented_bot_runs(sessions, path, options, pool):
             if latest.status == "paused":
                 due_at = bot_quota_retry_at(checkpoint, preset.interval_minutes)
                 action = {"filter": "filter", "groups": "next"}.get(checkpoint.get("phase"), "query")
-                if not due_at or not documented_action(grant, action) or not grant.get("free_quota_refresh"):
+                may_refresh = native_pagination_allowed(settings, action) or (
+                    documented_action(grant, action) and grant.get("free_quota_refresh"))
+                if not due_at or not may_refresh:
                     continue
             elif latest.finished_at and documented_action(grant, "query"):
                 due_at = datetime.fromisoformat(latest.finished_at) + timedelta(minutes=preset.interval_minutes)
@@ -1527,17 +1536,21 @@ def reserve_quota_refresh(path, token, message_id, *, rejected=False):
         return True
 
 
-async def authorize_bot_action(client, peer, action, path, token, grant, *, can_continue=None):
-    live_page_balance = action == "next" and bool(grant and grant.get("evidence") and "page_cost" in grant)
+async def authorize_bot_action(client, peer, action, path, token, grant, *, can_continue=None,
+                               native_pagination=False):
+    native_pagination = action == "next" and native_pagination
+    live_page_balance = native_pagination or (action == "next" and bool(
+        grant and grant.get("evidence") and "page_cost" in grant))
+    ceiling = None
     search_ceiling = None
-    if grant and "page_cost" in grant:
+    if not live_page_balance and grant and "page_cost" in grant:
         if action == "start" and grant.get("free_initialization"):
             return
         ceiling = grant["page_cost"].get(action)
         search_ceiling = grant.get("search_cost", {}).get(action)
         if search_ceiling is None and not live_page_balance:
             raise BotProtocolError("bot_action_permission_required")
-    else:
+    elif not live_page_balance:
         ceiling = (grant or {}).get("page_cost_ceiling")
     if ceiling is None and not live_page_balance:
         raise BotProtocolError("bot_action_permission_required")
@@ -1550,7 +1563,7 @@ async def authorize_bot_action(client, peer, action, path, token, grant, *, can_
     if not live_page_balance and ceiling == 0 and search_ceiling == 0:
         return
     previous = await asyncio.to_thread(bot_cursor, path, token)
-    if (can_continue and grant.get("free_quota_refresh")
+    if (can_continue and (native_pagination or (grant or {}).get("free_quota_refresh"))
             and (not observation or observation["message_id"] <= previous.get("reserved_after", 0))):
         async def reserve(checkpoint, *, rejected=False):
             return await asyncio.to_thread(reserve_quota_refresh, path, token, checkpoint, rejected=rejected)
@@ -1641,6 +1654,10 @@ async def run_bot_page(db, task_id, run, phone, target, filters, *, path=None, c
             if not current.get("user_confirmed"):
                 raise BotProtocolError("bot_user_confirmation_required")
             document = current_action_grant(current)
+            if native_pagination_allowed(current, action):
+                await authorize_bot_action(client, peer, action, path, quota_token, document,
+                                           can_continue=can_continue, native_pagination=True)
+                return
         if documented_action(document, action):
             async def document_is_current():
                 if not await can_continue():

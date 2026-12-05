@@ -1635,6 +1635,28 @@ class MetadataTests(unittest.TestCase):
 
 
 class TelegramAdapterTests(unittest.IsolatedAsyncioTestCase):
+    async def test_native_pagination_refreshes_my_with_saved_confirmation_only(self):
+        from parser_web_api import authorize_bot_action, native_pagination_allowed
+        from telethon.tl.types import ButtonTypeDefault, ReplyKeyboardMarkup
+
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "quota.db"
+            init_web(path)
+            keyboard = ReplyKeyboardMarkup([KeyboardButtonRow([KeyboardButton("👤My", ButtonTypeDefault())])])
+            page = SimpleNamespace(id=40, out=False, raw_text="Groups", reply_markup=keyboard)
+            report = SimpleNamespace(id=42, out=False, date=now(),
+                                     raw_text="Searches: 0/10\nPages Viewed: 1/100")
+            client = AsyncMock()
+            client.get_messages.side_effect = [[page], [page], [report]]
+            settings = {"user_confirmed": True}
+            await authorize_bot_action(client, "bot", "next", path, "bot-quota:1", None,
+                                       can_continue=AsyncMock(return_value=True),
+                                       native_pagination=native_pagination_allowed(settings, "next"))
+            client.send_message.assert_awaited_once_with("bot", "👤My", parse_mode=None)
+            self.assertEqual(bot_cursor(path, "bot-quota:1")["reserved_after"], 42)
+            self.assertFalse(native_pagination_allowed(settings, "query"))
+            self.assertFalse(native_pagination_allowed({}, "next"))
+
     async def test_pagination_uses_observed_balance_without_a_per_click_ceiling(self):
         from parser_web_api import authorize_bot_action, documented_action
         from parser_search_bot import BotProtocolError
