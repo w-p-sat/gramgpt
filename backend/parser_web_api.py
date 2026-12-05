@@ -1,6 +1,7 @@
 import asyncio
 import json
 import logging
+import sqlite3
 from contextlib import asynccontextmanager, closing
 from datetime import datetime, timedelta, timezone
 from heapq import heapify, heappop, heappush
@@ -18,7 +19,7 @@ from automation_control import automation_allowed, coordinator_pause_condition
 from group_discovery_models import AUTOMATIC_PRESET, BOT_HISTORY, SEARCH_BOT, WEB_VERIFICATION, DiscoveredGroup, GroupSearchEvent, GroupSearchPreset, GroupSearchRun
 from group_discovery_service import ACTIVE, SearchFilters, SearchOptions, add_event, eligible_account, eligible_accounts, latest_native_batch, native_observations, new_run, rank_parser_accounts, recoverable_parser_retry
 from group_discovery_telegram import GroupSearchInterrupted
-from parser_search_bot import BOT_PROVIDER, HISTORY_PROVIDER, BotProtocolError, my_quota, prepare_dialog, read_history_batch, refresh_quota, resumable, search_page, service_limited
+from parser_search_bot import BOT_PROVIDER, HISTORY_PROVIDER, BotProtocolError, my_quota, prepare_dialog, read_history_batch, refresh_quota, resumable, search_page, service_limited, session_authorizations
 from parser_catalog import CATALOG, import_rows, iter_target_catalog, lookup_usernames
 from parser_dispatch import run_periodic
 from parser_service import write_transaction
@@ -360,8 +361,9 @@ class Options(BaseModel):
     verification_accounts: list[PositiveInt] | None = None
     native_accounts: Annotated[list[PositiveInt], Field(max_length=5000)] | None = None
     bot_account: PositiveInt | None = None
+    bot_accounts: list[PositiveInt] | None = Field(default=None, max_length=5000)
 
-    @field_validator("verification_accounts", "native_accounts")
+    @field_validator("verification_accounts", "native_accounts", "bot_accounts")
     @classmethod
     def distinct_accounts(cls, values):
         if values is not None and len(set(values)) != len(values):
@@ -403,6 +405,7 @@ class BotStart(BaseModel):
     pages: int = Field(ge=1, le=50)
     initialization_evidence: HttpUrl | None = None
     schedule: BotScheduleGrant | None = None
+    repeat: bool = False
 
     @field_validator("initialization_evidence")
     @classmethod
@@ -442,6 +445,44 @@ def bot_settings_key(preset_id, account):
     return f"bot-settings:{preset_id}:{account}"
 
 
+def bot_accounts(options):
+    pool = options.get("bot_accounts")
+    if pool is not None:
+        return list(dict.fromkeys(pool))
+    account = options.get("bot_account") or options.get("verification_account")
+    return [account] if account else []
+
+
+def bot_words(options):
+    words = {}
+    for query in queries(options):
+        word = query.removeprefix("site:t.me ")[:160].strip()
+        if word:
+            words.setdefault(word.casefold(), word)
+    return list(words.values())
+
+
+def bot_quota_retry_at(cursor, interval):
+    if (interval and cursor.get("quota_checked_at") and not cursor.get("inflight")
+            and cursor.get("error") in {"bot_quota_exhausted", "bot_quota_refresh_required"}):
+        return datetime.fromisoformat(cursor["quota_checked_at"]) + timedelta(minutes=interval)
+    return None
+
+
+async def duplicate_bot_session(db, account, pool):
+    peers = list(await db.scalars(select(TelegramAccount).where(
+        TelegramAccount.id.in_(pool), TelegramAccount.id != account.id)))
+    if not peers:
+        return False
+    own = await asyncio.to_thread(session_authorizations, account.phone)
+    if not own:
+        return False
+    for peer in peers:
+        if own.intersection(await asyncio.to_thread(session_authorizations, peer.phone)):
+            return True
+    return False
+
+
 def current_action_grant(settings):
     grant = settings.get("grant")
     return grant if grant and now() < datetime.fromisoformat(grant["valid_until"]) else None
@@ -472,20 +513,23 @@ async def bot_cooldown(db):
 def router(path=WEB_DB, sessions=None, *, dispatch_ready=None):
     api = APIRouter(prefix="/api/group-search/web", tags=["Parser V3"])
 
-    async def bot_selection():
+    async def bot_selection(account=None):
         options = (await asyncio.to_thread(status, path))["options"]
-        return options.get("preset_id"), options.get("bot_account") or options.get("verification_account")
+        pool = bot_accounts(options)
+        if account is not None and account not in pool:
+            raise HTTPException(409, "Акаунт не вибрано для Search Bot")
+        return options.get("preset_id"), account or next(iter(pool), None)
 
     @api.get("/bot/settings")
-    async def get_bot_settings():
-        preset, account = await bot_selection()
+    async def get_bot_settings(account_id: PositiveInt | None = None):
+        preset, account = await bot_selection(account_id)
         values = await asyncio.to_thread(bot_cursor, path, bot_settings_key(preset, account)) if preset and account else {}
         return {"preset_id": preset, "account_id": account, "user_confirmed": False, "pages": 10, "grant": None, **values}
 
     @api.put("/bot/settings")
-    async def save_bot_settings(data: BotSettings):
+    async def save_bot_settings(data: BotSettings, account_id: PositiveInt | None = None):
         async with verification_lock(path):
-            preset, account = await bot_selection()
+            preset, account = await bot_selection(account_id)
             if not preset or not account:
                 raise HTTPException(409, "Застосуйте пресет і виберіть акаунт Search Bot")
             values = data.model_dump(mode="json")
@@ -495,24 +539,32 @@ def router(path=WEB_DB, sessions=None, *, dispatch_ready=None):
         return {"preset_id": preset, "account_id": account, **values}
 
     @api.get("/bot")
-    async def bot_status():
-        return await source_status(False)
+    async def bot_status(account_id: PositiveInt | None = None):
+        return await source_status(False, account_id)
 
     @api.get("/bot/history")
-    async def history_status():
-        return await source_status(True)
+    async def history_status(account_id: PositiveInt | None = None):
+        return await source_status(True, account_id)
 
-    async def source_status(history):
+    async def source_status(history, account_id=None):
         if sessions is None:
             raise HTTPException(503, "Координатор недоступний")
         async with sessions() as db:
-            run = await displayed_bot_run(db, history=history)
+            run = await displayed_bot_run(db, history=history, account_id=account_id)
             stats = await asyncio.to_thread(bot_stats, path, run.id if run else None, HISTORY_PROVIDER if history else BOT_PROVIDER)
             totals = None if history else await asyncio.to_thread(bot_stats, path, None, BOT_PROVIDER, HISTORY_PROVIDER)
             cursor = await asyncio.to_thread(bot_cursor, path, bot_token(run, position=0 if history else None)) if run else {}
             dialog = await asyncio.to_thread(bot_cursor, path, f"bot-dialog:{run.account_id}") if run else {}
             quota = await asyncio.to_thread(bot_cursor, path, f"bot-quota:{run.account_id}") if run and not history else {}
             schedule = bot_schedule_status(run) if run and not history else None
+            next_cycle_at = None
+            if run and run.filters.get("_bot_repeat"):
+                preset = await db.get(GroupSearchPreset, run.filters.get(AUTOMATIC_PRESET))
+                if preset and preset.interval_minutes:
+                    if run.status == "completed" and run.finished_at:
+                        next_cycle_at = datetime.fromisoformat(run.finished_at) + timedelta(minutes=preset.interval_minutes)
+                    elif run.status == "paused" and (current_action_grant(settings) or {}).get("free_quota_refresh"):
+                        next_cycle_at = bot_quota_retry_at(cursor, preset.interval_minutes)
             settings = (await asyncio.to_thread(bot_cursor, path, bot_settings_key(
                 run.filters.get(AUTOMATIC_PRESET), run.account_id)) if run and not history else {})
             action = bot_action(cursor, dialog)
@@ -557,7 +609,8 @@ def router(path=WEB_DB, sessions=None, *, dispatch_ready=None):
                     "error": cursor.get("error") or ("unconfirmed_action" if cursor.get("inflight") and not resumable(cursor) else None),
                     "uncertain": bool(cursor.get("inflight")),
                     "can_skip": not history and can_skip_bot_word(run, cursor),
-                    "schedule": schedule,
+                    "schedule": schedule, "repeat": bool(run and run.filters.get("_bot_repeat")),
+                    "next_cycle_at": next_cycle_at,
                     "action_permission_confirmed": permission}
 
     @api.get("/bot/usernames")
@@ -593,14 +646,36 @@ def router(path=WEB_DB, sessions=None, *, dispatch_ready=None):
 
     @api.post("/bot/start")
     async def start_bot(data: BotStart):
-        return await start_bot_run(data.pages, history=False, evidence=data.initialization_evidence, grant=data.schedule,
-                                   check_permissions=data.check_permissions)
+        options = (await asyncio.to_thread(status, path))["options"]
+        pool = bot_accounts(options)
+        if len(pool) <= 1:
+            return await start_bot_run(data.pages, history=False, evidence=data.initialization_evidence,
+                                       grant=data.schedule, check_permissions=data.check_permissions, repeat=data.repeat)
+        if data.schedule or data.initialization_evidence or not data.check_permissions:
+            raise HTTPException(422, "Для кількох акаунтів використовуйте збережені дозволи кожного акаунта")
+        words = bot_words(options)
+        if not words or any(word.startswith("/") for word in words):
+            raise HTTPException(422, "Пресет не містить дозволених пошукових фраз")
+        results = []
+        for index, account in enumerate(pool):
+            assigned = words[index::len(pool)]
+            if not assigned:
+                continue
+            try:
+                result = await start_bot_run(data.pages, history=False, check_permissions=True, account_id=account,
+                                             assigned=assigned, repeat=data.repeat, expected_selection=(options.get("preset_id"), pool))
+                results.append({"account_id": account, **result})
+            except HTTPException as error:
+                results.append({"account_id": account, "error": error.detail})
+        ids = [row["id"] for row in results if "id" in row]
+        return {"id": ids[0] if ids else None, "accounts": results}
 
     @api.post("/bot/history/start")
-    async def start_history(data: HistoryStart):
-        return await start_bot_run(1, history=True)
+    async def start_history(data: HistoryStart, account_id: PositiveInt | None = None):
+        return await start_bot_run(1, history=True, account_id=account_id)
 
-    async def start_bot_run(pages, *, history, evidence=None, grant=None, check_permissions=False):
+    async def start_bot_run(pages, *, history, evidence=None, grant=None, check_permissions=False,
+                            account_id=None, assigned=None, repeat=False, expected_selection=None):
         if sessions is None:
             raise HTTPException(503, "Координатор недоступний")
         if history and dispatch_ready is not None and not dispatch_ready():
@@ -608,20 +683,37 @@ def router(path=WEB_DB, sessions=None, *, dispatch_ready=None):
         async with verification_lock(path):
             options = (await asyncio.to_thread(status, path))["options"]
             preset_id = options.get("preset_id")
-            account = options.get("bot_account") or options.get("verification_account")
+            pool = bot_accounts(options)
+            account = account_id or next(iter(pool), None)
+            if account not in pool or (expected_selection and expected_selection != (preset_id, pool)):
+                raise HTTPException(409, "Під час запуску змінився пресет або вибір акаунтів")
             if not preset_id or not options.get("target") or not account:
                 raise HTTPException(409, "Застосуйте пресет і виберіть акаунт перевірки")
             async with sessions() as db:
                 await write_transaction(db)
-                if (not await db.scalar(select(automation_allowed(allow_paused=True)))
-                        or not await eligible_account(db, account)):
+                eligible = await eligible_account(db, account)
+                if not await db.scalar(select(automation_allowed(allow_paused=True))) or not eligible:
                     raise HTTPException(409, "Увімкніть координатор і виберіть доступний акаунт")
+                active_owners = set(await db.scalars(select(GroupSearchRun.account_id).where(
+                    func.json_extract(GroupSearchRun.filters, "$." + SEARCH_BOT).is_not(None),
+                    GroupSearchRun.status.in_(ACTIVE))))
+                try:
+                    same_session = await duplicate_bot_session(db, eligible, {*pool, *active_owners})
+                except sqlite3.Error as error:
+                    raise HTTPException(409, "Не вдалося перевірити незалежність сесії Telegram") from error
+                if same_session:
+                    raise HTTPException(409, "Вибрані записи використовують ту саму авторизацію Telegram")
+                if repeat:
+                    preset = await db.get(GroupSearchPreset, preset_id)
+                    if not preset or not preset.interval_minutes:
+                        raise HTTPException(409, "Задайте інтервал повторення в активному пресеті")
                 if not history and (retry_at := await bot_cooldown(db)):
                     local = retry_at.astimezone(ZoneInfo("Europe/Kyiv"))
                     raise HTTPException(409, f"Telegram обмежив дії до {local:%d.%m.%Y %H:%M:%S} за Києвом. Курсор бота збережено.")
-                existing = await db.scalar(bot_runs(history=history).where(GroupSearchRun.status.in_(ACTIVE)).limit(1))
+                existing = await db.scalar(bot_runs(history=history).where(
+                    GroupSearchRun.account_id == account, GroupSearchRun.status.in_(ACTIVE)).limit(1))
                 if not existing and not history:
-                    stopped = await displayed_bot_run(db)
+                    stopped = await displayed_bot_run(db, account_id=account)
                     if (stopped and stopped.status == "stopped" and not stopped.task_id
                             and stopped.position < len(stopped.queries)
                             and stopped.filters.get(AUTOMATIC_PRESET) == preset_id and stopped.account_id == account):
@@ -651,10 +743,6 @@ def router(path=WEB_DB, sessions=None, *, dispatch_ready=None):
                     if existing.filters.get(AUTOMATIC_PRESET) != preset_id or existing.account_id != account:
                         raise HTTPException(409, "Завершіть попередній запуск бота")
                     run_id = existing.id
-                    if existing.status == "stopped":
-                        service_blocked, _ = await unresolved_bot_words(db, path)
-                        if service_blocked:
-                            raise HTTPException(409, "Бот повідомив про обмеження доступу. Перевірте діалог вручну.")
                     checkpoint = await asyncio.to_thread(bot_cursor, path, bot_token(existing))
                     if grant:
                         schedule = await bot_schedule_grant(db, path, existing, grant)
@@ -695,6 +783,8 @@ def router(path=WEB_DB, sessions=None, *, dispatch_ready=None):
                         raise HTTPException(409, "Дію не можна повторити. Пропустіть поточне слово.")
                     if check_permissions:
                         existing.filters = {**existing.filters, "_bot_use_settings": True}
+                    if check_permissions and not history:
+                        existing.filters = {**existing.filters, "_bot_repeat": repeat}
                     if restore_schedule:
                         existing.filters = {**existing.filters, "_bot_schedule": {**saved_schedule, "enabled": True}}
                     if existing.status == "stopped":
@@ -703,13 +793,15 @@ def router(path=WEB_DB, sessions=None, *, dispatch_ready=None):
                     elif grant or restore_schedule or check_permissions:
                         await db.commit()
                 else:
-                    words = ["Історія @en_SearchBot"] if history else list(dict.fromkeys(
-                        query.removeprefix("site:t.me ")[:160].strip() for query in queries(options)))
+                    words = ["Історія @en_SearchBot"] if history else assigned or bot_words(options)
                     if not words or any(word.startswith("/") for word in words):
                         raise HTTPException(422, "Пресет не містить пошукових запитів")
                     if not history:
-                        service_blocked, unresolved = await unresolved_bot_words(db, path)
+                        service_blocked, unresolved = await unresolved_bot_words(db, path, account)
                         names = {word.casefold() for word in words}
+                        other_runs = await db.scalars(bot_runs().where(
+                            GroupSearchRun.account_id != account, GroupSearchRun.status.in_(ACTIVE)))
+                        unresolved.update(word.casefold() for other in other_runs for word in other.queries)
                         if service_blocked or names & unresolved:
                             raise HTTPException(409, "Є непідтверджена дія або обмеження попереднього запуску бота. Перевірте діалог вручну.")
                     run = await new_run(db, SearchOptions(
@@ -718,7 +810,7 @@ def router(path=WEB_DB, sessions=None, *, dispatch_ready=None):
                     ))
                     run.filters = {**run.filters, AUTOMATIC_PRESET: preset_id, SEARCH_BOT: pages}
                     if check_permissions:
-                        run.filters = {**run.filters, "_bot_use_settings": True}
+                        run.filters = {**run.filters, "_bot_use_settings": True, "_bot_repeat": repeat}
                     if grant:
                         run.filters = {**run.filters, "_bot_schedule": await bot_schedule_grant(db, path, run, grant)}
                     if evidence and not history:
@@ -731,13 +823,13 @@ def router(path=WEB_DB, sessions=None, *, dispatch_ready=None):
         return {"id": run_id}
 
     @api.post("/bot/skip")
-    async def skip_bot_keyword():
+    async def skip_bot_keyword(account_id: PositiveInt | None = None):
         if sessions is None:
             raise HTTPException(503, "Координатор недоступний")
         async with verification_lock(path):
             async with sessions() as db:
                 await write_transaction(db)
-                run = await displayed_bot_run(db)
+                run = await displayed_bot_run(db, account_id=account_id)
                 if not run or run.status not in {"paused", "stopped"} or run.task_id or run.position >= len(run.queries):
                     raise HTTPException(409, "Спочатку призупиніть завдання бота")
                 checkpoint = await asyncio.to_thread(bot_cursor, path, bot_token(run))
@@ -756,22 +848,31 @@ def router(path=WEB_DB, sessions=None, *, dispatch_ready=None):
         return await control_bot_run(action, history=False)
 
     @api.post("/bot/history/{action}")
-    async def control_history(action: Literal["pause", "stop"]):
-        return await control_bot_run(action, history=True)
+    async def control_history(action: Literal["pause", "stop"], account_id: PositiveInt | None = None):
+        return await control_bot_run(action, history=True, account_id=account_id)
 
-    async def control_bot_run(action, *, history):
+    async def control_bot_run(action, *, history, account_id=None):
         if sessions is None:
             raise HTTPException(503, "Координатор недоступний")
         async with verification_lock(path):
             async with sessions() as db:
-                run = await db.scalar(bot_runs(history=history).where(GroupSearchRun.status.in_(ACTIVE)).limit(1))
+                query = bot_runs(history=history).where(GroupSearchRun.status.in_(ACTIVE))
+                if account_id is not None:
+                    query = query.where(GroupSearchRun.account_id == account_id)
+                runs = list(await db.scalars(query))
                 if not history:
-                    displayed = run or await displayed_bot_run(db)
-                    if displayed and "_bot_schedule" in displayed.filters:
-                        displayed.filters = {**displayed.filters, "_bot_schedule": {
-                            **displayed.filters["_bot_schedule"], "enabled": False}}
-                        await db.commit()
-            await control_verification(sessions, run.id if run else None, action)
+                    options = (await asyncio.to_thread(status, path))["options"]
+                    for account in bot_accounts(options):
+                        displayed = next((run for run in runs if run.account_id == account), None)
+                        displayed = displayed or await displayed_bot_run(db, account_id=account)
+                        if displayed:
+                            displayed.filters = {**displayed.filters, "_bot_repeat": False}
+                            if "_bot_schedule" in displayed.filters:
+                                displayed.filters = {**displayed.filters, "_bot_schedule": {
+                                    **displayed.filters["_bot_schedule"], "enabled": False}}
+                    await db.commit()
+            for run in runs:
+                await control_verification(sessions, run.id, action)
         return {"ok": True}
 
     @api.get("/settings")
@@ -788,21 +889,24 @@ def router(path=WEB_DB, sessions=None, *, dispatch_ready=None):
             pool = data.verification_accounts
             options.update(verification_accounts=pool, verification_account=(pool[0] if pool else None)
                            if pool is not None else data.verification_account)
-            for key in ("native_accounts", "bot_account"):
+            for key in ("native_accounts", "bot_account", "bot_accounts"):
                 if key in data.model_fields_set:
                     options[key] = getattr(data, key)
+            if "bot_accounts" in data.model_fields_set and data.bot_accounts is not None:
+                options["bot_account"] = next(iter(data.bot_accounts), None)
+            elif "bot_account" in data.model_fields_set and "bot_accounts" not in data.model_fields_set:
+                options["bot_accounts"] = None
             identifiers = set(verification_accounts(options)) | set(options.get("native_accounts") or ())
-            if options.get("bot_account"):
-                identifiers.add(options["bot_account"])
+            identifiers.update(bot_accounts(options))
             if sessions:
                 async with sessions() as db:
                     existing = set(await db.scalars(select(TelegramAccount.id).where(TelegramAccount.id.in_(identifiers))))
                     if existing != identifiers:
                         raise HTTPException(422, "Один або кілька акаунтів не знайдено")
                     active = await db.scalar(bot_runs().where(GroupSearchRun.status.in_(ACTIVE)).limit(1))
-                    if active and (options.get("bot_account") or options.get("verification_account")) != active.account_id:
+                    if active and bot_accounts(options) != bot_accounts(current):
                         raise HTTPException(409, "Завершіть активний запуск бота перед зміною його акаунта")
-            keys = ("verification_accounts", "verification_account", "native_accounts", "bot_account")
+            keys = ("verification_accounts", "verification_account", "native_accounts", "bot_account", "bot_accounts")
             if preset := options.get("preset_id"):
                 options["account_defaults"] = current.get("account_defaults", {key: current.get(key) for key in keys})
                 options["preset_account_pools"] = {**current.get("preset_account_pools", {}),
@@ -813,7 +917,7 @@ def router(path=WEB_DB, sessions=None, *, dispatch_ready=None):
                 raise HTTPException(409, str(error)) from error
             if sessions and options.get("preset_id"):
                 assignments = {"native": options.get("native_accounts"), "verification": verification_accounts(options),
-                               "bot": [options["bot_account"]] if options.get("bot_account") else []}
+                               "bot": bot_accounts(options)}
                 async with sessions() as db:
                     await db.execute(update(GroupSearchPreset).where(
                         GroupSearchPreset.id == options["preset_id"],
@@ -1195,6 +1299,83 @@ def bot_schedule_status(run):
 
 
 async def schedule_bot_run(sessions, path):
+    options = (await asyncio.to_thread(status, path))["options"]
+    pool = bot_accounts(options)
+    if not pool:
+        return
+    await schedule_documented_bot_runs(sessions, path, options, pool)
+    if len(pool) == 1:
+        await schedule_legacy_bot_run(sessions, path)
+
+
+async def schedule_documented_bot_runs(sessions, path, options, pool):
+    preset_id = options.get("preset_id")
+    if not preset_id or not options.get("target"):
+        return
+    words = bot_words(options)
+    async with sessions() as db:
+        waiting = await db.scalar(bot_runs().where(
+            GroupSearchRun.account_id.in_(pool), GroupSearchRun.status.in_(("paused", "completed")),
+            func.json_extract(GroupSearchRun.filters, "$._bot_repeat").is_(True),
+            func.json_extract(GroupSearchRun.filters, "$." + AUTOMATIC_PRESET) == preset_id,
+        ).with_only_columns(GroupSearchRun.id).limit(1))
+        if waiting is None:
+            return
+        await db.rollback()
+        await write_transaction(db)
+        if not await db.scalar(select(automation_allowed())) or await bot_cooldown(db):
+            return
+        preset = await db.get(GroupSearchPreset, preset_id)
+        if not preset or not preset.interval_minutes:
+            return
+        for index, account in enumerate(pool):
+            latest = await displayed_bot_run(db, account_id=account)
+            assigned = words[index::len(pool)]
+            if (not latest or latest.status not in {"paused", "completed"} or latest.task_id or not assigned
+                    or not latest.filters.get("_bot_repeat") or latest.filters.get(AUTOMATIC_PRESET) != preset_id
+                    or latest.queries != assigned):
+                continue
+            settings = await asyncio.to_thread(bot_cursor, path, bot_settings_key(preset_id, account))
+            if not settings.get("user_confirmed"):
+                continue
+            grant = current_action_grant(settings)
+            checkpoint = await asyncio.to_thread(bot_cursor, path, bot_token(latest))
+            if latest.status == "paused":
+                due_at = bot_quota_retry_at(checkpoint, preset.interval_minutes)
+                action = {"filter": "filter", "groups": "next"}.get(checkpoint.get("phase"), "query")
+                if not due_at or not documented_action(grant, action) or not grant.get("free_quota_refresh"):
+                    continue
+            elif latest.finished_at and documented_action(grant, "query"):
+                due_at = datetime.fromisoformat(latest.finished_at) + timedelta(minutes=preset.interval_minutes)
+            else:
+                continue
+            if due_at > now():
+                continue
+            eligible = await eligible_account(db, account)
+            if not eligible:
+                continue
+            try:
+                if await duplicate_bot_session(db, eligible, pool):
+                    continue
+            except sqlite3.Error:
+                continue
+            blocked, unresolved = await unresolved_bot_words(db, path, account)
+            if blocked or unresolved.intersection(word.casefold() for word in assigned):
+                continue
+            if latest.status == "paused":
+                latest.status = "running"
+                latest.counters = {**latest.counters, "bot_quota_retry": checkpoint["quota_checked_at"]}
+                add_event(db, latest, "running")
+                continue
+            run = await new_run(db, SearchOptions(account_id=account, queries=assigned,
+                                target=TargetCriteria.model_validate(options["target"]),
+                                filters=SearchFilters.model_validate(options.get("target_filters", {}))))
+            run.filters = {**run.filters, AUTOMATIC_PRESET: preset_id, SEARCH_BOT: settings["pages"],
+                           "_bot_use_settings": True, "_bot_repeat": True}
+        await db.commit()
+
+
+async def schedule_legacy_bot_run(sessions, path):
     async with sessions() as db:
         latest = await displayed_bot_run(db)
         if not latest or latest.status != "completed":
@@ -1213,7 +1394,7 @@ async def schedule_bot_run(sessions, path):
                 or not await db.scalar(select(automation_allowed()))
                 or not await eligible_account(db, latest.account_id)
                 or options.get("preset_id") != latest.filters[AUTOMATIC_PRESET]
-                or (options.get("bot_account") or options.get("verification_account")) != latest.account_id):
+                or bot_accounts(options) != [latest.account_id]):
             return
         current_words = list(dict.fromkeys(query.removeprefix("site:t.me ")[:160].strip() for query in queries(options)))
         if current_words != latest.queries:
@@ -1246,8 +1427,10 @@ async def schedule_bot_run(sessions, path):
         await db.commit()
 
 
-async def displayed_bot_run(db, *, history=False):
+async def displayed_bot_run(db, *, history=False, account_id=None):
     query = bot_runs(history=history)
+    if account_id is not None:
+        query = query.where(GroupSearchRun.account_id == account_id)
     if not history:
         query = query.order_by(GroupSearchRun.status.in_(ACTIVE).desc())
     return await db.scalar(query.order_by(GroupSearchRun.id.desc()).limit(1))
@@ -1351,6 +1534,8 @@ async def authorize_bot_action(client, peer, action, path, token, grant, *, can_
         raise BotProtocolError("service_limit")
     if observation:
         await asyncio.to_thread(record_bot_quota, path, token, observation)
+    if ceiling == 0 and search_ceiling == 0:
+        return
     previous = await asyncio.to_thread(bot_cursor, path, token)
     if (can_continue and grant.get("free_quota_refresh")
             and (not observation or observation["message_id"] <= previous.get("reserved_after", 0))):
@@ -1387,23 +1572,24 @@ def unresolved_bot_cursors(path):
             WHERE json_extract(state,'$.inflight') OR json_extract(state,'$.error')='service_limit'"""))
 
 
-async def unresolved_bot_words(db, path):
+async def unresolved_bot_words(db, path, account_id=None):
     cursors = await asyncio.to_thread(unresolved_bot_cursors, path)
     runs = await db.scalars(bot_runs())
     words = set()
+    service_blocked = False
     for run in runs:
         for position, word in enumerate(run.queries):
             token = bot_token(run, position=position)
             if token in cursors:
-                if cursors[token] == "service_limit":
-                    return True, words
+                if cursors[token] == "service_limit" and (account_id is None or account_id == run.account_id):
+                    service_blocked = True
                 words.add(word.casefold())
-    return False, words
+    return service_blocked, words
 
 
 async def run_bot_page(db, task_id, run, phone, target, filters, *, path=None, catalog=None):
     path, catalog = path or WEB_DB, catalog or CATALOG
-    run_id, position, keyword = run.id, run.position, run.queries[run.position]
+    run_id, account_id, position, keyword = run.id, run.account_id, run.position, run.queries[run.position]
     maximum = run.filters[SEARCH_BOT]
     history = run.filters.get(BOT_HISTORY)
     token = bot_token(run)
@@ -1412,6 +1598,7 @@ async def run_bot_page(db, task_id, run, phone, target, filters, *, path=None, c
     initialization_permitted = bool(run.filters.get("_bot_initialization_evidence"))
     grant = run.filters.get("_bot_schedule")
     use_settings = run.filters.get("_bot_use_settings", False)
+    quota_retry = run.counters.get("bot_quota_retry")
     settings_token = bot_settings_key(run.filters.get(AUTOMATIC_PRESET), run.account_id)
     await db.rollback()
 
@@ -1468,6 +1655,9 @@ async def run_bot_page(db, task_id, run, phone, target, filters, *, path=None, c
                              authorize_action=authorize_action)
 
     cursor = await asyncio.to_thread(bot_cursor, path, token)
+    if quota_retry and quota_retry == cursor.get("quota_checked_at") and bot_quota_retry_at(cursor, 1):
+        cursor.pop("blocked", None)
+        cursor.pop("error", None)
     if not cursor.get("done"):
         history_step = "history_read"
         try:
@@ -1477,9 +1667,9 @@ async def run_bot_page(db, task_id, run, phone, target, filters, *, path=None, c
                 links, cursor = await read_history_batch(phone, cursor, can_continue)
             else:
                 if not cursor.get("inflight"):
-                    service_blocked, unresolved = await unresolved_bot_words(db, path)
+                    service_blocked, unresolved = await unresolved_bot_words(db, path, account_id)
                     await db.rollback()
-                    if service_blocked or (not cursor.get("phase") and keyword.casefold() in unresolved):
+                    if not cursor.get("phase") and (service_blocked or keyword.casefold() in unresolved):
                         raise BotProtocolError("service_limit" if service_blocked else "previous_unconfirmed_action")
                 links, cursor = await search_page(phone, keyword, cursor, reserve, can_continue, prepare=prepare,
                                                   authorize_action=authorize_action, observe_quota=observe_quota)
@@ -1504,6 +1694,8 @@ async def run_bot_page(db, task_id, run, phone, target, filters, *, path=None, c
                 code = f"{history_step}:{type(error).__name__}"
             try:
                 checkpoint = await asyncio.to_thread(bot_cursor, path, token)
+                if code in {"bot_quota_exhausted", "bot_quota_refresh_required"}:
+                    checkpoint["quota_checked_at"] = now().isoformat()
                 await reserve({**checkpoint, "error": code, "blocked": isinstance(error, BotProtocolError)})
             except Exception:
                 logging.getLogger(__name__).warning("Причина збою @en_SearchBot не збережена в SQLite (%s)", code)
@@ -1513,6 +1705,8 @@ async def run_bot_page(db, task_id, run, phone, target, filters, *, path=None, c
     if current.status != "running" or current.task_id != task_id:
         return
     current.task_id = None
+    if "bot_quota_retry" in current.counters:
+        current.counters = {key: value for key, value in current.counters.items() if key != "bot_quota_retry"}
     if cursor.get("done"):
         current.position += 1
         add_event(db, current, "bot_page_limit" if cursor.get("limited") else "query_completed")

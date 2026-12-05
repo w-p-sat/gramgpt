@@ -816,7 +816,9 @@ async def exercise_bot_export(page, base, fixture, web, downloads):
     await page.evaluate("""[...document.querySelectorAll('label')]
         .find(label => label.textContent.includes('Повторювати за розкладом пресету'))
         .querySelector('input').click()""")
-    await page.contains("Підтверджена кількість дій бота")
+    assert await page.evaluate("""[...document.querySelectorAll('label')]
+        .find(label => label.textContent.includes('Повторювати за розкладом пресету'))
+        .querySelector('input').checked""")
     button = "Вивантажити цільові групи бота (.txt)"
 
     async def click_export():

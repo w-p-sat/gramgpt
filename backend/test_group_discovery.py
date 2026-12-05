@@ -56,6 +56,75 @@ def snapshot(group_id, name, rights):
 
 
 class GroupDiscoveryTests(unittest.IsolatedAsyncioTestCase):
+    async def test_bot_partitions_pool_and_repeats_using_per_action_permission(self):
+        from parser_web_api import bot_token
+
+        web = self.catalog.with_name("bot_pool.db")
+        init_web(web)
+        app = FastAPI()
+        app.include_router(web_router(web, self.sessions))
+        async with self.backend(automation_on=False) as (client, _), fixtures.AsyncClient(
+            transport=fixtures.ASGITransport(app=app), base_url="http://test",
+        ) as web_client:
+            await self.seed()
+            async with self.sessions() as db:
+                db.add(TelegramAccount(id=2, name="Second", phone="000002", status="connected", enabled=True))
+                await db.commit()
+            preset = (await self.api(client, "POST", "/presets", 201, json={
+                "name": "Bot pool", "account_id": 1, "queries": ["astronomy", "stars", "space"],
+                "interval_minutes": 60, "target": {"keywords": ["astronomy", "stars", "space"]},
+            })).json()
+            await self.api(web_client, "POST", f"/web/preset/{preset['id']}")
+            await self.api(web_client, "PUT", "/web/settings", json={"bot_accounts": [1, 2]})
+            instant = now()
+            permission = {"evidence": "https://example.test/permission",
+                          "valid_until": (instant + timedelta(hours=5)).isoformat(),
+                          "free_initialization": True, "free_quota_refresh": True,
+                          "page_cost": {"query": 1}, "search_cost": {"query": 1}}
+            settings = {"user_confirmed": True, "pages": 2, "grant": permission}
+            await self.api(web_client, "PUT", "/web/bot/settings?account_id=1", json=settings)
+            async with self.sessions() as db:
+                await set_automation(db, True)
+            payload = {"authorized": True, "check_permissions": True, "pages": 2, "repeat": True}
+            with patch("parser_web_api.session_authorizations", return_value={b"shared fixture authorization"}):
+                duplicate = (await self.api(web_client, "POST", "/web/bot/start", json=payload)).json()
+            self.assertTrue(all("авторизацію" in row["error"] for row in duplicate["accounts"]))
+            result = (await self.api(web_client, "POST", "/web/bot/start", json=payload)).json()
+            self.assertIn("id", result["accounts"][0])
+            self.assertIn("error", result["accounts"][1])
+            await self.api(web_client, "PUT", "/web/bot/settings?account_id=2", json=settings)
+            result = (await self.api(web_client, "POST", "/web/bot/start", json=payload)).json()
+            self.assertTrue(all("id" in row for row in result["accounts"]))
+            async with self.sessions() as db:
+                runs = list(await db.scalars(select(GroupSearchRun).order_by(GroupSearchRun.account_id)))
+                self.assertEqual([(r.account_id, r.queries) for r in runs],
+                                 [(1, ["astronomy", "space"]), (2, ["stars"])])
+                runs[1].status = "paused"
+                retry_id = runs[1].id
+                bot_cursor(web, bot_token(runs[1]), {"blocked": True, "error": "bot_quota_exhausted",
+                                                     "quota_checked_at": instant.isoformat()})
+                await db.commit()
+            with patch("parser_web_api.now", return_value=instant + timedelta(hours=2)):
+                await schedule_bot_run(self.sessions, web)
+                async with self.sessions() as db:
+                    retry = await db.get(GroupSearchRun, retry_id)
+                    self.assertEqual(retry.status, "running")
+                    self.assertEqual(retry.counters["bot_quota_retry"], instant.isoformat())
+            async with self.sessions() as db:
+                await db.execute(update(GroupSearchRun).values(status="completed", finished_at=instant.isoformat()))
+                await db.commit()
+            with patch("parser_web_api.now", return_value=instant + timedelta(hours=2)):
+                await schedule_bot_run(self.sessions, web)
+                await schedule_bot_run(self.sessions, web)
+                async with self.sessions() as db:
+                    self.assertEqual(await db.scalar(select(func.count()).select_from(GroupSearchRun)), 4)
+                    await db.execute(update(GroupSearchRun).values(status="completed", finished_at=instant.isoformat()))
+                    await db.commit()
+                await self.api(web_client, "POST", "/web/bot/pause")
+                await schedule_bot_run(self.sessions, web)
+                async with self.sessions() as db:
+                    self.assertEqual(await db.scalar(select(func.count()).select_from(GroupSearchRun)), 4)
+
     async def test_bot_settings_separate_operator_confirmation_and_current_action_permission(self):
         from group_discovery_models import AUTOMATIC_PRESET, SEARCH_BOT
         from parser_web_api import bot_token
@@ -1637,7 +1706,7 @@ class TelegramAdapterTests(unittest.IsolatedAsyncioTestCase):
                                           raw_text="Daily Searches: 1/10\nPages Viewed: 6/100\nSubscription: Free")
             client = AsyncMock()
             client.get_messages.side_effect = [[result], [result], [observation]]
-            grant = {"page_cost": {"next": 0}, "search_cost": {"next": 0}, "free_quota_refresh": True}
+            grant = {"page_cost": {"next": 1}, "search_cost": {"next": 0}, "free_quota_refresh": True}
             await authorize_bot_action(client, "bot", "next", path, quota_key, grant,
                                        can_continue=AsyncMock(return_value=True))
             client.send_message.assert_awaited_once_with("bot", "👤 My", parse_mode=None)
@@ -1651,6 +1720,19 @@ class TelegramAdapterTests(unittest.IsolatedAsyncioTestCase):
                                        can_continue=AsyncMock(return_value=True))
             client.send_message.assert_not_awaited()
             self.assertNotIn("refresh_after", bot_cursor(path, quota_key))
+
+    async def test_documented_zero_cost_filter_does_not_send_my(self):
+        from parser_web_api import authorize_bot_action
+
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "quota.db"
+            init_web(path)
+            client = AsyncMock()
+            client.get_messages.return_value = []
+            grant = {"page_cost": {"filter": 0}, "search_cost": {"filter": 0}, "free_quota_refresh": True}
+            await authorize_bot_action(client, "bot", "filter", path, "bot-quota:1", grant,
+                                       can_continue=AsyncMock(return_value=True))
+            client.send_message.assert_not_awaited()
     async def test_independent_modules_share_the_session_lock(self):
         from telegram_service import guarded_telegram_read, serialized_telegram_session
 

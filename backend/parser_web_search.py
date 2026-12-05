@@ -486,6 +486,7 @@ def preset_options(current, preset):
             "target_filters": {**options.get("filters", {}), "check_rights": target.verify_writing},
             "verification_accounts": defaults.get("verification_accounts"),
             "native_accounts": defaults.get("native_accounts"), "bot_account": defaults.get("bot_account"),
+            "bot_accounts": defaults.get("bot_accounts"),
             "verification_account": (next(iter(verification_accounts(defaults)), None)
                                      if defaults.get("verification_accounts") is not None
                                      else (options.get("account_id") if saved is None else None)

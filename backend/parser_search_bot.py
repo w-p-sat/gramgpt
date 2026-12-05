@@ -1,8 +1,9 @@
 import asyncio
 import hashlib
 import re
+import sqlite3
 import unicodedata
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, closing
 
 from telethon.errors import FloodWaitError
 from telethon.helpers import add_surrogate, del_surrogate
@@ -22,6 +23,17 @@ BOT = "@en_SearchBot"
 BOT_PROVIDER = "en_searchbot_auto"
 HISTORY_PROVIDER = "en_searchbot_history"
 HISTORY_BATCH = 30
+
+
+def session_authorizations(phone):
+    session = get_session_path(phone).with_suffix(".session")
+    if not session.is_file():
+        return set()
+    with closing(sqlite3.connect(session.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+        return {hashlib.sha256(key).digest() for (key,) in db.execute(
+            "SELECT auth_key FROM sessions WHERE auth_key IS NOT NULL") if key}
+
+
 ACTION_DELAY = 5
 REPLY_TIMEOUT = 20
 REPLY_POLL_INTERVAL = 2
@@ -420,7 +432,10 @@ async def search_page(phone, keyword, cursor, reserve, can_continue, *, prepare=
                         continue
                     text = (incoming.raw_text or "").casefold()
                     if any(SERVICE_LIMIT.match(line) for line in text.splitlines()[:2]):
-                        raise BotProtocolError("service_limit")
+                        if not group_chain or candidates:
+                            raise BotProtocolError("service_limit")
+                        group_chain[-1][1].update(blocked=True, done=False, error="service_limit")
+                        break
                     icons = await emoji_labels(client, incoming)
                     group_buttons = navigation_matches(incoming, GROUP_BUTTONS, icons)
                     current, reported_total = page_numbers(incoming)
