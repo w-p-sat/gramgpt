@@ -1631,21 +1631,34 @@ def record_bot_quota(path, token, observation, *, ceiling=None, action=None, sea
         db.execute("INSERT OR REPLACE INTO bot_search_cursor VALUES(?,?)", (token, json.dumps(state)))
 
 
-def reserve_quota_refresh(path, token, message_id, *, rejected=False):
+def reserve_quota_refresh(path, token, message_id, *, rejected=False, field="refresh_after"):
     with closing(connect(path)) as db, db:
         db.execute("BEGIN IMMEDIATE")
         row = db.execute("SELECT state FROM bot_search_cursor WHERE token=?", (token,)).fetchone()
         state = json.loads(row[0]) if row else {}
         if rejected:
-            if state.get("refresh_after") != message_id:
+            if state.get(field) != message_id:
                 return False
-            state.pop("refresh_after")
-        elif "refresh_after" in state:
+            state.pop(field)
+        elif field in state:
             return False
         else:
-            state["refresh_after"] = message_id
+            state[field] = message_id
         db.execute("INSERT OR REPLACE INTO bot_search_cursor VALUES(?,?)", (token, json.dumps(state)))
         return True
+
+
+def save_bot_keyboard(path, token, keyboard):
+    with closing(connect(path)) as db, db:
+        db.execute("BEGIN IMMEDIATE")
+        row = db.execute("SELECT state FROM bot_search_cursor WHERE token=?", (token,)).fetchone()
+        state = json.loads(row[0]) if row else {}
+        if keyboard["through"] < state.get("keyboard", {}).get("through", 0):
+            return
+        state["keyboard"] = keyboard
+        if keyboard.get("my") and keyboard.get("message_id", 0) > state.get("menu_after", keyboard["through"]):
+            state.pop("menu_after", None)
+        db.execute("INSERT OR REPLACE INTO bot_search_cursor VALUES(?,?)", (token, json.dumps(state)))
 
 
 async def authorize_bot_action(client, peer, action, path, token, grant, *, can_continue=None,
@@ -1680,7 +1693,20 @@ async def authorize_bot_action(client, peer, action, path, token, grant, *, can_
             and (not observation or observation["message_id"] <= previous.get("reserved_after", 0))):
         async def reserve(checkpoint, *, rejected=False):
             return await asyncio.to_thread(reserve_quota_refresh, path, token, checkpoint, rejected=rejected)
-        observation = await refresh_quota(client, peer, reserve, can_continue, pending_after=previous.get("refresh_after"))
+
+        async def save_keyboard(keyboard):
+            await asyncio.to_thread(save_bot_keyboard, path, token, keyboard)
+
+        async def reserve_menu(checkpoint, *, rejected=False):
+            return await asyncio.to_thread(reserve_quota_refresh, path, token, checkpoint, rejected=rejected,
+                                           field="menu_after")
+
+        observation = await refresh_quota(
+            client, peer, reserve, can_continue, pending_after=previous.get("refresh_after"),
+            keyboard_state=previous.get("keyboard"), save_keyboard=save_keyboard,
+            # /start can reset an active result. Only recover the menu between phrases.
+            restore_menu=reserve_menu if native_action and action == "query" else None,
+            menu_pending_after=previous.get("menu_after"))
         await asyncio.to_thread(record_bot_quota, path, token, observation)
     if not observation:
         raise BotProtocolError("bot_quota_refresh_required")

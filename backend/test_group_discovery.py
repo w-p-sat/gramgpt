@@ -1652,6 +1652,90 @@ class MetadataTests(unittest.TestCase):
 
 
 class TelegramAdapterTests(unittest.IsolatedAsyncioTestCase):
+    async def test_reply_keyboard_persists_across_history_pages_and_restart(self):
+        from parser_web_api import authorize_bot_action
+        from telethon.tl.types import ButtonTypeDefault, ReplyKeyboardMarkup
+
+        def menu(number, label):
+            return SimpleNamespace(id=number, out=False, raw_text="Menu", reply_markup=ReplyKeyboardMarkup([
+                KeyboardButtonRow([KeyboardButton(label, ButtonTypeDefault())]),
+            ]))
+
+        def messages(high, low):
+            return [SimpleNamespace(id=number, out=False, raw_text="Advertisement", buttons=[])
+                    for number in range(high, low - 1, -1)]
+
+        def quota(number):
+            return SimpleNamespace(id=number, out=False, date=now(),
+                                   raw_text="Searches: 1/10\nPages Viewed: 5/100")
+
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "quota.db"
+            init_web(path)
+            token = "bot-quota:1"
+            allowed = AsyncMock(return_value=True)
+            first = AsyncMock()
+            first.get_messages.side_effect = [[quota(220)], messages(220, 121), [menu(20, "👤My")], [quota(222)]]
+            bot_cursor(path, token, {"reserved_after": 220})
+            await authorize_bot_action(first, "bot", "query", path, token, None,
+                                       can_continue=allowed, native_action=True)
+            self.assertEqual(first.get_messages.await_args_list[2].kwargs["offset_id"], 121)
+            self.assertEqual(bot_cursor(path, token)["keyboard"], {"through": 220, "message_id": 20, "my": "👤My"})
+            init_web(path)
+            restarted = AsyncMock()
+            restarted.get_messages.side_effect = [[quota(350)], messages(350, 251),
+                                                   [*messages(250, 241), menu(240, "👤 My")], [quota(352)]]
+            saved = bot_cursor(path, token)
+            bot_cursor(path, token, {**saved, "reserved_after": 350})
+            await authorize_bot_action(restarted, "bot", "query", path, token, None,
+                                       can_continue=allowed, native_action=True)
+            restarted.send_message.assert_awaited_once_with("bot", "👤 My", parse_mode=None)
+            self.assertEqual(bot_cursor(path, token)["keyboard"]["message_id"], 240)
+            later = AsyncMock()
+            later.get_messages.side_effect = [[quota(352)], messages(370, 340), menu(240, "👤 My"), [quota(372)]]
+            await authorize_bot_action(later, "bot", "next", path, token, None,
+                                       can_continue=allowed, native_action=True)
+            self.assertEqual(later.get_messages.await_args_list[2].kwargs["ids"], 240)
+            later.send_message.assert_awaited_once_with("bot", "👤 My", parse_mode=None)
+
+    async def test_hidden_keyboard_restores_menu_only_before_new_query(self):
+        from parser_web_api import authorize_bot_action, reserve_quota_refresh
+        from parser_search_bot import BotProtocolError
+        from telethon.tl.types import ButtonTypeDefault, ReplyKeyboardHide, ReplyKeyboardMarkup
+
+        hidden = SimpleNamespace(id=40, out=False, raw_text="Menu hidden", reply_markup=ReplyKeyboardHide())
+        menu = SimpleNamespace(id=42, out=False, raw_text="Menu", reply_markup=ReplyKeyboardMarkup([
+            KeyboardButtonRow([KeyboardButton("👤My", ButtonTypeDefault())]),
+        ]))
+        quota = SimpleNamespace(id=44, out=False, date=now(),
+                                raw_text="Searches: 1/10\nPages Viewed: 5/100")
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "quota.db"
+            init_web(path)
+            token = "bot-quota:1"
+            client = AsyncMock()
+            allowed = AsyncMock(return_value=True)
+            client.get_messages.side_effect = [[hidden], [hidden]]
+            with self.assertRaisesRegex(BotProtocolError, "bot_quota_keyboard_missing"):
+                await authorize_bot_action(client, "bot", "next", path, token, None,
+                                           can_continue=allowed, native_action=True)
+            client.send_message.assert_not_awaited()
+            client.get_messages.side_effect = [[hidden], [hidden], hidden, [menu], [quota]]
+            await authorize_bot_action(client, "bot", "query", path, token, None,
+                                       can_continue=allowed, native_action=True)
+            self.assertEqual([call.args[1] for call in client.send_message.await_args_list], ["/start", "👤My"])
+            self.assertNotIn("menu_after", bot_cursor(path, token))
+            self.assertTrue(reserve_quota_refresh(path, token, 46, field="menu_after"))
+            init_web(path)
+            restored_menu = SimpleNamespace(**{**vars(menu), "id": 48})
+            later_quota = SimpleNamespace(**{**vars(quota), "id": 50})
+            restarted = AsyncMock()
+            restarted.get_messages.side_effect = [[restored_menu], [restored_menu], [restored_menu], [later_quota]]
+            await authorize_bot_action(restarted, "bot", "query", path, token, None,
+                                       can_continue=allowed, native_action=True)
+            restarted.send_message.assert_awaited_once_with("bot", "👤My", parse_mode=None)
+            self.assertNotIn("menu_after", bot_cursor(path, token))
+
     async def test_reply_keyboard_survives_more_than_ten_inline_responses(self):
         from parser_search_bot import KEYBOARD_LOOKBACK, refresh_quota
         from telethon.tl.types import ButtonTypeDefault, ReplyKeyboardHide, ReplyKeyboardMarkup

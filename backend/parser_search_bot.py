@@ -78,7 +78,71 @@ def service_limited(message):
     return not message.out and any(SERVICE_LIMIT.match(line) for line in (message.raw_text or "").splitlines()[:2])
 
 
-async def refresh_quota(client, peer, reserve, can_continue, *, pending_after=None):
+def reply_keyboard_state(message):
+    markup = getattr(message, "reply_markup", None)
+    if message.out or not isinstance(markup, (ReplyKeyboardMarkup, ReplyKeyboardHide)):
+        return None
+    if isinstance(markup, ReplyKeyboardHide):
+        return {"message_id": message.id, "my": None}
+    labels = [button.text for button in buttons(message)
+              if isinstance(button_type(button), ButtonTypeDefault) and is_my(button.text)]
+    return {"message_id": message.id, "my": labels[0] if len(labels) == 1 else None}
+
+
+async def sync_reply_keyboard(client, peer, messages, cached):
+    through = max(message.id for message in messages)
+    boundary = cached.get("through", 0)
+    batch = messages
+    while batch:
+        for message in batch:
+            if message.id <= boundary:
+                break
+            if state := reply_keyboard_state(message):
+                return {**state, "through": through}
+        oldest = min(message.id for message in batch)
+        if oldest <= boundary or len(batch) < KEYBOARD_LOOKBACK:
+            break
+        older = await client.get_messages(peer, limit=KEYBOARD_LOOKBACK, offset_id=oldest)
+        batch = [message for message in older if message.id < oldest]
+    if cached.get("message_id"):
+        source = await client.get_messages(peer, ids=cached["message_id"])
+        state = reply_keyboard_state(source) if source else None
+        return {**(state or {"message_id": cached["message_id"], "my": None}), "through": through}
+    return {"through": through, "my": None}
+
+
+async def restore_reply_menu(client, peer, messages, reserve, can_continue, pending_after):
+    from group_discovery_telegram import GroupSearchInterrupted
+
+    checkpoint = pending_after
+    if checkpoint is None:
+        checkpoint = max(message.id for message in messages)
+        if not await can_continue():
+            raise GroupSearchInterrupted()
+        if await reserve(checkpoint):
+            try:
+                await client.send_message(peer, "/start", parse_mode=None)
+            except FloodWaitError:
+                await reserve(checkpoint, rejected=True)
+                raise
+    async with asyncio.timeout(REPLY_TIMEOUT):
+        while await can_continue():
+            messages = await client.get_messages(peer, limit=KEYBOARD_LOOKBACK)
+            for message in messages:
+                if message.id <= checkpoint:
+                    continue
+                if service_limited(message):
+                    raise BotProtocolError("service_limit")
+                if state := reply_keyboard_state(message):
+                    if not state["my"]:
+                        raise BotProtocolError("bot_quota_keyboard_missing")
+                    return messages, {**state, "through": max(item.id for item in messages)}
+            await asyncio.sleep(REPLY_POLL_INTERVAL)
+    raise GroupSearchInterrupted()
+
+
+async def refresh_quota(client, peer, reserve, can_continue, *, pending_after=None, keyboard_state=None,
+                        save_keyboard=None, restore_menu=None, menu_pending_after=None):
     from group_discovery_telegram import GroupSearchInterrupted
 
     messages = await client.get_messages(peer, limit=KEYBOARD_LOOKBACK)
@@ -87,26 +151,33 @@ async def refresh_quota(client, peer, reserve, can_continue, *, pending_after=No
     incoming = next((message for message in messages if not message.out), None)
     if incoming and not my_quota(incoming) and service_limited(incoming):
         raise BotProtocolError("service_limit")
-    keyboard = next((message for message in messages if not message.out and isinstance(
-        getattr(message, "reply_markup", None), (ReplyKeyboardMarkup, ReplyKeyboardHide),
-    )), None)
     checkpoint = pending_after
     if checkpoint is None:
-        labels = [button.text for button in buttons(keyboard)
-                  if isinstance(button_type(button), ButtonTypeDefault) and is_my(button.text)
-                  ] if keyboard and isinstance(keyboard.reply_markup, ReplyKeyboardMarkup) else []
+        keyboard = await sync_reply_keyboard(client, peer, messages, keyboard_state or {})
+        label = keyboard.get("my")
         inline = [button for button in buttons(incoming) if is_my(button.text)
                   and isinstance(kind := button_type(button), InlineButtonTypeCallback)
                   and not kind.requires_password and isinstance(kind.data, bytes)
-                  ] if incoming and not labels and isinstance(getattr(incoming, "reply_markup", None), ReplyInlineMarkup) else []
-        if len(labels) == 1 or len(inline) == 1:
+                  ] if incoming and not label and isinstance(getattr(incoming, "reply_markup", None), ReplyInlineMarkup) else []
+        if save_keyboard:
+            await save_keyboard(keyboard)
+        if restore_menu and (menu_pending_after is not None or not label and len(inline) != 1):
+            try:
+                messages, keyboard = await restore_reply_menu(client, peer, messages, restore_menu, can_continue,
+                                                               menu_pending_after)
+            except TimeoutError as error:
+                raise BotProtocolError("bot_quota_keyboard_missing") from error
+            label, inline = keyboard["my"], []
+            if save_keyboard:
+                await save_keyboard(keyboard)
+        if label or len(inline) == 1:
             if not await can_continue():
                 raise GroupSearchInterrupted()
             checkpoint = max(message.id for message in messages)
             if await reserve(checkpoint):
                 try:
-                    if labels:
-                        await client.send_message(peer, labels[0], parse_mode=None)
+                    if label:
+                        await client.send_message(peer, label, parse_mode=None)
                     else:
                         await client(GetBotCallbackAnswerRequest(peer=peer, msg_id=incoming.id,
                                                                  data=button_type(inline[0]).data))
