@@ -1224,7 +1224,8 @@ class ClassificationQueueAPITests(unittest.IsolatedAsyncioTestCase):
         async with self.backend() as (client, _):
             await self.seed_chat_accounts()
             async with self.sessions() as db:
-                await db.execute(update(TelegramAccount).where(TelegramAccount.id == 2).values(role=None))
+                account = await db.get(TelegramAccount, 2)
+                account.role = None
                 await db.commit()
             with patch("telegram_service.TelegramClient", return_value=self.dialog_client([user])):
                 self.assertEqual((await client.post("/api/accounts/2/chats/sync")).status_code, 200)
