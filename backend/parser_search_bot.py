@@ -441,11 +441,15 @@ async def search_page(phone, keyword, cursor, reserve, can_continue, *, prepare=
                         else:
                             error = "group_filter_missing"
                         continue
-                    empty = bool(re.search(r"(?im)^\s*no groups found\b", text) and not extract(incoming))
+                    empty = bool((action == "filter" and EMPTY_RESULTS.search(text)
+                                  or re.search(r"(?im)^\s*no groups found\b", text)) and not extract(incoming))
+                    if empty:
+                        candidates.append(([], {"pages": pages, "total_pages": pages, "done": True}))
+                        continue
                     links = extract(incoming, marked_only=not confirmed)
                     only_marked = current and links and {link["url"] for link in links} == {
                         link["url"] for link in extract(incoming)}
-                    if not (confirmed or empty or only_marked):
+                    if not (confirmed or only_marked):
                         error = "group_filter_unconfirmed"
                         continue
                     prior = group_chain[-1][1] if group_chain else cursor
@@ -467,14 +471,16 @@ async def search_page(phone, keyword, cursor, reserve, can_continue, *, prepare=
                 if group_chain and not candidates and error is None:
                     recovered = {link["url"]: link for page_links, _ in group_chain for link in page_links}
                     return list(recovered.values()), group_chain[-1][1]
-                if len(candidates) == 1 and error is None:
+                if len(candidates) == 1 and not group_chain and error is None:
                     return candidates[0]
                 if response:
                     diagnostic = {**response, "candidates": len(candidates)}
                     if diagnostic != previous_diagnostic:
                         await reserve({**cursor, "inflight": True, "pending": pending, "response": diagnostic})
                         previous_diagnostic = diagnostic
-                    if (action == "filter" and not candidates and error == "group_filter_unconfirmed"
+                    if (not candidates and not group_chain
+                            and (action == "query" and error == "group_filter_missing"
+                                 or action == "filter" and error == "group_filter_unconfirmed")
                             and reply_timeout.when() - asyncio.get_running_loop().time() > REPLY_POLL_INTERVAL):
                         await asyncio.sleep(REPLY_POLL_INTERVAL)
                         continue

@@ -508,6 +508,7 @@ def router(path=WEB_DB, sessions=None, *, dispatch_ready=None):
         async with sessions() as db:
             run = await displayed_bot_run(db, history=history)
             stats = await asyncio.to_thread(bot_stats, path, run.id if run else None, HISTORY_PROVIDER if history else BOT_PROVIDER)
+            totals = None if history else await asyncio.to_thread(bot_stats, path, None, BOT_PROVIDER, HISTORY_PROVIDER)
             cursor = await asyncio.to_thread(bot_cursor, path, bot_token(run, position=0 if history else None)) if run else {}
             dialog = await asyncio.to_thread(bot_cursor, path, f"bot-dialog:{run.account_id}") if run else {}
             quota = await asyncio.to_thread(bot_cursor, path, f"bot-quota:{run.account_id}") if run and not history else {}
@@ -539,7 +540,7 @@ def router(path=WEB_DB, sessions=None, *, dispatch_ready=None):
                     if restriction and not restriction.recovered_at:
                         execution.update(wait_reason="account_cooldown",
                                          retry_at=restriction.retry_at.replace(tzinfo=timezone.utc))
-            return {**stats, **execution, "id": run.id if run else None, "state": run.status if run else "stopped",
+            return {**stats, **execution, "totals": totals, "id": run.id if run else None, "state": run.status if run else "stopped",
                     "account_id": run.account_id if run else None,
                     "preset_id": run.filters.get(AUTOMATIC_PRESET) if run else None,
                     "next_action": action, "last_action_at": cursor.get("last_action_at"),
@@ -636,7 +637,12 @@ def router(path=WEB_DB, sessions=None, *, dispatch_ready=None):
                     dialog = await asyncio.to_thread(bot_cursor, path, f"bot-dialog:{account}")
                     action = bot_action(cursor, dialog)
                     scheduled = bot_schedule_status(existing) if existing else None
-                    if (action and not grant and not (scheduled and scheduled["confirmed"] and scheduled["valid_until"] > now())
+                    # A saved page can already have an edited or newer response. The worker
+                    # checks the dialog before asking for permission to perform another action.
+                    can_read_saved_page = cursor.get("phase") in {"filter", "groups"} and (
+                        cursor.get("message") and cursor.get("signature"))
+                    if (action and not can_read_saved_page and not grant
+                            and not (scheduled and scheduled["confirmed"] and scheduled["valid_until"] > now())
                             and not documented_action(document, action)
                             and not (document and action == "start" and documented_action(document, "query"))):
                         raise HTTPException(409, "Для наступної дії бракує чинних умов сервісу або підтвердженої межі витрати квоти")
@@ -1253,14 +1259,14 @@ def can_skip_bot_word(run, cursor):
                 and (cursor.get("inflight") or cursor.get("error")))
 
 
-def bot_stats(path, run_id, provider=BOT_PROVIDER):
+def bot_stats(path, run_id, provider=BOT_PROVIDER, additional_provider=None):
     with closing(connect(path)) as db:
         row = db.execute("""SELECT count(DISTINCT c.fingerprint), coalesce(sum(c.added),0),
             coalesce(sum(c.duplicate),0), count(DISTINCT p.username)
             FROM request r JOIN web_candidate c ON c.request_id=r.id
             LEFT JOIN pending p ON p.request_id=r.id AND p.username=c.name COLLATE NOCASE
-            WHERE r.provider=? AND r.cycle LIKE ?""",
-                         (provider, f"bot:{run_id}:%")).fetchone()
+            WHERE r.provider IN (?,?) AND r.cycle LIKE ?""",
+                         (provider, additional_provider, "bot:%" if run_id is None else f"bot:{run_id}:%")).fetchone()
     return dict(zip(("found", "new_groups", "duplicates", "queued"), row))
 
 
@@ -1299,7 +1305,8 @@ def record_bot_quota(path, token, observation, *, ceiling=None, action=None, sea
             searches, search_limit = observation["searches"]
             pages, page_limit = observation["pages_viewed"]
             subscription = observation.get("subscription", "").casefold()
-            if (search_limit, page_limit) != (10, 100) or subscription not in ("", "free", "free plan"):
+            if ((search_ceiling is None and (search_limit, page_limit) != (10, 100))
+                    or subscription not in ("", "free", "free plan")):
                 raise BotProtocolError("bot_action_permission_required")
             search_ceiling = int(action == "query") if search_ceiling is None else search_ceiling
             if search_limit - searches < search_ceiling or page_limit - pages < ceiling:
@@ -1406,12 +1413,9 @@ async def run_bot_page(db, task_id, run, phone, target, filters, *, path=None, c
     grant = run.filters.get("_bot_schedule")
     use_settings = run.filters.get("_bot_use_settings", False)
     settings_token = bot_settings_key(run.filters.get(AUTOMATIC_PRESET), run.account_id)
-    deadline = datetime.fromisoformat(grant["valid_until"]) if grant and not use_settings else None
     await db.rollback()
 
     async def can_continue():
-        if deadline and now() >= deadline:
-            raise BotProtocolError("bot_grant_expired")
         active = await db.scalar(select(GroupSearchRun.id).where(
             GroupSearchRun.id == run_id, GroupSearchRun.task_id == task_id,
             GroupSearchRun.status == "running", automation_allowed(),
@@ -1467,8 +1471,6 @@ async def run_bot_page(db, task_id, run, phone, target, filters, *, path=None, c
     if not cursor.get("done"):
         history_step = "history_read"
         try:
-            if deadline and now() >= deadline:
-                raise BotProtocolError("bot_grant_expired")
             if cursor.get("blocked"):
                 raise BotProtocolError(cursor["error"])
             if history:

@@ -808,6 +808,9 @@ export default function GroupSearchPage({ apiUrl }) {
       {bot.data?.next_action && <p>Наступна дія · {botActions[bot.data.next_action]}</p>}
       {bot.data && <p>{displayStatus(bot.data.state)} · Запити {bot.data.position}/{bot.data.queries} ·
         Знайдено унікальних імен {bot.data.found} · Нових груп {bot.data.new_groups} · Повторів {bot.data.duplicates}</p>}
+      {bot.data?.totals && <p>Усі запуски й імпорт історії · Унікальних імен {bot.data.totals.found} ·
+        Нових кандидатів {bot.data.totals.new_groups} · Повторів {bot.data.totals.duplicates} ·
+        Зараз у черзі {bot.data.totals.queued}</p>}
       {bot.data?.keyword && <p>Поточне слово: {bot.data.keyword} · Сторінка {bot.data.page}/{bot.data.total_pages ?? 'невідомо'}
         {' · '}Ліміт {bot.data.page_limit}</p>}
       {bot.data?.wait_reason === 'telegram_cooldown' && <p role="status">

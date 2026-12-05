@@ -91,6 +91,10 @@ class GroupDiscoveryTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(no_grant["user_confirmed"])
             self.assertFalse(no_grant["action_permission_confirmed"])
             await self.api(web_client, "POST", "/web/bot/start", 409, json=payload)
+            checkpoint.update(message=42, signature="fixture")
+            bot_cursor(web, token, checkpoint)
+            self.assertEqual((await self.api(web_client, "POST", "/web/bot/start", json=payload)).json(), {"id": 31})
+            await self.api(web_client, "POST", "/web/bot/pause")
             settings["grant"] = {"evidence": "https://example.test/permission",
                                  "valid_until": (now() + timedelta(hours=1)).isoformat(),
                                  "page_cost": {"next": 0}, "search_cost": {"next": 0}}
@@ -526,6 +530,8 @@ class GroupDiscoveryTests(unittest.IsolatedAsyncioTestCase):
             await self.api(web_client, "GET", "/web/bot/usernames", 204)
             state = (await self.api(web_client, "GET", "/web/bot")).json()
             self.assertEqual((state["found"], state["duplicates"], state["position"]), (2, 1, 2))
+            self.assertEqual((state["totals"]["found"], state["totals"]["duplicates"], state["totals"]["queued"]),
+                             (2, 1, 2))
             async with self.sessions() as db:
                 finished = await db.get(GroupSearchRun, state["id"])
                 checkpoint = bot_cursor(web, bot_token(finished, position=0))
@@ -1560,6 +1566,36 @@ class MetadataTests(unittest.TestCase):
 
 
 class TelegramAdapterTests(unittest.IsolatedAsyncioTestCase):
+    async def test_pending_query_waits_for_group_filter_to_appear(self):
+        from parser_search_bot import search_page
+        from telethon.tl.types import InlineButtonTypeCallback, ReplyInlineMarkup
+
+        outgoing = SimpleNamespace(id=20, out=True, raw_text="fixture")
+        incomplete = SimpleNamespace(id=21, out=False, raw_text="Page 1/2", buttons=[],
+                                     get_entities_text=lambda _: [])
+        ready = SimpleNamespace(**{**vars(incomplete), "reply_markup": ReplyInlineMarkup([
+            KeyboardButtonRow([KeyboardButton("Groups", InlineButtonTypeCallback(b"groups"))]),
+        ])})
+        fake = AsyncMock()
+        fake.is_user_authorized.return_value = True
+        fake.get_messages.side_effect = [[outgoing, incomplete], [outgoing, ready]]
+        cursor = {"inflight": True, "pending": {"action": "query", "threshold": 20}}
+        with patch("parser_search_bot.TelegramClient", return_value=fake), patch(
+                "parser_search_bot.REPLY_POLL_INTERVAL", 0):
+            links, page = await search_page("000911", "fixture", cursor, AsyncMock(), AsyncMock(return_value=True))
+        self.assertEqual((links, page["phase"], page["message"]), ([], "filter", 21))
+        fake.send_message.assert_not_awaited()
+
+    def test_explicit_action_budget_uses_observed_quota_limits(self):
+        from parser_web_api import record_bot_quota
+
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "quota.db"
+            init_web(path)
+            observation = {"message_id": 42, "searches": [11, 12], "pages_viewed": [149, 150]}
+            record_bot_quota(path, "bot-quota:1", observation, ceiling=1, action="query", search_ceiling=1)
+            self.assertEqual(bot_cursor(path, "bot-quota:1")["reserved_after"], 42)
+
     async def test_reply_keyboard_next_can_resume_without_repeating_the_button_text(self):
         from parser_search_bot import search_page, signature
         from telethon.tl.types import ButtonTypeDefault, ReplyKeyboardMarkup
