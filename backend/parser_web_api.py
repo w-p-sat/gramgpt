@@ -1598,19 +1598,48 @@ def bot_cursor(path, token, state=None):
 
 
 def record_bot_quota(path, token, observation, *, ceiling=None, action=None, search_ceiling=None,
-                     live_page_balance=False):
+                     live_page_balance=False, bounds=None, validate_only=False, checkpoint=None, inline_next=False):
     with closing(connect(path)) as db, db:
         db.execute("BEGIN IMMEDIATE")
         row = db.execute("SELECT state FROM bot_search_cursor WHERE token=?", (token,)).fetchone()
         state = json.loads(row[0]) if row else {}
         previous = state.get("observation", {})
         if observation["message_id"] > previous.get("message_id", 0):
+            estimates = state.pop("local_spend", None)
+            learned_spend = state.pop("learned_spend", False)
+            sample = state.pop("next_sample", None)
+            if previous:
+                counters = ("searches", "pages_viewed")
+                deltas = [observation[key][0] - previous[key][0] for key in counters]
+                same_limits = all(observation[key][1] == previous[key][1] for key in counters)
+                if same_limits and min(deltas) >= 0:
+                    if estimates is not None and (
+                        (learned_spend and deltas != estimates)
+                        or any(actual > bound for actual, bound in zip(deltas, estimates))
+                    ):
+                        state["local_cost_conflict"] = True
+                        state.pop("next_cost", None)
+                    if (sample and sample.get("confirmed") and sample["my"] == previous["message_id"]
+                            and estimates is None and deltas[1] > 0):
+                        learned = state.get("next_cost", {})
+                        state["next_cost"] = {"cost": deltas, "count": (
+                            learned.get("count", 0) + 1 if learned.get("cost") == deltas else 1)}
+                        if state["next_cost"]["count"] >= 2:
+                            state.pop("local_cost_conflict", None)
+                else:
+                    state.pop("next_cost", None)
             state["observation"] = observation
         if observation["message_id"] > state.get("refresh_after", observation["message_id"]):
             state.pop("refresh_after", None)
         if action:
-            if (observation != state.get("observation") or
-                    observation["message_id"] <= state.get("reserved_after", 0)):
+            reused = observation["message_id"] <= state.get("reserved_after", 0)
+            spend = state.get("local_spend")
+            learned = state.get("next_cost", {})
+            learned_bounds = bounds is None and inline_next and learned.get("count", 0) >= 2
+            if learned_bounds:
+                bounds = learned["cost"]
+            measured = bounds is not None and not state.get("local_cost_conflict")
+            if observation != state.get("observation") or (reused and (not measured or spend is None)):
                 raise BotProtocolError("bot_quota_refresh_required")
             searches, search_limit = observation["searches"]
             pages, page_limit = observation["pages_viewed"]
@@ -1618,7 +1647,15 @@ def record_bot_quota(path, token, observation, *, ceiling=None, action=None, sea
             if ((not live_page_balance and search_ceiling is None and (search_limit, page_limit) != (10, 100))
                     or subscription not in ("", "free", "free plan")):
                 raise BotProtocolError("bot_action_permission_required")
-            if live_page_balance:
+            if reused:
+                searches += spend[0]
+                pages += spend[1]
+                if ((bounds[0] and searches + bounds[0] >= search_limit)
+                        or (bounds[1] and pages + bounds[1] >= page_limit)):
+                    raise BotProtocolError("bot_quota_refresh_required")
+            if measured:
+                sufficient = searches + bounds[0] <= search_limit and pages + bounds[1] <= page_limit
+            elif live_page_balance:
                 # The service accounts for the callback. Require positive capacity without
                 # assigning a local cost to the button.
                 sufficient = pages < page_limit and (action != "query" or searches < search_limit)
@@ -1627,8 +1664,47 @@ def record_bot_quota(path, token, observation, *, ceiling=None, action=None, sea
                 sufficient = search_limit - searches >= search_ceiling and page_limit - pages >= ceiling
             if not sufficient:
                 raise BotProtocolError("bot_quota_exhausted")
-            state["reserved_after"] = observation["message_id"]
+            if not validate_only:
+                state["reserved_after"] = observation["message_id"]
+                state.pop("next_sample", None)
+                if measured:
+                    prior = spend if reused else (0, 0)
+                    state["local_spend"] = [prior[0] + bounds[0], prior[1] + bounds[1]]
+                    state["learned_spend"] = learned_bounds or (reused and state.get("learned_spend", False))
+                else:
+                    state.pop("local_spend", None)
+                    state.pop("learned_spend", None)
+                    if inline_next and checkpoint:
+                        state["next_sample"] = {"token": checkpoint[0], "my": observation["message_id"]}
         db.execute("INSERT OR REPLACE INTO bot_search_cursor VALUES(?,?)", (token, json.dumps(state)))
+        if checkpoint:
+            db.execute("INSERT OR REPLACE INTO bot_search_cursor VALUES(?,?)",
+                       (checkpoint[0], json.dumps(checkpoint[1])))
+
+
+def confirm_bot_quota_sample(path, quota_token, token):
+    with closing(connect(path)) as db, db:
+        db.execute("BEGIN IMMEDIATE")
+        row = db.execute("SELECT state FROM bot_search_cursor WHERE token=?", (quota_token,)).fetchone()
+        state = json.loads(row[0]) if row else {}
+        sample = state.get("next_sample")
+        if sample and sample["token"] == token:
+            sample["confirmed"] = True
+            db.execute("UPDATE bot_search_cursor SET state=? WHERE token=?", (json.dumps(state), quota_token))
+
+
+def invalidate_bot_local_quota(path, quota_token):
+    with closing(connect(path)) as db, db:
+        db.execute("BEGIN IMMEDIATE")
+        row = db.execute("SELECT state FROM bot_search_cursor WHERE token=?", (quota_token,)).fetchone()
+        if not row:
+            return
+        state = json.loads(row[0])
+        for field in ("local_spend", "learned_spend", "next_sample"):
+            state.pop(field, None)
+        if observation := state.get("observation"):
+            state["reserved_after"] = observation["message_id"]
+        db.execute("UPDATE bot_search_cursor SET state=? WHERE token=?", (json.dumps(state), quota_token))
 
 
 def reserve_quota_refresh(path, token, message_id, *, rejected=False, field="refresh_after"):
@@ -1636,11 +1712,13 @@ def reserve_quota_refresh(path, token, message_id, *, rejected=False, field="ref
         db.execute("BEGIN IMMEDIATE")
         row = db.execute("SELECT state FROM bot_search_cursor WHERE token=?", (token,)).fetchone()
         state = json.loads(row[0]) if row else {}
+        observed_id = state.get("observation", {}).get("message_id", 0)
         if rejected:
             if state.get(field) != message_id:
                 return False
             state.pop(field)
-        elif field in state:
+        elif field in state or (field == "refresh_after" and observed_id >= message_id
+                                 and (observed_id > message_id or observed_id > state.get("reserved_after", 0))):
             return False
         else:
             state[field] = message_id
@@ -1662,7 +1740,7 @@ def save_bot_keyboard(path, token, keyboard):
 
 
 async def authorize_bot_action(client, peer, action, path, token, grant, *, can_continue=None,
-                               native_action=False):
+                               native_action=False, defer_reservation=False, inline_next=False):
     if native_action and action == "start":
         return
     live_page_balance = native_action or (action == "next" and bool(
@@ -1680,6 +1758,9 @@ async def authorize_bot_action(client, peer, action, path, token, grant, *, can_
         ceiling = (grant or {}).get("page_cost_ceiling")
     if ceiling is None and not live_page_balance:
         raise BotProtocolError("bot_action_permission_required")
+    bounds = None
+    if grant and action in grant.get("page_cost", {}) and action in grant.get("search_cost", {}):
+        bounds = (grant["search_cost"][action], grant["page_cost"][action])
     latest = await client.get_messages(peer, limit=1)
     observation = my_quota(latest[0]) if latest else None
     if latest and not observation and service_limited(latest[0]):
@@ -1688,6 +1769,17 @@ async def authorize_bot_action(client, peer, action, path, token, grant, *, can_
         await asyncio.to_thread(record_bot_quota, path, token, observation)
     if not live_page_balance and ceiling == 0 and search_ceiling == 0:
         return
+    quota_args = {"ceiling": ceiling, "action": action, "search_ceiling": search_ceiling,
+                  "live_page_balance": live_page_balance, "bounds": bounds,
+                  "inline_next": native_action and inline_next}
+    if observation:
+        try:
+            await asyncio.to_thread(record_bot_quota, path, token, observation,
+                                    validate_only=defer_reservation, **quota_args)
+            return (observation, quota_args) if defer_reservation else None
+        except BotProtocolError as error:
+            if str(error) != "bot_quota_refresh_required":
+                raise
     previous = await asyncio.to_thread(bot_cursor, path, token)
     if (can_continue and (native_action or (grant or {}).get("free_quota_refresh"))
             and (not observation or observation["message_id"] <= previous.get("reserved_after", 0))):
@@ -1706,13 +1798,13 @@ async def authorize_bot_action(client, peer, action, path, token, grant, *, can_
             keyboard_state=previous.get("keyboard"), save_keyboard=save_keyboard,
             # /start can reset an active result. Only recover the menu between phrases.
             restore_menu=reserve_menu if native_action and action == "query" else None,
-            menu_pending_after=previous.get("menu_after"))
+            menu_pending_after=previous.get("menu_after"), newer_than=previous.get("reserved_after", 0))
         await asyncio.to_thread(record_bot_quota, path, token, observation)
     if not observation:
         raise BotProtocolError("bot_quota_refresh_required")
     await asyncio.to_thread(record_bot_quota, path, token, observation,
-                            ceiling=ceiling, action=action, search_ceiling=search_ceiling,
-                            live_page_balance=live_page_balance)
+                            validate_only=defer_reservation, **quota_args)
+    return (observation, quota_args) if defer_reservation else None
 
 
 def store_bot_page(path, catalog, token, keyword, links, cursor, target, filters, provider=BOT_PROVIDER):
@@ -1848,6 +1940,8 @@ async def run_bot_page(db, task_id, run, phone, target, filters, *, path=None, c
     use_settings = run.filters.get("_bot_use_settings", False)
     quota_retry = run.counters.get("bot_quota_retry")
     settings_token = bot_settings_key(run.filters.get(AUTOMATIC_PRESET), run.account_id)
+    quota_plan = None
+    quota_committed = False
     await db.rollback()
 
     async def can_continue():
@@ -1863,12 +1957,21 @@ async def run_bot_page(db, task_id, run, phone, target, filters, *, path=None, c
         return active is not None
 
     async def reserve(state):
+        nonlocal quota_plan, quota_committed
+        if quota_plan is not None:
+            observation, quota_args = quota_plan
+            await asyncio.to_thread(record_bot_quota, path, quota_token, observation,
+                                    checkpoint=(token, state), **quota_args)
+            quota_plan = None
+            quota_committed = True
+            return
         await asyncio.to_thread(bot_cursor, path, token, state)
 
     async def observe_quota(observation):
         await asyncio.to_thread(record_bot_quota, path, quota_token, observation)
 
-    async def authorize_action(client, peer, action):
+    async def authorize_action(client, peer, action, *, inline_next=False):
+        nonlocal quota_plan
         document = None
         if use_settings:
             current = await asyncio.to_thread(bot_cursor, path, settings_token)
@@ -1876,8 +1979,9 @@ async def run_bot_page(db, task_id, run, phone, target, filters, *, path=None, c
                 raise BotProtocolError("bot_user_confirmation_required")
             document = current_action_grant(current)
             if native_bot_action_allowed(current, action):
-                await authorize_bot_action(client, peer, action, path, quota_token, document,
-                                           can_continue=can_continue, native_action=True)
+                quota_plan = await authorize_bot_action(client, peer, action, path, quota_token, document,
+                                                       can_continue=can_continue, native_action=True,
+                                                       defer_reservation=action != "start", inline_next=inline_next)
                 return
         if documented_action(document, action):
             async def document_is_current():
@@ -1888,13 +1992,16 @@ async def run_bot_page(db, task_id, run, phone, target, filters, *, path=None, c
                     raise BotProtocolError("bot_action_permission_required")
                 return True
 
-            await authorize_bot_action(client, peer, action, path, quota_token, document, can_continue=document_is_current)
+            quota_plan = await authorize_bot_action(client, peer, action, path, quota_token, document,
+                                                   can_continue=document_is_current,
+                                                   defer_reservation=action != "start")
             if not await document_is_current():
                 raise GroupSearchInterrupted()
         else:
             if grant and now() >= datetime.fromisoformat(grant["valid_until"]):
                 raise BotProtocolError("bot_grant_expired")
-            await authorize_bot_action(client, peer, action, path, quota_token, grant)
+            quota_plan = await authorize_bot_action(client, peer, action, path, quota_token, grant,
+                                                   defer_reservation=action != "start")
 
     async def prepare(client, peer):
         async def save(state):
@@ -1909,6 +2016,8 @@ async def run_bot_page(db, task_id, run, phone, target, filters, *, path=None, c
                              authorize_action=authorize_action)
 
     cursor = await asyncio.to_thread(bot_cursor, path, token)
+    previous_pages = cursor.get("pages", 0)
+    previous_inflight = bool(cursor.get("inflight"))
     if quota_retry and quota_retry == cursor.get("quota_checked_at") and bot_quota_retry_at(cursor, 1):
         cursor.pop("blocked", None)
         cursor.pop("error", None)
@@ -1936,6 +2045,11 @@ async def run_bot_page(db, task_id, run, phone, target, filters, *, path=None, c
                 cursor["last_action_at"] = now().isoformat()
             await asyncio.to_thread(store_bot_page, path, catalog, token, keyword, links, cursor, target, filters,
                                     HISTORY_PROVIDER if history else BOT_PROVIDER)
+            if not history and cursor.get("pages", 0) > previous_pages:
+                if cursor["pages"] == previous_pages + 1 and (quota_committed or previous_inflight):
+                    await asyncio.to_thread(confirm_bot_quota_sample, path, quota_token, token)
+                elif not quota_committed and not previous_inflight:
+                    await asyncio.to_thread(invalidate_bot_local_quota, path, quota_token)
             if cursor.get("blocked"):
                 raise BotProtocolError(cursor["error"])
         except GroupSearchInterrupted:

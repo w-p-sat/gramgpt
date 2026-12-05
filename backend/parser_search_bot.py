@@ -142,7 +142,7 @@ async def restore_reply_menu(client, peer, messages, reserve, can_continue, pend
 
 
 async def refresh_quota(client, peer, reserve, can_continue, *, pending_after=None, keyboard_state=None,
-                        save_keyboard=None, restore_menu=None, menu_pending_after=None):
+                        save_keyboard=None, restore_menu=None, menu_pending_after=None, newer_than=0):
     from group_discovery_telegram import GroupSearchInterrupted
 
     messages = await client.get_messages(peer, limit=KEYBOARD_LOOKBACK)
@@ -151,6 +151,10 @@ async def refresh_quota(client, peer, reserve, can_continue, *, pending_after=No
     incoming = next((message for message in messages if not message.out), None)
     if incoming and not my_quota(incoming) and service_limited(incoming):
         raise BotProtocolError("service_limit")
+    # A reply may have arrived after the caller inspected the dialog or while
+    # another worker was waiting for My.
+    if messages[0].id > max(newer_than, pending_after or 0) and (observation := my_quota(messages[0])):
+        return observation
     checkpoint = pending_after
     if checkpoint is None:
         keyboard = await sync_reply_keyboard(client, peer, messages, keyboard_state or {})
@@ -481,7 +485,7 @@ async def search_page(phone, keyword, cursor, reserve, can_continue, *, prepare=
                 latest = await client.get_messages(peer, limit=1)
                 pending["after"] = max((message.id for message in latest), default=0)
             if authorize_action:
-                await authorize_action(client, peer, action)
+                await authorize_action(client, peer, action, inline_next=action == "next" and "signature" in pending)
             if not await can_continue():
                 raise GroupSearchInterrupted
             await reserve({**cursor, "inflight": True, "pending": pending})

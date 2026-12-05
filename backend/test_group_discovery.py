@@ -602,7 +602,7 @@ class GroupDiscoveryTests(unittest.IsolatedAsyncioTestCase):
                 patch("parser_search_bot.TelegramClient", return_value=fake),
                 patch("parser_search_bot.ACTION_DELAY", 0),
             ):
-                with patch("parser_web_api.authorize_bot_action", new_callable=AsyncMock):
+                with patch("parser_web_api.authorize_bot_action", new_callable=AsyncMock, return_value=None):
                     await self.api(web_client, "POST", "/web/bot/start",
                                    json={"authorized": True, "check_permissions": True, "pages": 10})
                     await client.post("/api/coordinator/start")
@@ -1652,6 +1652,68 @@ class MetadataTests(unittest.TestCase):
 
 
 class TelegramAdapterTests(unittest.IsolatedAsyncioTestCase):
+    async def test_uncommitted_action_reuses_my_and_only_one_writer_can_refresh(self):
+        from parser_web_api import authorize_bot_action, record_bot_quota, reserve_quota_refresh
+        from parser_search_bot import my_quota
+
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "quota.db"
+            init_web(path)
+            token = "bot-quota:1"
+            result = SimpleNamespace(id=42, out=False, raw_text="Searches: 1/10\nPages Viewed: 5/100")
+            client = AsyncMock()
+            client.get_messages.return_value = [result]
+            plans = [await authorize_bot_action(client, "bot", "query", path, token, None,
+                                                native_action=True, defer_reservation=True) for _ in range(2)]
+            self.assertEqual(plans[0], plans[1])
+            self.assertNotIn("reserved_after", bot_cursor(path, token))
+            observation, options = plans[0]
+            record_bot_quota(path, token, observation, checkpoint=("query-checkpoint", {"inflight": True}), **options)
+            self.assertEqual(bot_cursor(path, token)["reserved_after"], 42)
+            self.assertTrue(bot_cursor(path, "query-checkpoint")["inflight"])
+            races = await asyncio.gather(*(asyncio.to_thread(reserve_quota_refresh, path, token, 42) for _ in range(2)))
+            self.assertCountEqual(races, [True, False])
+            result.id = 44
+            record_bot_quota(path, token, my_quota(result))
+            self.assertFalse(reserve_quota_refresh(path, token, 42))
+            client.send_message.assert_not_awaited()
+
+            other = AsyncMock()
+            sent_my = SimpleNamespace(id=45, out=True, raw_text="👤My")
+            fresh_reply = SimpleNamespace(id=46, out=False, raw_text="Searches: 1/10\nPages Viewed: 5/100")
+            other.get_messages.side_effect = [[sent_my], [fresh_reply, sent_my]]
+            await authorize_bot_action(other, "bot", "query", path, token, None,
+                                       can_continue=AsyncMock(return_value=True), native_action=True)
+            self.assertEqual(bot_cursor(path, token)["reserved_after"], 46)
+            other.send_message.assert_not_awaited()
+
+    def test_inline_page_cost_is_observed_and_disagreement_disables_reuse(self):
+        from parser_search_bot import BotProtocolError
+        from parser_web_api import confirm_bot_quota_sample, record_bot_quota
+
+        def quota(message, pages):
+            return {"message_id": message, "searches": [1, 10], "pages_viewed": [pages, 100]}
+
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "quota.db"
+            init_web(path)
+            token = "bot-quota:1"
+            params = {"action": "next", "live_page_balance": True, "inline_next": True}
+            for message, pages in ((50, 90), (52, 92)):
+                record_bot_quota(path, token, quota(message, pages), checkpoint=("page", {}), **params)
+                confirm_bot_quota_sample(path, token, "page")
+            current = quota(54, 94)
+            record_bot_quota(path, token, current, checkpoint=("page", {}), **params)
+            record_bot_quota(path, token, current, checkpoint=("page", {}), **params)
+            self.assertEqual(bot_cursor(path, token)["local_spend"], [0, 4])
+            with self.assertRaisesRegex(BotProtocolError, "bot_quota_refresh_required"):
+                record_bot_quota(path, token, current, **params)
+            changed = quota(56, 99)
+            record_bot_quota(path, token, changed, **params)
+            self.assertTrue(bot_cursor(path, token)["local_cost_conflict"])
+            with self.assertRaisesRegex(BotProtocolError, "bot_quota_refresh_required"):
+                record_bot_quota(path, token, changed, **params)
+
     async def test_reply_keyboard_persists_across_history_pages_and_restart(self):
         from parser_web_api import authorize_bot_action
         from telethon.tl.types import ButtonTypeDefault, ReplyKeyboardMarkup
@@ -1859,7 +1921,7 @@ class TelegramAdapterTests(unittest.IsolatedAsyncioTestCase):
         request = fake.await_args.args[0]
         self.assertIsInstance(request, GetBotCallbackAnswerRequest)
         self.assertEqual((request.peer, request.msg_id, request.data), ("bot", 40, b"next"))
-        authorize.assert_awaited_once_with(fake, "bot", "next")
+        authorize.assert_awaited_once_with(fake, "bot", "next", inline_next=True)
         self.assertEqual(reserve.await_args.args[0]["pending"]["threshold"], 40)
         fake.send_message.assert_not_awaited()
 
