@@ -1,5 +1,6 @@
 import asyncio
 import json
+import sqlite3
 import subprocess
 import sys
 import unittest
@@ -1032,6 +1033,93 @@ class GroupDiscoveryTests(unittest.IsolatedAsyncioTestCase):
         with closing(connect(web)) as db:
             self.assertIsNone(db.execute("SELECT run_id FROM pending WHERE username='late_evidence'").fetchone()[0])
             self.assertEqual(db.execute("SELECT count(*) FROM candidate_completion").fetchone()[0], 0)
+
+    async def test_verification_pool_runs_above_ordinary_dispatch_limit(self):
+        from group_discovery_service import GroupDiscovery
+        from parser_web_api import verification_state
+
+        coordinator = fixtures.main.account_coordinator
+        discovery = GroupDiscovery(coordinator)
+        web = self.catalog.with_name("parallel_verification.db")
+        init_web(web)
+        configure_web({"verification_accounts": [1, 2, 3, 4]}, web)
+        verification_state(web, "running")
+        started = set()
+        available_started = asyncio.Event()
+        recovered_started = asyncio.Event()
+        finish = asyncio.Event()
+
+        async def lookup(phone, *, username, **kwargs):
+            self.assertNotIn(phone, {account for account, _ in started})
+            self.assertNotIn(username, {name for _, name in started})
+            started.add((phone, username))
+            if len(started) == 3:
+                available_started.set()
+            if phone == "000004":
+                recovered_started.set()
+            await finish.wait()
+            return []
+
+        async def prepare(db, settings, slots):
+            await discovery.prepare(db, settings, None, verification_only=True)
+
+        self.search.side_effect = lookup
+        async with self.backend():
+            async with self.sessions() as db:
+                db.add_all(TelegramAccount(id=i, name=f"Fixture {i}", phone=f"{i:06}", status="connected")
+                           for i in range(1, 5))
+                db.add(CoordinatorRestriction(scope="account", subject_id=4, operation="", reason="rate_limit",
+                                              retry_at=(now() + timedelta(minutes=5)).replace(tzinfo=None)))
+                await db.commit()
+            with closing(connect(web)) as local, local:
+                local.execute("""INSERT INTO request(id,provider,query,at,cycle,status)
+                    VALUES(1,'wikimedia','fixture',?,'fixture','ok')""", (now().isoformat(),))
+                local.executemany("INSERT INTO pending(request_id,username) VALUES(1,?)",
+                                  ((f"fixture_group_{i}",) for i in range(3)))
+            with closing(sqlite3.connect(web)) as locked:
+                locked.execute("BEGIN IMMEDIATE")
+                await reconcile(self.sessions, web, self.catalog, batch_limit=None)
+                async with self.sessions() as db:
+                    self.assertEqual(await db.scalar(select(func.count()).select_from(GroupSearchRun)), 0)
+                locked.rollback()
+            await reconcile(self.sessions, web, self.catalog, batch_limit=None)
+            # Keep one pre-pool batch in the legacy slot to exercise migration-free expansion.
+            with closing(connect(web)) as local, local:
+                run_id, started_at = local.execute(
+                    "SELECT run_id, started_at FROM verification_batch ORDER BY run_id LIMIT 1",
+                ).fetchone()
+                local.execute("UPDATE config SET run_id=? WHERE id=1", (run_id,))
+                local.execute("UPDATE candidate_verification SET run_started_at=? WHERE id=1", (started_at,))
+                local.execute("DELETE FROM verification_batch WHERE run_id=?", (run_id,))
+            self.assertEqual(coordinator.get_settings()["task_concurrency"], 2)
+            try:
+                with closing(sqlite3.connect(web)) as locked:
+                    locked.execute("BEGIN IMMEDIATE")
+                    await coordinator.start_dispatch(self.sessions, {"group_search": discovery.search_task}, prepare=prepare,
+                                                     parallel_verification=True)
+                    await asyncio.wait_for(available_started.wait(), timeout=12)
+                    locked.rollback()
+                self.assertEqual({phone for phone, _ in started}, {"000001", "000002", "000003"})
+                with closing(connect(web)) as local, local:
+                    local.execute("INSERT INTO pending(request_id,username) VALUES(1,'fixture_group_3')")
+                with patch("coordinator_service.check_telegram_account", new_callable=AsyncMock) as check:
+                    check.return_value = {"connected": True}
+                    async with self.sessions() as db:
+                        await db.execute(update(CoordinatorRestriction).where(CoordinatorRestriction.subject_id == 4)
+                                         .values(retry_at=now().replace(tzinfo=None) - timedelta(seconds=1)))
+                        await db.commit()
+                    async with asyncio.timeout(12):
+                        while not recovered_started.is_set():
+                            await reconcile(self.sessions, web, self.catalog, batch_limit=None)
+                            await asyncio.sleep(.2)
+                    check.assert_awaited_once_with("000004")
+                self.assertEqual(len(started), 4)
+            finally:
+                finish.set()
+                await coordinator.stop_dispatch()
+            await reconcile(self.sessions, web, self.catalog, batch_limit=None)
+            with closing(connect(web)) as local:
+                self.assertEqual(local.execute("SELECT count(*) FROM candidate_completion").fetchone()[0], 4)
 
     async def test_verification_dispatch_with_paused_manual_search_and_large_pool(self):
         from time import process_time

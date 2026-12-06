@@ -248,7 +248,7 @@ class AccountCoordinator:
 
     async def claim_task(
         self, db: AsyncSession, task_types: tuple[TaskType, ...] | None = None, *, lease_owner: str | None = None,
-        settings: dict | None = None,
+        settings: dict | None = None, parallel_verification: bool = False,
     ) -> CoordinatorTask | None:
         if settings is None:
             settings = await asyncio.to_thread(self.get_settings)
@@ -346,9 +346,14 @@ class AccountCoordinator:
             .limit(1)
             .scalar_subquery()
         )
-        running_count = select(func.count()).select_from(CoordinatorTask).where(
-            CoordinatorTask.status == "running",
-        ).correlate(None).scalar_subquery()
+        verification = and_(CoordinatorTask.task_type == "group_search",
+                            CoordinatorTask.module.is_("verification"))
+        running = select(func.count()).select_from(CoordinatorTask).where(CoordinatorTask.status == "running")
+        if parallel_verification:
+            running = running.where(~verification)
+        capacity = running.correlate(None).scalar_subquery() < settings["task_concurrency"]
+        if parallel_verification:
+            capacity = or_(capacity, verification)
         active_schedule = select(CoordinatorSchedule.id).where(
             CoordinatorSchedule.id == CoordinatorTask.schedule_id,
             or_(CoordinatorSchedule.enabled.is_(True), CoordinatorSchedule.interval_seconds.is_(None)),
@@ -366,7 +371,7 @@ class AccountCoordinator:
                 or_(and_(CoordinatorTask.schedule_id.is_(None), CoordinatorTask.targeted.is_(False)),
                     active_schedule, CoordinatorTask.task_type == "group_search"),
                 or_(CoordinatorTask.task_type.not_in(("monitoring", "publication", "parser_read")), ~exclusive_source_busy),
-                running_count < settings["task_concurrency"],
+                capacity,
                 or_(CoordinatorTask.task_type != "publication", mailing_task_capacity()),
                 candidate_account.is_not(None),
             )
@@ -576,6 +581,7 @@ class AccountCoordinator:
 
     async def start_dispatch(
         self, sessions: async_sessionmaker, handlers: dict[TaskType, TaskHandler], *, prepare=None,
+        parallel_verification: bool = False,
     ) -> bool:
         if self.dispatch_running:
             return False
@@ -584,7 +590,9 @@ class AccountCoordinator:
             await self._acquire_dispatch(db, owner)
         stop = asyncio.Event()
         self._dispatch_stop = stop
-        self._dispatch_task = asyncio.create_task(self._dispatch(sessions, handlers, stop, owner, prepare))
+        self._dispatch_task = asyncio.create_task(
+            self._dispatch(sessions, handlers, stop, owner, prepare, parallel_verification=parallel_verification),
+        )
         return True
 
     async def _acquire_dispatch(self, db: AsyncSession, owner: str) -> None:
@@ -628,8 +636,9 @@ class AccountCoordinator:
                 self._dispatch_task = None
                 self._dispatch_stop = None
 
-    async def _dispatch(self, sessions, handlers, stop, owner: str, prepare=None) -> None:
+    async def _dispatch(self, sessions, handlers, stop, owner: str, prepare=None, *, parallel_verification=False) -> None:
         active = set()
+        verification_tasks = set()
         recovery = None
         loop = asyncio.get_running_loop()
         scheduled_types = tuple(kind for kind in handlers if kind not in ("publication", "parser_read", "group_search"))
@@ -657,7 +666,7 @@ class AccountCoordinator:
                         heartbeat = loop.time()
                     async with sessions() as db:
                         settings = await asyncio.to_thread(self.get_settings)
-                        slots = max(0, settings["task_concurrency"] - len(active))
+                        slots = max(0, settings["task_concurrency"] - len(active - verification_tasks))
                         for _ in range(slots):
                             if stop.is_set() or not await self.schedule_due_task(
                                 db, scheduled_types, lease_owner=owner, settings=settings,
@@ -673,17 +682,22 @@ class AccountCoordinator:
                     if "publication" in handlers:
                         async with sessions() as db:
                             await self.schedule_due_publication(db, owner)
-                    while not stop.is_set() and len(active) < settings["task_concurrency"]:
+                    while not stop.is_set() and (parallel_verification or len(active) < settings["task_concurrency"]):
                         async with sessions() as db:
-                            task = await self.claim_task(db, task_types=tuple(handlers), lease_owner=owner, settings=settings)
+                            task = await self.claim_task(db, task_types=tuple(handlers), lease_owner=owner,
+                                                         settings=settings, parallel_verification=parallel_verification)
                         if task is None:
                             break
-                        active.add(asyncio.create_task(self._execute_task(sessions, handlers[task.task_type], task, owner)))
+                        worker = asyncio.create_task(self._execute_task(sessions, handlers[task.task_type], task, owner))
+                        active.add(worker)
+                        if parallel_verification and task.task_type == "group_search" and task.module == "verification":
+                            verification_tasks.add(worker)
                 except Exception:
                     logger.warning("Coordinator could not claim a task")
 
                 if active:
                     done, active = await asyncio.wait(active, timeout=0.5, return_when=asyncio.FIRST_COMPLETED)
+                    verification_tasks.difference_update(done)
                     await self._collect_tasks(done)
                 else:
                     try:

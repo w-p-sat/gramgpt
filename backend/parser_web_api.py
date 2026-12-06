@@ -1143,7 +1143,7 @@ def router(path=WEB_DB, sessions=None, *, dispatch_ready=None):
                 ).select_from(TelegramAccount).outerjoin(TelegramAccountAvailability))).one()
                 activity = dict((await db.execute(select(CoordinatorTask.status, func.count(
                     func.distinct(CoordinatorTask.account_id),
-                )).where(CoordinatorTask.task_type == "group_search",
+                )).where(CoordinatorTask.task_type == "group_search", CoordinatorTask.module == "verification",
                          CoordinatorTask.status.in_(("pending", "running"))).group_by(CoordinatorTask.status))).all())
                 account_totals = {"connected": totals.connected, "restricted": totals.restricted,
                                   "active": activity.get("running", 0), "waiting": activity.get("pending", 0)}
@@ -2262,16 +2262,22 @@ def verification_batches(path, config):
 
 
 async def reconcile_batch(sessions, path, catalog, run_id, started_at, *, pause_all, legacy):
+    def release_missing_batch():
+        with closing(connect(path)) as local, local:
+            release_batch(local, run_id)
+
+    def remember_legacy_owners(account_id, queries):
+        with closing(connect(path)) as local, local:
+            local.executemany("INSERT OR IGNORE INTO verification_owner VALUES(?,?)",
+                              ((query[1:].lower(), account_id) for query in queries if query.startswith("@")))
+
     async with sessions() as db:
         run = await db.get(GroupSearchRun, run_id)
         if not run or started_at and run.started_at != started_at:
-            with closing(connect(path)) as local, local:
-                release_batch(local, run_id)
+            await asyncio.to_thread(release_missing_batch)
             return
         if run.account_id and legacy:
-            with closing(connect(path)) as local, local:
-                local.executemany("INSERT OR IGNORE INTO verification_owner VALUES(?,?)",
-                                  ((query[1:].lower(), run.account_id) for query in run.queries if query.startswith("@")))
+            await asyncio.to_thread(remember_legacy_owners, run.account_id, run.queries)
         if run.status in ACTIVE:
             failures = {}
             for position, candidate in enumerate(run.queries):
@@ -2318,33 +2324,49 @@ async def reconcile_batch(sessions, path, catalog, run_id, started_at, *, pause_
 async def reconcile(sessions, path, catalog, *, batch_limit=10):
     config = await asyncio.to_thread(verification_state, path)
     batches = await asyncio.to_thread(verification_batches, path, config)
-    for run_id, started_at in batches:
-        await reconcile_batch(sessions, path, catalog, run_id, started_at,
-                              pause_all=run_id == config["run_id"] and config["state"] == "running",
-                              legacy=run_id == config["run_id"])
     options = json.loads(config["options"])
     accounts = verification_accounts(options)
+    for run_id, started_at in batches:
+        await reconcile_batch(sessions, path, catalog, run_id, started_at,
+                              pause_all=len(accounts) == 1 and run_id == config["run_id"] and config["state"] == "running",
+                              legacy=run_id == config["run_id"])
     target = TargetCriteria.model_validate(options["target"]) if options.get("target") is not None else None
     criteria = options.get("target_filters", {})
     if target and options.get("preset_id"):
         await reconcile_native(sessions, path, options, target, criteria)
-    if config["run_id"] or config["state"] != "running":
+    if config["state"] != "running" or (config["run_id"] and len(accounts) == 1):
         return
     kinds = [kind for kind in criteria.get("kinds", ["group", "supergroup"]) if kind != "channel"]
     if not accounts or not kinds:
         return
+    limit = batch_limit if batch_limit is not None else len(accounts)
+    if batch_limit is None:
+        # A running pool owns these batches, including batches paused during an earlier interruption.
+        async with sessions() as db:
+            waiting = await db.scalars(select(GroupSearchRun).where(
+                GroupSearchRun.id.in_([run_id for run_id, _ in batches]),
+                GroupSearchRun.account_id.in_(accounts), GroupSearchRun.status == "paused",
+                func.json_extract(GroupSearchRun.filters, "$." + WEB_VERIFICATION).is_(True),
+                automation_allowed(),
+            ))
+            batch_starts = dict(batches)
+            resumable_batches = [(run.id, run.account_id) for run in waiting
+                                 if batch_starts[run.id] == run.started_at]
+            ready = await rank_parser_accounts(db, [account for _, account in resumable_batches], ())
+        for run_id, account in resumable_batches:
+            if account in ready:
+                await control_verification(sessions, run_id, "start")
     async with sessions() as db:
-        await write_transaction(db)
         if not await db.scalar(select(automation_allowed())):
             return
         runs = list(await db.scalars(select(GroupSearchRun).where(GroupSearchRun.status.in_(ACTIVE))))
-        running_accounts = {run.account_id for run in runs
-                            if run.status == "running" and run.filters.get(WEB_VERIFICATION)}
+        running_accounts = {run.account_id for run in runs if run.account_id in accounts
+                            and run.status == "running" and run.filters.get(WEB_VERIFICATION)}
         ready_running = list(await db.scalars(eligible_accounts().with_only_columns(TelegramAccount.id).where(
             TelegramAccount.id.in_(running_accounts),
             ~account_restricted(TelegramAccount.id, now().replace(tzinfo=None)),
         ))) if running_accounts else []
-        slots = batch_limit - len(ready_running)
+        slots = limit - len(ready_running)
         if slots <= 0:
             return
         blocked = await verification_reservations(db, runs, options.get("preset_id"))
@@ -2388,15 +2410,39 @@ async def reconcile(sessions, path, catalog, *, batch_limit=10):
             required = {owners[name] for name in names if name in owners}
             available.sort(key=lambda account: account not in required)
             available = available[:slots]
-        for account, names in distribute_candidates(available, names, owners).items():
-            if not names:
-                continue
-            filters = SearchFilters.model_validate({**criteria, "kinds": kinds, "check_rights": target.verify_writing
-                                                    if target else True})
-            run = await new_run(db, SearchOptions(account_id=account, queries=["@" + name for name in names],
-                                                 filters=filters, target=target))
-            run.filters = {**run.filters, WEB_VERIFICATION: True}
-            with closing(connect(path)) as local, local:
+        assignments = distribute_candidates(available, names, owners)
+        if not any(assignments.values()):
+            return
+        # Candidate and catalog reads can wait on their own SQLite writers. Keep them outside
+        # the coordinator's write transaction so existing Telegram tasks can make progress.
+        snapshot = {(run.id, run.account_id, run.status) for run in runs}
+        await db.rollback()
+        await write_transaction(db)
+        if not await db.scalar(select(automation_allowed())):
+            return
+        current_runs = set(await db.execute(select(GroupSearchRun.id, GroupSearchRun.account_id, GroupSearchRun.status)
+                           .where(GroupSearchRun.status.in_(ACTIVE))))
+        if current_runs != snapshot:
+            return
+        ready = set(await rank_parser_accounts(db, available, ()))
+        # A contended queue must not hold up the coordinator's writer. Reserve all
+        # assignments in one short queue transaction, or retry on the next tick.
+        with closing(connect(path)) as local, local:
+            local.execute("PRAGMA busy_timeout=0")
+            try:
+                local.execute("BEGIN IMMEDIATE")
+            except sqlite3.OperationalError as error:
+                if getattr(error, "sqlite_errorcode", 0) & 0xFF in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+                    return
+                raise
+            for account, names in assignments.items():
+                if not names or account not in ready:
+                    continue
+                filters = SearchFilters.model_validate({**criteria, "kinds": kinds, "check_rights": target.verify_writing
+                                                        if target else True})
+                run = await new_run(db, SearchOptions(account_id=account, queries=["@" + name for name in names],
+                                                     filters=filters, target=target))
+                run.filters = {**run.filters, WEB_VERIFICATION: True}
                 local.executemany("INSERT OR IGNORE INTO verification_owner VALUES(?,?)",
                                   ((name, account) for name in names))
                 local.executemany("UPDATE pending SET run_id=? WHERE username=? AND run_id IS NULL",
@@ -2431,7 +2477,7 @@ def distribute_candidates(accounts, names, owners):
 
 
 @asynccontextmanager
-async def worker(sessions, path=WEB_DB, catalog=CATALOG, *, get_settings=None):
+async def worker(sessions, path=WEB_DB, catalog=CATALOG):
     await asyncio.to_thread(init, path)
     current = await asyncio.to_thread(verification_state, path)
     batches = await asyncio.to_thread(verification_batches, path, current)
@@ -2469,8 +2515,7 @@ async def worker(sessions, path=WEB_DB, catalog=CATALOG, *, get_settings=None):
 
     async def verify():
         async with verification_lock(path):
-            batch_limit = (await asyncio.to_thread(get_settings))["task_concurrency"] if get_settings else 10
-            await reconcile(sessions, path, catalog, batch_limit=batch_limit)
+            await reconcile(sessions, path, catalog, batch_limit=None)
 
     async def run_bot_schedule():
         async with verification_lock(path):
