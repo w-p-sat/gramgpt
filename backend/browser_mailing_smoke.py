@@ -18,14 +18,14 @@ from zipfile import ZipFile
 
 import uvicorn
 import websockets
-from sqlalchemy import update
+from sqlalchemy import select
 from starlette.staticfiles import StaticFiles
 from telethon.errors import FloodWaitError, SlowModeWaitError
 
 from test_classification_queue_api import AsyncClient, main
 from test_mailing_api import CHAT, MailingAPITests, mp4_fixture, png_fixture
 from mailing_models import MailingMedia
-from models import CoordinatorControl, CoordinatorTask, PublicationTemplate, Vacancy
+from models import CoordinatorRestriction, CoordinatorTask, PublicationTemplate, Vacancy
 
 
 async def seed_catalog(fixture, client):
@@ -171,7 +171,8 @@ async def exercise(page, fixture, base_url, downloads, video):
     await page.click("Заготовки запуску")
     await page.fill("Назва кампанії", "Браузерна кампанія")
     await page.click("Вибрати акаунти")
-    await page.click("Вибрати доступні")
+    await page.wait("document.querySelectorAll('dialog[open] .account-option').length === 25")
+    await page.click("Вибрати всі")
     await page.contains("Вибрано 101")
     await page.pick_account(1, checked=False)
     await page.contains("Вибрано 100")
@@ -331,20 +332,25 @@ async def exercise(page, fixture, base_url, downloads, video):
     await page.contains("Запуск додано до спільного календаря.")
     runs = await page.request("chat-mailings/runs")
     await fixture.make_due(runs[0]["id"])
-    for attempt, label in enumerate(("Telegram FloodWait", "Повільний режим Telegram (Slow Mode)"), 1):
+    from unittest.mock import AsyncMock, patch
+    recovered = fixture.enterContext(patch("coordinator_service.check_telegram_account",
+                                           new_callable=AsyncMock, return_value={"connected": True}))
+    limits = (("Telegram FloodWait", "account"), ("Повільний режим Telegram (Slow Mode)", "chat_operation"))
+    for attempt, (label, scope) in enumerate(limits, 1):
         await page.contains(label)
-        await page.contains("Обмеження Telegram до")
-        await page.click("Відновити координатор")
-        await page.contains("Ще триває обмеження Telegram")
+        assert not (await page.request("coordinator/status"))["paused"]
         assert fixture.sender.await_count == attempt
-        # Move only the temporary fixture's cooldown forward.
         now = fixture.aware_now().replace(tzinfo=None) - timedelta(seconds=1)
         async with fixture.sessions() as db:
-            await db.execute(update(CoordinatorControl).values(paused_until=now))
-            await db.execute(update(CoordinatorTask).where(CoordinatorTask.status == "pending").values(available_at=now))
+            restriction = await db.scalar(select(CoordinatorRestriction).where(CoordinatorRestriction.scope == scope))
+            assert restriction is not None and restriction.retry_at > now
+            task = await db.get(CoordinatorTask, restriction.task_id)
+            assert task.status == "pending" and task.available_at > now
+            restriction.retry_at = now
+            task.available_at = now
             await db.commit()
-        await page.click("Відновити координатор")
     await page.contains("Потребує звірки")
+    recovered.assert_awaited_once()
     await page.contains("Вичерпано час очікування")
     await page.fill("ID знайденого повідомлення", "42")
     await page.click("Підтвердити публікацію")
@@ -1147,14 +1153,15 @@ async def run(dist, fixture):
         target_presets = {"--target-presets", "--target-exports"}.intersection(sys.argv)
         parser_copy = "--parser-start-copy" in sys.argv
         action_feedback = "--action-feedback" in sys.argv
-        if target_presets or parser_copy or action_feedback or {"--candidate-verification", "--bot-export"}.intersection(sys.argv):
+        group_search = "--group-search" in sys.argv
+        if target_presets or parser_copy or action_feedback or group_search or {"--candidate-verification", "--bot-export"}.intersection(sys.argv):
             from parser_web_api import router as web_router
             web = fixture.db_path.with_name("web_search.db")
             catalog = fixture.db_path.with_name("source_catalog.db")
             original_routes = main.app.router.routes[:]
             main.app.include_router(web_router(web, fixture.sessions,
                                                dispatch_ready=lambda: main.account_coordinator.dispatch_running))
-            if target_presets or parser_copy or action_feedback:
+            if target_presets or parser_copy or action_feedback or group_search:
                 from group_discovery_api import group_discovery_router
                 from parser_source_api import router as source_router
                 from unittest.mock import patch
@@ -1284,7 +1291,7 @@ async def run(dist, fixture):
                             await check_locale(page, base + "/index.html")
                             if "--working" in sys.argv:
                                 await check_locale(page, "http://127.0.0.1:5173/")
-                        elif "--group-search" in sys.argv:
+                        elif group_search:
                             from test_group_discovery import snapshot
                             mock_search = fixture.enterContext(patch("group_discovery_service.discover_public_groups", new_callable=AsyncMock))
                             mock_search.side_effect = [

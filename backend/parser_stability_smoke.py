@@ -16,6 +16,7 @@ from test_classification_queue_api import ASGITransport, AsyncClient
 from test_group_discovery import snapshot
 
 from fastapi import FastAPI
+from sqlalchemy import event
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from telethon.tl.types import InlineButtonTypeCallback, KeyboardButton, KeyboardButtonRow, ReplyInlineMarkup
 
@@ -25,6 +26,7 @@ import parser_web_api as web_api
 import parser_web_search as web
 from backup_sqlite import copy_database, verify
 from coordinator_service import account_coordinator
+from database import enable_foreign_keys, init_db
 from group_discovery_service import GroupDiscovery
 from parser_catalog import import_rows, source_details
 from parser_source_api import router as source_router
@@ -104,6 +106,13 @@ async def simulate(backup):
             verify(backup / name)
             copy_database(backup / name, work / name)
         main, web_path, catalog, registry, coordinator_path = (work / name for name in names)
+        engine = create_async_engine(f"sqlite+aiosqlite:///{main.as_posix()}")
+        event.listen(engine.sync_engine, "connect", enable_foreign_keys)
+        try:
+            with patch("database.engine", engine):
+                await init_db()
+        finally:
+            await engine.dispose()
         web.init(web_path)
         options = web.status(web_path)["options"]
         preset = options["preset_id"]
@@ -122,7 +131,7 @@ async def simulate(backup):
         patches.enter_context(patch("group_discovery_api.CATALOG", catalog))
         patches.enter_context(patch.object(account_coordinator, "db_path", coordinator_path))
         patches.enter_context(patch("parser_search_bot.ACTION_DELAY", 0))
-        patches.enter_context(patch("parser_web_api.authorize_bot_action", new_callable=AsyncMock))
+        patches.enter_context(patch("parser_web_api.authorize_bot_action", new_callable=AsyncMock, return_value=None))
         patches.enter_context(patch("parser_web_search.protect", lambda value, **kw: b"mock-key"))
         patches.enter_context(patch("parser_web_search.serper_available", return_value=100))
         for provider in ("exa", "serper", "tavily"):
