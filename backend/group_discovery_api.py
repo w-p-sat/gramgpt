@@ -102,7 +102,10 @@ def chosen(selection):
 
 def group_data(row):
     return {
-        "online_count": None, **row.metadata_json, "language": row.language, "geography": row.geography,
+        "online_count": None, **(row.metadata_json or {}),
+        "id": row.id, "username": row.username, "title": row.title, "description": row.description,
+        "kind": row.kind, "status": row.status, "members": row.members,
+        "language": row.language, "geography": row.geography,
         "first_seen_at": row.first_seen_at, "checked_at": row.checked_at,
     }
 

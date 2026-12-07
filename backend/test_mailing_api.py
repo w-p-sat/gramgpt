@@ -552,7 +552,7 @@ class MailingAPITests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(profile["enabled"])
             self.assertTrue(profile["dry_run"])
             path = f"/profiles/{profile['id']}"
-            for changes in ({"account_ids": list(range(1, 102))}, {"account_ids": [2, 2]},
+            for changes in ({"account_ids": list(range(1, 5002))}, {"account_ids": [2, 2]},
                             {"account_ids": [200]}, {"chat_ids": [-22]}, {"chat_ids": [23]}):
                 await self.request(client, "PUT", path, 422, json=self.profile_body(**changes))
             await self.start(client, profile, 409)

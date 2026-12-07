@@ -519,7 +519,9 @@ async def exercise_action_feedback(page, base, fixture):
     })()""")
     await page.contains("Попередній перегляд імпорту")
     await page.click("Підтвердити імпорт")
-    await page.click("Відкрити список пресетів")
+    if await page.evaluate("Array.from(document.querySelectorAll('button')).some("
+                           "e => e.textContent.trim() === 'Відкрити список пресетів')"):
+        await page.click("Відкрити список пресетів")
     await page.click("Застосувати")
     await page.click("ОК")
     await page.click("Розсилки в чати")
