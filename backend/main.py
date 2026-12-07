@@ -123,8 +123,9 @@ async def lifespan(app: FastAPI):
 
     async def start_dispatch_worker():
         async def prepare(db, settings, slots):
+            await discovery.prepare(db, settings, None, verification_only=True)
             await parsers.prepare(db, settings, slots)
-            await discovery.prepare(db, settings, slots)
+            await discovery.prepare(db, settings, slots, verification_only=False)
 
         started = await account_coordinator.start_dispatch(
             AsyncSessionLocal, {
@@ -132,7 +133,7 @@ async def lifespan(app: FastAPI):
                 "ai_analysis": analyze_source_task, "publication": run_publication_task,
                 "parser_read": parsers.read_task, "group_search": discovery.search_task,
             },
-            prepare=prepare,
+            prepare=prepare, parallel_verification=True,
         )
         try:
             await control.enable_coordinator_analysis()
@@ -161,7 +162,7 @@ async def lifespan(app: FastAPI):
         await control.load()
         channel_monitor.enqueue_classification = control.enqueue_monitored_post
         async with auto_refresh(), parser_source_worker(AsyncSessionLocal), parser_web_worker(
-            AsyncSessionLocal, get_settings=account_coordinator.get_settings,
+            AsyncSessionLocal,
         ), account_coordinator.manage_background_workers(
             monitoring=BackgroundWorker(start_monitor_worker, stop_monitor_worker),
             classification=BackgroundWorker(control.start, control.stop),

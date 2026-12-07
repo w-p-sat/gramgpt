@@ -377,6 +377,7 @@ function AccountSyncSchedule({ accountId, canSync }) {
       setSaved(true)
     } catch {
       setError('Не вдалося зберегти розклад.')
+      return failedAction('Не вдалося зберегти розклад.')
     } finally {
       setBusy(false)
     }
@@ -452,6 +453,7 @@ function AccountChatsPanel({ account, onClose }) {
       setSnapshot(await response.json())
     } catch (error) {
       setError(uiError(error.message))
+      return failedAction(error)
     } finally {
       setSyncing(false)
     }
@@ -551,6 +553,7 @@ function SourceImportPanel({ chats, importPath = '/api/chat-sources/import', pag
       setReferences(await refreshed.json())
     } catch (error) {
       setError(uiError(error.message))
+      return failedAction(error)
     } finally {
       setSaving(false)
     }
@@ -614,6 +617,7 @@ function SourcePermissions({ chat }) {
       setPermissions(current => ({ ...current, [operation]: allowed }))
     } catch {
       setError(true)
+      return failedAction('Не вдалося зберегти дозвіл.')
     } finally {
       setSaving(false)
     }
@@ -803,6 +807,7 @@ function AccountsPage() {
       setAccounts(current => current.map(account => account.id === id ? { ...account, availability } : account))
     } catch {
       setError('Не вдалося перевірити доступність акаунта.')
+      return failedAction('Не вдалося перевірити доступність акаунта.')
     } finally {
       setEditingAccounts(false)
     }
@@ -813,6 +818,7 @@ function AccountsPage() {
     const body = { account_ids: selectedIds, role: bulkRole === 'none' ? null : bulkRole }
     if (roles.size === 1) body.expected_role = roles.values().next().value
     if (await updateAccounts('/roles', body)) setBulkRole('')
+    else return failedAction('Не вдалося призначити роль вибраним акаунтам.')
   }
 
   async function addAccount(event) {
@@ -842,6 +848,7 @@ function AccountsPage() {
       await loadAccounts()
     } catch (err) {
       setError(uiError(err.message, 'Сталася помилка'))
+      return failedAction(err)
     } finally {
       setSaving(false)
     }
@@ -864,6 +871,7 @@ function AccountsPage() {
       await loadAccounts()
     } catch (err) {
       setError(uiError(err.message, 'Не вдалося видалити'))
+      return failedAction(err)
     }
   }
 
@@ -899,6 +907,7 @@ function AccountsPage() {
     } catch (err) {
       setAuthStep('error')
       setAuthError(uiError(err.message, 'Не вдалося підключити Telegram'))
+      return failedAction(err)
     } finally {
       setAuthLoading(false)
     }
@@ -907,7 +916,7 @@ function AccountsPage() {
   // Verify the code received from Telegram
   async function verifyCode(event) {
     event.preventDefault()
-    if (!authAccount) return
+    if (!authAccount) return cancelledAction
 
     setAuthLoading(true)
     setAuthError('')
@@ -939,6 +948,7 @@ function AccountsPage() {
       }
     } catch (err) {
       setAuthError(uiError(err.message, 'Неправильний код'))
+      return failedAction(err)
     } finally {
       setAuthLoading(false)
     }
@@ -947,7 +957,7 @@ function AccountsPage() {
   // Verify Telegram two-step verification password
   async function verifyPassword(event) {
     event.preventDefault()
-    if (!authAccount) return
+    if (!authAccount) return cancelledAction
 
     setAuthLoading(true)
     setAuthError('')
@@ -978,6 +988,7 @@ function AccountsPage() {
       }
     } catch (err) {
       setAuthError(uiError(err.message, 'Неправильний пароль'))
+      return failedAction(err)
     } finally {
       setAuthLoading(false)
     }
@@ -1053,7 +1064,9 @@ function AccountsPage() {
 
           <div className="flex gap-2">
             <ActionButton
-              onClick={loadAccounts}
+              onClick={async () => {
+                if (!await loadAccounts()) return failedAction('Не вдалося оновити список акаунтів.')
+              }}
               disabled={controlsDisabled}
               className="flex items-center gap-2 rounded-xl border border-white/[0.08] px-4 py-2.5 text-xs text-gray-300 hover:bg-white/[0.04]"
             >
@@ -1635,6 +1648,7 @@ function AIAnalysisPanel({ focusedSource, clearFocus }) {
       if (route === 'neuro-settings') setNeuroForm(null)
     } catch {
       setActionError(true)
+      return failedAction('Не вдалося виконати команду черги.')
     } finally {
       revision.current += 1
       setBusy(false)
@@ -1836,6 +1850,7 @@ async function loadCoordinatorActivity() {
     setCoordinatorActivity(data)
   } catch (error) {
     console.error('Coordinator activity:', error)
+    return failedAction(error)
   }
 }
 
@@ -1954,6 +1969,7 @@ async function toggleCoordinatorGroup(groupId, enabled) {
     )
   } catch (error) {
     window.alert(`Помилка: ${uiError(error.message)}`)
+    return failedAction(error)
   }
 }
 
@@ -1994,6 +2010,7 @@ async function assignCoordinatorGroup(groupId, accountId) {
     )
   } catch (error) {
     window.alert(`Помилка: ${uiError(error.message)}`)
+    return failedAction(error)
   }
 }
 
@@ -2035,6 +2052,7 @@ async function addCoordinatorGroup() {
     window.alert('Telegram-групу успішно додано')
   } catch (error) {
     window.alert(`Помилка: ${uiError(error.message)}`)
+    return failedAction(error)
   } finally {
     setAddingCoordinatorGroup(false)
   }
@@ -2060,6 +2078,7 @@ async function saveCoordinatorSettings() {
     window.alert('Налаштування координатора збережено')
   } catch (error) {
     window.alert(`Помилка: ${uiError(error.message)}`)
+    return failedAction(error)
   }
 }
 
@@ -2373,6 +2392,7 @@ async function savePreset(nameOverride, forceCreate = false) {
     )
   } catch (err) {
     setError(uiError(err.message))
+    return failedAction(err)
   }
 }
 function exportPresets() {
@@ -2529,6 +2549,7 @@ async function confirmImportPresets() {
 
   } catch (err) {
     setError(uiError(err.message, 'Не вдалося імпортувати пресети'))
+    return failedAction(err)
   }
 }
 async function duplicatePreset(preset) {
@@ -2557,6 +2578,7 @@ async function duplicatePreset(preset) {
     setError('')
   } catch (err) {
     setError(uiError(err.message))
+    return failedAction(err)
   }
 }
 function editPreset(preset) {
@@ -2594,6 +2616,7 @@ async function loadChannelPosts(channel) {
     setChannelPosts(data.posts)
   } catch (error) {
     window.alert(uiError(error.message))
+    return failedAction(error)
   } finally {
     setPostsLoading(false)
   }
@@ -2604,7 +2627,7 @@ async function deleteDatabaseChannel(channel) {
     `Видалити канал @${channel.username} з бази даних?`
   )
 
-  if (!confirmed) return
+  if (!confirmed) return cancelledAction
 
   try {
     const response = await fetch(
@@ -2619,6 +2642,7 @@ async function deleteDatabaseChannel(channel) {
     await loadDatabaseChannels()
   } catch (error) {
     window.alert(uiError(error.message))
+    return failedAction(error)
   }
 }
 
@@ -2689,6 +2713,7 @@ async function saveChannelsToDatabase() {
     )
 
     await loadDatabaseChannels()
+    if (failed) return failedAction(`Не вдалося зберегти канали. Помилок: ${failed}.`)
   } finally {
     setChannelsLoading(false)
   }
@@ -2773,7 +2798,7 @@ async function deletePreset(id) {
     'Ти впевнена, що хочеш видалити цей пресет?'
   )
 
-  if (!confirmed) return
+  if (!confirmed) return cancelledAction
 
   try {
     const response = await fetch(`${API_URL}/api/neuro-presets/${id}`, {
@@ -2789,6 +2814,7 @@ async function deletePreset(id) {
     setImportMessage('Пресет успішно видалено')
   } catch (err) {
     setError(uiError(err.message))
+    return failedAction(err)
   }
 }
 async function deleteSelectedPresets() {
@@ -2801,7 +2827,7 @@ async function deleteSelectedPresets() {
     `Ти впевнена, що хочеш видалити ${selectedPresetIds.length} вибраних пресетів?`
   )
 
-  if (!confirmed) return
+  if (!confirmed) return cancelledAction
 
   try {
     for (const id of selectedPresetIds) {
@@ -2823,6 +2849,7 @@ async function deleteSelectedPresets() {
     setError('')
   } catch (err) {
     setError(uiError(err.message))
+    return failedAction(err)
   }
 }
   function addPrompt() {
@@ -2889,6 +2916,7 @@ async function deleteSelectedPresets() {
       setComments(data.comments || [])
     } catch (err) {
       setError(uiError(err.message, 'Помилка завантаження'))
+      return failedAction(err)
     } finally {
       setLoadingComments(false)
     }
@@ -2987,6 +3015,7 @@ useEffect(() => {
       setApplySuccessMessage(data.message)
     } catch (err) {
       setError(uiError(err.message))
+      return failedAction(err)
     }
   }
 
@@ -3052,6 +3081,7 @@ useEffect(() => {
       setApplySuccessMessage(data.message)
     } catch (err) {
       setError(uiError(err.message))
+      return failedAction(err)
     }
   }
 
@@ -3082,6 +3112,7 @@ useEffect(() => {
       )
     } catch (err) {
       setError(uiError(err.message))
+      return failedAction(err)
     }
   }
 
@@ -3223,6 +3254,7 @@ setGeneratedComments(previous => ({
   } catch (error) {
     console.error('Gemini error:', error)
     window.alert(uiError(error.message))
+    return failedAction(error)
   } finally {
     setGeneratingCommentId(null)
   }
@@ -4988,6 +5020,7 @@ function CoordinatorPage() {
       setSnapshot(current => ({ ...current, status, receivedAt }))
     } catch (error) {
       setCommandError(uiError(error.message))
+      return failedAction(error)
     } finally {
       setBusy(false)
     }
@@ -5002,6 +5035,7 @@ function CoordinatorPage() {
       })
     } catch (error) {
       setCommandError(uiError(error.message))
+      return failedAction(error)
     } finally {
       setBusy(false)
     }
@@ -5162,6 +5196,7 @@ function TemplateEditor({ vacancies, onSaved }) {
       onSaved()
     } catch (error) {
       setError(uiError(error.message))
+      return failedAction(error)
     } finally {
       setBusy(false)
     }
@@ -5179,6 +5214,7 @@ function TemplateEditor({ vacancies, onSaved }) {
       setPreview(rendered.text)
     } catch (error) {
       setError(uiError(error.message))
+      return failedAction(error)
     } finally {
       setBusy(false)
     }
@@ -5263,6 +5299,7 @@ function PublicationCalendar({ revision }) {
       setPlans(current => current.map(plan => plan.id === id ? saved : plan))
     } catch (error) {
       setError(uiError(error.message))
+      return failedAction(error)
     } finally {
       setCancelling(null)
     }
@@ -5298,8 +5335,8 @@ function PublicationCalendar({ revision }) {
 function VacancyAdminPage() {
   const [catalog, setCatalog] = useState({ vacancies: [], templates: [], drafts: [], chats: [], policies: [] })
   const [revision, setRevision] = useState(0)
-  const [calendarRevision, setCalendarRevision] = useState(0)
   const [loadError, setLoadError] = useState(false)
+  const [calendarRevision, setCalendarRevision] = useState(0)
   const refresh = () => setRevision(value => value + 1)
 
   const load = useCallback(signal => Promise.all([

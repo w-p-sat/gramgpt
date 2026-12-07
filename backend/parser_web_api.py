@@ -19,7 +19,7 @@ from automation_control import account_restricted, automation_allowed, coordinat
 from group_discovery_models import AUTOMATIC_PRESET, BOT_HISTORY, SEARCH_BOT, WEB_VERIFICATION, DiscoveredGroup, GroupSearchEvent, GroupSearchPreset, GroupSearchRun
 from group_discovery_service import ACTIVE, SearchFilters, SearchOptions, add_event, eligible_account, eligible_accounts, latest_native_batch, native_observations, new_run, rank_parser_accounts, recoverable_parser_retry
 from group_discovery_telegram import GroupSearchInterrupted
-from parser_search_bot import BOT_PROVIDER, HISTORY_PROVIDER, BotProtocolError, my_quota, prepare_dialog, read_history_batch, refresh_quota, resumable, search_page, service_limited, session_authorizations
+from parser_search_bot import BOT_PROVIDER, HISTORY_PROVIDER, BotProtocolError, my_quota, prepare_dialog, read_history_batch, refresh_quota, resumable, search_page, service_limited, session_authorizations, signature
 from parser_catalog import CATALOG, import_rows, iter_target_catalog, lookup_usernames
 from parser_dispatch import run_periodic
 from parser_service import write_transaction
@@ -64,10 +64,29 @@ def verification_state(path, state=None):
                              JOIN config c ON c.id=v.id WHERE v.id=1""").fetchone()
 
 
-def verification_busy_accounts(runs, preset_id):
+def verification_busy_accounts(runs, preset_id, *, idle_failures=(), live_tasks=None):
     return {run.account_id for run in runs
-            if not (run.status == "paused" and run.task_id is None and run.filters.get(SEARCH_BOT))
+            if not (run.status == "paused"
+                    and (run.task_id is None or live_tasks is not None and run.task_id not in live_tasks)
+                    and (run.filters.get(SEARCH_BOT) or idle_failures and run.id in idle_failures))
             and (run.filters.get(WEB_VERIFICATION) or run.filters.get(AUTOMATIC_PRESET) != (preset_id or -1))}
+
+
+async def verification_reservations(db, runs, preset_id):
+    paused_searches = [run.id for run in runs if run.status == "paused"
+                       and not run.filters.get(WEB_VERIFICATION) and not run.filters.get(SEARCH_BOT)]
+    latest = select(func.max(GroupSearchEvent.id)).where(
+        GroupSearchEvent.run_id.in_(paused_searches),
+    ).group_by(GroupSearchEvent.run_id)
+    idle_failures = set(await db.scalars(select(GroupSearchEvent.run_id).where(
+        GroupSearchEvent.id.in_(latest),
+        GroupSearchEvent.category.in_(("permanent", "failed", "timeout", "unavailable")),
+    ))) if paused_searches else set()
+    task_ids = [run.task_id for run in runs if run.status == "paused" and run.task_id is not None]
+    live_tasks = set(await db.scalars(select(CoordinatorTask.id).where(
+        CoordinatorTask.id.in_(task_ids), CoordinatorTask.status.in_(("pending", "running")),
+    ))) if task_ids else set()
+    return verification_busy_accounts(runs, preset_id, idle_failures=idle_failures, live_tasks=live_tasks)
 
 
 def queue_audit(path, db, target, filters, catalog, findings):
@@ -1124,7 +1143,7 @@ def router(path=WEB_DB, sessions=None, *, dispatch_ready=None):
                 ).select_from(TelegramAccount).outerjoin(TelegramAccountAvailability))).one()
                 activity = dict((await db.execute(select(CoordinatorTask.status, func.count(
                     func.distinct(CoordinatorTask.account_id),
-                )).where(CoordinatorTask.task_type == "group_search",
+                )).where(CoordinatorTask.task_type == "group_search", CoordinatorTask.module == "verification",
                          CoordinatorTask.status.in_(("pending", "running"))).group_by(CoordinatorTask.status))).all())
                 account_totals = {"connected": totals.connected, "restricted": totals.restricted,
                                   "active": activity.get("running", 0), "waiting": activity.get("pending", 0)}
@@ -1144,7 +1163,7 @@ def router(path=WEB_DB, sessions=None, *, dispatch_ready=None):
                         if not ready:
                             idle_reason = "Серед вибраних акаунтів немає готових до перевірки."
                         elif not any(run.status == "running" and run.filters.get(WEB_VERIFICATION) for run in runs):
-                            if ready <= verification_busy_accounts(runs, options.get("preset_id")):
+                            if ready <= await verification_reservations(db, runs, options.get("preset_id")):
                                 idle_reason = "Готові акаунти зайняті або мають призупинені пошукові завдання."
                             else:
                                 idle_reason = "Очікування призначення. Кандидати з попереднім призначенням очікують свого акаунта."
@@ -1598,19 +1617,54 @@ def bot_cursor(path, token, state=None):
 
 
 def record_bot_quota(path, token, observation, *, ceiling=None, action=None, search_ceiling=None,
-                     live_page_balance=False):
+                     live_page_balance=False, bounds=None, validate_only=False, checkpoint=None, operation=None):
     with closing(connect(path)) as db, db:
         db.execute("BEGIN IMMEDIATE")
         row = db.execute("SELECT state FROM bot_search_cursor WHERE token=?", (token,)).fetchone()
         state = json.loads(row[0]) if row else {}
+        costs = state.setdefault("observed_costs", {})
+        if legacy := state.pop("next_cost", None):
+            costs.setdefault("inline_next", legacy)
+        if legacy := state.pop("next_sample", None):
+            state.setdefault("cost_sample", {**legacy, "operation": "inline_next"})
         previous = state.get("observation", {})
         if observation["message_id"] > previous.get("message_id", 0):
+            estimates = state.pop("local_spend", None)
+            learned_spend = state.pop("learned_spend", False)
+            sample = state.pop("cost_sample", None)
+            if previous:
+                counters = ("searches", "pages_viewed")
+                deltas = [observation[key][0] - previous[key][0] for key in counters]
+                same_limits = all(observation[key][1] == previous[key][1] for key in counters)
+                if same_limits and min(deltas) >= 0:
+                    if estimates is not None and (
+                        (learned_spend and deltas != estimates)
+                        or any(actual > bound for actual, bound in zip(deltas, estimates))
+                    ):
+                        state["local_cost_conflict"] = True
+                        costs.clear()
+                    if (sample and sample.get("confirmed") and sample["my"] == previous["message_id"]
+                            and estimates is None and any(deltas)):
+                        key = sample["operation"]
+                        learned = costs.get(key, {})
+                        costs[key] = {"cost": deltas, "count": (
+                            learned.get("count", 0) + 1 if learned.get("cost") == deltas else 1)}
+                        if costs[key]["count"] >= 2:
+                            state.pop("local_cost_conflict", None)
+                else:
+                    costs.clear()
             state["observation"] = observation
         if observation["message_id"] > state.get("refresh_after", observation["message_id"]):
             state.pop("refresh_after", None)
         if action:
-            if (observation != state.get("observation") or
-                    observation["message_id"] <= state.get("reserved_after", 0)):
+            reused = observation["message_id"] <= state.get("reserved_after", 0)
+            spend = state.get("local_spend")
+            learned = costs.get(operation, {})
+            learned_bounds = bounds is None and learned.get("count", 0) >= 2
+            if learned_bounds:
+                bounds = learned["cost"]
+            measured = bounds is not None and not state.get("local_cost_conflict")
+            if observation != state.get("observation") or (reused and (not measured or spend is None)):
                 raise BotProtocolError("bot_quota_refresh_required")
             searches, search_limit = observation["searches"]
             pages, page_limit = observation["pages_viewed"]
@@ -1618,7 +1672,15 @@ def record_bot_quota(path, token, observation, *, ceiling=None, action=None, sea
             if ((not live_page_balance and search_ceiling is None and (search_limit, page_limit) != (10, 100))
                     or subscription not in ("", "free", "free plan")):
                 raise BotProtocolError("bot_action_permission_required")
-            if live_page_balance:
+            if reused:
+                searches += spend[0]
+                pages += spend[1]
+                if ((bounds[0] and searches + bounds[0] >= search_limit)
+                        or (bounds[1] and pages + bounds[1] >= page_limit)):
+                    raise BotProtocolError("bot_quota_refresh_required")
+            if measured:
+                sufficient = searches + bounds[0] <= search_limit and pages + bounds[1] <= page_limit
+            elif live_page_balance:
                 # The service accounts for the callback. Require positive capacity without
                 # assigning a local cost to the button.
                 sufficient = pages < page_limit and (action != "query" or searches < search_limit)
@@ -1627,29 +1689,87 @@ def record_bot_quota(path, token, observation, *, ceiling=None, action=None, sea
                 sufficient = search_limit - searches >= search_ceiling and page_limit - pages >= ceiling
             if not sufficient:
                 raise BotProtocolError("bot_quota_exhausted")
-            state["reserved_after"] = observation["message_id"]
+            if not validate_only:
+                state["reserved_after"] = observation["message_id"]
+                state.pop("cost_sample", None)
+                state.pop("dialog_result", None)
+                if measured:
+                    prior = spend if reused else (0, 0)
+                    state["local_spend"] = [prior[0] + bounds[0], prior[1] + bounds[1]]
+                    state["learned_spend"] = learned_bounds or (reused and state.get("learned_spend", False))
+                else:
+                    state.pop("local_spend", None)
+                    state.pop("learned_spend", None)
+                    if operation and checkpoint:
+                        state["cost_sample"] = {"token": checkpoint[0], "my": observation["message_id"],
+                                                "operation": operation}
         db.execute("INSERT OR REPLACE INTO bot_search_cursor VALUES(?,?)", (token, json.dumps(state)))
+        if checkpoint:
+            db.execute("INSERT OR REPLACE INTO bot_search_cursor VALUES(?,?)",
+                       (checkpoint[0], json.dumps(checkpoint[1])))
 
 
-def reserve_quota_refresh(path, token, message_id, *, rejected=False):
+def confirm_bot_quota_sample(path, quota_token, token, cursor=None):
+    with closing(connect(path)) as db, db:
+        db.execute("BEGIN IMMEDIATE")
+        row = db.execute("SELECT state FROM bot_search_cursor WHERE token=?", (quota_token,)).fetchone()
+        state = json.loads(row[0]) if row else {}
+        sample = state.get("cost_sample")
+        if sample and sample["token"] == token:
+            sample["confirmed"] = True
+        if cursor and cursor.get("message") and cursor.get("signature"):
+            state["dialog_result"] = {"id": cursor["message"], "signature": cursor["signature"]}
+        db.execute("UPDATE bot_search_cursor SET state=? WHERE token=?", (json.dumps(state), quota_token))
+
+
+def invalidate_bot_local_quota(path, quota_token):
+    with closing(connect(path)) as db, db:
+        db.execute("BEGIN IMMEDIATE")
+        row = db.execute("SELECT state FROM bot_search_cursor WHERE token=?", (quota_token,)).fetchone()
+        if not row:
+            return
+        state = json.loads(row[0])
+        for field in ("local_spend", "learned_spend", "cost_sample", "next_sample", "dialog_result"):
+            state.pop(field, None)
+        if observation := state.get("observation"):
+            state["reserved_after"] = observation["message_id"]
+        db.execute("UPDATE bot_search_cursor SET state=? WHERE token=?", (json.dumps(state), quota_token))
+
+
+def reserve_quota_refresh(path, token, message_id, *, rejected=False, field="refresh_after"):
     with closing(connect(path)) as db, db:
         db.execute("BEGIN IMMEDIATE")
         row = db.execute("SELECT state FROM bot_search_cursor WHERE token=?", (token,)).fetchone()
         state = json.loads(row[0]) if row else {}
+        observed_id = state.get("observation", {}).get("message_id", 0)
         if rejected:
-            if state.get("refresh_after") != message_id:
+            if state.get(field) != message_id:
                 return False
-            state.pop("refresh_after")
-        elif "refresh_after" in state:
+            state.pop(field)
+        elif field in state or (field == "refresh_after" and observed_id >= message_id
+                                 and (observed_id > message_id or observed_id > state.get("reserved_after", 0))):
             return False
         else:
-            state["refresh_after"] = message_id
+            state[field] = message_id
         db.execute("INSERT OR REPLACE INTO bot_search_cursor VALUES(?,?)", (token, json.dumps(state)))
         return True
 
 
+def save_bot_keyboard(path, token, keyboard):
+    with closing(connect(path)) as db, db:
+        db.execute("BEGIN IMMEDIATE")
+        row = db.execute("SELECT state FROM bot_search_cursor WHERE token=?", (token,)).fetchone()
+        state = json.loads(row[0]) if row else {}
+        if keyboard["through"] < state.get("keyboard", {}).get("through", 0):
+            return
+        state["keyboard"] = keyboard
+        if keyboard.get("my") and keyboard.get("message_id", 0) > state.get("menu_after", keyboard["through"]):
+            state.pop("menu_after", None)
+        db.execute("INSERT OR REPLACE INTO bot_search_cursor VALUES(?,?)", (token, json.dumps(state)))
+
+
 async def authorize_bot_action(client, peer, action, path, token, grant, *, can_continue=None,
-                               native_action=False):
+                               native_action=False, defer_reservation=False, quota_operation=None):
     if native_action and action == "start":
         return
     live_page_balance = native_action or (action == "next" and bool(
@@ -1667,6 +1787,9 @@ async def authorize_bot_action(client, peer, action, path, token, grant, *, can_
         ceiling = (grant or {}).get("page_cost_ceiling")
     if ceiling is None and not live_page_balance:
         raise BotProtocolError("bot_action_permission_required")
+    bounds = None
+    if grant and action in grant.get("page_cost", {}) and action in grant.get("search_cost", {}):
+        bounds = (grant["search_cost"][action], grant["page_cost"][action])
     latest = await client.get_messages(peer, limit=1)
     observation = my_quota(latest[0]) if latest else None
     if latest and not observation and service_limited(latest[0]):
@@ -1676,17 +1799,45 @@ async def authorize_bot_action(client, peer, action, path, token, grant, *, can_
     if not live_page_balance and ceiling == 0 and search_ceiling == 0:
         return
     previous = await asyncio.to_thread(bot_cursor, path, token)
+    if not observation and latest and not latest[0].out:
+        result = previous.get("dialog_result", {})
+        if latest[0].id == result.get("id") and signature(latest[0]) == result.get("signature"):
+            observation = previous.get("observation")
+    quota_args = {"ceiling": ceiling, "action": action, "search_ceiling": search_ceiling,
+                  "live_page_balance": live_page_balance, "bounds": bounds,
+                  "operation": quota_operation if native_action else None}
+    if observation:
+        try:
+            await asyncio.to_thread(record_bot_quota, path, token, observation,
+                                    validate_only=defer_reservation, **quota_args)
+            return (observation, quota_args) if defer_reservation else None
+        except BotProtocolError as error:
+            if str(error) != "bot_quota_refresh_required":
+                raise
     if (can_continue and (native_action or (grant or {}).get("free_quota_refresh"))
             and (not observation or observation["message_id"] <= previous.get("reserved_after", 0))):
         async def reserve(checkpoint, *, rejected=False):
             return await asyncio.to_thread(reserve_quota_refresh, path, token, checkpoint, rejected=rejected)
-        observation = await refresh_quota(client, peer, reserve, can_continue, pending_after=previous.get("refresh_after"))
+
+        async def save_keyboard(keyboard):
+            await asyncio.to_thread(save_bot_keyboard, path, token, keyboard)
+
+        async def reserve_menu(checkpoint, *, rejected=False):
+            return await asyncio.to_thread(reserve_quota_refresh, path, token, checkpoint, rejected=rejected,
+                                           field="menu_after")
+
+        observation = await refresh_quota(
+            client, peer, reserve, can_continue, pending_after=previous.get("refresh_after"),
+            keyboard_state=previous.get("keyboard"), save_keyboard=save_keyboard,
+            # /start can reset an active result. Only recover the menu between phrases.
+            restore_menu=reserve_menu if native_action and action == "query" else None,
+            menu_pending_after=previous.get("menu_after"), newer_than=previous.get("reserved_after", 0))
         await asyncio.to_thread(record_bot_quota, path, token, observation)
     if not observation:
         raise BotProtocolError("bot_quota_refresh_required")
     await asyncio.to_thread(record_bot_quota, path, token, observation,
-                            ceiling=ceiling, action=action, search_ceiling=search_ceiling,
-                            live_page_balance=live_page_balance)
+                            validate_only=defer_reservation, **quota_args)
+    return (observation, quota_args) if defer_reservation else None
 
 
 def store_bot_page(path, catalog, token, keyword, links, cursor, target, filters, provider=BOT_PROVIDER):
@@ -1822,6 +1973,8 @@ async def run_bot_page(db, task_id, run, phone, target, filters, *, path=None, c
     use_settings = run.filters.get("_bot_use_settings", False)
     quota_retry = run.counters.get("bot_quota_retry")
     settings_token = bot_settings_key(run.filters.get(AUTOMATIC_PRESET), run.account_id)
+    quota_plan = None
+    quota_committed = False
     await db.rollback()
 
     async def can_continue():
@@ -1837,12 +1990,21 @@ async def run_bot_page(db, task_id, run, phone, target, filters, *, path=None, c
         return active is not None
 
     async def reserve(state):
+        nonlocal quota_plan, quota_committed
+        if quota_plan is not None:
+            observation, quota_args = quota_plan
+            await asyncio.to_thread(record_bot_quota, path, quota_token, observation,
+                                    checkpoint=(token, state), **quota_args)
+            quota_plan = None
+            quota_committed = True
+            return
         await asyncio.to_thread(bot_cursor, path, token, state)
 
     async def observe_quota(observation):
         await asyncio.to_thread(record_bot_quota, path, quota_token, observation)
 
-    async def authorize_action(client, peer, action):
+    async def authorize_action(client, peer, action, *, quota_operation=None):
+        nonlocal quota_plan
         document = None
         if use_settings:
             current = await asyncio.to_thread(bot_cursor, path, settings_token)
@@ -1850,8 +2012,9 @@ async def run_bot_page(db, task_id, run, phone, target, filters, *, path=None, c
                 raise BotProtocolError("bot_user_confirmation_required")
             document = current_action_grant(current)
             if native_bot_action_allowed(current, action):
-                await authorize_bot_action(client, peer, action, path, quota_token, document,
-                                           can_continue=can_continue, native_action=True)
+                quota_plan = await authorize_bot_action(client, peer, action, path, quota_token, document,
+                                                       can_continue=can_continue, native_action=True,
+                                                       defer_reservation=action != "start", quota_operation=quota_operation)
                 return
         if documented_action(document, action):
             async def document_is_current():
@@ -1862,13 +2025,16 @@ async def run_bot_page(db, task_id, run, phone, target, filters, *, path=None, c
                     raise BotProtocolError("bot_action_permission_required")
                 return True
 
-            await authorize_bot_action(client, peer, action, path, quota_token, document, can_continue=document_is_current)
+            quota_plan = await authorize_bot_action(client, peer, action, path, quota_token, document,
+                                                   can_continue=document_is_current,
+                                                   defer_reservation=action != "start")
             if not await document_is_current():
                 raise GroupSearchInterrupted()
         else:
             if grant and now() >= datetime.fromisoformat(grant["valid_until"]):
                 raise BotProtocolError("bot_grant_expired")
-            await authorize_bot_action(client, peer, action, path, quota_token, grant)
+            quota_plan = await authorize_bot_action(client, peer, action, path, quota_token, grant,
+                                                   defer_reservation=action != "start")
 
     async def prepare(client, peer):
         async def save(state):
@@ -1883,6 +2049,8 @@ async def run_bot_page(db, task_id, run, phone, target, filters, *, path=None, c
                              authorize_action=authorize_action)
 
     cursor = await asyncio.to_thread(bot_cursor, path, token)
+    previous_pages = cursor.get("pages", 0)
+    previous_inflight = bool(cursor.get("inflight"))
     if quota_retry and quota_retry == cursor.get("quota_checked_at") and bot_quota_retry_at(cursor, 1):
         cursor.pop("blocked", None)
         cursor.pop("error", None)
@@ -1910,6 +2078,11 @@ async def run_bot_page(db, task_id, run, phone, target, filters, *, path=None, c
                 cursor["last_action_at"] = now().isoformat()
             await asyncio.to_thread(store_bot_page, path, catalog, token, keyword, links, cursor, target, filters,
                                     HISTORY_PROVIDER if history else BOT_PROVIDER)
+            if not history and cursor.get("message"):
+                if cursor.get("pages", 0) <= previous_pages + 1 and (quota_committed or previous_inflight):
+                    await asyncio.to_thread(confirm_bot_quota_sample, path, quota_token, token, cursor)
+                else:
+                    await asyncio.to_thread(invalidate_bot_local_quota, path, quota_token)
             if cursor.get("blocked"):
                 raise BotProtocolError(cursor["error"])
         except GroupSearchInterrupted:
@@ -2089,16 +2262,22 @@ def verification_batches(path, config):
 
 
 async def reconcile_batch(sessions, path, catalog, run_id, started_at, *, pause_all, legacy):
+    def release_missing_batch():
+        with closing(connect(path)) as local, local:
+            release_batch(local, run_id)
+
+    def remember_legacy_owners(account_id, queries):
+        with closing(connect(path)) as local, local:
+            local.executemany("INSERT OR IGNORE INTO verification_owner VALUES(?,?)",
+                              ((query[1:].lower(), account_id) for query in queries if query.startswith("@")))
+
     async with sessions() as db:
         run = await db.get(GroupSearchRun, run_id)
         if not run or started_at and run.started_at != started_at:
-            with closing(connect(path)) as local, local:
-                release_batch(local, run_id)
+            await asyncio.to_thread(release_missing_batch)
             return
         if run.account_id and legacy:
-            with closing(connect(path)) as local, local:
-                local.executemany("INSERT OR IGNORE INTO verification_owner VALUES(?,?)",
-                                  ((query[1:].lower(), run.account_id) for query in run.queries if query.startswith("@")))
+            await asyncio.to_thread(remember_legacy_owners, run.account_id, run.queries)
         if run.status in ACTIVE:
             failures = {}
             for position, candidate in enumerate(run.queries):
@@ -2145,35 +2324,57 @@ async def reconcile_batch(sessions, path, catalog, run_id, started_at, *, pause_
 async def reconcile(sessions, path, catalog, *, batch_limit=10):
     config = await asyncio.to_thread(verification_state, path)
     batches = await asyncio.to_thread(verification_batches, path, config)
-    for run_id, started_at in batches:
-        await reconcile_batch(sessions, path, catalog, run_id, started_at,
-                              pause_all=run_id == config["run_id"] and config["state"] == "running",
-                              legacy=run_id == config["run_id"])
     options = json.loads(config["options"])
     accounts = verification_accounts(options)
+    for run_id, started_at in batches:
+        await reconcile_batch(sessions, path, catalog, run_id, started_at,
+                              pause_all=len(accounts) == 1 and run_id == config["run_id"] and config["state"] == "running",
+                              legacy=run_id == config["run_id"])
     target = TargetCriteria.model_validate(options["target"]) if options.get("target") is not None else None
     criteria = options.get("target_filters", {})
     if target and options.get("preset_id"):
         await reconcile_native(sessions, path, options, target, criteria)
-    if config["run_id"] or config["state"] != "running":
+    if config["state"] != "running" or (config["run_id"] and len(accounts) == 1):
         return
     kinds = [kind for kind in criteria.get("kinds", ["group", "supergroup"]) if kind != "channel"]
     if not accounts or not kinds:
         return
+    limit = batch_limit if batch_limit is not None else len(accounts)
+    if batch_limit is None:
+        # A running pool owns these batches, including batches paused during an earlier interruption.
+        async with sessions() as db:
+            waiting = await db.scalars(select(GroupSearchRun).where(
+                GroupSearchRun.id.in_([run_id for run_id, _ in batches]),
+                GroupSearchRun.account_id.in_(accounts), GroupSearchRun.status == "paused",
+                func.json_extract(GroupSearchRun.filters, "$." + WEB_VERIFICATION).is_(True),
+                automation_allowed(),
+            ))
+            batch_starts = dict(batches)
+            resumable_batches = [(run.id, run.account_id) for run in waiting
+                                 if batch_starts[run.id] == run.started_at]
+            ready = await rank_parser_accounts(db, [account for _, account in resumable_batches], ())
+        for run_id, account in resumable_batches:
+            if account in ready:
+                await control_verification(sessions, run_id, "start")
     async with sessions() as db:
-        await write_transaction(db)
         if not await db.scalar(select(automation_allowed())):
             return
         runs = list(await db.scalars(select(GroupSearchRun).where(GroupSearchRun.status.in_(ACTIVE))))
-        verification_runs = [run for run in runs if run.filters.get(WEB_VERIFICATION)]
-        slots = batch_limit - sum(run.status == "running" for run in verification_runs)
+        running_accounts = {run.account_id for run in runs if run.account_id in accounts
+                            and run.status == "running" and run.filters.get(WEB_VERIFICATION)}
+        ready_running = list(await db.scalars(eligible_accounts().with_only_columns(TelegramAccount.id).where(
+            TelegramAccount.id.in_(running_accounts),
+            ~account_restricted(TelegramAccount.id, now().replace(tzinfo=None)),
+        ))) if running_accounts else []
+        slots = limit - len(ready_running)
         if slots <= 0:
             return
-        blocked = verification_busy_accounts(runs, options.get("preset_id"))
+        blocked = await verification_reservations(db, runs, options.get("preset_id"))
         available = await rank_parser_accounts(db, accounts, runs, blocked)
         if not available:
             return
-        checked = {query[1:].lower() for run in runs for query in run.queries if query.startswith("@")}
+        checked = {query[1:].lower() for run in runs if run.status == "running" or run.filters.get(WEB_VERIFICATION)
+                   for query in run.queries if query.startswith("@")}
         if target:
             instant = now()
             recent = await db.scalars(select(DiscoveredGroup).where(
@@ -2209,15 +2410,39 @@ async def reconcile(sessions, path, catalog, *, batch_limit=10):
             required = {owners[name] for name in names if name in owners}
             available.sort(key=lambda account: account not in required)
             available = available[:slots]
-        for account, names in distribute_candidates(available, names, owners).items():
-            if not names:
-                continue
-            filters = SearchFilters.model_validate({**criteria, "kinds": kinds, "check_rights": target.verify_writing
-                                                    if target else True})
-            run = await new_run(db, SearchOptions(account_id=account, queries=["@" + name for name in names],
-                                                 filters=filters, target=target))
-            run.filters = {**run.filters, WEB_VERIFICATION: True}
-            with closing(connect(path)) as local, local:
+        assignments = distribute_candidates(available, names, owners)
+        if not any(assignments.values()):
+            return
+        # Candidate and catalog reads can wait on their own SQLite writers. Keep them outside
+        # the coordinator's write transaction so existing Telegram tasks can make progress.
+        snapshot = {(run.id, run.account_id, run.status) for run in runs}
+        await db.rollback()
+        await write_transaction(db)
+        if not await db.scalar(select(automation_allowed())):
+            return
+        current_runs = set(await db.execute(select(GroupSearchRun.id, GroupSearchRun.account_id, GroupSearchRun.status)
+                           .where(GroupSearchRun.status.in_(ACTIVE))))
+        if current_runs != snapshot:
+            return
+        ready = set(await rank_parser_accounts(db, available, ()))
+        # A contended queue must not hold up the coordinator's writer. Reserve all
+        # assignments in one short queue transaction, or retry on the next tick.
+        with closing(connect(path)) as local, local:
+            local.execute("PRAGMA busy_timeout=0")
+            try:
+                local.execute("BEGIN IMMEDIATE")
+            except sqlite3.OperationalError as error:
+                if getattr(error, "sqlite_errorcode", 0) & 0xFF in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+                    return
+                raise
+            for account, names in assignments.items():
+                if not names or account not in ready:
+                    continue
+                filters = SearchFilters.model_validate({**criteria, "kinds": kinds, "check_rights": target.verify_writing
+                                                        if target else True})
+                run = await new_run(db, SearchOptions(account_id=account, queries=["@" + name for name in names],
+                                                     filters=filters, target=target))
+                run.filters = {**run.filters, WEB_VERIFICATION: True}
                 local.executemany("INSERT OR IGNORE INTO verification_owner VALUES(?,?)",
                                   ((name, account) for name in names))
                 local.executemany("UPDATE pending SET run_id=? WHERE username=? AND run_id IS NULL",
@@ -2252,7 +2477,7 @@ def distribute_candidates(accounts, names, owners):
 
 
 @asynccontextmanager
-async def worker(sessions, path=WEB_DB, catalog=CATALOG, *, get_settings=None):
+async def worker(sessions, path=WEB_DB, catalog=CATALOG):
     await asyncio.to_thread(init, path)
     current = await asyncio.to_thread(verification_state, path)
     batches = await asyncio.to_thread(verification_batches, path, current)
@@ -2290,8 +2515,7 @@ async def worker(sessions, path=WEB_DB, catalog=CATALOG, *, get_settings=None):
 
     async def verify():
         async with verification_lock(path):
-            batch_limit = (await asyncio.to_thread(get_settings))["task_concurrency"] if get_settings else 10
-            await reconcile(sessions, path, catalog, batch_limit=batch_limit)
+            await reconcile(sessions, path, catalog, batch_limit=None)
 
     async def run_bot_schedule():
         async with verification_lock(path):

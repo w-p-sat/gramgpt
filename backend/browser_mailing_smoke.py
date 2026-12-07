@@ -132,6 +132,16 @@ class ChromePage:
           }}
         }})()""")
 
+    async def pick_account(self, account_id, checked=True):
+        await self.fill("Назва, номер, ID або username", str(account_id))
+        token = json.dumps(f"#{account_id}")
+        option = ("[...document.querySelectorAll('dialog[open] .account-option')]"
+                  f".find(row => row.querySelector('span').textContent.split(' · ').includes({token}))")
+        await self.wait(f"Boolean({option})")
+        await self.evaluate(f"(() => {{const box = ({option}).querySelector('input'); "
+                             f"if (box.checked !== {json.dumps(checked)}) box.click()}})()")
+        await self.wait(f"({option})?.querySelector('input').checked === {json.dumps(checked)}")
+
     async def request(self, path, method="GET"):
         return await self.evaluate(f"fetch({json.dumps('/api/' + path)}, {{method: {json.dumps(method)}}}).then(r => r.json())")
 
@@ -161,19 +171,12 @@ async def exercise(page, fixture, base_url, downloads, video):
     await page.click("Заготовки запуску")
     await page.fill("Назва кампанії", "Браузерна кампанія")
     await page.click("Вибрати акаунти")
-    await page.click("Додати доступних рекрутерів")
-    await page.contains("100 / 100 вибрано")
+    await page.click("Вибрати доступні")
+    await page.contains("Вибрано 101")
+    await page.pick_account(1, checked=False)
+    await page.contains("Вибрано 100")
     await page.capture("02-account-picker")
-    await page.fill("Акаунт для синхронізації членства", "2")
-    await page.fill("Країна вибраного акаунта", "Польща")
-    await page.click("Зберегти країну")
-    await page.contains("Країну акаунта збережено.")
-    await page.fill("Країна акаунта", "country:польща")
-    await page.contains("Знайдено 1 із 101")
-    await page.fill("Країна акаунта", "")
-    await page.click("Синхронізувати членство")
-    await page.contains("Членство та права оновлено.")
-    await page.click("Готово")
+    await page.click("Зберегти акаунти")
     await page.click("З каталогу")
     await page.wait("Boolean(document.querySelector('#source-import'))")
     await page.evaluate("""(() => {
@@ -405,7 +408,8 @@ async def exercise_action_feedback(page, base, fixture):
         db.add(TelegramAccount(id=9000, name="Тест авторизації", phone="00009000", status="not_connected"))
         db.add(DiscoveredGroup(id=-9000, title="Тестова група", search_title="тестова група",
                                username="fixture_feedback_group", kind="supergroup", status="open",
-                               metadata_json={"public_access": True}, first_seen_at=now().isoformat(),
+                               metadata_json={"id": -9000, "title": "Тестова група", "public_access": True},
+                               first_seen_at=now().isoformat(),
                                checked_at=now().isoformat()))
         await db.commit()
     await page.call("Emulation.setDeviceMetricsOverride", width=1440, height=900, deviceScaleFactor=1, mobile=False)
@@ -519,17 +523,32 @@ async def exercise_action_feedback(page, base, fixture):
     })()""")
     await page.contains("Попередній перегляд імпорту")
     await page.click("Підтвердити імпорт")
-    if await page.evaluate("Array.from(document.querySelectorAll('button')).some("
-                           "e => e.textContent.trim() === 'Відкрити список пресетів')"):
+    await page.wait("!document.body.innerText.includes('Попередній перегляд імпорту')")
+    if await page.evaluate("document.body.innerText.includes('Відкрити список пресетів')"):
         await page.click("Відкрити список пресетів")
     await page.click("Застосувати")
     await page.click("ОК")
+    print("Chrome: account registration, authorization and preset dialogs.", flush=True)
     await page.click("Розсилки в чати")
     await page.click("Історія розсилок")
     await page.wait("Boolean(document.querySelector('dialog[open] .action-button'))")
     await page.click("Закрити історію розсилок")
     await page.click("Парсер")
-    await page.click("Локальний каталог груп")
+    journal = ("[...document.querySelectorAll('summary')].find(e=>"
+               "e.innerText.trim()==='Журнал знайдених спільнот і експорт')")
+    await page.wait(f"Boolean({journal})")
+    await page.wait("""(() => {
+        const select = [...document.querySelectorAll('label')]
+            .find(label => label.textContent.startsWith('Показати'))?.querySelector('select');
+        if (!select) return false;
+        select.closest('details').open = true;
+        if (select.value !== 'all') {
+            select.value = 'all';
+            select.dispatchEvent(new Event('change', {bubbles:true}));
+        }
+        return true;
+    })()""")
+    await page.contains("Тестова група")
     await page.click("Деталі")
     await page.wait("Boolean(document.querySelector('dialog[open] .action-button'))")
     await page.click("Закрити")
@@ -576,9 +595,9 @@ async def exercise_group_search(page, base):
     await page.contains("Парсер Telegram-груп")
     await page.click("02. Внутрішній пошук Telegram")
     await page.click("Вибрати акаунти")
-    await page.fill("Номер телефону, ID або username", "Recruiter 2")
-    await page.fill("Recruiter 2 · #2", True)
-    await page.click("Закрити")
+    await page.pick_account(2)
+    await page.click("Зберегти акаунти")
+    await page.wait("fetch('/api/group-search/web/settings').then(r=>r.json()).then(x=>x.options.native_accounts.includes(2))")
     await page.fill("Один запит на рядок", "Вакансії\nРобота")
     if not (await page.request("coordinator/status"))["running"]:
         await page.click("Увімкнути координатор")
@@ -780,7 +799,8 @@ async def exercise_target_presets(page, base, fixture, web, catalog, downloads, 
     await page.contains("Цільовий каталог · Астрономія")
     assert (await page.request("group-search/web/settings"))["options"]["minutes"] == 75
     await page.click("03. Пошук через Telegram-ботів")
-    await page.contains("Сервіс дозволив автоматизацію · підключити @en_SearchBot до запуску")
+    await page.contains("@en_SearchBot використовує запити активного пресету.")
+    await page.contains("Вибрати акаунти бота")
     await page.click("03. Пошук через Telegram-ботів")
     await page.click("05. Готові каталоги груп")
     file = fixture.db_path.parent / "catalog-import.txt"
@@ -853,8 +873,7 @@ async def exercise_target_presets(page, base, fixture, web, catalog, downloads, 
     await page.fill("Редагувати пресет", "0")
     await page.click("02. Внутрішній пошук Telegram")
     await page.click("Вибрати акаунти")
-    await page.fill("Номер телефону, ID або username", "Recruiter 2")
-    await page.fill("Recruiter 2 · #2", True)
+    await page.pick_account(2)
     await page.click("Зберегти акаунти")
     await page.fill("Назва пресету", "Кулінарія")
     await page.fill("Категорії та синоніми", "Випічка | рецепти")
@@ -1127,14 +1146,15 @@ async def run(dist, fixture):
             raise RuntimeError(f"Build frontend with VITE_API_URL={base} for the isolated browser test")
         target_presets = {"--target-presets", "--target-exports"}.intersection(sys.argv)
         parser_copy = "--parser-start-copy" in sys.argv
-        if target_presets or parser_copy or {"--candidate-verification", "--bot-export"}.intersection(sys.argv):
+        action_feedback = "--action-feedback" in sys.argv
+        if target_presets or parser_copy or action_feedback or {"--candidate-verification", "--bot-export"}.intersection(sys.argv):
             from parser_web_api import router as web_router
             web = fixture.db_path.with_name("web_search.db")
             catalog = fixture.db_path.with_name("source_catalog.db")
             original_routes = main.app.router.routes[:]
             main.app.include_router(web_router(web, fixture.sessions,
                                                dispatch_ready=lambda: main.account_coordinator.dispatch_running))
-            if target_presets or parser_copy:
+            if target_presets or parser_copy or action_feedback:
                 from group_discovery_api import group_discovery_router
                 from parser_source_api import router as source_router
                 from unittest.mock import patch
@@ -1143,6 +1163,22 @@ async def run(dist, fixture):
                 main.app.include_router(source_router(fixture.db_path.with_name("source_registry.db"),
                                                        catalog, fixture.sessions))
             main.app.router.routes[:] = main.app.router.routes[len(original_routes):] + original_routes
+        if action_feedback:
+            from contextlib import asynccontextmanager
+            from unittest.mock import patch
+            from parser_source_registry import init as init_sources
+            from parser_web_search import init as init_web
+
+            init_web(web)
+            init_sources(fixture.db_path.with_name("source_registry.db"))
+
+            @asynccontextmanager
+            async def no_external_worker(*args, **kwargs):
+                yield
+
+            fixture.enterContext(patch("main.parser_web_worker", no_external_worker))
+            fixture.enterContext(patch("main.parser_source_worker", no_external_worker))
+            fixture.enterContext(patch("parser_web_api.CATALOG", catalog))
         release_search = asyncio.Event()
         if parser_copy:
             from backup_sqlite import copy_database

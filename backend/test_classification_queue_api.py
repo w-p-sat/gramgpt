@@ -653,7 +653,10 @@ class ClassificationQueueAPITests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(response.status_code, 200)
             created = response.json()
             self.assertEqual((created["account_id"], created["interval_seconds"], created["enabled"]), (2, 900, False))
-            rejected = await client.put("/api/accounts/3/sync-schedule", json={"interval_minutes": 15, "enabled": True})
+            roleless = await client.put("/api/accounts/3/sync-schedule", json={"interval_minutes": 15, "enabled": True})
+            self.assertEqual(roleless.status_code, 200)
+            self.assertTrue(roleless.json()["enabled"])
+            rejected = await client.put("/api/accounts/4/sync-schedule", json={"interval_minutes": 15, "enabled": True})
             self.assertEqual(rejected.status_code, 409)
 
         async with self.backend() as (client, _):
@@ -901,11 +904,12 @@ class ClassificationQueueAPITests(unittest.IsolatedAsyncioTestCase):
 
             async with self.backend() as (client, _):
                 state = (await client.get(base + "/status")).json()
-                self.assertFalse(state["running"])
+                self.assertTrue(state["running"])
                 self.assertTrue(state["paused"])
                 self.assertEqual((await client.get(schedule_url)).json(), [created.json()])
+                self.assertEqual((await client.get(base + "/stats")).json()["pending"], 0)
+                factory.assert_not_called()
                 self.assertFalse((await client.post(base + "/resume")).json()["paused"])
-                self.assertTrue((await client.post(base + "/start")).json()["running"])
                 async with asyncio.timeout(8):
                     while (await client.get(base + "/stats")).json()["pending"] != 1:
                         await asyncio.sleep(0.06)
@@ -2269,7 +2273,7 @@ class ClassificationQueueAPITests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((await client.patch("/api/accounts/2/enabled", json={"enabled": True})).status_code, 200)
             role_route = "/api/accounts/2/role"
             self.assertEqual((await client.patch(role_route, json={"role": None, "expected_role": "recruiting"})).status_code, 200)
-            self.assertFalse((await recruiter_matrix_entry())["available"])
+            self.assertTrue((await recruiter_matrix_entry())["available"])
             self.assertEqual((await client.patch(role_route, json={"role": "recruiting", "expected_role": None})).status_code, 200)
             self.assertEqual(await recruiter_matrix_entry(), recruiter_access)
             self.assertEqual((await client.get("/api/channels")).json(), [])
@@ -2298,7 +2302,7 @@ class ClassificationQueueAPITests(unittest.IsolatedAsyncioTestCase):
                     patch.object(main.channel_monitor, "stop", new_callable=AsyncMock) as stop,
                 ):
                     unavailable = (await client.post(route)).json()
-                    self.assertEqual(unavailable["state"], "unavailable")
+                    self.assertEqual(unavailable["state"], "network_error")
                     self.assertEqual(unavailable["last_success_at"], available["last_success_at"])
                     stop.assert_awaited_once()
                 denied = await client.post("/api/monitor/start", json={"account_id": 1, "channel_ids": [1]})
@@ -2313,7 +2317,10 @@ class ClassificationQueueAPITests(unittest.IsolatedAsyncioTestCase):
 
         async with self.backend() as (client, _):
             accounts = (await client.get("/api/accounts")).json()
-            self.assertEqual(next(account for account in accounts if account["id"] == 1)["availability"], restored)
+            saved = next(account for account in accounts if account["id"] == 1)["availability"]
+            self.assertEqual(saved["state"], restored["state"])
+            for key in ("checked_at", "last_success_at"):
+                self.assertEqual(datetime.fromisoformat(saved[key]), datetime.fromisoformat(restored[key]))
             self.assertEqual(next(account for account in accounts if account["id"] == 2)["availability"]["state"], "unknown")
 
     async def assert_multi_account_catalog(self, total):
@@ -2448,10 +2455,15 @@ class ClassificationQueueAPITests(unittest.IsolatedAsyncioTestCase):
         async with self.backend() as (client, _):
             await self.seed_chat_accounts()
             with patch("telegram_service.TelegramClient") as factory:
-                for account_id, expected in ((3, 409), (4, 409), (5, 409), (6, 404)):
+                for account_id, expected in ((4, 409), (5, 409), (6, 404)):
                     response = await client.post(f"/api/accounts/{account_id}/chats/sync")
                     self.assertEqual(response.status_code, expected)
                 factory.assert_not_called()
+            roleless = self.dialog_client([])
+            with patch("telegram_service.TelegramClient", return_value=roleless):
+                response = await client.post("/api/accounts/3/chats/sync")
+                self.assertEqual(response.status_code, 200)
+                roleless.disconnect.assert_awaited_once()
             route = "/api/accounts/1/chats"
             original = self.dialog_client([])
             quota = self.dialog_client(

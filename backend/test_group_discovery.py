@@ -1,5 +1,6 @@
 import asyncio
 import json
+import sqlite3
 import subprocess
 import sys
 import unittest
@@ -602,7 +603,7 @@ class GroupDiscoveryTests(unittest.IsolatedAsyncioTestCase):
                 patch("parser_search_bot.TelegramClient", return_value=fake),
                 patch("parser_search_bot.ACTION_DELAY", 0),
             ):
-                with patch("parser_web_api.authorize_bot_action", new_callable=AsyncMock):
+                with patch("parser_web_api.authorize_bot_action", new_callable=AsyncMock, return_value=None):
                     await self.api(web_client, "POST", "/web/bot/start",
                                    json={"authorized": True, "check_permissions": True, "pages": 10})
                     await client.post("/api/coordinator/start")
@@ -1033,6 +1034,93 @@ class GroupDiscoveryTests(unittest.IsolatedAsyncioTestCase):
             self.assertIsNone(db.execute("SELECT run_id FROM pending WHERE username='late_evidence'").fetchone()[0])
             self.assertEqual(db.execute("SELECT count(*) FROM candidate_completion").fetchone()[0], 0)
 
+    async def test_verification_pool_runs_above_ordinary_dispatch_limit(self):
+        from group_discovery_service import GroupDiscovery
+        from parser_web_api import verification_state
+
+        coordinator = fixtures.main.account_coordinator
+        discovery = GroupDiscovery(coordinator)
+        web = self.catalog.with_name("parallel_verification.db")
+        init_web(web)
+        configure_web({"verification_accounts": [1, 2, 3, 4]}, web)
+        verification_state(web, "running")
+        started = set()
+        available_started = asyncio.Event()
+        recovered_started = asyncio.Event()
+        finish = asyncio.Event()
+
+        async def lookup(phone, *, username, **kwargs):
+            self.assertNotIn(phone, {account for account, _ in started})
+            self.assertNotIn(username, {name for _, name in started})
+            started.add((phone, username))
+            if len(started) == 3:
+                available_started.set()
+            if phone == "000004":
+                recovered_started.set()
+            await finish.wait()
+            return []
+
+        async def prepare(db, settings, slots):
+            await discovery.prepare(db, settings, None, verification_only=True)
+
+        self.search.side_effect = lookup
+        async with self.backend():
+            async with self.sessions() as db:
+                db.add_all(TelegramAccount(id=i, name=f"Fixture {i}", phone=f"{i:06}", status="connected")
+                           for i in range(1, 5))
+                db.add(CoordinatorRestriction(scope="account", subject_id=4, operation="", reason="rate_limit",
+                                              retry_at=(now() + timedelta(minutes=5)).replace(tzinfo=None)))
+                await db.commit()
+            with closing(connect(web)) as local, local:
+                local.execute("""INSERT INTO request(id,provider,query,at,cycle,status)
+                    VALUES(1,'wikimedia','fixture',?,'fixture','ok')""", (now().isoformat(),))
+                local.executemany("INSERT INTO pending(request_id,username) VALUES(1,?)",
+                                  ((f"fixture_group_{i}",) for i in range(3)))
+            with closing(sqlite3.connect(web)) as locked:
+                locked.execute("BEGIN IMMEDIATE")
+                await reconcile(self.sessions, web, self.catalog, batch_limit=None)
+                async with self.sessions() as db:
+                    self.assertEqual(await db.scalar(select(func.count()).select_from(GroupSearchRun)), 0)
+                locked.rollback()
+            await reconcile(self.sessions, web, self.catalog, batch_limit=None)
+            # Keep one pre-pool batch in the legacy slot to exercise migration-free expansion.
+            with closing(connect(web)) as local, local:
+                run_id, started_at = local.execute(
+                    "SELECT run_id, started_at FROM verification_batch ORDER BY run_id LIMIT 1",
+                ).fetchone()
+                local.execute("UPDATE config SET run_id=? WHERE id=1", (run_id,))
+                local.execute("UPDATE candidate_verification SET run_started_at=? WHERE id=1", (started_at,))
+                local.execute("DELETE FROM verification_batch WHERE run_id=?", (run_id,))
+            self.assertEqual(coordinator.get_settings()["task_concurrency"], 2)
+            try:
+                with closing(sqlite3.connect(web)) as locked:
+                    locked.execute("BEGIN IMMEDIATE")
+                    await coordinator.start_dispatch(self.sessions, {"group_search": discovery.search_task}, prepare=prepare,
+                                                     parallel_verification=True)
+                    await asyncio.wait_for(available_started.wait(), timeout=12)
+                    locked.rollback()
+                self.assertEqual({phone for phone, _ in started}, {"000001", "000002", "000003"})
+                with closing(connect(web)) as local, local:
+                    local.execute("INSERT INTO pending(request_id,username) VALUES(1,'fixture_group_3')")
+                with patch("coordinator_service.check_telegram_account", new_callable=AsyncMock) as check:
+                    check.return_value = {"connected": True}
+                    async with self.sessions() as db:
+                        await db.execute(update(CoordinatorRestriction).where(CoordinatorRestriction.subject_id == 4)
+                                         .values(retry_at=now().replace(tzinfo=None) - timedelta(seconds=1)))
+                        await db.commit()
+                    async with asyncio.timeout(12):
+                        while not recovered_started.is_set():
+                            await reconcile(self.sessions, web, self.catalog, batch_limit=None)
+                            await asyncio.sleep(.2)
+                    check.assert_awaited_once_with("000004")
+                self.assertEqual(len(started), 4)
+            finally:
+                finish.set()
+                await coordinator.stop_dispatch()
+            await reconcile(self.sessions, web, self.catalog, batch_limit=None)
+            with closing(connect(web)) as local:
+                self.assertEqual(local.execute("SELECT count(*) FROM candidate_completion").fetchone()[0], 4)
+
     async def test_verification_dispatch_with_paused_manual_search_and_large_pool(self):
         from time import process_time
         from group_discovery_models import WEB_VERIFICATION
@@ -1205,6 +1293,44 @@ class GroupDiscoveryTests(unittest.IsolatedAsyncioTestCase):
         claimed = SimpleNamespace(account_id=2, status="paused", task_id=4, filters=paused.filters)
         manual = SimpleNamespace(account_id=3, status="paused", task_id=None, filters={})
         self.assertEqual(verification_busy_accounts([paused, claimed, manual], 3), {2, 3})
+
+    async def test_verification_dispatches_while_existing_batch_is_rate_limited(self):
+        from group_discovery_models import WEB_VERIFICATION
+        from group_discovery_service import SearchOptions, add_event, new_run
+        from parser_web_api import verification_state
+        from parser_web_search import verification_owners
+
+        web = self.catalog.with_name("verification_recovery.db")
+        init_web(web)
+        configure_web({"verification_accounts": [1, 2]}, web)
+        verification_state(web, "running")
+        async with self.backend():
+            await self.seed()
+            async with self.sessions() as db:
+                db.add(TelegramAccount(id=2, name="Fixture 2", phone="000002", status="connected"))
+                await db.flush()
+                waiting = await new_run(db, SearchOptions(account_id=1, queries=["@already_assigned"]))
+                waiting.filters = {**waiting.filters, WEB_VERIFICATION: True}
+                failed = await new_run(db, SearchOptions(account_id=2, queries=["old search"]))
+                failed.status = "paused"
+                add_event(db, failed, "permanent")
+                db.add(CoordinatorRestriction(scope="account", subject_id=1, operation="", reason="rate_limit",
+                                              retry_at=(now() + timedelta(hours=1)).replace(tzinfo=None)))
+                await db.commit()
+            with closing(connect(web)) as local, local:
+                local.execute("""INSERT INTO request(id,provider,query,at,cycle,status)
+                    VALUES(1,'wikimedia','fixture',?,'fixture','ok')""", (now().isoformat(),))
+                local.execute("INSERT INTO pending(request_id,username) VALUES(1,'new_candidate')")
+                local.execute("INSERT INTO verification_owner VALUES('already_assigned',1)")
+            await reconcile(self.sessions, web, self.catalog, batch_limit=1)
+            await reconcile(self.sessions, web, self.catalog, batch_limit=1)
+            self.assertEqual(verification_owners(web), {"already_assigned": 1, "new_candidate": 2})
+            async with self.sessions() as db:
+                runs = list(await db.scalars(select(GroupSearchRun).order_by(GroupSearchRun.id)))
+                self.assertEqual([(run.account_id, run.status, run.queries) for run in runs], [
+                    (1, "running", ["@already_assigned"]), (2, "paused", ["old search"]),
+                    (2, "running", ["@new_candidate"]),
+                ])
 
     async def test_web_worker_retains_enabled_idle_verification_on_startup(self):
         from parser_web_api import verification_state
@@ -1652,6 +1778,199 @@ class MetadataTests(unittest.TestCase):
 
 
 class TelegramAdapterTests(unittest.IsolatedAsyncioTestCase):
+    async def test_measured_query_and_filter_reuse_my_across_confirmed_dialog_results(self):
+        from parser_web_api import authorize_bot_action, confirm_bot_quota_sample, record_bot_quota
+        from parser_search_bot import BotProtocolError, signature
+
+        def quota(number, searches, pages):
+            return {"message_id": number, "searches": [searches, 10], "pages_viewed": [pages, 100]}
+
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "quota.db"
+            init_web(path)
+            token = "bot-quota:9"
+            samples = [
+                (quota(40, 3, 12), "query", "query"),
+                (quota(42, 4, 12), "filter", "inline_filter"),
+                (quota(44, 4, 13), "query", "query"),
+                (quota(46, 5, 13), "filter", "inline_filter"),
+            ]
+            for observation, action, operation in samples:
+                record_bot_quota(path, token, observation, action=action, live_page_balance=True,
+                                 operation=operation, checkpoint=("word", {}))
+                confirm_bot_quota_sample(path, token, "word")
+            latest_my = quota(48, 5, 14)
+            record_bot_quota(path, token, latest_my)
+            self.assertEqual(bot_cursor(path, token)["observed_costs"], {
+                "query": {"cost": [1, 0], "count": 2}, "inline_filter": {"cost": [0, 1], "count": 2},
+            })
+            client = AsyncMock()
+            client.get_messages.return_value = [SimpleNamespace(
+                id=48, out=False, raw_text="Searches: 5/10\nPages Viewed: 14/100")]
+            observation, options = await authorize_bot_action(
+                client, "bot", "query", path, token, None,
+                native_action=True, defer_reservation=True, quota_operation="query",
+            )
+            record_bot_quota(path, token, observation, checkpoint=("next-word", {}), **options)
+            reply = SimpleNamespace(id=50, out=False, raw_text="Choose groups", buttons=[])
+            confirm_bot_quota_sample(path, token, "next-word", {"message": 50, "signature": signature(reply)})
+            client.get_messages.return_value = [reply]
+            await authorize_bot_action(client, "bot", "filter", path, token, None,
+                                       native_action=True, quota_operation="inline_filter")
+            self.assertEqual(bot_cursor(path, token)["local_spend"], [1, 1])
+            self.assertEqual(bot_cursor(path, token)["observation"], latest_my)
+            client.send_message.assert_not_awaited()
+            client.get_messages.return_value = [SimpleNamespace(id=51, out=True, raw_text="Other request")]
+            with self.assertRaisesRegex(BotProtocolError, "bot_quota_refresh_required"):
+                await authorize_bot_action(client, "bot", "query", path, token, None,
+                                           native_action=True, quota_operation="query")
+
+    async def test_uncommitted_action_reuses_my_and_only_one_writer_can_refresh(self):
+        from parser_web_api import authorize_bot_action, record_bot_quota, reserve_quota_refresh
+        from parser_search_bot import my_quota
+
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "quota.db"
+            init_web(path)
+            token = "bot-quota:1"
+            result = SimpleNamespace(id=42, out=False, raw_text="Searches: 1/10\nPages Viewed: 5/100")
+            client = AsyncMock()
+            client.get_messages.return_value = [result]
+            plans = [await authorize_bot_action(client, "bot", "query", path, token, None,
+                                                native_action=True, defer_reservation=True) for _ in range(2)]
+            self.assertEqual(plans[0], plans[1])
+            self.assertNotIn("reserved_after", bot_cursor(path, token))
+            observation, options = plans[0]
+            record_bot_quota(path, token, observation, checkpoint=("query-checkpoint", {"inflight": True}), **options)
+            self.assertEqual(bot_cursor(path, token)["reserved_after"], 42)
+            self.assertTrue(bot_cursor(path, "query-checkpoint")["inflight"])
+            races = await asyncio.gather(*(asyncio.to_thread(reserve_quota_refresh, path, token, 42) for _ in range(2)))
+            self.assertCountEqual(races, [True, False])
+            result.id = 44
+            record_bot_quota(path, token, my_quota(result))
+            self.assertFalse(reserve_quota_refresh(path, token, 42))
+            client.send_message.assert_not_awaited()
+
+            other = AsyncMock()
+            sent_my = SimpleNamespace(id=45, out=True, raw_text="👤My")
+            fresh_reply = SimpleNamespace(id=46, out=False, raw_text="Searches: 1/10\nPages Viewed: 5/100")
+            other.get_messages.side_effect = [[sent_my], [fresh_reply, sent_my]]
+            await authorize_bot_action(other, "bot", "query", path, token, None,
+                                       can_continue=AsyncMock(return_value=True), native_action=True)
+            self.assertEqual(bot_cursor(path, token)["reserved_after"], 46)
+            other.send_message.assert_not_awaited()
+
+    def test_inline_page_cost_is_observed_and_disagreement_disables_reuse(self):
+        from parser_search_bot import BotProtocolError
+        from parser_web_api import confirm_bot_quota_sample, record_bot_quota
+
+        def quota(message, pages):
+            return {"message_id": message, "searches": [1, 10], "pages_viewed": [pages, 100]}
+
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "quota.db"
+            init_web(path)
+            token = "bot-quota:1"
+            params = {"action": "next", "live_page_balance": True, "operation": "inline_next"}
+            for message, pages in ((50, 90), (52, 92)):
+                record_bot_quota(path, token, quota(message, pages), checkpoint=("page", {}), **params)
+                confirm_bot_quota_sample(path, token, "page")
+            current = quota(54, 94)
+            record_bot_quota(path, token, current, checkpoint=("page", {}), **params)
+            record_bot_quota(path, token, current, checkpoint=("page", {}), **params)
+            self.assertEqual(bot_cursor(path, token)["local_spend"], [0, 4])
+            with self.assertRaisesRegex(BotProtocolError, "bot_quota_refresh_required"):
+                record_bot_quota(path, token, current, **params)
+            changed = quota(56, 99)
+            record_bot_quota(path, token, changed, **params)
+            self.assertTrue(bot_cursor(path, token)["local_cost_conflict"])
+            with self.assertRaisesRegex(BotProtocolError, "bot_quota_refresh_required"):
+                record_bot_quota(path, token, changed, **params)
+
+    async def test_reply_keyboard_persists_across_history_pages_and_restart(self):
+        from parser_web_api import authorize_bot_action
+        from telethon.tl.types import ButtonTypeDefault, ReplyKeyboardMarkup
+
+        def menu(number, label):
+            return SimpleNamespace(id=number, out=False, raw_text="Menu", reply_markup=ReplyKeyboardMarkup([
+                KeyboardButtonRow([KeyboardButton(label, ButtonTypeDefault())]),
+            ]))
+
+        def messages(high, low):
+            return [SimpleNamespace(id=number, out=False, raw_text="Advertisement", buttons=[])
+                    for number in range(high, low - 1, -1)]
+
+        def quota(number):
+            return SimpleNamespace(id=number, out=False, date=now(),
+                                   raw_text="Searches: 1/10\nPages Viewed: 5/100")
+
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "quota.db"
+            init_web(path)
+            token = "bot-quota:1"
+            allowed = AsyncMock(return_value=True)
+            first = AsyncMock()
+            first.get_messages.side_effect = [[quota(220)], messages(220, 121), [menu(20, "👤My")], [quota(222)]]
+            bot_cursor(path, token, {"reserved_after": 220})
+            await authorize_bot_action(first, "bot", "query", path, token, None,
+                                       can_continue=allowed, native_action=True)
+            self.assertEqual(first.get_messages.await_args_list[2].kwargs["offset_id"], 121)
+            self.assertEqual(bot_cursor(path, token)["keyboard"], {"through": 220, "message_id": 20, "my": "👤My"})
+            init_web(path)
+            restarted = AsyncMock()
+            restarted.get_messages.side_effect = [[quota(350)], messages(350, 251),
+                                                   [*messages(250, 241), menu(240, "👤 My")], [quota(352)]]
+            saved = bot_cursor(path, token)
+            bot_cursor(path, token, {**saved, "reserved_after": 350})
+            await authorize_bot_action(restarted, "bot", "query", path, token, None,
+                                       can_continue=allowed, native_action=True)
+            restarted.send_message.assert_awaited_once_with("bot", "👤 My", parse_mode=None)
+            self.assertEqual(bot_cursor(path, token)["keyboard"]["message_id"], 240)
+            later = AsyncMock()
+            later.get_messages.side_effect = [[quota(352)], messages(370, 340), menu(240, "👤 My"), [quota(372)]]
+            await authorize_bot_action(later, "bot", "next", path, token, None,
+                                       can_continue=allowed, native_action=True)
+            self.assertEqual(later.get_messages.await_args_list[2].kwargs["ids"], 240)
+            later.send_message.assert_awaited_once_with("bot", "👤 My", parse_mode=None)
+
+    async def test_hidden_keyboard_restores_menu_only_before_new_query(self):
+        from parser_web_api import authorize_bot_action, reserve_quota_refresh
+        from parser_search_bot import BotProtocolError
+        from telethon.tl.types import ButtonTypeDefault, ReplyKeyboardHide, ReplyKeyboardMarkup
+
+        hidden = SimpleNamespace(id=40, out=False, raw_text="Menu hidden", reply_markup=ReplyKeyboardHide())
+        menu = SimpleNamespace(id=42, out=False, raw_text="Menu", reply_markup=ReplyKeyboardMarkup([
+            KeyboardButtonRow([KeyboardButton("👤My", ButtonTypeDefault())]),
+        ]))
+        quota = SimpleNamespace(id=44, out=False, date=now(),
+                                raw_text="Searches: 1/10\nPages Viewed: 5/100")
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "quota.db"
+            init_web(path)
+            token = "bot-quota:1"
+            client = AsyncMock()
+            allowed = AsyncMock(return_value=True)
+            client.get_messages.side_effect = [[hidden], [hidden]]
+            with self.assertRaisesRegex(BotProtocolError, "bot_quota_keyboard_missing"):
+                await authorize_bot_action(client, "bot", "next", path, token, None,
+                                           can_continue=allowed, native_action=True)
+            client.send_message.assert_not_awaited()
+            client.get_messages.side_effect = [[hidden], [hidden], hidden, [menu], [quota]]
+            await authorize_bot_action(client, "bot", "query", path, token, None,
+                                       can_continue=allowed, native_action=True)
+            self.assertEqual([call.args[1] for call in client.send_message.await_args_list], ["/start", "👤My"])
+            self.assertNotIn("menu_after", bot_cursor(path, token))
+            self.assertTrue(reserve_quota_refresh(path, token, 46, field="menu_after"))
+            init_web(path)
+            restored_menu = SimpleNamespace(**{**vars(menu), "id": 48})
+            later_quota = SimpleNamespace(**{**vars(quota), "id": 50})
+            restarted = AsyncMock()
+            restarted.get_messages.side_effect = [[restored_menu], [restored_menu], [restored_menu], [later_quota]]
+            await authorize_bot_action(restarted, "bot", "query", path, token, None,
+                                       can_continue=allowed, native_action=True)
+            restarted.send_message.assert_awaited_once_with("bot", "👤My", parse_mode=None)
+            self.assertNotIn("menu_after", bot_cursor(path, token))
+
     async def test_reply_keyboard_survives_more_than_ten_inline_responses(self):
         from parser_search_bot import KEYBOARD_LOOKBACK, refresh_quota
         from telethon.tl.types import ButtonTypeDefault, ReplyKeyboardHide, ReplyKeyboardMarkup
@@ -1775,7 +2094,7 @@ class TelegramAdapterTests(unittest.IsolatedAsyncioTestCase):
         request = fake.await_args.args[0]
         self.assertIsInstance(request, GetBotCallbackAnswerRequest)
         self.assertEqual((request.peer, request.msg_id, request.data), ("bot", 40, b"next"))
-        authorize.assert_awaited_once_with(fake, "bot", "next")
+        authorize.assert_awaited_once_with(fake, "bot", "next", quota_operation="inline_next")
         self.assertEqual(reserve.await_args.args[0]["pending"]["threshold"], 40)
         fake.send_message.assert_not_awaited()
 

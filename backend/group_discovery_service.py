@@ -253,15 +253,26 @@ class GroupDiscovery:
             add_event(db, run, "paused")
         await db.commit()
 
-    async def prepare(self, db, settings, slots):
+    async def prepare(self, db, settings, slots, *, verification_only=None):
         from coordinator_service import CoordinatorQueueFull
 
-        if not slots:
+        if slots == 0:
             return
-        ready = await db.scalar(select(GroupSearchRun.id).where(GroupSearchRun.status == "running").limit(1))
         timestamp = now()
-        due = await db.scalar(select(GroupSearchPreset.id).where(GroupSearchPreset.next_at <= timestamp.isoformat()).limit(1))
+        runs_query = select(GroupSearchRun).outerjoin(CoordinatorTask, GroupSearchRun.task_id == CoordinatorTask.id).where(
+            GroupSearchRun.status == "running",
+            ~account_restricted(GroupSearchRun.account_id, timestamp.replace(tzinfo=None)),
+            (GroupSearchRun.task_id.is_(None)) | CoordinatorTask.status.in_(("failed", "completed")),
+        )
+        if verification_only is not None:
+            marker = func.coalesce(func.json_extract(GroupSearchRun.filters, "$." + WEB_VERIFICATION), False)
+            runs_query = runs_query.where(marker.is_(verification_only))
+        ready = await db.scalar(runs_query.with_only_columns(GroupSearchRun.id).limit(1))
+        due = None if verification_only else await db.scalar(select(GroupSearchPreset.id).where(
+            GroupSearchPreset.next_at <= timestamp.isoformat(),
+        ).limit(1))
         if ready is None and due is None:
+            await db.rollback()
             return
         await db.rollback()
         await write_transaction(db)
@@ -283,10 +294,7 @@ class GroupDiscovery:
                         run = await new_run(db, SearchOptions.model_validate(preset.options))
                         run.filters = {**run.filters, AUTOMATIC_PRESET: preset.id,
                                        NATIVE_BATCH: f"scheduled:{run.id}:{run.started_at}"}
-        runs = await db.scalars(select(GroupSearchRun).outerjoin(CoordinatorTask, GroupSearchRun.task_id == CoordinatorTask.id)
-            .where(GroupSearchRun.status == "running",
-                   ~account_restricted(GroupSearchRun.account_id, timestamp.replace(tzinfo=None)),
-                   (GroupSearchRun.task_id.is_(None)) | CoordinatorTask.status.in_(("failed", "completed"))).order_by(
+        runs = await db.scalars(runs_query.order_by(
             func.coalesce(func.json_extract(GroupSearchRun.counters, "$.dispatched_at"), GroupSearchRun.started_at),
             GroupSearchRun.id,
         ).limit(slots))
