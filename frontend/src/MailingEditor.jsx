@@ -1,3 +1,4 @@
+import ActionButton, { ActionForm } from './ActionButton'
 import { useRef, useState } from 'react'
 import { button, primary, grid, input, root, route, json, useData, mediaNames } from './mailingData'
 import { CatalogPicker, Field, Check, Feedback, Hours, PanePages } from './MailingControls'
@@ -21,7 +22,7 @@ function ApprovalForm({ chat, approval, policy, request, perform }) {
   const [hours, setHours] = useState(approval.hours)
   function save(event) {
     event.preventDefault()
-    perform(async () => {
+    return perform(async () => {
       if (confirmed && !window.confirm('Підтвердіть, що адміністрація групи погодила ці рекламні публікації за вказаними правилами.')) return
       const result = await request(`publication-sources/${chat.telegram_chat_id}`, json('PUT', {
         rules, timezone, max_posts_per_day: Number(daily), enabled: allowed,
@@ -34,7 +35,7 @@ function ApprovalForm({ chat, approval, policy, request, perform }) {
       return 'Правила та погодження джерела збережено.'
     })
   }
-  return <form onSubmit={save} className="space-y-3">
+  return <ActionForm onSubmit={save} className="space-y-3">
     <p className={approval.current ? 'text-sm text-[#a3ff12]' : 'text-sm text-amber-300'}>
       {approval.current ? 'Рекламні публікації погоджено' : approval.enabled ? 'Потрібно повторно погодити актуальні правила' : 'Рекламні публікації не погоджено'}
     </p>
@@ -51,8 +52,8 @@ function ApprovalForm({ chat, approval, policy, request, perform }) {
     <Check label="Правила дозволяють документи PDF" checked={pdf} onChange={setPdf} />
     <Check label="Правила дозволяють стікери WebP" checked={stickers} onChange={setStickers} />
     <Hours title="Робочі години групи" value={hours} onChange={setHours} />
-    <button className={primary}>Зберегти правила й погодження</button>
-  </form>
+    <ActionButton className={primary}>Зберегти правила й погодження</ActionButton>
+  </ActionForm>
 }
 
 function SourceDetails({ chat, request, revision, perform, accountIds, mediaKind }) {
@@ -114,8 +115,8 @@ export function Sources({ chats, accountIds, selected, setSelected, request, per
     </div>
     <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label="Джерело списку груп">
       {[['delivered', 'Доставлені чати'], ['failed', 'Помилки й звірка'], ['', 'З каталогу']].map(([value, label]) =>
-        <button key={label} className={button} type="button" aria-pressed={scope === value}
-          onClick={() => changeScope(value)}>{label}</button>)}
+        <ActionButton key={label} className={button} type="button" aria-pressed={scope === value}
+          onClick={() => changeScope(value)}>{label}</ActionButton>)}
     </div>
     <SourceImportPanel chats={[...chats, ...current]} paginated compact importPath="/api/chat-mailings/sources/import" />
     <details className="mailing-subpanel" ref={groupPicker}>
@@ -141,7 +142,7 @@ export function Sources({ chats, accountIds, selected, setSelected, request, per
         return <div key={id} className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-white/10 p-2">
           <Check label={chat.title} disabled={!groupType(chat) || (!checked && selected.length >= 100)} checked={checked}
             onChange={yes => setSelected(yes ? [...selected, id] : selected.filter(item => item !== id))} />
-          <button className={button} type="button" aria-label={`Права та правила ${chat.title}`} onClick={() => setFocus(id)}>Права й правила</button>
+          <ActionButton className={button} type="button" aria-label={`Права та правила ${chat.title}`} onClick={() => setFocus(id)}>Права й правила</ActionButton>
         </div>
       })}
     </div>
@@ -158,8 +159,8 @@ export function Media({ apiUrl, request, perform, revision, value, onChange }) {
   const storage = useData(request, root + '/storage', revision)
   const selected = metadata.data
   const [file, setFile] = useState(null)
-  async function upload() {
-    await perform(async () => {
+  function upload() {
+    return perform(async () => {
       const saved = await request(root + '/media', { method: 'POST', body: file })
       setFile(null)
       onChange(saved.id)
@@ -185,7 +186,7 @@ export function Media({ apiUrl, request, perform, revision, value, onChange }) {
             onChange={e => setFile(e.target.files[0] ?? null)} />
         </span>
       </Field>
-      <button type="button" className={button} disabled={!file} onClick={upload}>Завантажити вкладення</button>
+      <ActionButton type="button" className={button} disabled={!file} onClick={upload}>Завантажити вкладення</ActionButton>
     </div>
     {file && <p className="text-sm text-gray-400">{file.name} · {file.size.toLocaleString('uk')} байт</p>}
     {storage.data && <p className="text-sm text-gray-400">Сховище {miB(storage.data.used_bytes)} із {miB(storage.data.max_bytes)}</p>}

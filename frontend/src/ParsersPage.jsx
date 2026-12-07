@@ -1,5 +1,7 @@
+import ActionButton, { ActionForm } from './ActionButton'
+import { failedAction } from './buttonActions'
 import AccountPicker from './AccountPicker'
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 
 const root = 'parsers'
 const input = 'w-full rounded-lg border border-white/10 bg-[#090b0a] px-3 py-2 text-sm text-white'
@@ -43,11 +45,12 @@ const toLocalInput = value => {
 
 function useParsersData(request, path, revision, interval = 0) {
   const [snapshot, setSnapshot] = useState(null)
+  const manual = useRef(null)
   useEffect(() => {
     if (!path) return
     const controller = new AbortController()
     const polling = { timer: undefined }
-    async function load() {
+    async function load(refreshing = false) {
       try {
         const data = await request(path, { signal: controller.signal })
         if (!controller.signal.aborted) setSnapshot({ path, data, error: null })
@@ -55,17 +58,21 @@ function useParsersData(request, path, revision, interval = 0) {
         if (!controller.signal.aborted) setSnapshot(previous => ({
           path, data: previous?.path === path ? previous.data : null, error: error.message,
         }))
+        if (refreshing) throw error
       } finally {
-        if (interval && !controller.signal.aborted) polling.timer = setTimeout(load, interval)
+        if (!refreshing && interval && !controller.signal.aborted) polling.timer = setTimeout(load, interval)
       }
     }
+    manual.current = () => load(true)
     load()
     return () => {
       controller.abort()
       clearTimeout(polling.timer)
+      manual.current = null
     }
   }, [request, path, revision, interval])
-  return path && snapshot?.path === path ? snapshot : { data: null, error: null }
+  return { ...(path && snapshot?.path === path ? snapshot : { data: null, error: null }),
+    refresh: () => manual.current?.() }
 }
 
 function LoadState({ data, error }) {
@@ -76,9 +83,9 @@ function LoadState({ data, error }) {
 
 function PageButtons({ index, hasNext, onChange, label }) {
   return <nav aria-label={label} className="flex flex-wrap items-center gap-3 text-sm">
-    <button type="button" className={button} disabled={index === 0} onClick={() => onChange(index - 1)}>Попередня</button>
+    <ActionButton type="button" className={button} disabled={index === 0} onClick={() => onChange(index - 1)}>Попередня</ActionButton>
     <span>Сторінка {index + 1}</span>
-    <button type="button" className={button} disabled={!hasNext} onClick={() => onChange(index + 1)}>Наступна</button>
+    <ActionButton type="button" className={button} disabled={!hasNext} onClick={() => onChange(index + 1)}>Наступна</ActionButton>
   </nav>
 }
 
@@ -108,16 +115,16 @@ function FilteredPicker({ title, idOf, items, selected, onChange, searchLabel, f
       </label>
     </div>
     {bulk && <div className="flex flex-wrap gap-2">
-      <button type="button" className={button} disabled={!candidates.length || selected.length >= selectionLimit}
+      <ActionButton type="button" className={button} disabled={!candidates.length || selected.length >= selectionLimit}
         onClick={() => onChange([...selected, ...candidates.slice(0, selectionLimit - selected.length).map(idOf)])}>
         Вибрати всі доступні за фільтром
-      </button>
-      <button type="button" className={button} disabled={!selected.length} onClick={() => onChange([])}>Зняти вибір акаунтів</button>
+      </ActionButton>
+      <ActionButton type="button" className={button} disabled={!selected.length} onClick={() => onChange([])}>Зняти вибір акаунтів</ActionButton>
     </div>}
     {missing.length > 0 && <ul className="space-y-2 text-sm text-amber-200">
       {missing.map(id => <li key={id} className="flex flex-wrap items-center gap-2">
         <span>Запис {id} більше недоступний.</span>
-        <button type="button" className={button} onClick={() => onChange(selected.filter(value => value !== id))}>Прибрати з профілю</button>
+        <ActionButton type="button" className={button} onClick={() => onChange(selected.filter(value => value !== id))}>Прибрати з профілю</ActionButton>
       </li>)}
     </ul>}
     {!matching.length && <p className="text-sm text-gray-400">За цим фільтром нічого не знайдено.</p>}
@@ -170,7 +177,7 @@ function ProfileEditor({ initial, catalog, accounts, capabilities, Section, Sour
     event.preventDefault()
     if (!validPhrases || !form.account_ids.length || !form.chat_ids.length || !form.name.trim()) return
     const absolute = !form.scheduled && form.period === 'fixed'
-    onSave({
+    return onSave({
       name: form.name.trim(), account_ids: form.account_ids, chat_ids: form.chat_ids, keywords: phrases, kinds: form.kinds,
       date_from: absolute && form.date_from ? new Date(form.date_from).toISOString() : null,
       date_to: absolute && form.date_to ? new Date(form.date_to).toISOString() : null,
@@ -180,7 +187,7 @@ function ProfileEditor({ initial, catalog, accounts, capabilities, Section, Sour
   }
 
   return <>
-    <form className="space-y-4" onSubmit={submit}>
+    <ActionForm className="space-y-4" onSubmit={submit}>
       <fieldset disabled={busy} className="space-y-4 disabled:opacity-70">
         <Section title="Налаштування профілю">
           <label className="space-y-1 text-sm">Назва профілю
@@ -229,7 +236,7 @@ function ProfileEditor({ initial, catalog, accounts, capabilities, Section, Sour
           </p>
         </Section>
         <Section title="Telegram-акаунти">
-          <button type="button" className={button} onClick={() => setAccountPicker(true)}>Вибрати акаунти</button>
+          <ActionButton type="button" className={button} onClick={() => setAccountPicker(true)}>Вибрати акаунти</ActionButton>
           <span> · Вибрано {form.account_ids.length}</span>
           {accountPicker && <AccountPicker accounts={accounts} selected={form.account_ids}
             onConfirm={ids => change('account_ids', ids)} onClose={() => setAccountPicker(false)} />}
@@ -265,11 +272,11 @@ function ProfileEditor({ initial, catalog, accounts, capabilities, Section, Sour
               {chat.accounts.length > 0 && <SourceMembership accounts={chat.accounts} />}
             </div>
           }} />
-        <button type="submit" className={primary} disabled={!form.account_ids.length || !form.chat_ids.length || !validPhrases}>
+        <ActionButton type="submit" className={primary} disabled={!form.account_ids.length || !form.chat_ids.length || !validPhrases}>
           Зберегти профіль
-        </button>
+        </ActionButton>
       </fieldset>
-    </form>
+    </ActionForm>
     <SourceImportPanel chats={catalog} importPath="/api/parsers/sources/import" />
   </>
 }
@@ -362,7 +369,7 @@ function ResultTable({ run, request, apiUrl, Section, nameOf, formatDate, openNe
 
   function remove() {
     if (!window.confirm('Видалити вибрані результати із запуску №' + run.id + '?')) return
-    action(() => request(base + '/results/delete', json('POST', { record_ids: selected })), response => {
+    return action(() => request(base + '/results/delete', json('POST', { record_ids: selected })), response => {
       setPage(0)
       setSelected([])
       refresh(value => value + 1)
@@ -371,13 +378,13 @@ function ResultTable({ run, request, apiUrl, Section, nameOf, formatDate, openNe
   }
 
   return <Section title={'Результати запуску №' + run.id}>
-    <form className="flex flex-wrap items-end gap-2" onSubmit={event => { event.preventDefault(); filter('q', searchField.trim()) }}>
+    <ActionForm className="flex flex-wrap items-end gap-2" onSubmit={event => { event.preventDefault(); filter('q', searchField.trim()) }}>
       <label className="min-w-60 flex-1 text-sm">Пошук у результатах
         <input type="search" className={input} maxLength={100} value={searchField} onChange={event => setSearchField(event.target.value)} />
       </label>
-      <button type="submit" className={button}>Шукати</button>
-      {filters.q && <button type="button" className={button} onClick={() => { setSearchField(''); filter('q', '') }}>Скинути пошук</button>}
-    </form>
+      <ActionButton type="submit" className={button}>Шукати</ActionButton>
+      {filters.q && <ActionButton type="button" className={button} onClick={() => { setSearchField(''); filter('q', '') }}>Скинути пошук</ActionButton>}
+    </ActionForm>
     <div className="grid gap-2 sm:grid-cols-2 xl:grid-cols-5">
       <label className="text-sm">Джерело результатів
         <select className={input} value={filters.chat_id} onChange={event => filter('chat_id', event.target.value)}>
@@ -405,12 +412,12 @@ function ResultTable({ run, request, apiUrl, Section, nameOf, formatDate, openNe
     {invalidDates ? <p role="alert" className="text-sm text-red-300">Початок інтервалу має передувати кінцю.</p> : <LoadState {...result} />}
     <div className="flex flex-wrap items-center gap-2 text-sm">
       <span aria-live="polite">У вибірці {result.data ? formatNumber(total) : '—'} · Вибрано {selected.length}</span>
-      <button type="button" className={button} disabled={!candidates.length || selected.length >= deletionLimit}
+      <ActionButton type="button" className={button} disabled={!candidates.length || selected.length >= deletionLimit}
         onClick={() => setSelected([...selected, ...candidates.slice(0, deletionLimit - selected.length).map(row => row.record_id)])}>
         Вибрати сторінку
-      </button>
-      <button type="button" className={button} disabled={!selected.length} onClick={() => setSelected([])}>Зняти вибір результатів</button>
-      <button type="button" className={danger} disabled={!selected.length || !canDelete || busy} onClick={remove}>Видалити вибрані</button>
+      </ActionButton>
+      <ActionButton type="button" className={button} disabled={!selected.length} onClick={() => setSelected([])}>Зняти вибір результатів</ActionButton>
+      <ActionButton type="button" className={danger} disabled={!selected.length || !canDelete || busy} onClick={remove}>Видалити вибрані</ActionButton>
     </div>
     {!canDelete && <p className="text-xs text-gray-400">Видалення доступне після завершення або зупинки запуску.</p>}
     {!invalidDates && result.data && total > 0 && <div className="flex flex-wrap items-center gap-2 text-sm">
@@ -429,10 +436,10 @@ function ResultTable({ run, request, apiUrl, Section, nameOf, formatDate, openNe
             ? [...selected, row.record_id] : selected.filter(id => id !== row.record_id))} /></td>
         <td className="whitespace-nowrap p-2">{formatDate(row.published_at)}</td>
         <td className="p-2"><p>{nameOf(row.chat_id)}</p>
-          <button type="button" className="text-xs text-[#a3ff12] underline disabled:opacity-40" disabled={busy}
+          <ActionButton type="button" className="text-xs text-[#a3ff12] underline disabled:opacity-40" disabled={busy}
             onClick={() => action(() => request(root + '/sources/' + row.chat_id + '/neuro'), source => { openNeuro(source) })}>
               Відкрити в AI-коментуванні
-          </button>
+          </ActionButton>
         </td>
         <td className="max-w-lg whitespace-pre-wrap break-words p-2">
           <span className="text-xs text-gray-400">{kinds[row.kind] ?? 'Інший тип'} · #{row.message_id}</span>
@@ -517,6 +524,7 @@ export default function ParsersPage({ Section, SourceImportPanel, request, apiUr
       refresh(existing => existing + 1)
     } catch (error) {
       setNotice({ message: error.message, error: true })
+      return failedAction(error)
     } finally {
       setBusy(false)
     }
@@ -525,7 +533,7 @@ export default function ParsersPage({ Section, SourceImportPanel, request, apiUr
   function save(options) {
     const create = editor != null || !profileId
     const path = root + '/profiles' + (create ? '' : '/' + profileId)
-    action(() => request(path, json(create ? 'POST' : 'PUT', options)), saved => {
+    return action(() => request(path, json(create ? 'POST' : 'PUT', options)), saved => {
       selectProfile(saved.id)
       if (create) setProfilePage(0)
       return create ? 'Профіль створено.' : 'Зміни профілю збережено.'
@@ -534,7 +542,7 @@ export default function ParsersPage({ Section, SourceImportPanel, request, apiUr
 
   function removeProfile() {
     if (!window.confirm('Видалити профіль «' + profile.data.name + '» та його історію й результати?')) return
-    action(() => request(root + '/profiles/' + profileId, { method: 'DELETE' }), () => {
+    return action(() => request(root + '/profiles/' + profileId, { method: 'DELETE' }), () => {
       selectProfile(null)
       setProfilePage(0)
       return 'Профіль видалено.'
@@ -542,7 +550,7 @@ export default function ParsersPage({ Section, SourceImportPanel, request, apiUr
   }
 
   function permission(chatId, allowed) {
-    action(() => request('chats/' + chatId + '/permissions/parser_read', json('PUT', { allowed })), () => {
+    return action(() => request('chats/' + chatId + '/permissions/parser_read', json('PUT', { allowed })), () => {
       refreshCatalog(value => value + 1)
       return allowed ? 'Дозвіл на збір увімкнено.' : 'Дозвіл на збір відкликано.'
     })
@@ -554,7 +562,7 @@ export default function ParsersPage({ Section, SourceImportPanel, request, apiUr
   }
 
   function start() {
-    action(() => request(root + '/profiles/' + profileId + '/start', { method: 'POST' }), started => {
+    return action(() => request(root + '/profiles/' + profileId + '/start', { method: 'POST' }), started => {
       chooseRun(started.id)
       setHistoryPage(0)
       return 'Запуск №' + started.id + ' додано до черги.'
@@ -562,13 +570,13 @@ export default function ParsersPage({ Section, SourceImportPanel, request, apiUr
   }
 
   function control(operation) {
-    action(() => request(root + '/runs/' + selectedRun + '/control/' + operation, { method: 'POST' }),
+    return action(() => request(root + '/runs/' + selectedRun + '/control/' + operation, { method: 'POST' }),
       updated => 'Запуск №' + updated.id + ' · ' + statuses[updated.status])
   }
 
   function emergency() {
       if (!window.confirm('Аварійно зупинити автоматизацію GramGPT, включно з AI-коментуванням?')) return
-    action(() => request('coordinator/emergency-stop', { method: 'POST' }), () => 'Автоматизацію аварійно зупинено.')
+    return action(() => request('coordinator/emergency-stop', { method: 'POST' }), () => 'Автоматизацію аварійно зупинено.')
   }
 
   const profileOptions = editor ?? profile.data ?? (profileId ? null : freshProfile)
@@ -577,34 +585,34 @@ export default function ParsersPage({ Section, SourceImportPanel, request, apiUr
     <header className="flex flex-wrap items-center justify-between gap-3">
       <div><h2 className="text-xl font-bold">Парсинг Telegram</h2>
         <p className="text-sm text-gray-400">{profile.data ? 'Активний профіль · ' + profile.data.name : 'Активний профіль не вибрано'}</p></div>
-      <button type="button" className={button} onClick={openCoordinator}>Глобальний координатор</button>
+      <ActionButton type="button" className={button} onClick={openCoordinator}>Глобальний координатор</ActionButton>
     </header>
     <nav aria-label="Розділи парсера" className="flex flex-wrap gap-2">
-      {Object.entries(tabs).map(([id, label]) => <button type="button" key={id} aria-pressed={tab === id}
+      {Object.entries(tabs).map(([id, label]) => <ActionButton type="button" key={id} aria-pressed={tab === id}
         disabled={busy} className={tab === id ? primary : button}
-        onClick={() => { setTab(id); setNotice(null) }}>{label}</button>)}
+        onClick={() => { setTab(id); setNotice(null) }}>{label}</ActionButton>)}
     </nav>
     {notice && <p role={notice.error ? 'alert' : 'status'} className={notice.error ? 'text-red-300' : 'text-[#a3ff12]'}>{notice.message}</p>}
 
     {tab === 'profiles' && <>
       <Section title="Профілі парсингу">
         <div className="flex flex-wrap gap-2">
-          <button type="button" className={primary} disabled={busy} onClick={() => newEditor(freshProfile)}>Новий профіль</button>
-          <button type="button" className={button} disabled={busy || !profile.data} onClick={() => newEditor({
+          <ActionButton type="button" className={primary} disabled={busy} onClick={() => newEditor(freshProfile)}>Новий профіль</ActionButton>
+          <ActionButton type="button" className={button} disabled={busy || !profile.data} onClick={() => newEditor({
             ...profile.data, name: profile.data.name.slice(0, 91) + ' (копія)',
-          })}>Копіювати профіль</button>
-          <button type="button" className={danger} disabled={busy || !profile.data} onClick={removeProfile}>Видалити профіль</button>
-          {editor && profile.data && <button type="button" className={button} disabled={busy}
-            onClick={() => selectProfile(profileId)}>Повернутися до активного профілю</button>}
-          <button type="button" className={button} disabled={busy}
-            onClick={() => refreshCatalog(value => value + 1)}>Оновити акаунти й каталог</button>
+          })}>Копіювати профіль</ActionButton>
+          <ActionButton type="button" className={danger} disabled={busy || !profile.data} onClick={removeProfile}>Видалити профіль</ActionButton>
+          {editor && profile.data && <ActionButton type="button" className={button} disabled={busy}
+            onClick={() => selectProfile(profileId)}>Повернутися до активного профілю</ActionButton>}
+          <ActionButton type="button" className={button} disabled={busy}
+            onClick={() => Promise.all([catalog.refresh(), accounts.refresh()])}>Оновити акаунти й каталог</ActionButton>
         </div>
         <LoadState {...profiles} />
         {profiles.data?.length === 0 && <p className="text-sm text-gray-400">На цій сторінці профілів немає.</p>}
         {profiles.data?.length > 0 && <ul className="divide-y divide-white/10">
           {profiles.data.slice(0, profilePageSize).map(item => <li key={item.id} className="flex flex-wrap items-center gap-2 py-2 text-sm">
-            <button type="button" aria-pressed={profileId === item.id} disabled={busy}
-              className={profileId === item.id ? primary : button} onClick={() => selectProfile(item.id)}>{item.name}</button>
+            <ActionButton type="button" aria-pressed={profileId === item.id} disabled={busy}
+              className={profileId === item.id ? primary : button} onClick={() => selectProfile(item.id)}>{item.name}</ActionButton>
             <span className="text-gray-400">{item.account_ids.length} акаунтів · {item.chat_ids.length} джерел
               {item.next_run_at && ' · наступний за розкладом ' + formatDate(item.next_run_at)}</span>
           </li>)}
@@ -635,18 +643,18 @@ export default function ParsersPage({ Section, SourceImportPanel, request, apiUr
         </p>}
         <div className="flex flex-wrap gap-2">
           {coordinator.data?.automation.enabled && !coordinator.data.running && !coordinator.data.automation.emergency_stopped &&
-            <button type="button" className={button} disabled={busy || coordinator.data.paused}
+            <ActionButton type="button" className={button} disabled={busy || coordinator.data.paused}
               onClick={() => action(() => request('coordinator/start', { method: 'POST' }), () => 'Координатор запущено.')}>
               Запустити координатор
-            </button>}
-          <button type="button" className={primary} disabled={busy || !profile.data || !latest.data || !canRun || inUse} onClick={start}>Запустити парсинг</button>
-          <button type="button" className={button} disabled={busy || run.data?.status !== 'running'} onClick={() => control('pause')}>Призупинити запуск</button>
-          <button type="button" className={button} disabled={busy || !canRun || run.data?.status !== 'paused'} onClick={() => control('resume')}>Відновити запуск</button>
-          <button type="button" className={button} disabled={busy || !activeStatuses.has(run.data?.status)} onClick={() => control('stop')}>Зупинити запуск</button>
-          <button type="button" className={danger} disabled={busy || !coordinator.data || coordinator.data.automation.emergency_stopped}
-            onClick={emergency}>Аварійна зупинка</button>
-          {inUse && latestRun.id !== selectedRun && <button type="button" className={button} onClick={() => chooseRun(latestRun.id)}>Поточний запуск</button>}
-          {run.data && <button type="button" className={button} onClick={() => chooseRun(run.data.id, 'results')}>Переглянути результати</button>}
+            </ActionButton>}
+          <ActionButton type="button" className={primary} disabled={busy || !profile.data || !latest.data || !canRun || inUse} onClick={start}>Запустити парсинг</ActionButton>
+          <ActionButton type="button" className={button} disabled={busy || run.data?.status !== 'running'} onClick={() => control('pause')}>Призупинити запуск</ActionButton>
+          <ActionButton type="button" className={button} disabled={busy || !canRun || run.data?.status !== 'paused'} onClick={() => control('resume')}>Відновити запуск</ActionButton>
+          <ActionButton type="button" className={button} disabled={busy || !activeStatuses.has(run.data?.status)} onClick={() => control('stop')}>Зупинити запуск</ActionButton>
+          <ActionButton type="button" className={danger} disabled={busy || !coordinator.data || coordinator.data.automation.emergency_stopped}
+            onClick={emergency}>Аварійна зупинка</ActionButton>
+          {inUse && latestRun.id !== selectedRun && <ActionButton type="button" className={button} onClick={() => chooseRun(latestRun.id)}>Поточний запуск</ActionButton>}
+          {run.data && <ActionButton type="button" className={button} onClick={() => chooseRun(run.data.id, 'results')}>Переглянути результати</ActionButton>}
         </div>
         {profile.data?.next_run_at && <p className="text-sm text-gray-400">Наступний за розкладом {formatDate(profile.data.next_run_at)}</p>}
       </Section>
@@ -655,8 +663,8 @@ export default function ParsersPage({ Section, SourceImportPanel, request, apiUr
         {history.data?.length === 0 && <p className="text-sm text-gray-400">Запусків на цій сторінці немає.</p>}
         {history.data?.length > 0 && <ul className="divide-y divide-white/10">
           {history.data.slice(0, historyPageSize).map(item => <li key={item.id} className="flex flex-wrap items-center gap-2 py-2 text-sm">
-            <button type="button" aria-pressed={selectedRun === item.id}
-              className={selectedRun === item.id ? primary : button} onClick={() => chooseRun(item.id)}>Запуск №{item.id}</button>
+            <ActionButton type="button" aria-pressed={selectedRun === item.id}
+              className={selectedRun === item.id ? primary : button} onClick={() => chooseRun(item.id)}>Запуск №{item.id}</ActionButton>
             <span>{statuses[item.status]} · {item.trigger === 'schedule' ? 'За розкладом' : 'Вручну'} · {formatDate(item.created_at)}</span>
           </li>)}
         </ul>}

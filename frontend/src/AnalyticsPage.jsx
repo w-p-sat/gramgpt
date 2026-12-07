@@ -1,4 +1,6 @@
-import { useEffect, useState } from 'react'
+import ActionButton from './ActionButton'
+import { actionFetch as fetch, failedAction } from './buttonActions'
+import { useCallback, useEffect, useState } from 'react'
 
 const durationFormat = new Intl.NumberFormat('uk', { maximumFractionDigits: 1 })
 const costFormat = new Intl.NumberFormat('uk', { style: 'currency', currency: 'USD', maximumFractionDigits: 6 })
@@ -72,8 +74,10 @@ function Reports({ Section, request, apiUrl, revision }) {
       link.download = `gramgpt-${period}-report.csv`
       link.click()
       setTimeout(() => URL.revokeObjectURL(url), 0)
-    } catch {
-      setError('Не вдалося експортувати звіт.')
+    } catch (error) {
+      const message = 'Не вдалося експортувати звіт.'
+      setError(message)
+      return failedAction(error?.message || message)
     } finally {
       setExporting(false)
     }
@@ -91,8 +95,8 @@ function Reports({ Section, request, apiUrl, revision }) {
       <label className="grid gap-1">Опорна дата
         <input className={input} type="date" value={date} onChange={event => setDate(event.target.value)} />
       </label>
-      <button type="button" disabled={exporting || !report} onClick={download}
-        className="rounded-lg border border-white/10 px-3 py-2 text-sm disabled:opacity-40">Експортувати CSV</button>
+      <ActionButton type="button" disabled={exporting || !report} onClick={download}
+        className="rounded-lg border border-white/10 px-3 py-2 text-sm disabled:opacity-40">Експортувати CSV</ActionButton>
     </div>
     {error && <p role="alert" className="text-sm text-red-300">{error}</p>}
     {report && <>
@@ -118,25 +122,28 @@ export default function AnalyticsPage({ Section, request, apiUrl, formatDate, av
   const [revision, setRevision] = useState(0)
   const [error, setError] = useState(false)
 
-  useEffect(() => {
-    const controller = new AbortController()
-    Promise.all(['analytics/accounts', 'analytics/sources', 'analytics/gemini'].map(path => request(path, { signal: controller.signal })))
+  const load = useCallback(signal =>
+    Promise.all(['analytics/accounts', 'analytics/sources', 'analytics/gemini'].map(path => request(path, { signal })))
       .then(([accountRows, sourceRows, modelRows]) => {
-      if (!controller.signal.aborted) {
+      if (!signal?.aborted) {
         setAccounts(accountRows)
         setSources(sourceRows)
         setGemini(modelRows)
         setError(false)
       }
-    }).catch(() => {
-      if (!controller.signal.aborted) setError(true)
-    })
+    }).catch(error => {
+      if (!signal?.aborted) setError(true)
+      if (!signal) throw error
+    }), [request])
+  useEffect(() => {
+    const controller = new AbortController()
+    load(controller.signal)
     return () => controller.abort()
-  }, [request, revision])
+  }, [load])
 
   return <div className="space-y-4">
-    <button type="button" onClick={() => setRevision(value => value + 1)}
-      className="rounded-lg border border-white/10 px-3 py-2 text-sm">Оновити статистику</button>
+    <ActionButton type="button" onClick={() => { setRevision(value => value + 1); return load() }}
+      className="rounded-lg border border-white/10 px-3 py-2 text-sm">Оновити статистику</ActionButton>
     {error && <p role="alert" className="text-sm text-red-300">Не вдалося завантажити статистику.</p>}
     <Section title="Статистика акаунтів">
       {accounts && <MetricTable columns={accountColumns} empty="Збережених акаунтів поки немає." rows={

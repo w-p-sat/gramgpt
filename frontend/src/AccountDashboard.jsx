@@ -1,3 +1,5 @@
+import ActionButton from './ActionButton'
+import { actionFetch as fetch, failedAction } from './buttonActions'
 import { useCallback, useEffect, useState } from 'react'
 import { connectionLabel, technicalLabels, workLabels } from './accountStates'
 import { dateLabel, json, route, useData } from './mailingData'
@@ -45,10 +47,10 @@ function AccountDetail({ id, request, modules, modulePages, navigate, revision, 
   const savedHours = useData(request, showHours ? hoursPath : null, revision)
   async function change(operation) {
     try { await operation(); setMessage('Збережено.'); refresh() }
-    catch (error) { setMessage(error.message) }
+    catch (error) { setMessage(error.message); return failedAction(error) }
   }
   return <section className="account-dashboard" aria-label="Деталі акаунта">
-    <div className="account-bar"><h3>{data?.name ?? `Акаунт №${id}`}</h3><button type="button" onClick={close}>Закрити деталі</button></div>
+    <div className="account-bar"><h3>{data?.name ?? `Акаунт №${id}`}</h3><ActionButton type="button" onClick={close}>Закрити деталі</ActionButton></div>
     {result.error && <p role="alert">{result.error}</p>}
     {data && <>
       <p>{connectionLabel(data)} · {technicalLabels[data.technical]} · {workLabels[data.workload]} ·
@@ -57,29 +59,29 @@ function AccountDetail({ id, request, modules, modulePages, navigate, revision, 
       <div className="account-bar">
         <label>Назва<input maxLength={100} value={name ?? data.name} onChange={event => setName(event.target.value)} /></label>
         <label>Країна<input maxLength={100} value={country ?? data.country ?? ''} onChange={event => setCountry(event.target.value)} /></label>
-        <button type="button" disabled={(name === null && country === null) || !(name ?? data.name).trim()}
+        <ActionButton type="button" disabled={(name === null && country === null) || !(name ?? data.name).trim()}
           onClick={() => change(() => request(`account-dashboard/${id}`, json('PATCH', {
             name: name ?? data.name, ...(country !== null && { country }),
-          })))}>Зберегти налаштування</button>
-        <button type="button" onClick={() => change(() => request(`accounts/${id}/enabled`,
-          json('PATCH', { enabled: !data.enabled })))}>{data.enabled ? 'Вимкнути акаунт' : 'Увімкнути акаунт'}</button>
-        <button type="button" disabled={!data.enabled || Boolean(data.reason) || data.paused || Boolean(data.task_id)}
-          onClick={() => change(() => request(`accounts/${id}/check`, { method: 'POST' }))}>Перевірити авторизацію</button>
-        <button type="button" onClick={() => setShowHours(!showHours)}>Робочі години</button>
+          })))}>Зберегти налаштування</ActionButton>
+        <ActionButton type="button" onClick={() => change(() => request(`accounts/${id}/enabled`,
+          json('PATCH', { enabled: !data.enabled })))}>{data.enabled ? 'Вимкнути акаунт' : 'Увімкнути акаунт'}</ActionButton>
+        <ActionButton type="button" disabled={!data.enabled || Boolean(data.reason) || data.paused || Boolean(data.task_id)}
+          onClick={() => change(() => request(`accounts/${id}/check`, { method: 'POST' }))}>Перевірити авторизацію</ActionButton>
+        <ActionButton type="button" onClick={() => setShowHours(!showHours)}>Робочі години</ActionButton>
       </div>
       {showHours && savedHours.error && <p role="alert">{savedHours.error}</p>}
       {showHours && savedHours.path && <>
         <Hours title="Робочі години акаунта" value={hours === undefined ? savedHours.data : hours} onChange={setHours} />
-        <div className="account-bar"><button type="button" disabled={hours === undefined} onClick={() => change(() =>
-          request(hoursPath, json(hours === null ? 'DELETE' : 'PUT', hours)))}>Зберегти години</button></div>
+        <div className="account-bar"><ActionButton type="button" disabled={hours === undefined} onClick={() => change(() =>
+          request(hoursPath, json(hours === null ? 'DELETE' : 'PUT', hours)))}>Зберегти години</ActionButton></div>
       </>}
       {message && <p role="status">{message}</p>}
       <p>Виконано сьогодні {data.today} · за 24 години {data.day} · за 7 днів {data.week} · усього {data.completed}</p>
       <h4>Призначення</h4>
       <ul>{data.assignments.map(item => <li key={`${item.module}:${item.id}:${item.name}`}>
-        <button type="button" className="account-link" onClick={() => navigate(modulePages[item.module])}>
+        <ActionButton type="button" className="account-link" onClick={() => navigate(modulePages[item.module])}>
           {modules[item.module]} · {item.name}
-        </button>
+        </ActionButton>
       </li>)}</ul>
       {!data.assignments.length && <p className="account-muted">Збережених призначень немає.</p>}
       <h4>Активні завдання та черга</h4>
@@ -89,8 +91,8 @@ function AccountDetail({ id, request, modules, modulePages, navigate, revision, 
       <ul>{data.history.map(event => <li key={`${event.id}:${event.attempt}`}>№{event.id} · {dateLabel(event.at)} ·
         {taskTypes[event.type]} · {taskStates[event.status]}{event.error ? ` · ${restrictions[event.error] ?? 'Помилка завдання'}` : ''}</li>)}</ul>
       <div className="account-bar">
-        <button type="button" disabled={!offset} onClick={() => setOffset(offset - 30)}>Попередні записи</button>
-        <button type="button" disabled={data.history.length < 30} onClick={() => setOffset(offset + 30)}>Наступні записи</button>
+        <ActionButton type="button" disabled={!offset} onClick={() => setOffset(offset - 30)}>Попередні записи</ActionButton>
+        <ActionButton type="button" disabled={data.history.length < 30} onClick={() => setOffset(offset + 30)}>Наступні записи</ActionButton>
       </div>
       <h4>Історія технічних статусів</h4>
       <ul>{data.status_history.map((event, index) => <li key={`${event.at}:${index}`}>{dateLabel(event.at)} ·
@@ -134,21 +136,21 @@ export default function AccountDashboard({ apiUrl, navigate }) {
   const modulePages = Object.fromEntries((result.data?.modules ?? []).map(item => [item.id, item.page]))
   const refresh = () => setRevision(value => value + 1)
   return <section className="account-dashboard" aria-label="Стан Telegram-акаунтів">
-    <div className="account-bar"><h2>Telegram-акаунти</h2><button type="button" onClick={refresh}>Оновити статуси</button></div>
+    <div className="account-bar"><h2>Telegram-акаунти</h2><ActionButton type="button" onClick={result.refresh}>Оновити статуси</ActionButton></div>
     {result.error && <p role="alert">{result.error}</p>}
     <div className="account-cards">{cards.map(([key, title]) =>
-      <button key={key} type="button" aria-pressed={filter === key} onClick={() => { setFilter(key); setPage(0) }}>
-        <strong>{result.data?.counts[key] ?? '—'}</strong>{title}</button>)}</div>
+      <ActionButton key={key} type="button" aria-pressed={filter === key} onClick={() => { setFilter(key); setPage(0) }}>
+        <strong>{result.data?.counts[key] ?? '—'}</strong>{title}</ActionButton>)}</div>
     <div className="account-bar"><label>Пошук акаунтів<input maxLength={100} value={query} onChange={event => {
       setQuery(event.target.value); setPage(0)
     }} /></label></div>
     <div className="account-table"><table>
       <thead><tr>{columns.map(([key, title]) => <th key={key} aria-sort={order.key === key
         ? order.direction === 1 ? 'ascending' : 'descending' : 'none'}>
-        <button type="button" onClick={() => { setOrder({ key, direction: order.key === key ? -order.direction : 1 }); setPage(0) }}>{title}</button>
+        <ActionButton type="button" onClick={() => { setOrder({ key, direction: order.key === key ? -order.direction : 1 }); setPage(0) }}>{title}</ActionButton>
       </th>)}</tr></thead>
       <tbody>{rows.map(row => <tr key={row.id}>
-        <td><button className="account-link" onClick={() => setSelected(row.id)}>{row.name}</button></td>
+        <td><ActionButton className="account-link" onClick={() => setSelected(row.id)}>{row.name}</ActionButton></td>
         <td>{row.username ? `@${row.username}` : '—'}</td><td>{connectionLabel(row)}</td>
         <td><span className="account-state" data-state={row.reason ? 'restricted' : row.technical}>{technicalLabels[row.technical]}</span>
           <div className="account-muted">{row.checked_at ? `Telegram · ${dateLabel(row.checked_at)}` : 'Без перевірки'}</div></td>
@@ -160,9 +162,9 @@ export default function AccountDashboard({ apiUrl, navigate }) {
     </table></div>
     {result.data && !rows.length && <p>Акаунтів не знайдено.</p>}
     <div className="account-bar">
-      <button type="button" disabled={!page} onClick={() => setPage(page - 1)}>Попередня</button>
+      <ActionButton type="button" disabled={!page} onClick={() => setPage(page - 1)}>Попередня</ActionButton>
       <span>{rows.length ? page * pageSize + 1 : 0}–{Math.min(total, (page + 1) * pageSize)} із {total}</span>
-      <button type="button" disabled={(page + 1) * pageSize >= total} onClick={() => setPage(page + 1)}>Наступна</button>
+      <ActionButton type="button" disabled={(page + 1) * pageSize >= total} onClick={() => setPage(page + 1)}>Наступна</ActionButton>
     </div>
     {selected && <AccountDetail key={selected} id={selected} {...{ request, modules, modulePages, navigate, revision, refresh, instant }}
       close={() => setSelected(null)} />}
@@ -171,7 +173,7 @@ export default function AccountDashboard({ apiUrl, navigate }) {
       <thead><tr>{['Модуль', 'Стан', 'Вибрано', 'У роботі', 'Очікують', 'Обмежено', 'Виконано', 'У черзі', 'Остання активність']
         .map(label => <th key={label}>{label}</th>)}</tr></thead>
       <tbody>{result.data?.modules.map(item => <tr key={item.id}>
-        <td><button className="account-link" onClick={() => navigate(item.page)}>{item.title}</button></td>
+        <td><ActionButton className="account-link" onClick={() => navigate(item.page)}>{item.title}</ActionButton></td>
         <td>{item.running ? 'У роботі' : item.waiting ? 'Очікує' : item.enabled ? 'Увімкнено' : 'Без активних завдань'}</td>
         <td>{item.selected}</td><td>{item.running}</td><td>{item.waiting}</td><td>{item.restricted}</td>
         <td>{item.completed ?? '—'}</td><td>{item.pending ?? '—'}</td><td>{dateLabel(item.latest)}</td>

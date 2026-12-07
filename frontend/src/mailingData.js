@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { uiError } from './uk'
 export { vacancyFormInput as input } from './VacancyWorkflows'
 
@@ -38,23 +38,28 @@ export const errors = {
 }
 export function useData(request, path, revision = 0, poll = 0) {
   const [result, setResult] = useState({})
+  const manual = useRef(null)
   useEffect(() => {
     if (!path) return
     const controller = new AbortController()
-    async function load() {
+    const generation = { current: 0 }
+    async function load(refreshing = false) {
       if (controller.signal.aborted) return
+      const current = ++generation.current
       try {
         const data = await request(path, { signal: controller.signal })
-        if (!controller.signal.aborted) setResult({ path, data })
+        if (!controller.signal.aborted && current === generation.current) setResult({ path, data })
       } catch (error) {
-        if (!controller.signal.aborted) setResult({ path, error: uiError(error.message) })
+        if (!controller.signal.aborted && current === generation.current) setResult({ path, error: uiError(error.message) })
+        if (refreshing) throw error
       }
-      if (poll && !controller.signal.aborted) setTimeout(load, poll)
+      if (!refreshing && poll && !controller.signal.aborted) setTimeout(load, poll)
     }
+    manual.current = () => load(true)
     load()
-    return () => controller.abort()
+    return () => { controller.abort(); manual.current = null }
   }, [path, poll, request, revision])
-  return path && result.path === path ? result : {}
+  return { ...(path && result.path === path ? result : {}), refresh: () => manual.current?.() }
 }
 
 export const dateLabel = value => value ? new Date(value).toLocaleString('uk-UA') : '—'

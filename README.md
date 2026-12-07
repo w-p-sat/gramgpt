@@ -10,8 +10,7 @@ GramGPT — локальний застосунок для керування Te
 
 ```powershell
 py -3.13 -m venv backend/.venv
-& backend/.venv/Scripts/python.exe -m pip install fastapi uvicorn sqlalchemy aiosqlite telethon python-dotenv google-genai pydantic
-& backend/.venv/Scripts/python.exe -m pip install -r backend/requirements-scheduling.txt
+& backend/.venv/Scripts/python.exe -m pip install -r backend/requirements.txt
 npm.cmd --prefix frontend ci
 ```
 

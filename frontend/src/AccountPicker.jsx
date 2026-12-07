@@ -1,3 +1,5 @@
+import ActionButton from './ActionButton'
+import { failedAction, isFailedAction } from './buttonActions'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import './accountDashboard.css'
 
@@ -33,7 +35,7 @@ export default function AccountPicker({ accounts, selected, onConfirm, onClose, 
     return next
   })
   return <dialog ref={dialog} onClose={onClose} aria-label={title} className="account-dialog">
-    <header className="account-bar"><h2>{title}</h2><button type="button" onClick={() => dialog.current.close()}>Закрити</button></header>
+    <header className="account-bar"><h2>{title}</h2><ActionButton type="button" onClick={() => dialog.current.close()}>Закрити</ActionButton></header>
     <div className="account-bar">
       <label>Назва, номер, ID або username<input value={query} onChange={filter(setQuery)} /></label>
       <label>Технічний статус<select value={status} onChange={filter(setStatus)}>
@@ -47,9 +49,9 @@ export default function AccountPicker({ accounts, selected, onConfirm, onClose, 
         {Object.entries(workLabels).map(([key, text]) => <option key={key} value={key}>{text}</option>)}</select></label>
     </div>
     <div className="account-bar">
-      {!single && <><button type="button" onClick={() => bulk(rows)}>Вибрати всі</button>
-        <button type="button" onClick={() => bulk(rows.filter(canSelectNow))}>Вибрати доступні</button></>}
-      <button type="button" onClick={() => setPicked(new Set())}>Зняти весь вибір</button>
+      {!single && <><ActionButton type="button" onClick={() => bulk(rows)}>Вибрати всі</ActionButton>
+        <ActionButton type="button" onClick={() => bulk(rows.filter(canSelectNow))}>Вибрати доступні</ActionButton></>}
+      <ActionButton type="button" onClick={() => setPicked(new Set())}>Зняти весь вибір</ActionButton>
       <strong>Вибрано {picked.size}</strong>
     </div>
     {picked.size > 0 && <p className="account-muted">{[...picked].slice(0, 8).map(id => names.get(id) ?? `#${id}`).join(', ')}
@@ -64,15 +66,19 @@ export default function AccountPicker({ accounts, selected, onConfirm, onClose, 
       {!rows.length && <p>Акаунтів не знайдено.</p>}
     </div>
     <div className="account-bar">
-      <button type="button" disabled={!current} onClick={() => setPage(current - 1)}>Попередня</button>
+      <ActionButton type="button" disabled={!current} onClick={() => setPage(current - 1)}>Попередня</ActionButton>
       <span>{rows.length ? current * pageSize + 1 : 0}–{Math.min(rows.length, (current + 1) * pageSize)} із {rows.length}</span>
-      <button type="button" disabled={(current + 1) * pageSize >= rows.length} onClick={() => setPage(current + 1)}>Наступна</button>
-      <button className="account-accent" type="button" disabled={busy} onClick={async () => {
+      <ActionButton type="button" disabled={(current + 1) * pageSize >= rows.length} onClick={() => setPage(current + 1)}>Наступна</ActionButton>
+      <ActionButton className="account-accent" type="button" disabled={busy} onClick={async () => {
         setBusy(true); setError('')
-        try { await onConfirm([...picked]); dialog.current.close() }
-        catch (failure) { setError(failure.message) }
+        try {
+          const result = await onConfirm([...picked])
+          if (isFailedAction(result)) return result
+          dialog.current.close()
+        }
+        catch (failure) { setError(failure.message); return failedAction(failure) }
         finally { setBusy(false) }
-      }}>Зберегти акаунти</button>
+      }}>Зберегти акаунти</ActionButton>
     </div>
     {error && <p role="alert">{error}</p>}
   </dialog>

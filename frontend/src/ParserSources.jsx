@@ -1,3 +1,5 @@
+import ActionButton, { ActionForm } from './ActionButton'
+import { failedAction } from './buttonActions'
 import { useState } from 'react'
 import { dateLabel, json, route, useData } from './mailingData'
 
@@ -43,6 +45,7 @@ export default function ParserSources({ request, accounts, onVerify, canVerify }
       after?.()
     } catch (error) {
       setMessage(error.message)
+      return failedAction(error)
     } finally {
       setBusy(false)
     }
@@ -51,8 +54,8 @@ export default function ParserSources({ request, accounts, onVerify, canVerify }
   const field = (label, child) => <label className="group-search-field">{label}{child}</label>
   function pager(page, change, total) {
     return <div className="group-search-row">
-      <button type="button" disabled={!page} onClick={() => change(page - 25)}>Назад</button>
-      <button type="button" disabled={page + 25 >= (total ?? 0)} onClick={() => change(page + 25)}>Далі</button>
+      <ActionButton type="button" disabled={!page} onClick={() => change(page - 25)}>Назад</ActionButton>
+      <ActionButton type="button" disabled={page + 25 >= (total ?? 0)} onClick={() => change(page + 25)}>Далі</ActionButton>
     </div>
   }
 
@@ -61,7 +64,7 @@ export default function ParserSources({ request, accounts, onVerify, canVerify }
     <p>Імпорт доступних готових баз Telegram-груп та пошук нових каталогів.</p>
     <p>TGStat і Telemetr · пошук каталогу за безкоштовним доступом не підтверджено.
       TeraGram · повний набір очікує перевірки доступності. Pixel Parser · відкритий API не підтверджено.</p>
-    <form onSubmit={async event => {
+    <ActionForm onSubmit={async event => {
       event.preventDefault()
       if (!manual.file) return
       setBusy(true)
@@ -72,7 +75,7 @@ export default function ParserSources({ request, accounts, onVerify, canVerify }
         })
         setMessage(`Нових записів · ${result.new}. Повторів · ${result.duplicates ?? 0}.`)
         setRevision(value => value + 1)
-      } catch (error) { setMessage(error.message) }
+      } catch (error) { setMessage(error.message); return failedAction(error) }
       finally { setBusy(false) }
     }}>
       {field('Файл каталогу', <input type="file" required accept=".txt,.csv,.json,.xlsx"
@@ -83,14 +86,14 @@ export default function ParserSources({ request, accounts, onVerify, canVerify }
         onChange={event => setManual({ ...manual, license: event.target.value })} />)}
       {field('Атрибуція', <input required value={manual.attribution}
         onChange={event => setManual({ ...manual, attribution: event.target.value })} />)}
-      <button disabled={busy || !manual.file}>Імпортувати каталог</button>
-    </form>
+      <ActionButton disabled={busy || !manual.file}>Імпортувати каталог</ActionButton>
+    </ActionForm>
     {(message || settings.error || registry.error || events.error || stats.error) && <p role="alert">
       {message || settings.error || registry.error || events.error || stats.error}</p>}
-    {form && config && <form onSubmit={event => {
+    {form && config && <ActionForm onSubmit={event => {
       event.preventDefault()
       const { query, providers, minutes, verification_account, auto_licensed } = form
-      send('/settings', 'PUT', { query, providers, minutes: Number(minutes),
+      return send('/settings', 'PUT', { query, providers, minutes: Number(minutes),
         verification_account: Number(verification_account) || null, auto_licensed: Boolean(auto_licensed) }, () => setEdit(null))
     }}>
       <div className="group-search-filters">
@@ -110,14 +113,14 @@ export default function ParserSources({ request, accounts, onVerify, canVerify }
           event.target.checked ? [...form.providers, name] : form.providers.filter(value => value !== name))} /> {titles[name]}
       </label>)}<label><input type="checkbox" checked={Boolean(form.auto_licensed)}
         onChange={event => update('auto_licensed', event.target.checked)} /> Автоматично підключати каталоги Zenodo з підтвердженою ліцензією</label>
-      <button disabled={busy || !edit}>Зберегти налаштування</button></div>
-    </form>}
+      <ActionButton disabled={busy || !edit}>Зберегти налаштування</ActionButton></div>
+    </ActionForm>}
     {config && <div className="group-search-row">
       <strong>{labels[config.state]}</strong>
       {Object.entries({ start: 'Запустити', pause: 'Пауза', stop: 'Зупинити' }).map(([action, label]) =>
-        <button type="button" key={action} disabled={busy || (action === 'pause' ? config.state !== 'running'
+        <ActionButton type="button" key={action} disabled={busy || (action === 'pause' ? config.state !== 'running'
           : config.state === { start: 'running', stop: 'stopped' }[action])}
-          onClick={() => send('/control/' + action, 'POST', {})}>{label}</button>)}
+          onClick={() => send('/control/' + action, 'POST', {})}>{label}</ActionButton>)}
       {config.platforms.filter(platform => config.providers.includes(platform.id)).map(platform => <span key={platform.id}>
         <a href={config.terms[platform.id]} target="_blank" rel="noreferrer">{titles[platform.id]}</a>
         {' · '}{labels[platform.status]}{platform.blocked_until && ' до ' + dateLabel(platform.blocked_until)}
@@ -147,21 +150,21 @@ export default function ParserSources({ request, accounts, onVerify, canVerify }
           source.source === (item.provider === 'tgsonar' ? 'tgsonar' : 'source-' + item.id))?.groups ?? 0}
           {' · '}Приріст: {item.new_groups} · Записи: {item.scanned_rows} · Сканування: {item.scans}
           {item.scanned_at && <div>{dateLabel(item.scanned_at)}</div>}</td>
-        <td>{item.file && item.state !== 'approved' && <button type="button" disabled={busy}
+        <td>{item.file && item.state !== 'approved' && <ActionButton type="button" disabled={busy}
           onClick={() => setApproval({ id: item.id, license: item.license || '', attribution: item.attribution || '',
-            evidence: item.evidence || '' })}>Погодити</button>}
-        {item.username && item.state !== 'rejected' && <button type="button" disabled={!canVerify}
-          onClick={() => onVerify(item.username)}>Перевірити права</button>}
-        {item.state !== 'rejected' && <button type="button" disabled={busy}
-          onClick={() => send('/registry/' + item.id + '/reject', 'POST', {})}>Відхилити</button>}
-        {item.state !== 'review' && <button type="button" disabled={busy}
-          onClick={() => send('/registry/' + item.id + '/review', 'POST', {})}>На погодження</button>}</td>
+            evidence: item.evidence || '' })}>Погодити</ActionButton>}
+        {item.username && item.state !== 'rejected' && <ActionButton type="button" disabled={!canVerify}
+          onClick={() => onVerify(item.username)}>Перевірити права</ActionButton>}
+        {item.state !== 'rejected' && <ActionButton type="button" disabled={busy}
+          onClick={() => send('/registry/' + item.id + '/reject', 'POST', {})}>Відхилити</ActionButton>}
+        {item.state !== 'review' && <ActionButton type="button" disabled={busy}
+          onClick={() => send('/registry/' + item.id + '/review', 'POST', {})}>На погодження</ActionButton>}</td>
       </tr>)}</tbody>
     </table></div>
-    {approval && <form className="group-search-filters" onSubmit={event => {
+    {approval && <ActionForm className="group-search-filters" onSubmit={event => {
       event.preventDefault()
       const { id, ...data } = approval
-      send('/registry/' + id + '/approve', 'POST', data, () => setApproval(null))
+      return send('/registry/' + id + '/approve', 'POST', data, () => setApproval(null))
     }}>
       <p>Підтвердьте дозвіл на автоматичне завантаження й комерційне використання метаданих джерела #{approval.id}.</p>
       {field('Ліцензія метаданих файлу', <select required value={approval.license}
@@ -173,9 +176,9 @@ export default function ParserSources({ request, accounts, onVerify, canVerify }
         onChange={event => setApproval({ ...approval, attribution: event.target.value })} />)}
       {field('Посилання на дозвіл та умови файлу', <input type="url" required maxLength={800} value={approval.evidence}
         onChange={event => setApproval({ ...approval, evidence: event.target.value })} />)}
-      <button disabled={busy}>Погодити та підключити</button>
-      <button type="button" onClick={() => setApproval(null)}>Скасувати</button>
-    </form>}
+      <ActionButton disabled={busy}>Погодити та підключити</ActionButton>
+      <ActionButton type="button" onClick={() => setApproval(null)}>Скасувати</ActionButton>
+    </ActionForm>}
     {pager(offset, setOffset, registry.data?.total)}
     <h3>Журнал джерел</h3>
     <ul>{events.data?.items.map(event => <li key={event.id}>{dateLabel(event.at)} · {labels[event.action] || event.action}

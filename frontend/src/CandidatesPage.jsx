@@ -1,3 +1,5 @@
+import ActionButton, { ActionForm } from './ActionButton'
+import { failedAction, isFailedAction } from './buttonActions'
 import { useEffect, useState } from 'react'
 import { vacancyFormInput as inputClass } from './VacancyWorkflows'
 import AccountPicker from './AccountPicker'
@@ -43,6 +45,7 @@ function CandidateIntake({ Section, accounts, sources, request, execute, busy })
       account_id: Number(accountId), telegram_user_id: Number(sourceId),
       telegram_message_id: Number(messageId), consent_confirmed: consent,
     })), 'Звернення зареєстровано.')
+    if (isFailedAction(result)) return result
     if (result) {
       setConsent(false)
       setMessageId('')
@@ -50,11 +53,11 @@ function CandidateIntake({ Section, accounts, sources, request, execute, busy })
   }
 
   return <Section title="Вхідне звернення">
-    <form className="grid gap-3 text-sm text-gray-300 sm:grid-cols-2" onSubmit={register}>
+    <ActionForm className="grid gap-3 text-sm text-gray-300 sm:grid-cols-2" onSubmit={register}>
       <div className="grid gap-1">Акаунт звернення
-        <button type="button" className={buttonClass} disabled={busy} onClick={() => setPicker(true)}>
+        <ActionButton type="button" className={buttonClass} disabled={busy} onClick={() => setPicker(true)}>
           {accounts.find(item => String(item.id) === accountId)?.name ?? 'Вибрати акаунт'}
-        </button>
+        </ActionButton>
         {picker && <AccountPicker accounts={accounts} single selected={accountId ? [Number(accountId)] : []}
           onClose={() => setPicker(false)} onConfirm={ids => {
             const value = String(ids[0] ?? '')
@@ -92,10 +95,10 @@ function CandidateIntake({ Section, accounts, sources, request, execute, busy })
           onChange={event => setConsent(event.target.checked)} />
         Підтверджую добровільне звернення
       </label>
-      <button className={primaryClass + ' w-fit'} type="submit" disabled={busy || !accountId || !consent || !selected?.allowed}>
+      <ActionButton className={primaryClass + ' w-fit'} type="submit" disabled={busy || !accountId || !consent || !selected?.allowed}>
         Зареєструвати звернення
-      </button>
-    </form>
+      </ActionButton>
+    </ActionForm>
   </Section>
 }
 
@@ -118,6 +121,7 @@ function CandidateProfile({ Section, candidate, detail, request, execute, format
     const result = await execute(() => request('candidates/export', sendJson('POST', {
       candidate_ids: [candidate.id], include_preferences: preferencesExport, confirm: true,
     })), 'Експорт підготовлено.', false)
+    if (isFailedAction(result)) return result
     if (result) exportJson(result)
   }
 
@@ -128,9 +132,9 @@ function CandidateProfile({ Section, candidate, detail, request, execute, format
       </div>
       <div className="flex flex-wrap gap-2">
         {transitions.filter(([, , from]) => from.includes(currentStatus)).map(([key, label]) => (
-          <button className={buttonClass} key={key} type="button" disabled={busy} onClick={() => execute(
+          <ActionButton className={buttonClass} key={key} type="button" disabled={busy} onClick={() => execute(
             () => request(`${base}/dialog`, sendJson('POST', { action: key })), 'Стан діалогу оновлено.',
-          )}>{label}</button>
+          )}>{label}</ActionButton>
         ))}
       </div>
       {detail?.dialog.events.length > 0 && <ul className="space-y-1 text-xs text-gray-400">
@@ -144,12 +148,12 @@ function CandidateProfile({ Section, candidate, detail, request, execute, format
             onChange={event => setPreferencesExport(event.target.checked)} />
           Додати професію, країну й результат аналізу до експорту
         </label>
-        <button className={buttonClass} type="button" disabled={busy || protectedState} onClick={exportCandidate}>Експортувати картку</button>
-        {!deleteReady ? <button className={buttonClass} type="button" disabled={busy} onClick={() => setDeleteReady(true)}>Видалити дані</button> :
+        <ActionButton className={buttonClass} type="button" disabled={busy || protectedState} onClick={exportCandidate}>Експортувати картку</ActionButton>
+        {!deleteReady ? <ActionButton className={buttonClass} type="button" disabled={busy} onClick={() => setDeleteReady(true)}>Видалити дані</ActionButton> :
           <div className="flex gap-2">
-            <button className={buttonClass} type="button" disabled={busy} onClick={() => setDeleteReady(false)}>Скасувати</button>
-            <button className="rounded-lg bg-red-500 px-3 py-2 text-sm disabled:opacity-40" type="button" disabled={busy}
-              onClick={() => remove(candidate.id)}>Підтвердити видалення</button>
+            <ActionButton className={buttonClass} type="button" disabled={busy} onClick={() => setDeleteReady(false)}>Скасувати</ActionButton>
+            <ActionButton className="rounded-lg bg-red-500 px-3 py-2 text-sm disabled:opacity-40" type="button" disabled={busy}
+              onClick={() => remove(candidate.id)}>Підтвердити видалення</ActionButton>
           </div>}
       </div>
     </Section>
@@ -178,10 +182,10 @@ function CandidateProfile({ Section, candidate, detail, request, execute, format
             onChange={event => setAiConsent(event.target.checked)} />
           Підтверджую згоду кандидата на AI-аналіз
         </label>
-        <button className={buttonClass} type="button" disabled={busy || !aiConsent} onClick={() => execute(
+        <ActionButton className={buttonClass} type="button" disabled={busy || !aiConsent} onClick={() => execute(
           () => request(`candidate-inquiries/${inquiry.id}/analysis`, sendJson('POST', { consent_confirmed: true })),
           'Аналіз збережено.',
-        )}>Проаналізувати звернення</button>
+        )}>Проаналізувати звернення</ActionButton>
       </div>}
     </Section>
     <Section title="Відповідні вакансії та чернетки">
@@ -200,13 +204,13 @@ function CandidateProfile({ Section, candidate, detail, request, execute, format
             {matching.map(item => <option key={item.id} value={item.id}>{item.title}</option>)}
           </select>
         </label>
-        <button className={primaryClass} type="button" disabled={busy
+        <ActionButton className={primaryClass} type="button" disabled={busy
           || (matching.length > 0 && !selectedVacancy && !(mailingDraft && mailingDialogue?.mode === 'text'))
           || (mailingDraft && mailingDialogue?.mode === 'ai' && !aiConsent)}
           onClick={() => execute(() => request(`${base}/reply-drafts`, sendJson('POST', {
             inquiry_id: inquiry.id, vacancy_id: selectedVacancy ? Number(vacancyId) : null,
             ...(mailingDraft && mailingDialogue ? { mailing_profile_id: mailingDialogue.id, consent_confirmed: aiConsent } : {}),
-          })), 'Чернетку відповіді збережено.')}>Підготувати відповідь</button>
+          })), 'Чернетку відповіді збережено.')}>Підготувати відповідь</ActionButton>
       </div>}
       {detail?.drafts.length > 0 && <ul className="max-h-80 space-y-3 overflow-auto">
         {detail.drafts.map(draft => <li key={draft.id} className="rounded-lg border border-white/10 p-3">
@@ -271,7 +275,7 @@ export default function CandidatesPage({ Section, request, formatDate, mailingDi
       return result
     } catch (error) {
       setFeedback({ error: error.message })
-      return null
+      return failedAction(error)
     } finally {
       setBusy(false)
     }
@@ -289,6 +293,7 @@ export default function CandidatesPage({ Section, request, formatDate, mailingDi
       await request(`candidates/${id}`, { method: 'DELETE' })
       return true
     }, 'Дані кандидата видалено.')
+    if (isFailedAction(removed)) return removed
     if (removed) chooseCandidate('')
   }
 
