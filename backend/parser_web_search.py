@@ -9,10 +9,10 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, nullcontext
 from datetime import datetime, timedelta
 from email.utils import parsedate_to_datetime
-from urllib.error import HTTPError
+from urllib.error import HTTPError, URLError
 
 from parser_catalog import CATALOG, lookup_usernames
-from parser_query_expansion import unique_phrases, variants
+from parser_query_expansion import redundant_country_suffix, unique_phrases, variants
 from parser_source_registry import now
 from parser_web_providers import KEYLESS, PROVIDERS, USERNAME, QuotaError, current_archive, query_results, serper_available, tavily_available, username
 from parser_targets import TARGET_GROUPS, TargetCriteria, assess, explicit_channel, has_term, terms
@@ -100,6 +100,11 @@ CREATE TABLE IF NOT EXISTS web_request_preset (
     request_id INTEGER PRIMARY KEY, preset_id INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS request_by_preset ON web_request_preset(preset_id,request_id);
+CREATE TABLE IF NOT EXISTS confirmed_discovery (
+    preset_id INTEGER NOT NULL, telegram_id INTEGER NOT NULL, request_id INTEGER NOT NULL,
+    PRIMARY KEY(preset_id,telegram_id)
+);
+CREATE INDEX IF NOT EXISTS confirmed_discovery_request ON confirmed_discovery(request_id);
 CREATE TABLE IF NOT EXISTS web_verification_check (
     criteria TEXT NOT NULL, fingerprint TEXT NOT NULL, revision TEXT NOT NULL,
     checked_at TEXT NOT NULL, category TEXT NOT NULL, reason TEXT NOT NULL, source TEXT,
@@ -140,6 +145,7 @@ def connect(path=WEB_DB):
 
 def init(path=WEB_DB):
     with closing(connect(path)) as db:
+        db.execute("PRAGMA journal_mode=WAL").fetchone()
         db.executescript(SCHEMA)
         with db:
             db.execute("BEGIN IMMEDIATE")
@@ -174,8 +180,9 @@ def queries(options):
         target = TargetCriteria.model_validate(options["target"])
         subjects = [*target.keywords, *(word for words in target.categories.values() for word in words)]
         qualifiers = ["", *target.countries, *target.cities, *target.professions]
-        return list(dict.fromkeys("site:t.me " + text for qualifier, subject in itertools.product(qualifiers, subjects)
-                                  if (text := " ".join(f"{subject} {qualifier}".split())[:320])))
+        return list(unique_phrases("site:t.me " + text for qualifier, subject in itertools.product(qualifiers, subjects)
+                                   if (text := " ".join(f"{subject} {qualifier}".split())[:320])
+                                   and not redundant_country_suffix(text, target.countries)))
 
     def items(key):
         values = options.get(key, "").removeprefix("\ufeff").splitlines()
@@ -228,6 +235,7 @@ def current_scan(db, options):
 
 def status(path=WEB_DB):
     with closing(connect(path)) as db:
+        db.execute("BEGIN")
         config = dict(db.execute("SELECT * FROM config").fetchone())
         config["options"] = json.loads(config["options"])
         caps = provider_caps(config["options"])
@@ -255,6 +263,8 @@ def status(path=WEB_DB):
             new, last_ok, errors = db.execute("""SELECT coalesce(sum(new_groups),0),
                 max(at) FILTER (WHERE status='ok'), count(*) FILTER (WHERE status IN ('error','auth_error','gateway_timeout','quota','rate_limited'))
                 FROM request WHERE provider=?""", (row["id"],)).fetchone()
+            last_error = db.execute("""SELECT status,at FROM request WHERE provider=?
+                AND status NOT IN ('ok','reserved') ORDER BY id DESC LIMIT 1""", (row["id"],)).fetchone()
             found, duplicates, verified = db.execute("""SELECT count(*),
                 coalesce(sum(c.duplicate=1 OR c.outcome='duplicate'),0),
                 count(DISTINCT CASE WHEN c.outcome IN ('open','closed','review') THEN c.fingerprint END)
@@ -271,7 +281,11 @@ def status(path=WEB_DB):
                             "next_retry_at": row["retry_after"] if row["retry_after"]
                             and instant.isoformat() < row["retry_after"] < "9999" else None,
                             "last_success_at": last_ok, "errors": errors,
-                            "found_candidates": found, "duplicates": duplicates, "verified_groups": verified})
+                            "last_failure": dict(last_error) if last_error else None,
+                            "found_candidates": found, "duplicates": duplicates, "verified_groups": verified,
+                            "confirmed_new": db.execute("""SELECT count(*) FROM confirmed_discovery d
+                                JOIN request r ON r.id=d.request_id WHERE r.provider=?
+                                AND (? IS NULL OR d.preset_id=?)""", (row["id"], preset_id, preset_id)).fetchone()[0]})
         scan = current_scan(db, config["options"])
         progress = {}
         for engine in engines:
@@ -289,12 +303,23 @@ def status(path=WEB_DB):
                                  **({"retry_exhausted": totals["retry_exhausted"]} if totals.get("retry_exhausted") else {}),
                                  **({"deferred_by_quota": totals["preset_quota"]} if totals.get("preset_quota") else {}),
                                  "remaining": totals.get("pending", 0) + totals.get("sending", 0),
+                                 **({"in_flight": totals["sending"]} if totals.get("sending") else {}),
                                  "current": current[0].removeprefix("site:t.me ") if current else None}
             else:
                 planned = choices_for(key, config["options"])
                 progress[key] = {"processed": 0, "cached": 0, "interrupted": 0,
                                  "remaining": len(planned), "current": planned[0].removeprefix("site:t.me ") if planned else None}
-        return {**config, "engines": engines, "progress": progress,
+        available = [engine for engine in engines if engine["enabled"] and (caps is None or engine["id"] in caps)]
+        running = any(item.get("in_flight") for item in progress.values())
+        ready = any(engine["remaining"] and engine["status"] != "auth_error"
+                    and not (engine["retry_after"] and engine["retry_after"] > instant.isoformat())
+                    and progress.get(engine["id"], {}).get("remaining") for engine in available)
+        wait_reason = None
+        if config["state"] == "running" and not running and not ready:
+            wait_reason = ("no_sources" if not available else
+                           "sources_unavailable" if any(progress.get(e["id"], {}).get("remaining")
+                                                        for e in available) else "no_new_queries")
+        return {**config, "engines": engines, "progress": progress, "waiting_reason": wait_reason,
                 "waiting_for_cycle": bool(config["state"] == "running" and config["next_at"]
                                           and config["next_at"] > now().isoformat()
                                           and not (scan and not scan["completed_at"])),
@@ -814,7 +839,8 @@ def start_scan(db, options, at):
     cutoff = (at - timedelta(days=30)).isoformat()
     for (provider,) in db.execute("SELECT id FROM engine WHERE enabled=1 ORDER BY id"):
         expanding = provider in EXPANSION_PROVIDERS and options.get("target") is not None
-        if expanding:
+        persistent = expanding or options.get("preset_id") is not None
+        if persistent:
             recent = {terms(row[0]) for row in db.execute("""SELECT query FROM request WHERE provider=?
                 AND status IN ('ok','reserved','interrupted')""", (provider,))}
         else:
@@ -822,15 +848,21 @@ def start_scan(db, options, at):
                 "SELECT query FROM request WHERE provider=? AND status='ok' AND at>?", (provider, cutoff),
             )}
         if provider == "commoncrawl":
-            recent = {value.partition(" ")[2] for value in recent}
+            # A crawl archive contains a provider-specific index prefix.
+            if persistent:
+                recent = {terms(row[0].partition(" ")[2]) for row in db.execute(
+                    "SELECT query FROM request WHERE provider=? AND status IN ('ok','reserved','interrupted')", (provider,)
+                )}
+            else:
+                recent = {value.partition(" ")[2] for value in recent}
         planned = choices_for(provider, options)
         planned_keys = set(planned)
         retries = failed.get(provider, set())
         ordered = list(dict.fromkeys([*(query for query in deferred.get(provider, []) if expanding or query in planned_keys),
                                       *(query for query in planned if query not in retries), *planned]))
-        if expanding:
+        if persistent:
             ordered = list(unique_phrases(ordered))
-        query_key = terms if expanding else str
+        query_key = terms if persistent else str
         db.executemany("INSERT INTO scan_work VALUES(?,?,?,?,?,NULL)",
                        ((scan, provider, index, value, "cached" if query_key(value) in recent else "pending")
                         for index, value in enumerate(ordered)))
@@ -858,20 +890,25 @@ def refill_scan(db, scan_id, at, options, target):
                           (scan_id, provider)).fetchall()
         seen = {terms(row["query"]) for row in work}
         scores = {}
-        for row in db.execute("""SELECT r.query,r.new_groups,p.preset_id FROM request AS r
+        for row in db.execute("""SELECT r.query,r.new_groups,p.preset_id,
+            (SELECT count(*) FROM confirmed_discovery d WHERE d.request_id=r.id) confirmed
+            FROM request AS r
             LEFT JOIN web_request_preset AS p ON p.request_id=r.id WHERE r.provider=?""", (provider,)):
             key = terms(row["query"])
             seen.add(key)
             if row["preset_id"] == preset_id:
-                scores[key] = scores.get(key, 0) + row["new_groups"]
-        seeds = sorted(unique_phrases(queries(options)), key=lambda query: -scores.get(terms(query), 0))
+                confirmed, provisional = scores.get(key, (0, 0))
+                scores[key] = confirmed + row["confirmed"], provisional + row["new_groups"]
+        seeds = sorted(unique_phrases(queries(options)),
+                       key=lambda query: scores.get(terms(query), (0, 0)), reverse=True)
         position = max((row["position"] for row in work), default=-1) + 1
         additions = []
         for phrase in itertools.chain.from_iterable(variants(seed, target) for seed in seeds):
             phrase = " ".join(phrase.split())[:320].rstrip()
             query = "site:t.me " + phrase
             key = terms(query)
-            if key in seen or any(has_term(terms(phrase), word) for word in stop_words):
+            if (key in seen or redundant_country_suffix(phrase, target.countries)
+                    or any(has_term(terms(phrase), word) for word in stop_words)):
                 continue
             seen.add(key)
             additions.append((scan_id, provider, position + len(additions), query))
@@ -976,14 +1013,24 @@ def engine_tick(path, catalog, row, scan_id, at, options, selected, target, caps
                 db.executemany("INSERT OR IGNORE INTO pending(request_id,username) VALUES(?,?)",
                                ((request_id, name) for name in sorted(candidates)))
                 next_request = (now() + timedelta(minutes=1)).isoformat() if provider == "telediscover" else None
-                db.execute("UPDATE engine SET status='ready',retry_after=?,remaining_remote=? WHERE id=? AND secret IS ?",
-                           (next_request, remaining - 1 if remaining is not None else None, provider, row["secret"]))
+                recent = db.execute("""SELECT r.count FROM request r JOIN web_request_preset p ON p.request_id=r.id
+                    WHERE p.preset_id=? AND r.provider=? AND r.status='ok' ORDER BY r.id DESC LIMIT 12""",
+                                    (preset_id, provider)).fetchall() if preset_id and not names else []
+                cooled_down = len(recent) == 12 and not any(item[0] for item in recent)
+                if cooled_down:
+                    next_request = (now() + timedelta(hours=24)).isoformat()
+                db.execute("UPDATE engine SET status=?,retry_after=?,remaining_remote=? WHERE id=? AND secret IS ?",
+                           ("low_yield" if cooled_down else "ready", next_request,
+                            remaining - 1 if remaining is not None else None, provider, row["secret"]))
         except Exception as error:
             http = error.code if isinstance(error, HTTPError) else None
             outcome = ("rate_limited" if http == 429 else "quota"
                        if isinstance(error, QuotaError) or http in (402, 432, 433) else
                        "auth_error" if http in (401, 403) and provider not in KEYLESS else "error")
             gateway_timeout = provider == "commoncrawl" and http == 504
+            recorded_error = ("gateway_timeout" if gateway_timeout or isinstance(error, TimeoutError) else
+                              "network_error" if isinstance(error, URLError) and not isinstance(error, HTTPError)
+                              else outcome)
             with db:
                 current = db.execute("SELECT secret FROM engine WHERE id=?", (provider,)).fetchone()
                 if current["secret"] == row["secret"]:
@@ -993,7 +1040,7 @@ def engine_tick(path, catalog, row, scan_id, at, options, selected, target, caps
                                   until="9999-01-01T00:00:00+00:00" if outcome == "auth_error" else retry_time(error, provider, at))
                 if request_id:
                     db.execute("UPDATE request SET status=? WHERE id=?",
-                               ("gateway_timeout" if gateway_timeout else outcome, request_id))
+                               (recorded_error, request_id))
                     db.execute("UPDATE scan_work SET state=?,request_id=NULL WHERE request_id=?",
                                ("deferred_error" if outcome == "error" else "pending", request_id))
                 elif gateway_timeout:
@@ -1007,6 +1054,8 @@ def engine_tick(path, catalog, row, scan_id, at, options, selected, target, caps
 def tick(path=WEB_DB, catalog=CATALOG, *, urls=query_results, archive=current_archive, available=tavily_available, parallel=False):
     """Perform at most one request per enabled provider per worker heartbeat."""
     with closing(connect(path)) as db:
+        if db.execute("SELECT state FROM config").fetchone()[0] != "running":
+            return
         at = now()
         with db:
             db.execute("BEGIN IMMEDIATE")

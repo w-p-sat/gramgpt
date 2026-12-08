@@ -1,12 +1,13 @@
 import re
 import unicodedata
+from functools import lru_cache
 
 
 COUNTRY_NAMES = {
     "PL": "Poland Polska Polski Polsce Polskę Polską Польща Польщі Польщу Польша Польше Польшу Польшча Польшчы Польшчу Polsha Polshcha Polshchi Polshchy",
     "UA": "Україна Україні Україну Украина Украине Ukraine Ukraina",
     "BY": "Білорусь Білорусі Беларусь Беларусі Белоруссия Беларуси Belarus Bialorus Białoruś",
-    "DE": "Німеччина Німеччині Германия Германии Germany Deutschland",
+    "DE": "Німеччина Німеччині Германия Германии Germany Deutschland Niemcy Niemczech",
     "CH": "Швейцарія Швейцарії Швейцария Швейцарии Switzerland Schweiz",
     "NO": "Норвегія Норвегії Норвегия Норвегии Norway Norge",
     "NL": "Нідерланди Нідерландах Нидерланды Нидерландах Netherlands Nederland",
@@ -18,6 +19,9 @@ COUNTRY_NAMES = {
     "FR": "Франція Франції Франция Франции France",
     "IT": "Італія Італії Италия Италии Italy Italia",
     "ES": "Іспанія Іспанії Испания Испании Spain España",
+    "RU": "Росія Росії Росію Россия России Россию Расія Расіі Russia Rossiya Rosiya",
+    "KZ": "Казахстан Казахстані Казахстане Қазақстан Kazakhstan Qazaqstan",
+    "TH": "Таїланд Таїланді Таиланд Таиланде Тайланд Тайланде Thailand",
 }
 
 POLISH_CITIES = """
@@ -53,6 +57,7 @@ Tarnów Tarnow Тарнув Тарнуві Тарнаў Tarnuv
 _LATIN = str.maketrans({"ł": "l"})
 
 
+@lru_cache(maxsize=8192)
 def geographic_text(value):
     value = re.sub(r"(?<=[a-z])(?=[A-Z])", " ", value or "")
     value = unicodedata.normalize("NFC", value).casefold().translate(_LATIN)
@@ -82,6 +87,7 @@ def country_key(value):
     return _COUNTRIES.get(key, key)
 
 
+@lru_cache(maxsize=8192)
 def infer_country(*fields):
     text = " " + geographic_text(" ".join(field or "" for field in fields)) + " "
     countries = {code for alias, code in _COUNTRIES.items() if f" {alias} " in text}
@@ -90,7 +96,49 @@ def infer_country(*fields):
     return next(iter(countries)) if len(countries) == 1 else None
 
 
-def group_country(row):
-    return country_key(row.get("country")) or infer_country(
-        row.get("title"), row.get("description"), row.get("username"),
-    )
+DIASPORA = {
+    "UA": ("українці", "украинцы", "украінцы", "ukrainians", "ukraińcy"),
+    "BY": ("білоруси", "белорусы", "беларусы", "belarusians", "białorusini"),
+}
+_DIASPORA = {code: "|".join(geographic_text(word) for word in words) for code, words in DIASPORA.items()}
+
+
+def diaspora_destination(title):
+    """Resolve an explicit community-and-location phrase in a group title."""
+    text = geographic_text(title)
+    if not text:
+        return None
+    names = {**_COUNTRIES, **dict.fromkeys(_PL_CITIES, "PL")}
+    places = {code for name, code in names.items() if f" {name} " in f" {text} "}
+    origins = {code for code, words in _DIASPORA.items()
+               if re.search(rf"(?:^| )(?:{words})(?: |$)", text)}
+    for words in _DIASPORA.values():
+        matched = re.search(rf"(?:^| )(?:{words}) (?:у|в|ў|in|w|we) (.+)$", text)
+        if matched:
+            destinations = {code for name, code in names.items()
+                            if f" {matched[1]} ".startswith(f" {name} ")}
+            if len(destinations) == 1 and not places.difference(origins | destinations):
+                return next(iter(destinations))
+    return None
+
+
+def group_country(row, configured=()):
+    saved = country_key(row.get("country"))
+    if saved:
+        return saved
+    fields = (row.get("title"), row.get("description"), row.get("username"))
+    inferred = infer_country(*fields) or diaspora_destination(fields[0])
+    if inferred or not configured:
+        return inferred
+    names = [(geographic_text(name), country_key(name)) for name in configured]
+    custom_names = [(name, code) for name, code in names if len(name) > 2 and name not in _COUNTRIES]
+    if not custom_names:
+        return None
+    text = f" {geographic_text(' '.join(field or '' for field in fields))} "
+    # A configured country outside the known vocabulary can still be supported
+    # by its full name in this group's own metadata, with ambiguous cases held.
+    recognized = any(f" {name} " in text for name in (*_COUNTRIES, *_PL_CITIES))
+    if recognized:
+        return None
+    custom = {code for name, code in custom_names if f" {name} " in text}
+    return next(iter(custom)) if len(custom) == 1 else None

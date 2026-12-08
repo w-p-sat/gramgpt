@@ -95,6 +95,8 @@ async def init_db():
     db_file = engine.url.database
     if db_file and db_file != ":memory:":
         await asyncio.to_thread(backup_pending_migration, Path(db_file))
+        async with engine.connect() as connection:
+            await connection.exec_driver_sql("PRAGMA journal_mode=WAL")
     async with engine.begin() as connection:
         restrictions_present = (await connection.exec_driver_sql(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='coordinator_restrictions'"

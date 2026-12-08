@@ -7,9 +7,11 @@ const root = 'group-search/web'
 const labels = { running: 'Працює', stopped: 'Зупинено', paused: 'На паузі', ready: 'Готово',
   ok: 'Виконано', error: 'Помилка API', auth_error: 'API відхилив доступ · потрібен чинний ключ',
   quota: 'Безкоштовна квота недоступна', gateway_timeout: 'Сервер не відповів вчасно',
+  network_error: 'Помилка мережі',
   local_quota: 'Вичерпано локальний ліміт', reserved: 'Запит зарезервовано',
   free_credit_required: 'Потрібне актуальне підтвердження безкоштовного залишку',
   free_credit_exhausted: 'Вичерпано підтверджений безкоштовний залишок',
+  low_yield: 'На паузі після серії порожніх відповідей',
   rate_limited: 'Обмеження частоти запитів', interrupted: 'Перервано під час перезапуску' }
 const fields = { topics: 'Теми', countries: 'Країни', cities: 'Міста', professions: 'Професії', keywords: 'Ключові слова' }
 const checks = { pending: 'Очікують перевірки', channel: 'Канали', bot_profile: 'Боти та особисті профілі',
@@ -169,7 +171,10 @@ function EngineForm({ engine, save, busy, accountRequired, progress, checkUsage 
     <p>{engine.enabled ? 'Підключено' : accountRequired && !engine.has_key ? 'Потрібен API-ключ' : 'Вимкнено'} ·
       Кандидатів в історії {engine.found_candidates ?? 0} · Перевірених імен груп {engine.verified_groups ?? 0} ·
       Повторів {engine.duplicates ?? 0}</p>
-    <p>{labels[engine.status]} · Вперше додано в каталог: {engine.new_groups}</p>
+    <p>{labels[engine.status]} · Вперше додано в каталог: {engine.new_groups}
+      {' · '}Нових підтверджених цільових: {engine.confirmed_new ?? 0}</p>
+    {engine.last_failure && <p>Остання помилка: {labels[engine.last_failure.status] ?? engine.last_failure.status}
+      {' · '}{dateLabel(engine.last_failure.at)}</p>}
     <p>Локальний ліміт GramGPT · використано {engine.used}/{engine.cap} · залишок {engine.local_remaining}
       {engine.local_reset_at ? ` · оновлення ${dateLabel(engine.local_reset_at)}` : ' · без планового оновлення'}</p>
     {engine.preset_cap != null && <p>Ліміт пресету GramGPT · використано {engine.preset_used}/{engine.preset_cap}
@@ -242,7 +247,10 @@ export default function ParserWebSearch({ request, accounts, presetRevision }) {
     <p>Пошук Telegram-груп, проіндексованих пошуковими системами.</p>
     {(error || settings.error || history.error) && <p role="alert">{error || settings.error || history.error}</p>}
     {config && form && <>
-      <strong>{config.waiting_for_cycle ? 'Очікування наступного циклу' : labels[config.state]}</strong>
+      <strong>{({
+        sources_unavailable: 'Очікує доступного джерела', no_sources: 'Немає ввімкнених джерел',
+        no_new_queries: 'Очікує нових допустимих запитів',
+      }[config.waiting_reason] ?? (config.waiting_for_cycle ? 'Очікування наступного циклу' : labels[config.state]))}</strong>
       {config.options.preset_name && <p>Пресет · {config.options.preset_name}</p>}
       <p>Наступний цикл: {config.next_at ? dateLabel(config.next_at) : config.cycle_active
         ? 'після завершення поточного циклу' : 'ще не заплановано'}</p>

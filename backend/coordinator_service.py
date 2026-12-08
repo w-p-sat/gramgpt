@@ -13,7 +13,6 @@ from uuid import uuid4
 
 from sqlalchemy import and_, case, delete, func, literal, or_, select, update
 from sqlalchemy.dialects.sqlite import insert
-from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm import aliased
 from pydantic import AwareDatetime, BaseModel, Field, StrictBool
@@ -36,6 +35,7 @@ from telegram_service import DialogSyncError, check_telegram_account
 from work_hours import working_revisions
 from parser_service import eligible_for_parser_task
 from group_discovery_models import GroupSearchRun
+from parser_dispatch import sqlite_busy
 
 
 TaskType = Literal["monitoring", "inbound", "sync", "publication", "ai_analysis", "parser_read", "group_search"]
@@ -622,6 +622,16 @@ class AccountCoordinator:
                     status=case((PublicationPlan.status == "processing", "review"), else_="failed"),
                     finished_at=now,
                 ))
+        orphaned_parser_tasks = await db.scalars(select(CoordinatorTask).where(
+            CoordinatorTask.task_type == "group_search",
+            CoordinatorTask.module.in_(("native", "verification", "bot")),
+            CoordinatorTask.status == "pending", CoordinatorTask.last_error == "interrupted",
+            ~select(GroupSearchRun.id).where(
+                GroupSearchRun.task_id == CoordinatorTask.id, GroupSearchRun.status.in_(("running", "paused")),
+            ).exists(),
+        ))
+        for task in orphaned_parser_tasks:
+            task.status, task.last_error, task.finished_at = "failed", "parser_stopped", now
         await finish_mailing_runs(db, now)
         await db.commit()
 
@@ -741,16 +751,26 @@ class AccountCoordinator:
                     await handler(db, task)
             except Exception as error:
                 await db.rollback()
-                if task.task_type == "group_search" and task.module == "verification":
-                    cause = error.orig if isinstance(error, OperationalError) else error
-                    code = getattr(cause, "sqlite_errorcode", None)
-                    if isinstance(cause, sqlite3.OperationalError) and code is not None and (
-                        code & 0xFF
-                    ) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
-                        error = TimeoutError("Temporary SQLite lock")
-                await self.fail_task(db, task.id, attempt=task.attempts, error=error)
+                if task.task_type == "group_search" and sqlite_busy(error):
+                    error = TimeoutError("Temporary SQLite lock")
+                await self._persist_task_result(db, task, error)
             else:
-                await self.finish_task(db, task.id, attempt=task.attempts, success=True)
+                await self._persist_task_result(db, task)
+
+    async def _persist_task_result(self, db, task, error=None):
+        attempts = 3 if task.task_type == "group_search" else 1
+        for attempt in range(attempts):
+            try:
+                if error is None:
+                    await self.finish_task(db, task.id, attempt=task.attempts, success=True)
+                else:
+                    await self.fail_task(db, task.id, attempt=task.attempts, error=error)
+                return
+            except Exception as failure:
+                if attempt + 1 == attempts or not sqlite_busy(failure):
+                    raise
+                await db.rollback()
+                await asyncio.sleep(.2 * (2 ** attempt))
 
     async def pause_dispatch(self, db: AsyncSession) -> None:
         await db.execute(insert(CoordinatorControl).values(id=1, pause_reason="manual").on_conflict_do_update(

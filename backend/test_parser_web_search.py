@@ -5,7 +5,7 @@ from datetime import timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event
-from urllib.error import HTTPError
+from urllib.error import HTTPError, URLError
 from unittest.mock import Mock, patch
 
 from fastapi import FastAPI
@@ -22,6 +22,53 @@ from parser_targets import TargetCriteria, assess
 
 
 class WebSearchTests(unittest.TestCase):
+    def test_wal_read_snapshot_and_connection_retry_do_not_replay_success(self):
+        instant = now()
+        target = TargetCriteria(keywords=["fixture"], providers={"wikimedia": 10}, minutes=15)
+        configure({"preset_id": 8, "target": target.model_dump(), "minutes": 15}, self.db)
+        engine_config("wikimedia", True, 10, None, False, False, self.db)
+        control("running", self.db)
+        calls = Mock(side_effect=[URLError("synthetic outage"), []])
+        with patch("parser_web_search.now", return_value=instant):
+            tick(self.db, self.catalog, urls=calls)
+            self.assertEqual(history(self.db)[0]["status"], "network_error")
+        # A long reader must not stop another connection updating Parser state.
+        with closing(connect(self.db)) as reader:
+            reader.execute("BEGIN")
+            self.assertEqual(reader.execute("SELECT state FROM config").fetchone()[0], "running")
+            control("paused", self.db)
+            self.assertEqual(reader.execute("SELECT state FROM config").fetchone()[0], "running")
+        control("running", self.db)
+        init(self.db)
+        with patch("parser_web_search.now", return_value=instant + timedelta(hours=2)):
+            tick(self.db, self.catalog, urls=calls)
+        with patch("parser_web_search.now", return_value=instant + timedelta(hours=23)):
+            tick(self.db, self.catalog, urls=calls)
+        self.assertEqual(calls.call_count, 2)
+        self.assertEqual([row["status"] for row in history(self.db)], ["ok", "network_error"])
+
+    def test_virtual_day_no_reopening_requests_after_restart_and_empty_results(self):
+        from datetime import datetime, timezone
+        start = datetime(2026, 12, 8, tzinfo=timezone.utc)
+        target = TargetCriteria(keywords=[f"fixture {number}" for number in range(24)],
+                                providers={"wikimedia": 24, "telediscover": 24}, minutes=15)
+        engine_config("wikimedia", True, 24, None, False, False, self.db)
+        engine_config("telediscover", True, 24, None, False, False, self.db)
+        configure({"preset_id": 7, "target": target.model_dump(), "minutes": 15}, self.db)
+        control("running", self.db)
+        calls = Mock(return_value=[])
+        for hour in range(24):
+            with patch("parser_web_search.now", return_value=start + timedelta(hours=hour)):
+                if hour in (4, 12):
+                    init(self.db)
+                tick(self.db, self.catalog, urls=calls)
+        executed = [(call.args[0], call.args[1]) for call in calls.call_args_list]
+        self.assertEqual(len(executed), len(set(executed)))
+        self.assertEqual(len(executed), 24)
+        with patch("parser_web_search.now", return_value=start + timedelta(hours=23, minutes=59)):
+            self.assertEqual(status(self.db)["waiting_reason"], "sources_unavailable")
+        self.assertEqual(sum(row["new_groups"] for row in history(self.db)), 0)
+
     def setUp(self):
         folder = Path(self.enterContext(TemporaryDirectory()))
         self.db, self.catalog = folder / "web.db", folder / "catalog.db"

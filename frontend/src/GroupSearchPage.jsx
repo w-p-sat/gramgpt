@@ -307,7 +307,7 @@ export default function GroupSearchPage({ apiUrl }) {
       const operations = []
       if (native || !turnOn) operations.push(coordinatorReady.then(async () => {
         const runs = await request(route(root + '/runs', { preset_id: activePreset, active_only: true, limit: 50 }))
-        if (turnOn && !runs.length) return send(`presets/${activePreset}/run?coordinated=true`)
+        if (turnOn && !runs.length) return send(`presets/${activePreset}/run?coordinated=true&continuous=true`)
         const changes = await Promise.allSettled(runs
           .filter(run => action === 'stop' || run.status === (turnOn ? 'paused' : 'running'))
           .map(run => send(`runs/${run.id}/${turnOn ? 'resume' : action}`)))
@@ -342,6 +342,9 @@ export default function GroupSearchPage({ apiUrl }) {
         const message = [...new Set(failures.map(result => result.reason.message))].join(' · ')
         if (failures.length === results.length) throw new Error(message)
         return `Доступні джерела оновлено. ${message}`
+      }
+      if (results.some(result => result.value?.waiting_reason === 'no_new_queries')) {
+        return 'Внутрішній пошук очікує нових допустимих запитів.'
       }
       return 'Стан пошуку оновлено.'
     })
@@ -475,7 +478,12 @@ export default function GroupSearchPage({ apiUrl }) {
       </div>}
       {message?.text && <p role={message.error ? 'alert' : 'status'}>{message.text}</p>}
       <dl className="group-search-metrics">
-        <div><dt>Внутрішній пошук</dt><dd>{progress ? `${displayStatus(progress.status)} · ${progress.completed}/${progress.total}` : 'Очікує запуску'}</dd></div>
+        <div><dt>Внутрішній пошук</dt><dd>{progress ? `${({
+          no_new_queries: 'Очікує нових допустимих запитів', coordinator_paused: 'Очікує координатора',
+          connection_retry: 'Очікує повтору після помилки з’єднання', account_cooldown: 'Очікує завершення обмеження Telegram',
+        }[progress.waiting_reason] ?? displayStatus(progress.status))} · ${progress.completed}/${progress.total}` : 'Очікує запуску'}</dd></div>
+        {progress && <div><dt>Історія пошуку</dt><dd>{progress.history_queries} виконано · {progress.remaining_queries} у черзі · {progress.skipped_queries} повторів пропущено</dd></div>}
+        {progress && <div><dt>Нові групи поточного запуску</dt><dd>{progress.new_groups} унікальних · {progress.new_confirmed} підтверджених</dd></div>}
         <div><dt>@en_SearchBot</dt><dd>{({
           coordinator_not_running: 'Диспетчер зупинено',
           automation_disabled: 'Автоматизацію вимкнено',
@@ -486,7 +494,9 @@ export default function GroupSearchPage({ apiUrl }) {
         }[bot.data?.wait_reason] ?? (bot.data?.state === 'running' && bot.data?.uncertain ? 'Перевіряє відповідь'
           : bot.data?.error || bot.data?.uncertain ? 'Потрібна ручна перевірка'
             : botEnabled ? displayStatus(bot.data?.state ?? 'stopped') : 'Потрібне підтвердження дозволу'))}</dd></div>
-        <div><dt>Вебпошук</dt><dd>{webSettings.data?.waiting_for_cycle ? `Очікує циклу · ${dateLabel(webSettings.data.next_at)}`
+        <div><dt>Вебпошук</dt><dd>{webSettings.data?.waiting_reason === 'sources_unavailable' ? 'Очікує доступного джерела'
+          : webSettings.data?.waiting_reason === 'no_new_queries' ? 'Очікує нових запитів'
+          : webSettings.data?.waiting_for_cycle ? `Очікує циклу · ${dateLabel(webSettings.data.next_at)}`
           : displayStatus(webSettings.data?.state)}</dd></div>
         <div><dt>Каталоги</dt><dd>{sourceSettings.data?.waiting_for_cycle
           ? `Очікують циклу · ${dateLabel(sourceSettings.data.next_at)}` : displayStatus(sourceSettings.data?.state)}</dd></div>
@@ -509,7 +519,7 @@ export default function GroupSearchPage({ apiUrl }) {
         onClick={() => savePreset()}>Зберегти пресет</ActionButton>
       <ActionButton type="button" disabled={busy || !preset || !presetName.trim()} onClick={() => savePreset(true)}>Копіювати під новою назвою</ActionButton>
       <ActionButton type="button" disabled={busy || !preset} onClick={() => perform(async () => {
-        await send(`web/preset/${preset}`); setTargetView('target'); setTargetOffset(0); setTargetSelection([]); return 'Пресет застосовано.'
+        await send(`web/preset/${preset}`); return 'Пресет застосовано.'
       })}>Застосувати пресет</ActionButton>
       <ActionButton type="button" disabled={busy || !preset} onClick={() => {
         if (window.confirm('Видалити пресет?')) return perform(async () => {
@@ -642,7 +652,7 @@ export default function GroupSearchPage({ apiUrl }) {
       <div className="group-search-row">
         <ActionButton type="button" className="group-search-primary" disabled={busy || active || (!activePreset && (!canStart || !queryList.length || !filters.kinds.length))}
           onClick={() => perform(async () => {
-            if (activePreset) await send(`presets/${activePreset}/run?coordinated=true`)
+            if (activePreset) await send(`presets/${activePreset}/run?coordinated=true&continuous=true`)
             else await send('runs', options())
             return 'Запит на пошук збережено.'
           })}>{activePreset ? 'Запустити пошук Telegram' : 'Почати пошук'}</ActionButton>
@@ -650,7 +660,7 @@ export default function GroupSearchPage({ apiUrl }) {
           ['stop', 'Зупинити', active], ['repeat', 'Повторити пошук', !active && (progress || run)]].map(([action, label, enabled]) =>
           <ActionButton key={action} type="button" disabled={busy || !enabled || run?.candidate_verification} onClick={() => perform(async () => {
             if (!activePreset) await send(`runs/${run.id}/${action}`)
-            else if (action === 'repeat') await send(`presets/${activePreset}/run?coordinated=true`)
+            else if (action === 'repeat') await send(`presets/${activePreset}/run?coordinated=true&continuous=true`)
             else await Promise.all(progress.batches.filter(batch =>
               (action === 'pause' && batch.status === 'running') || (action === 'resume' && batch.status === 'paused') ||
               (action === 'stop' && ['running', 'paused'].includes(batch.status)))

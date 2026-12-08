@@ -2241,6 +2241,10 @@ def apply_checks(path, catalog, run_id, verified, outcomes=None, *, finished=Tru
                                    ((fingerprint(name), snapshot["telegram_id"] if snapshot else None, now().isoformat())
                                     for name in names))
                 db.execute("UPDATE request SET new_groups=new_groups+? WHERE id=?", (imported["new"], row["request_id"]))
+                if snapshot and outcome.get("new_target"):
+                    db.execute("""INSERT OR IGNORE INTO confirmed_discovery(preset_id,telegram_id,request_id)
+                        SELECT preset_id,?,request_id FROM web_request_preset WHERE request_id=?""",
+                               (snapshot["telegram_id"], row["request_id"]))
                 db.execute("""UPDATE web_candidate SET outcome=?,reason=?,added=?,duplicate=max(duplicate,?),
                     name=CASE WHEN ? IN ('bot_profile','unknown','unavailable') THEN NULL ELSE name END
                     WHERE request_id=? AND fingerprint=?""",

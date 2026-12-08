@@ -10,6 +10,14 @@ LEASE_SECONDS = 120
 INTERVAL_SECONDS = 10
 
 
+def sqlite_busy(error):
+    cause = getattr(error, "orig", error)
+    code = getattr(cause, "sqlite_errorcode", None)
+    return isinstance(cause, sqlite3.OperationalError) and code is not None and (
+        code & 0xFF
+    ) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
+
+
 def register(path, kind):
     with closing(sqlite3.connect(path, timeout=15)) as db, db:
         db.execute("""CREATE TABLE IF NOT EXISTS parser_dispatch (
@@ -41,8 +49,8 @@ def finish(path, kind, owner, result):
 
 async def run_periodic(path, kind, stop, operation):
     logger = logging.getLogger(__name__)
-    await asyncio.to_thread(register, path, kind)
     owner = uuid4().hex
+    registered = False
 
     async def heartbeat():
         while True:
@@ -54,6 +62,9 @@ async def run_periodic(path, kind, stop, operation):
 
     while not stop.is_set():
         try:
+            if not registered:
+                await asyncio.to_thread(register, path, kind)
+                registered = True
             if await asyncio.to_thread(claim, path, kind, owner):
                 pulse = asyncio.create_task(heartbeat())
                 result = "completed"

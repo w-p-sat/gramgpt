@@ -59,6 +59,7 @@ def connect(path=REGISTRY):
 
 def init(path=REGISTRY):
     with closing(connect(path)) as db:
+        db.execute("PRAGMA journal_mode=WAL").fetchone()
         db.executescript(SCHEMA)
         with db:
             db.executemany("INSERT OR IGNORE INTO provider(id) VALUES (?)", ((name,) for name in PROVIDERS))

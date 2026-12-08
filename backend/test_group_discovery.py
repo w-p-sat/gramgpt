@@ -58,6 +58,115 @@ def snapshot(group_id, name, rights):
 
 
 class GroupDiscoveryTests(unittest.IsolatedAsyncioTestCase):
+    async def test_verification_waits_and_requeues_after_transient_task_failure(self):
+        from group_discovery_models import WEB_VERIFICATION
+
+        async with self.backend() as (client, _):
+            await self.seed()
+            instant = now()
+            task_at = instant.replace(tzinfo=None)
+            discovery = GroupDiscovery(SimpleNamespace(_insert_task=AsyncMock(return_value=SimpleNamespace(id=456))))
+            async with self.sessions() as db:
+                task = CoordinatorTask(id=123, account_id=1, task_type="group_search", module="verification", priority=1,
+                                       status="failed", last_error="timeout", targeted=True,
+                                       created_at=task_at, available_at=task_at)
+                db.add(task)
+                db.add(CoordinatorTask(id=456, account_id=1, task_type="group_search", status="pending", targeted=True, priority=1,
+                                       created_at=task_at, available_at=task_at))
+                await db.flush()
+                run = GroupSearchRun(account_id=1, queries=["@fixture"], status="running", position=0,
+                                     started_at=instant.isoformat(), task_id=task.id,
+                                     filters={WEB_VERIFICATION: True}, counters={})
+                db.add(run)
+                await db.commit()
+                run_id = run.id
+            for delay in (0, 4, 5):
+                with patch("group_discovery_service.now", return_value=instant + timedelta(minutes=delay)):
+                    async with self.sessions() as db:
+                        await discovery.prepare(db, {}, 1, verification_only=True)
+                        saved = await db.get(GroupSearchRun, run_id)
+                        self.assertEqual(saved.status, "running")
+                        self.assertEqual(saved.position, 0)
+                        self.assertEqual(saved.task_id, 456 if delay == 5 else None)
+            discovery.coordinator._insert_task.assert_awaited_once()
+
+    async def test_native_continuous_refills_then_waits_without_replaying(self):
+        web = self.db_path.with_name("web_search.db")
+        app = FastAPI()
+        app.include_router(web_router(web, self.sessions))
+        async with self.backend() as (client, _), fixtures.AsyncClient(
+            transport=fixtures.ASGITransport(app=app), base_url="http://test",
+        ) as web_client:
+            await self.seed()
+            preset = (await self.api(client, "POST", "/presets", 201, json={
+                "name": "Continuous fixture", "account_id": 1, "queries": ["astronomy"],
+                "target": {"keywords": ["astronomy"]},
+            })).json()
+            await self.api(web_client, "POST", f"/web/preset/{preset['id']}")
+            self.search.return_value = []
+            with patch("group_discovery_api.NATIVE_BATCH_SIZE", 1), patch("group_discovery_service.NATIVE_BATCH_SIZE", 1), patch(
+                "parser_native_plan.variants", side_effect=lambda *_: iter(("astronomy chat", "stars club", "telescope club")),
+            ):
+                route = f"/presets/{preset['id']}/run?coordinated=true&continuous=true"
+                await self.api(client, "POST", route, 201)
+                await client.post("/api/coordinator/start")
+                async with asyncio.timeout(30):
+                    while True:
+                        progress = (await self.api(client, "GET", f"/presets/{preset['id']}/search-summary")).json()
+                        if progress["waiting_reason"] == "no_new_queries":
+                            break
+                        await asyncio.sleep(.2)
+                self.assertEqual(progress["completed"], 4)
+                self.assertEqual(progress["history_queries"], 4)
+                calls = [call.kwargs["query"] for call in self.search.await_args_list]
+                self.assertEqual(len(calls), len(set(calls)))
+                self.assertEqual((await self.api(client, "POST", route, 201)).json()["status"], "waiting")
+                self.assertEqual(self.search.await_count, 4)
+
+    async def test_native_history_survives_reload_skips_claims_and_expands(self):
+        from group_discovery_models import AUTOMATIC_PRESET, NATIVE_BATCH, NativeSearchHistory
+        from parser_native_plan import backfill_native_history, native_plan, store_phrase
+
+        async with self.backend(automation_on=False):
+            async with self.sessions() as db:
+                await self.seed()
+                preset = GroupSearchPreset(name="Continuation", options={
+                    "queries": ["astronomy Poland", "Astronomy Poland Polska", "community Warsaw"],
+                    "target": {"keywords": ["astronomy", "community"], "countries": ["Polska", "Poland"]},
+                })
+                db.add(preset)
+                await db.flush()
+                stamp = now().isoformat()
+                db.add(GroupSearchRun(
+                    account_id=1, queries=["Astronomy Poland"], position=1, status="stopped",
+                    filters={AUTOMATIC_PRESET: preset.id, NATIVE_BATCH: "old"},
+                    started_at=stamp, finished_at=stamp, counters={"query_metrics": {"0": {"at": stamp}}},
+                ))
+                preset_id = preset.id
+                await db.flush()
+                await backfill_native_history(db)
+                await backfill_native_history(db)
+                await db.commit()
+            async with self.sessions() as db:
+                preset = await db.get(GroupSearchPreset, preset_id)
+                self.assertEqual(await db.scalar(select(func.count()).select_from(NativeSearchHistory)), 1)
+                self.assertEqual((await native_plan(db, preset))[0], ["community Warsaw"])
+                db.add(GroupSearchRun(
+                    account_id=1, queries=["community Warsaw"], position=0, status="paused",
+                    filters={AUTOMATIC_PRESET: preset_id, NATIVE_BATCH: "claimed"},
+                    started_at=stamp, counters={},
+                ))
+                await db.flush()
+                self.assertFalse((await native_plan(db, preset))[0])
+                phrases, _, _ = await native_plan(db, preset, expand=True, limit=2)
+                self.assertEqual(len(phrases), 2)
+                self.assertNotIn("Astronomy Poland Polska", phrases)
+                await store_phrase(db, preset_id, "contacts", phrases[0], stamp, {"new": 1, "confirmed_new": 1})
+                await db.commit()
+            async with self.sessions() as db:
+                preset = await db.get(GroupSearchPreset, preset_id)
+                self.assertNotIn(phrases[0], (await native_plan(db, preset, expand=True, limit=20))[0])
+
     async def test_target_catalog_filters_before_paging_and_every_export(self):
         async with self.backend(automation_on=False) as (client, _):
             async with self.sessions() as db:

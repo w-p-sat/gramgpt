@@ -11,14 +11,16 @@ from sqlalchemy import delete, func, or_, select
 from sqlalchemy.dialects.sqlite import insert
 from starlette.responses import Response, StreamingResponse
 
+from automation_control import account_restricted, automation_allowed
 from group_catalog_filters import CatalogExport, CatalogQuery, filter_catalog, tri_state
-from group_discovery_models import AUTOMATIC_PRESET, NATIVE_BATCH, SEARCH_BOT, WEB_VERIFICATION, DiscoveredGroup, GroupSearchEvent, GroupSearchMatch, GroupSearchPreset, GroupSearchRun
+from group_discovery_models import AUTOMATIC_PRESET, NATIVE_BATCH, NATIVE_CONTINUOUS, SEARCH_BOT, WEB_VERIFICATION, DiscoveredGroup, GroupSearchEvent, GroupSearchMatch, GroupSearchPreset, GroupSearchRun, NativeSearchHistory
 from group_discovery_service import ACTIVE, SearchFilters, SearchOptions, add_event, eligible_account, latest_native_batch, native_observations, new_run, normalized, now, rank_parser_accounts
 from models import CoordinatorTask, RecruitingSourcePolicy, TelegramAccount, TelegramChat, TelegramSourcePermission
 from parser_catalog import CATALOG, iter_target_catalog, search as search_catalog, statistics as catalog_statistics
 from parser_exports import MEDIA_TYPES, csv_line, stream_xlsx
 from parser_service import write_transaction
 from parser_geography import group_country
+from parser_native_plan import NATIVE_BATCH_SIZE, mode_for, native_plan
 from parser_targets import TARGET_GROUPS, TargetCriteria, assess
 from parser_web_providers import PROVIDERS
 from parser_web_search import WEB_DB, candidate_audit, connect, configure as configure_web, observed_sources, preset_options, queries as web_queries, read_web_findings, status as web_status, verification_accounts, verification_owners
@@ -256,7 +258,7 @@ def group_discovery_router(get_db, web_path=None, *, get_settings=None):
                               "title": item.get("title"), "members": item.get("members"),
                               "kind": item.get("kind"), "reason": reason, "checked_at": item.get("checked_at"),
                               "first_seen_at": item.get("first_seen_at"), "language": item.get("language"),
-                              "country": group_country(item), "topic": item.get("topic"),
+                              "country": group_country(item, target.countries), "topic": item.get("topic"),
                               "public_access": item.get("public_access"), "is_member": item.get("is_member"),
                               "history_readable": item.get("history_readable"),
                               "join_to_send": item.get("join_to_send"), "join_request": item.get("join_request"),
@@ -410,6 +412,22 @@ def group_discovery_router(get_db, web_path=None, *, get_settings=None):
         queued = await asyncio.to_thread(native_queue_count, web_database(), tokens)
         status = next((state for state in ("running", "paused", "stopped")
                        if any(run.status == state for run in runs)), "completed")
+        wait_reason = None
+        if status == "running":
+            instant = now()
+            running = [run for run in runs if run.status == "running"]
+            if not await db.scalar(select(automation_allowed())):
+                wait_reason = "coordinator_paused"
+            elif all(run.counters.get("retry_not_before", "") > instant.isoformat() for run in running):
+                wait_reason = "connection_retry"
+            elif all([await db.scalar(select(account_restricted(run.account_id, instant.replace(tzinfo=None))))
+                      for run in running]):
+                wait_reason = "account_cooldown"
+        elif status == "completed" and any(run.counters.get("waiting_reason") for run in runs):
+            wait_reason = "no_new_queries"
+        history = await db.scalar(select(func.count()).select_from(NativeSearchHistory).where(
+            NativeSearchHistory.preset_id == preset_id, NativeSearchHistory.mode == mode_for(preset.options),
+        ))
         end = now() if status in ACTIVE else datetime.fromisoformat(max(
             (run.finished_at or run.started_at) for run in runs))
         observed = [metric["telegram"] for run in runs for metric in run.counters.get("query_metrics", {}).values()
@@ -417,6 +435,13 @@ def group_discovery_router(get_db, web_path=None, *, get_settings=None):
         return {
             "status": status, "batches": [{"id": run.id, "status": run.status} for run in runs],
             "completed": sum(run.position for run in runs), "total": sum(len(run.queries) for run in runs),
+            "waiting_reason": wait_reason, "history_queries": history,
+            "remaining_queries": sum(len(run.queries) - run.position for run in runs),
+            "skipped_queries": sum(run.counters.get("skipped_queries", 0) for run in runs),
+            "filtered_queries": sum(run.counters.get("filtered_queries", 0) for run in runs),
+            "new_confirmed": sum(metric.get("confirmed_new", 0) for run in runs
+                                 for metric in run.counters.get("query_metrics", {}).values()),
+            "new_groups": sum(run.counters.get("new", 0) for run in runs),
             "elapsed_seconds": int((end - datetime.fromisoformat(runs[0].started_at)).total_seconds()),
             "unique": len(identities), "duplicates": sum(run.counters.get("duplicates", 0) for run in runs),
             "targets": sum(verdict in TARGET_GROUPS for verdict in verdicts),
@@ -595,7 +620,7 @@ def group_discovery_router(get_db, web_path=None, *, get_settings=None):
         return await save_preset(db, data, preset_id)
 
     @router.post("/presets/{preset_id}/run", status_code=201)
-    async def run_preset(preset_id: int, db: DB, coordinated: bool = False):
+    async def run_preset(preset_id: int, db: DB, coordinated: bool = False, continuous: bool = False):
         await write_transaction(db)
         preset = await lookup(db, GroupSearchPreset, preset_id)
         if (preset.options.get("target") or {}).get("telegram_search") == "disabled":
@@ -622,7 +647,13 @@ def group_discovery_router(get_db, web_path=None, *, get_settings=None):
             if not ordered:
                 raise HTTPException(409, "Немає вільного доступного акаунта для пошуку за пресетом")
             settings = await asyncio.to_thread(get_settings) if get_settings else {"task_concurrency": 2}
-            search = SearchOptions.model_validate({**options, "account_id": ordered[0]})
+            phrases, skipped, filtered = await native_plan(
+                db, preset, expand=continuous, limit=NATIVE_BATCH_SIZE * settings["task_concurrency"] if continuous else None,
+            )
+            if not phrases:
+                return {"status": "waiting", "waiting_reason": "no_new_queries", "skipped_queries": skipped,
+                        "filtered_queries": filtered}
+            search = SearchOptions.model_validate({**options, "account_id": ordered[0], "queries": phrases})
             selected = ordered[:min(settings["task_concurrency"], len(search.queries))]
             jobs = []
             batch = uuid4().hex
@@ -630,7 +661,10 @@ def group_discovery_router(get_db, web_path=None, *, get_settings=None):
                 job = await new_run(db, search.model_copy(update={
                     "account_id": identifier, "queries": search.queries[index::len(selected)],
                 }))
-                job.filters = {**job.filters, AUTOMATIC_PRESET: preset_id, NATIVE_BATCH: batch}
+                job.filters = {**job.filters, AUTOMATIC_PRESET: preset_id, NATIVE_BATCH: batch,
+                               NATIVE_CONTINUOUS: continuous}
+                if index == 0:
+                    job.counters = {**job.counters, "skipped_queries": skipped, "filtered_queries": filtered}
                 jobs.append(job)
             await db.commit()
             return run_data(jobs[0])
@@ -641,7 +675,15 @@ def group_discovery_router(get_db, web_path=None, *, get_settings=None):
                 account = next(iter(current["verification_accounts"]), None)
             await require_idle(db)
         await require_account(db, account)
-        run = await new_run(db, SearchOptions.model_validate({**options, "account_id": account}))
+        phrases, skipped, filtered = await native_plan(db, preset, expand=continuous,
+                                                       limit=NATIVE_BATCH_SIZE if continuous else None)
+        if not phrases:
+            return {"status": "waiting", "waiting_reason": "no_new_queries", "skipped_queries": skipped,
+                    "filtered_queries": filtered}
+        run = await new_run(db, SearchOptions.model_validate({**options, "account_id": account, "queries": phrases}))
+        run.filters = {**run.filters, AUTOMATIC_PRESET: preset_id, NATIVE_BATCH: uuid4().hex,
+                       NATIVE_CONTINUOUS: continuous}
+        run.counters = {**run.counters, "skipped_queries": skipped, "filtered_queries": filtered}
         await db.commit()
         return run_data(run)
 

@@ -32,6 +32,7 @@ class TargetCriteria(BaseModel):
     minutes: int = Field(60, ge=15, le=43200)
 
 
+@lru_cache(maxsize=16384)
 def terms(value):
     return " ".join(re.findall(r"[^\W_]+", unicodedata.normalize("NFKC", value or "").casefold()))
 
@@ -92,7 +93,7 @@ def assess(row, target, filters, *, public=False, checked=False, account_id=None
     language = row.get("language")
     if language and languages and terms(language) not in {terms(option) for option in languages}:
         return "irrelevant", "target_language"
-    country = group_country(row) if geographic else None
+    country = group_country(row, geographic) if geographic else None
     if country and country not in {country_key(option) for option in geographic}:
         return "irrelevant", "target_country"
     members = row.get("members")

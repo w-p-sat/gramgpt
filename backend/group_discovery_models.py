@@ -8,6 +8,20 @@ AUTOMATIC_PRESET = "_automatic_preset_id"
 SEARCH_BOT = "_en_searchbot"
 BOT_HISTORY = "_en_searchbot_history"
 NATIVE_BATCH = "_native_batch"
+NATIVE_CONTINUOUS = "_native_continuous"
+
+
+class NativeSearchHistory(Base):
+    __tablename__ = "parser_native_history"
+
+    preset_id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    mode: Mapped[str] = mapped_column(String(16), primary_key=True)
+    phrase_key: Mapped[str] = mapped_column(String(320), primary_key=True)
+    phrase: Mapped[str] = mapped_column(String(160))
+    completed_at: Mapped[str] = mapped_column(String(32))
+    new_groups: Mapped[int] = mapped_column(Integer, default=0)
+    confirmed_new: Mapped[int] = mapped_column(Integer, default=0)
+    metrics: Mapped[dict] = mapped_column(JSON, default=dict)
 
 
 class GroupSearchRun(Base):

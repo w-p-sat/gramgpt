@@ -8,11 +8,13 @@ from sqlalchemy import func, or_, select, update
 from sqlalchemy.dialects.sqlite import insert
 
 from automation_control import account_restricted, automation_allowed
-from group_discovery_models import AUTOMATIC_PRESET, NATIVE_BATCH, SEARCH_BOT, WEB_VERIFICATION, DiscoveredGroup, GroupSearchEvent, GroupSearchMatch, GroupSearchPreset, GroupSearchRun
+from group_discovery_models import AUTOMATIC_PRESET, NATIVE_BATCH, NATIVE_CONTINUOUS, SEARCH_BOT, WEB_VERIFICATION, DiscoveredGroup, GroupSearchEvent, GroupSearchMatch, GroupSearchPreset, GroupSearchRun
 from group_discovery_telegram import GroupSearchInterrupted, discover_public_groups
 from models import CoordinatorRestriction, CoordinatorTask, CoordinatorTaskActivity, TelegramAccount, TelegramAccountAvailability
 from parser_catalog import CATALOG, lookup_usernames, search as search_catalog
+from parser_dispatch import sqlite_busy
 from parser_geography import country_key, group_country
+from parser_native_plan import NATIVE_BATCH_SIZE, backfill_native_history, mode_for, native_plan, store_phrase
 from parser_service import write_transaction
 from parser_targets import TARGET_GROUPS, TargetCriteria, assess
 from parser_web_search import WEB_DB, read_web_findings, verification_owners
@@ -238,16 +240,30 @@ async def new_run(db, options, *, recheck_ids=None):
     return run
 
 
+async def begin_result_write(db):
+    for attempt in range(3):
+        try:
+            await write_transaction(db)
+            return
+        except Exception as error:
+            if attempt == 2 or not sqlite_busy(error):
+                raise
+            await db.rollback()
+            await asyncio.sleep(.2 * (2 ** attempt))
+
+
 class GroupDiscovery:
     def __init__(self, coordinator):
         self.coordinator = coordinator
 
     async def recover(self, db):
+        await backfill_native_history(db)
         recovered = await db.scalars(update(GroupSearchRun).where(
             GroupSearchRun.status == "running",
             ~recoverable_parser_retry(),
             func.coalesce(func.json_extract(GroupSearchRun.filters, "$._bot_use_settings"), False).is_(False),
             func.coalesce(func.json_extract(GroupSearchRun.filters, "$._bot_schedule.enabled"), False).is_(False),
+            func.coalesce(func.json_extract(GroupSearchRun.filters, "$." + NATIVE_CONTINUOUS), False).is_(False),
         )
                                      .values(status="paused").returning(GroupSearchRun))
         for run in recovered:
@@ -262,6 +278,8 @@ class GroupDiscovery:
         timestamp = now()
         runs_query = select(GroupSearchRun).outerjoin(CoordinatorTask, GroupSearchRun.task_id == CoordinatorTask.id).where(
             GroupSearchRun.status == "running",
+            or_(func.json_extract(GroupSearchRun.counters, "$.retry_not_before").is_(None),
+                func.json_extract(GroupSearchRun.counters, "$.retry_not_before") <= timestamp.isoformat()),
             ~account_restricted(GroupSearchRun.account_id, timestamp.replace(tzinfo=None)),
             (GroupSearchRun.task_id.is_(None)) | CoordinatorTask.status.in_(("failed", "completed")),
         )
@@ -292,9 +310,13 @@ class GroupDiscovery:
                         or_(GroupSearchRun.account_id == identifier,
                             func.json_extract(GroupSearchRun.filters, "$." + AUTOMATIC_PRESET) == preset.id)).limit(1))
                     if existing is None and await eligible_account(db, identifier):
-                        run = await new_run(db, SearchOptions.model_validate(preset.options))
-                        run.filters = {**run.filters, AUTOMATIC_PRESET: preset.id,
-                                       NATIVE_BATCH: f"scheduled:{run.id}:{run.started_at}"}
+                        phrases, skipped, filtered = await native_plan(db, preset, expand=True, limit=NATIVE_BATCH_SIZE)
+                        if phrases:
+                            options = SearchOptions.model_validate({**preset.options, "queries": phrases})
+                            run = await new_run(db, options)
+                            run.filters = {**run.filters, AUTOMATIC_PRESET: preset.id,
+                                           NATIVE_BATCH: f"scheduled:{run.id}:{run.started_at}"}
+                            run.counters = {**run.counters, "skipped_queries": skipped, "filtered_queries": filtered}
         runs = await db.scalars(runs_query.order_by(
             func.coalesce(func.json_extract(GroupSearchRun.counters, "$.dispatched_at"), GroupSearchRun.started_at),
             GroupSearchRun.id,
@@ -307,9 +329,15 @@ class GroupDiscovery:
             elif task and task.status in ("failed", "completed"):
                 if task.status == "failed":
                     add_event(db, run, task.last_error or "failed")
-                    if not (run.filters.get(WEB_VERIFICATION) and task.last_error == "rate_limit"):
+                    managed = run.filters.get(NATIVE_CONTINUOUS) or run.filters.get(WEB_VERIFICATION)
+                    if managed and task.last_error in {"timeout", "unavailable", "interrupted"}:
+                        run.counters = {**run.counters, "retry_not_before": (timestamp + timedelta(minutes=5)).isoformat()}
+                    elif not (run.filters.get(WEB_VERIFICATION) and task.last_error == "rate_limit"):
                         run.status = "paused"
                 run.task_id = None
+            elif task is None and run.position >= len(run.queries):
+                run.status, run.finished_at = "completed", timestamp.isoformat()
+                run.counters = {**run.counters, "waiting_reason": "no_new_queries"}
             elif task is None:
                 try:
                     task = await self.coordinator._insert_task(
@@ -447,7 +475,7 @@ class GroupDiscovery:
         except GroupSearchInterrupted:
             return
         except Exception as error:
-            await write_transaction(db)
+            await begin_result_write(db)
             current = await db.get(GroupSearchRun, run_id)
             if current and current.position == position and current.status in ACTIVE:
                 category = error.category if isinstance(error, DialogSyncError) else "timeout" if isinstance(error, TimeoutError) else "failed"
@@ -463,7 +491,7 @@ class GroupDiscovery:
                                     **({"candidate_outcomes": outcomes} if direct else {})}
             await db.commit()
             raise
-        await write_transaction(db)
+        await begin_result_write(db)
         run = await db.get(GroupSearchRun, run_id)
         if (run.status != "running" or run.position != position or run.task_id != task_id
                 or not await db.scalar(select(automation_allowed()))):
@@ -477,6 +505,8 @@ class GroupDiscovery:
                 results = [{**saved.metadata_json, "username": None, "link": None, "status": "unavailable",
                             "rights": unknown, "account_rights": unknown}]
         counts = dict(run.counters)
+        counts.pop("retry_not_before", None)
+        confirmed_new = 0
         observations = dict(counts.get("group_observations", {}))
         if direct and not results:
             add_event(db, run, "catalog_not_found")
@@ -495,7 +525,7 @@ class GroupDiscovery:
                 geography = group_country({**snapshot, "country": (
                     catalog_row["country"] if catalog_row else
                     group.geography if group and group.metadata_json.get("origins") else None
-                )})
+                )}, target.countries)
             if not expected and snapshot["kind"] not in filters.kinds:
                 continue
             if not expected and not verify_target and not matches_filters(snapshot, language, geography, filters):
@@ -568,15 +598,20 @@ class GroupDiscovery:
                                      target, filters.model_dump(),
                                      checked=True, account_id=account_id)
                 counts["target_" + category] = counts.get("target_" + category, 0) + 1
+                if group is None and category == "confirmed" and evidence.get("public_access") is True:
+                    confirmed_new += 1
+                    if direct:
+                        entry["new_target"] = True
             if coordinated:
                 identity = str(snapshot["id"])
                 observations[identity] = observations.get(identity, 0) + 1
         if coordinated:
             counts["group_observations"] = observations
-        metric_keys = ("found", "duplicates", "target_confirmed", "target_manual_access",
+        metric_keys = ("found", "new", "duplicates", "target_confirmed", "target_manual_access",
                        "target_irrelevant", "target_rejected")
         counts["query_metrics"] = {**counts.get("query_metrics", {}), str(position): {
             "at": now().isoformat(),
+            "confirmed_new": confirmed_new,
             **({"telegram": search_metrics} if "returned" in search_metrics else {}),
             **{key: counts.get(key, 0) - run.counters.get(key, 0) for key in metric_keys},
         }}
@@ -587,6 +622,23 @@ class GroupDiscovery:
             counts["candidate_outcomes"] = {**counts.get("candidate_outcomes", {}), str(position): entry}
         run.counters, run.position = counts, position + 1
         run.task_id = None
+        if coordinated:
+            await store_phrase(db, run.filters[AUTOMATIC_PRESET], mode_for(run.filters), keyword,
+                               counts["query_metrics"][str(position)]["at"], counts["query_metrics"][str(position)])
         if run.position == len(run.queries):
-            run.status, run.finished_at = "completed", now().isoformat()
+            preset = await db.get(GroupSearchPreset, run.filters[AUTOMATIC_PRESET]) if (
+                coordinated and run.filters.get(NATIVE_CONTINUOUS)
+            ) else None
+            phrases = []
+            if preset and mode_for(preset.options) == mode_for(run.filters):
+                current_target = preset.options.get("target")
+                if current_target == run.filters.get("target"):
+                    phrases, skipped, filtered = await native_plan(db, preset, expand=True, limit=NATIVE_BATCH_SIZE)
+                    run.counters = {**run.counters, "skipped_queries": skipped, "filtered_queries": filtered}
+            if phrases:
+                run.queries = [*run.queries, *phrases]
+            else:
+                run.status, run.finished_at = "completed", now().isoformat()
+                if run.filters.get(NATIVE_CONTINUOUS):
+                    run.counters = {**run.counters, "waiting_reason": "no_new_queries"}
         await db.commit()
