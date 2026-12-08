@@ -11,6 +11,7 @@ from telegram_service import (
     DialogSyncError, TelegramClient, TELEGRAM_API_HASH, TELEGRAM_API_ID,
     get_session_path, guarded_telegram_read,
 )
+from parser_telegram_load import parser_client
 
 USERNAME = re.compile(r"[a-zA-Z0-9_]{1,32}\Z")
 
@@ -79,6 +80,7 @@ def channel_snapshot(entity, full=None, *, unavailable=False, check_rights=True)
         "link": f"https://t.me/{username}" if username else None,
         "kind": "channel" if channel else "supergroup",
         "description": getattr(full, "about", None),
+        "metadata_complete": full is not None,
         "members": members if members is not None else entity.participants_count,
         "status": status, "rights": rights, "account_rights": account_rights,
         "public_access": bool(username and not restricted and not entity.min and entity.access_hash is not None),
@@ -112,10 +114,10 @@ async def discover_public_groups(
     catalog_usernames=(), diagnose=None, global_groups=False, inspect_candidate=None, needs_details=None,
     search_metrics=None,
 ):
-    client = TelegramClient(
+    client = parser_client(TelegramClient(
         str(get_session_path(phone)), TELEGRAM_API_ID, TELEGRAM_API_HASH,
         receive_updates=False, flood_sleep_threshold=0, request_retries=0,
-    )
+    ))
     if search_metrics is not None:
         search_metrics["excluded"] = 0
     try:
@@ -191,10 +193,13 @@ async def discover_public_groups(
                 continue
             public[get_peer_id(entity)] = entity
         snapshots = []
-        for entity in list(public.values())[:limit]:
+        for index, entity in enumerate(list(public.values())[:limit]):
             if can_continue and not await can_continue():
                 raise GroupSearchInterrupted
-            snapshots.append(await inspect_channel(client, entity, check_rights, needs_details))
+            if query is not None and index > 0:
+                snapshots.append(channel_snapshot(entity, check_rights=False))
+            else:
+                snapshots.append(await inspect_channel(client, entity, check_rights, needs_details))
         return snapshots
     finally:
         await client.disconnect()

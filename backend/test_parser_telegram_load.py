@@ -1,0 +1,261 @@
+"""Офлайн-тести централізованого контролю навантаження Telegram для Parser V3.
+
+Використовують ізольовану тимчасову SQLite, віртуальний годинник і підмінний клієнт.
+Реальних запитів до Telegram немає.
+"""
+import asyncio
+import unittest
+from datetime import datetime, timedelta
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
+
+from sqlalchemy import func, select
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+from telethon.errors import FloodWaitError
+
+import models  # noqa: F401  registers tables
+from database import Base
+from models import AutomationControl, CoordinatorTask
+from parser_telegram_load import (
+    BASE_ACCOUNT, BASE_GLOBAL, MAX_WAIT, QUIET_PERIOD, ParserCoolingDown, ParserRpcMinute, ParserRpcState,
+    apply_cooldown, load_status, parser_client, parser_load_scope, remaining_penalty, reserve_rpc,
+)
+
+START = datetime(2026, 12, 9, 10, 0, 0)
+
+
+class VirtualClock:
+    def __init__(self, instant=START):
+        self.instant = instant
+
+    def __call__(self):
+        return self.instant
+
+    async def sleep(self, seconds):
+        self.instant += timedelta(seconds=seconds)
+
+
+class FakeRequest:
+    pass
+
+
+class GetFullChannelRequest(FakeRequest):
+    pass
+
+
+class FakeClient:
+    """Mimics the private TelegramClient hooks the guard wraps."""
+
+    def __init__(self, failures=()):
+        self.failures = list(failures)
+        self.calls = 0
+        self.connected = False
+
+    async def _call(self, sender, request, *args, **kwargs):
+        self.calls += 1
+        if self.failures:
+            failure = self.failures.pop(0)
+            if failure:
+                raise FloodWaitError(None, capture=failure)
+        return "ok"
+
+    async def connect(self):
+        self.connected = True
+
+
+class IsolatedDatabase(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.directory = TemporaryDirectory()
+        path = Path(self.directory.name) / "load.db"
+        self.engine = create_async_engine(f"sqlite+aiosqlite:///{path}")
+        async with self.engine.begin() as connection:
+            await connection.run_sync(Base.metadata.create_all)
+        self.sessions = async_sessionmaker(self.engine, expire_on_commit=False)
+        async with self.sessions() as db:
+            db.add(AutomationControl(id=1, enabled=True, emergency_stopped=False))
+            await db.commit()
+        self.clock = VirtualClock()
+
+    async def asyncTearDown(self):
+        await self.engine.dispose()
+        self.directory.cleanup()
+
+
+class LoadTests(IsolatedDatabase):
+    async def reserve(self, account_id, methods=("SearchRequest",), lane="native"):
+        await reserve_rpc(self.sessions, account_id, lane, list(methods), clock=self.clock, sleep=self.clock.sleep)
+        return self.clock.instant
+
+    async def state(self, account_id):
+        async with self.sessions() as db:
+            return await db.get(ParserRpcState, account_id)
+
+    async def test_shared_and_account_spacing_orders_calls(self):
+        fired = [(await self.reserve(account), account) for account in (1, 2, 3, 1, 2, 3)]
+        times = [instant for instant, _ in fired]
+        gaps = [(b - a).total_seconds() for a, b in zip(times, times[1:])]
+        self.assertTrue(all(gap >= BASE_GLOBAL for gap in gaps), gaps)
+        for account in (1, 2, 3):
+            own = [instant for instant, owner in fired if owner == account]
+            self.assertGreaterEqual((own[1] - own[0]).total_seconds(), BASE_ACCOUNT)
+
+    async def test_batched_request_reserves_one_slot_per_method(self):
+        await self.reserve(1, methods=("A", "B", "C"))
+        state = await self.state(0)
+        self.assertEqual((state.next_at - START).total_seconds(), BASE_GLOBAL * 3)
+
+    async def test_far_slot_returns_task_to_queue_without_counting(self):
+        async with self.sessions() as db:
+            db.add(ParserRpcState(account_id=0, penalty=0, next_at=START + MAX_WAIT + timedelta(seconds=5)))
+            await db.commit()
+        with self.assertRaises(ParserCoolingDown) as caught:
+            await self.reserve(1)
+        self.assertEqual(caught.exception.until, START + MAX_WAIT + timedelta(seconds=5))
+        async with self.sessions() as db:
+            self.assertEqual(await db.scalar(select(func.count()).select_from(ParserRpcMinute)), 0)
+        self.assertEqual(self.clock.instant, START)
+
+    async def test_automation_off_or_emergency_blocks_reservation(self):
+        for field in ("enabled", "emergency_stopped"):
+            async with self.sessions() as db:
+                control = await db.get(AutomationControl, 1)
+                control.enabled, control.emergency_stopped = field != "enabled", field == "emergency_stopped"
+                await db.commit()
+            with self.assertRaises(ParserCoolingDown):
+                await self.reserve(1)
+
+    async def test_flood_wait_pauses_all_parser_accounts_until_deadline(self):
+        client = FakeClient(failures=[600])
+        with patch("parser_telegram_load.utc_now", self.clock), \
+                patch("parser_telegram_load.asyncio.sleep", self.clock.sleep):
+            with parser_load_scope(self.sessions, 1, "native"):
+                guarded = parser_client(client)
+                with self.assertRaises(FloodWaitError):
+                    await guarded._call(None, FakeRequest())
+            deadline = START + timedelta(seconds=600)
+            for account in (1, 2):
+                with self.assertRaises(ParserCoolingDown) as caught:
+                    await self.reserve(account)
+                self.assertEqual(caught.exception.until, deadline)
+            with parser_load_scope(self.sessions, 2, "verification"):
+                other = parser_client(FakeClient())
+                with self.assertRaises(ParserCoolingDown):
+                    await other.connect()
+                self.assertFalse(other.connected)
+        self.assertEqual(client.calls, 1)
+        self.assertEqual(client._request_retries, 0)
+
+    async def test_adaptive_penalty_slows_rate_and_decays_after_quiet_period(self):
+        async with self.sessions() as db:
+            await apply_cooldown(db, 1, START + timedelta(minutes=5), START)
+            await db.commit()
+        self.clock.instant = START + timedelta(minutes=5)
+        await self.reserve(2)
+        state = await self.state(0)
+        self.assertEqual(remaining_penalty(state, self.clock.instant), 1)
+        self.assertEqual((state.next_at - START - timedelta(minutes=5)).total_seconds(), BASE_GLOBAL * 2)
+        async with self.sessions() as db:
+            await apply_cooldown(db, 1, self.clock.instant + timedelta(minutes=1), self.clock.instant)
+            await apply_cooldown(db, 1, self.clock.instant + timedelta(minutes=1), self.clock.instant)
+            await db.commit()
+        state = await self.state(0)
+        self.assertEqual(state.penalty, 2)
+        later = state.cooldown_until + QUIET_PERIOD
+        self.assertEqual(remaining_penalty(state, later), 1)
+        self.assertEqual(remaining_penalty(state, later + QUIET_PERIOD), 0)
+
+    async def test_resumed_tasks_do_not_burst_after_pause(self):
+        async with self.sessions() as db:
+            await apply_cooldown(db, 1, START + timedelta(hours=2), START)
+            await db.commit()
+        self.clock.instant = START + timedelta(hours=2)
+        clocks = [VirtualClock(self.clock.instant) for _ in range(6)]
+
+        async def worker(account, clock):
+            try:
+                await reserve_rpc(self.sessions, account, "native", ["SearchRequest"], clock=clock, sleep=clock.sleep)
+            except ParserCoolingDown as error:
+                return ("queued", error.until)
+            return ("fired", clock.instant)
+
+        results = await asyncio.gather(*(worker(index + 1, clock) for index, clock in enumerate(clocks)))
+        fired = sorted(instant for kind, instant in results if kind == "fired")
+        gaps = [(b - a).total_seconds() for a, b in zip(fired, fired[1:])]
+        self.assertTrue(all(gap >= BASE_GLOBAL * 2 for gap in gaps), gaps)
+        self.assertTrue(all((instant - self.clock.instant) <= MAX_WAIT for instant in fired))
+        queued = [until for kind, until in results if kind == "queued"]
+        self.assertTrue(all(until - self.clock.instant > MAX_WAIT for until in queued))
+
+    async def test_long_simulation_respects_global_ceiling_with_floods(self):
+        floods = {40: 300, 200: 900}
+        calls = 0
+        for step in range(600):
+            account = step % 6 + 1
+            try:
+                await self.reserve(account)
+            except ParserCoolingDown as error:
+                self.clock.instant = max(self.clock.instant, error.until)
+                continue
+            calls += 1
+            if step in floods:
+                async with self.sessions() as db:
+                    await apply_cooldown(db, account, self.clock.instant + timedelta(seconds=floods[step]),
+                                         self.clock.instant)
+                    await db.commit()
+        elapsed = (self.clock.instant - START).total_seconds()
+        self.assertGreater(calls, 400)
+        self.assertLessEqual(calls, elapsed / BASE_GLOBAL + 1)
+        async with self.sessions() as db:
+            per_minute = (await db.execute(select(ParserRpcMinute.minute, func.sum(ParserRpcMinute.calls))
+                                           .group_by(ParserRpcMinute.minute))).all()
+        self.assertTrue(all(count <= 60 / BASE_GLOBAL for _, count in per_minute))
+
+    async def test_status_reports_countdown_rate_and_prunes_old_minutes(self):
+        async with self.sessions() as db:
+            db.add(ParserRpcMinute(minute=START - timedelta(days=3), account_id=1, lane="native",
+                                   method="SearchRequest", calls=9))
+            await db.commit()
+        for _ in range(5):
+            await self.reserve(1, lane="native")
+            await self.reserve(2, lane="verification", methods=(GetFullChannelRequest.__name__,))
+        async with self.sessions() as db:
+            self.assertEqual(await db.scalar(select(func.count()).select_from(ParserRpcMinute).where(
+                ParserRpcMinute.minute < START)), 0)
+            await apply_cooldown(db, 1, self.clock.instant + timedelta(seconds=125), self.clock.instant)
+            await db.commit()
+            status = await load_status(db, self.clock.instant + timedelta(minutes=1))
+        self.assertEqual(status["cooldown_seconds"], 65)
+        self.assertTrue(status["cooldown_until"].endswith("Z"))
+        self.assertEqual(set(status["by_lane"]), {"native", "verification"})
+        self.assertGreater(status["rpc_per_minute"], 0)
+        self.assertEqual(status["global_interval_seconds"], BASE_GLOBAL * 2)
+
+    async def test_guard_is_inactive_outside_parser_scope(self):
+        client = FakeClient()
+        self.assertIs(parser_client(client), client)
+        self.assertEqual(client._call.__func__, FakeClient._call)
+
+
+class CoordinatorCooldownTests(IsolatedDatabase):
+    async def test_cooldown_requeues_task_without_spending_attempt(self):
+        from coordinator_service import AccountCoordinator
+
+        # Avoid __init__: it opens the working coordinator settings database.
+        coordinator = AccountCoordinator.__new__(AccountCoordinator)
+        coordinator.parser_rate_control = True
+        async with self.sessions() as db:
+            task = CoordinatorTask(task_type="group_search", status="running", priority=50, targeted=False,
+                                   attempts=1, created_at=START)
+            db.add(task)
+            await db.commit()
+            until = datetime.utcnow() + timedelta(minutes=10)
+            self.assertTrue(await coordinator.fail_task(db, task.id, attempt=1, error=ParserCoolingDown(until)))
+            await db.refresh(task)
+            self.assertEqual((task.status, task.attempts, task.available_at, task.last_error),
+                             ("pending", 0, until, None))
+            self.assertFalse(await coordinator.fail_task(db, task.id, attempt=1, error=ParserCoolingDown(until)))
+
+
+if __name__ == "__main__":
+    unittest.main()

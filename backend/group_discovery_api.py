@@ -21,6 +21,7 @@ from parser_exports import MEDIA_TYPES, csv_line, stream_xlsx
 from parser_service import write_transaction
 from parser_geography import group_country
 from parser_native_plan import NATIVE_BATCH_SIZE, mode_for, native_plan
+from parser_telegram_load import load_status
 from parser_targets import TARGET_GROUPS, TargetCriteria, assess
 from parser_web_providers import PROVIDERS
 from parser_web_search import WEB_DB, candidate_audit, connect, configure as configure_web, observed_sources, preset_options, queries as web_queries, read_web_findings, status as web_status, verification_accounts, verification_owners
@@ -204,6 +205,10 @@ def group_discovery_router(get_db, web_path=None, *, get_settings=None):
     @router.get("/catalog/stats")
     async def catalog_stats():
         return await asyncio.to_thread(catalog_statistics, CATALOG)
+
+    @router.get("/telegram-load")
+    async def telegram_load(db: DB):
+        return await load_status(db)
 
     async def target_inventory(preset_id, db, view, q):
         preset = await lookup(db, GroupSearchPreset, preset_id)

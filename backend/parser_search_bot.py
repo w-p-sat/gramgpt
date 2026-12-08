@@ -14,6 +14,7 @@ from telethon.tl.types import (
 )
 
 from parser_web_providers import username
+from parser_telegram_load import parser_client
 from telegram_service import (
     DialogSyncError, TELEGRAM_API_HASH, TELEGRAM_API_ID, TelegramClient, get_session_path, guarded_telegram_read,
 )
@@ -397,8 +398,8 @@ def page_numbers(message):
 
 @asynccontextmanager
 async def connected_client(phone):
-    client = TelegramClient(str(get_session_path(phone)), TELEGRAM_API_ID, TELEGRAM_API_HASH,
-                            receive_updates=False, flood_sleep_threshold=0, request_retries=0)
+    client = parser_client(TelegramClient(str(get_session_path(phone)), TELEGRAM_API_ID, TELEGRAM_API_HASH,
+                                         receive_updates=False, flood_sleep_threshold=0, request_retries=0))
     try:
         await client.connect()
         yield client

@@ -3,7 +3,7 @@ import { actionFetch as fetch, cancelledAction, failedAction } from './buttonAct
 import AccountPicker from './AccountPicker'
 import GroupTargetCatalog from './GroupTargetCatalog'
 import SearchBotSettings from './SearchBotSettings'
-import { useCallback, useState } from 'react'
+import { useCallback, useEffect, useState } from 'react'
 import { dateLabel, json, route, useData } from './mailingData'
 import './groupSearch.css'
 import ParserSources from './ParserSources'
@@ -39,6 +39,34 @@ const botActions = {
   start: 'Ініціалізація діалогу', query: 'Пошукова фраза', filter: 'Застосування фільтра груп', next: 'Наступна сторінка',
 }
 const root = 'group-search'
+
+function TelegramLoad({ request, revision }) {
+  const { data } = useData(request, root + '/telegram-load', revision, 5000)
+  const [seconds, setSeconds] = useState(0)
+  useEffect(() => {
+    if (!data) return
+    const deadline = Date.now() + data.cooldown_seconds * 1000
+    const update = () => setSeconds(Math.max(0, Math.ceil((deadline - Date.now()) / 1000)))
+    update()
+    if (!data.cooldown_seconds) return
+    const timer = setInterval(update, 1000)
+    return () => clearInterval(timer)
+  }, [data])
+  if (!data) return null
+  const time = [Math.floor(seconds / 3600), Math.floor(seconds / 60) % 60, seconds % 60]
+    .map(value => String(value).padStart(2, '0')).join(':')
+  const lanes = { native: 'Пошук', verification: 'Перевірка', bot: 'Search Bot',
+    parser_read: 'Читання джерел', recovery: 'Відновлення', group_search: 'Пошук' }
+  return <dl className="group-search-metrics">
+    <div><dt>Telegram · запитів/хв за останні 5 завершених хвилин</dt>
+      <dd>{data.rpc_per_minute}</dd>
+      {Object.entries(data.by_lane).map(([key, value]) => <small key={key}>{lanes[key] ?? key} · {value}{' '}</small>)}
+    </div>
+    <div><dt>Мінімальний інтервал між запитами Parser V3</dt><dd>{data.global_interval_seconds} с</dd></div>
+    {data.cooldown_until && <div><dt>Пауза Telegram для пошукових акаунтів</dt>
+      <dd>{time} · до {dateLabel(data.cooldown_until)}</dd></div>}
+  </dl>
+}
 const pageSize = 25
 const defaults = {
   kinds: ['group', 'supergroup'], limit: 20, open_only: true, available_only: true, check_rights: true,
@@ -467,6 +495,7 @@ export default function GroupSearchPage({ apiUrl }) {
   return <div className="group-search">
     <details open><summary>01. Загальні налаштування пошуку</summary>
       <p>Спільні налаштування для всіх джерел пошуку.</p>
+      <TelegramLoad request={request} revision={revision} />
       <Field label="Період статистики"><select value={statisticsPeriod}
         onChange={event => setStatisticsPeriod(event.target.value)}>
         <option value="today">Сьогодні</option><option value="24h">Останні 24 години</option>

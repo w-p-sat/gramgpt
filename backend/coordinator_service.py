@@ -36,6 +36,7 @@ from work_hours import working_revisions
 from parser_service import eligible_for_parser_task
 from group_discovery_models import GroupSearchRun
 from parser_dispatch import sqlite_busy
+from parser_telegram_load import PARSER_TASKS, ParserCoolingDown, dispatch_ready, parser_load_scope, seed_existing_cooldown
 
 
 TaskType = Literal["monitoring", "inbound", "sync", "publication", "ai_analysis", "parser_read", "group_search"]
@@ -150,7 +151,8 @@ class BackgroundWorker:
 
 
 class AccountCoordinator:
-    def __init__(self):
+    def __init__(self, *, parser_rate_control=False):
+        self.parser_rate_control = parser_rate_control
         self.db_path = Path(__file__).resolve().parent / "data" / "coordinator.db"
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
 
@@ -376,6 +378,11 @@ class AccountCoordinator:
                 candidate_account.is_not(None),
             )
         )
+        if self.parser_rate_control:
+            # A shared Telegram pause blocks parser claims; concurrency itself stays unchanged.
+            next_task = next_task.where(or_(
+                CoordinatorTask.task_type.not_in(PARSER_TASKS), dispatch_ready(now),
+            ))
         if task_types is not None:
             next_task = next_task.where(CoordinatorTask.task_type.in_(task_types))
         if lease_owner is not None:
@@ -428,6 +435,13 @@ class AccountCoordinator:
         return task is not None
 
     async def fail_task(self, db: AsyncSession, task_id: int, *, attempt: int, error: Exception) -> bool:
+        if isinstance(error, ParserCoolingDown):
+            task = await db.scalar(update(CoordinatorTask).where(
+                CoordinatorTask.id == task_id, CoordinatorTask.status == "running", CoordinatorTask.attempts == attempt,
+            ).values(status="pending", available_at=error.until, started_at=None,
+                     attempts=CoordinatorTask.attempts - 1).returning(CoordinatorTask))
+            await db.commit()
+            return task is not None
         category, retry_after = classify_task_error(error)
         settings = await asyncio.to_thread(self.get_settings)
         retry = category in ("timeout", "unavailable", "rate_limit") and attempt <= settings["task_max_retries"]
@@ -504,24 +518,36 @@ class AccountCoordinator:
 
     async def recover_account(self, sessions):
         instant = datetime.now(timezone.utc).replace(tzinfo=None)
+        running = aliased(CoordinatorTask)
         async with sessions() as db:
             row = (await db.execute(select(
                 CoordinatorRestriction.subject_id, CoordinatorRestriction.retry_at, TelegramAccount.phone,
-            ).join(TelegramAccount, TelegramAccount.id == CoordinatorRestriction.subject_id).where(
+                CoordinatorTask.task_type,
+            ).join(TelegramAccount, TelegramAccount.id == CoordinatorRestriction.subject_id)
+            .outerjoin(CoordinatorTask, CoordinatorTask.id == CoordinatorRestriction.task_id).where(
                 CoordinatorRestriction.scope == "account", CoordinatorRestriction.recovered_at.is_(None),
                 CoordinatorRestriction.retry_at <= instant, TelegramAccount.enabled.is_(True),
                 TelegramAccount.status == "connected", automation_allowed(),
-                ~select(CoordinatorTask.id).where(CoordinatorTask.account_id == TelegramAccount.id,
-                                                CoordinatorTask.status == "running").exists(),
+                or_(CoordinatorTask.task_type.is_(None), CoordinatorTask.task_type.not_in(PARSER_TASKS),
+                    dispatch_ready(instant)) if self.parser_rate_control else literal(True),
+                ~select(running.id).where(running.account_id == TelegramAccount.id,
+                                          running.status == "running").exists(),
             ).order_by(CoordinatorRestriction.retry_at, TelegramAccount.id).limit(1))).first()
         if row is None:
             return
-        account_id, deadline, phone = row
+        account_id, deadline, phone, kind = row
+        parser_recovery = self.parser_rate_control and kind in PARSER_TASKS
         result = None
         delay = 60
         try:
-            async with asyncio.timeout(15):
-                result = await check_telegram_account(phone)
+            async with asyncio.timeout(45 if parser_recovery else 15):
+                if parser_recovery:
+                    with parser_load_scope(sessions, account_id, "recovery"):
+                        result = await check_telegram_account(phone)
+                else:
+                    result = await check_telegram_account(phone)
+        except ParserCoolingDown:
+            return
         except (DialogSyncError, FloodWaitError) as error:
             delay = max(delay, getattr(error, "retry_after", None) or getattr(error, "seconds", 0))
         except UnauthorizedError:
@@ -587,6 +613,9 @@ class AccountCoordinator:
             return False
         owner = uuid4().hex
         async with sessions() as db:
+            if self.parser_rate_control:
+                await seed_existing_cooldown(db, datetime.now(timezone.utc).replace(tzinfo=None))
+                await db.commit()
             await self._acquire_dispatch(db, owner)
         stop = asyncio.Event()
         self._dispatch_stop = stop
@@ -684,7 +713,10 @@ class AccountCoordinator:
                                 break
                     if prepare is not None and not stop.is_set():
                         async with sessions() as db:
-                            await prepare(db, settings, slots)
+                            if not self.parser_rate_control or await db.scalar(select(
+                                dispatch_ready(datetime.now(timezone.utc).replace(tzinfo=None)),
+                            )):
+                                await prepare(db, settings, slots)
                     if not stop.is_set() and (recovery is None or recovery.done()):
                         if recovery is not None:
                             await self._collect_tasks((recovery,))
@@ -748,7 +780,11 @@ class AccountCoordinator:
                 return
             try:
                 async with asyncio.timeout(65):
-                    await handler(db, task)
+                    if self.parser_rate_control and task.task_type in PARSER_TASKS:
+                        with parser_load_scope(sessions, task.account_id, task.module or task.task_type):
+                            await handler(db, task)
+                    else:
+                        await handler(db, task)
             except Exception as error:
                 await db.rollback()
                 if task.task_type == "group_search" and sqlite_busy(error):
@@ -1079,4 +1115,4 @@ class AccountCoordinator:
         }
 
 
-account_coordinator = AccountCoordinator()
+account_coordinator = AccountCoordinator(parser_rate_control=True)

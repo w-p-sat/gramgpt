@@ -22,6 +22,7 @@ from group_discovery_telegram import GroupSearchInterrupted
 from parser_search_bot import BOT_PROVIDER, HISTORY_PROVIDER, BotProtocolError, my_quota, prepare_dialog, read_history_batch, refresh_quota, resumable, search_page, service_limited, session_authorizations, signature
 from parser_catalog import CATALOG, import_rows, iter_target_catalog, lookup_usernames
 from parser_dispatch import run_periodic
+from parser_telegram_load import ParserCoolingDown
 from parser_service import write_transaction
 from models import CoordinatorControl, CoordinatorRestriction, CoordinatorTask, CoordinatorTaskActivity, TelegramAccount, TelegramAccountAvailability
 from parser_source_api import control_verification
@@ -2087,6 +2088,8 @@ async def run_bot_page(db, task_id, run, phone, target, filters, *, path=None, c
                 raise BotProtocolError(cursor["error"])
         except GroupSearchInterrupted:
             return
+        except ParserCoolingDown:
+            raise
         except Exception as error:
             code = str(error) if isinstance(error, BotProtocolError) else (
                 "telegram_flood_wait" if getattr(error, "category", None) == "rate_limit" else

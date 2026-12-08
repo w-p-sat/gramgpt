@@ -13,6 +13,7 @@ from group_discovery_telegram import GroupSearchInterrupted, discover_public_gro
 from models import CoordinatorRestriction, CoordinatorTask, CoordinatorTaskActivity, TelegramAccount, TelegramAccountAvailability
 from parser_catalog import CATALOG, lookup_usernames, search as search_catalog
 from parser_dispatch import sqlite_busy
+from parser_telegram_load import ParserCoolingDown
 from parser_geography import country_key, group_country
 from parser_native_plan import NATIVE_BATCH_SIZE, backfill_native_history, mode_for, native_plan, store_phrase
 from parser_service import write_transaction
@@ -419,7 +420,13 @@ class GroupDiscovery:
             cached_group = await db.scalar(select(DiscoveredGroup).where(
                 func.lower(DiscoveredGroup.username) == name,
             ).order_by(DiscoveredGroup.checked_at.desc()).limit(1))
-            fresh = cached_group and recent_checked_group(cached_group, target, account_id, now(), criteria)
+            fresh = cached_group and (
+                recent_checked_group(cached_group, target, account_id, now(), criteria)
+                or not target.verify_writing and cached_group.status != "unavailable"
+                and cached_group.checked_at >= (now() - timedelta(days=7)).isoformat()
+                and (cached_group.metadata_json.get("metadata_complete") is True
+                     or cached_group.description is not None)
+            )
             await db.rollback()
             if fresh:
                 reason = "recent_telegram_verification"
@@ -474,6 +481,8 @@ class GroupDiscovery:
                 catalog_matches = await asyncio.to_thread(lookup_usernames, CATALOG, [row["username"] for row in results])
         except GroupSearchInterrupted:
             return
+        except ParserCoolingDown:
+            raise
         except Exception as error:
             await begin_result_write(db)
             current = await db.get(GroupSearchRun, run_id)
@@ -512,6 +521,11 @@ class GroupDiscovery:
             add_event(db, run, "catalog_not_found")
         for snapshot in results:
             group = await db.get(DiscoveredGroup, snapshot["id"])
+            if group and snapshot.get("metadata_complete") is False and snapshot.get("public_access"):
+                snapshot = {**snapshot,
+                            "description": snapshot["description"] if snapshot["description"] is not None else group.description,
+                            "members": snapshot["members"] if snapshot["members"] is not None else group.members,
+                            "history_readable": group.metadata_json.get("history_readable")}
             language, geography = thematic_fields(snapshot["title"], snapshot["description"])
             catalog_row = catalog_matches.get((snapshot["username"] or "").lower())
             if catalog_row and catalog_row["telegram_id"] not in (None, snapshot["id"]):
@@ -524,7 +538,8 @@ class GroupDiscovery:
             if target:
                 geography = group_country({**snapshot, "country": (
                     catalog_row["country"] if catalog_row else
-                    group.geography if group and group.metadata_json.get("origins") else None
+                    group.geography if group and (group.metadata_json.get("origins")
+                                                  or snapshot.get("metadata_complete") is False) else None
                 )}, target.countries)
             if not expected and snapshot["kind"] not in filters.kinds:
                 continue

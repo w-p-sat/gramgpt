@@ -16,6 +16,7 @@ from telethon.tl.functions.messages import GetDiscussionMessageRequest
 
 from config import TELEGRAM_API_ID, TELEGRAM_API_HASH
 from mailing_formats import MEDIA_RIGHTS, format_mailing_text
+from parser_telegram_load import parser_client
 
 
 SESSIONS_DIR = Path(__file__).resolve().parent / "sessions"
@@ -352,10 +353,10 @@ async def read_parser_page(
 ) -> list[ParserTelegramMessage]:
     if not 1 <= limit <= 50 or cursor < 0:
         raise ValueError("Invalid history page")
-    client = TelegramClient(
+    client = parser_client(TelegramClient(
         str(get_session_path(phone)), TELEGRAM_API_ID, TELEGRAM_API_HASH,
         receive_updates=False, flood_sleep_threshold=0, request_retries=0,
-    )
+    ))
     try:
         await client.connect()
         if not await client.is_user_authorized():
@@ -496,12 +497,12 @@ async def read_inbound_inquiry(phone: str, telegram_user_id: int, message_id: in
 
 @guarded_telegram_read
 async def check_telegram_account(phone: str):
-    client = TelegramClient(
+    client = parser_client(TelegramClient(
         str(get_session_path(phone)),
         TELEGRAM_API_ID,
         TELEGRAM_API_HASH,
         flood_sleep_threshold=0,
-    )
+    ))
 
     try:
         await client.connect()
