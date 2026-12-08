@@ -894,7 +894,7 @@ class GroupDiscoveryTests(unittest.IsolatedAsyncioTestCase):
             await reconcile(self.sessions, web, self.catalog)
             data = (await self.api(web_client, "GET", "/web/verification")).json()
             self.assertEqual((data["queued"], data["processed"], data["confirmed"], data["manual_access"],
-                              data["rejected"], data["unconfirmed"]), (0, 4, 0, 2, 1, 1))
+                              data["rejected"], data["unconfirmed"]), (0, 4, 1, 1, 1, 1))
             self.assertEqual(data["reasons"], {"target_members": 1})
             self.assertEqual(data["review_reasons"], {"target_missing_evidence": 1})
             with closing(connect(web)) as db, db:
@@ -903,7 +903,7 @@ class GroupDiscoveryTests(unittest.IsolatedAsyncioTestCase):
                            "WHERE name='group_104'")
                 db.execute("UPDATE web_identity SET telegram_id=NULL WHERE telegram_id=-104")
             historical = (await self.api(web_client, "GET", "/web/verification")).json()
-            self.assertEqual((historical["manual_access"], historical["rejected"]), (2, 1))
+            self.assertEqual((historical["confirmed"], historical["manual_access"], historical["rejected"]), (1, 1, 1))
 
     async def test_web_verification_resumes_and_web_sources_run_during_floodwait(self):
         from models import CoordinatorTask

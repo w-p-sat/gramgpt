@@ -12,6 +12,7 @@ from group_discovery_models import AUTOMATIC_PRESET, NATIVE_BATCH, SEARCH_BOT, W
 from group_discovery_telegram import GroupSearchInterrupted, discover_public_groups
 from models import CoordinatorRestriction, CoordinatorTask, CoordinatorTaskActivity, TelegramAccount, TelegramAccountAvailability
 from parser_catalog import CATALOG, lookup_usernames, search as search_catalog
+from parser_geography import country_key, group_country
 from parser_service import write_transaction
 from parser_targets import TARGET_GROUPS, TargetCriteria, assess
 from parser_web_search import WEB_DB, read_web_findings, verification_owners
@@ -114,7 +115,7 @@ def matches_filters(row, language, geography, filters):
     title, description = normalized(row["title"]), normalized(row["description"] or "")
     return (
         (not filters.language or language == filters.language)
-        and (not filters.geography or normalized(geography or "") == normalized(filters.geography))
+        and (not filters.geography or country_key(geography) == country_key(filters.geography))
         and (filters.min_members is None or members is not None and members >= filters.min_members)
         and (filters.max_members is None or members is not None and members <= filters.max_members)
         and normalized(filters.title) in title
@@ -490,6 +491,11 @@ class GroupDiscovery:
                 geography = catalog_row["country"] or geography
             elif group and group.metadata_json.get("origins"):
                 language, geography = group.language or language, group.geography or geography
+            if target:
+                geography = group_country({**snapshot, "country": (
+                    catalog_row["country"] if catalog_row else
+                    group.geography if group and group.metadata_json.get("origins") else None
+                )})
             if not expected and snapshot["kind"] not in filters.kinds:
                 continue
             if not expected and not verify_target and not matches_filters(snapshot, language, geography, filters):

@@ -12,6 +12,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from parser_catalog import import_rows, lookup_usernames, source_details, statistics
+from parser_geography import country_key, group_country
 from parser_query_expansion import variants
 from parser_web_api import apply_checks, pending, router, verification_lock, verification_stats
 from group_discovery_api import export_names, target_rows
@@ -288,6 +289,23 @@ class WebSearchTests(unittest.TestCase):
                     self.assertEqual(assess({**row, **conditions}, preset, {}, checked=True)[0], "manual_access")
                     self.assertEqual(assess({**row, **conditions, "title": "Unrelated"}, preset, {}, checked=True)[0],
                                      "irrelevant")
+
+    def test_preset_distinguishes_geography_public_access_and_writing(self):
+        preset = TargetCriteria(keywords=["робота"], countries=["Polska"])
+        row = {"title": "Робота", "kind": "supergroup", "username": "robota_Wroclaw",
+               "public_access": True, "membership_required": True, "is_member": False,
+               "status": "review", "rights": {"text": None}}
+        self.assertEqual(assess(row, preset, {}, checked=True), ("confirmed", "target_match"))
+        self.assertEqual(assess({**row, "username": "robota_chat", "query": "робота Польща"},
+                                preset, {}, checked=True), ("review", "target_country_unknown"))
+        writing = preset.model_copy(update={"verify_writing": True})
+        self.assertEqual(assess({**row, "join_to_send": True}, writing, {}, checked=True),
+                         ("manual_access", "target_access_required"))
+        for name in ("Polsce", "Польшча", "Польша", "Poland", "Польщі", "pl"):
+            self.assertEqual(country_key(name), "PL")
+        for city in ("Warsaw", "Варшава", "Уроцлаў", "Краков", "Gdańsk", "Bialystok"):
+            self.assertEqual(group_country({"description": f"Робота {city}"}), "PL")
+        self.assertIsNone(group_country({"title": "Poland Germany"}))
 
     def test_russian_keyword_inflections_preserve_language_and_phrase_order(self):
         target = TargetCriteria(keywords=["поиск вакансий"], languages=["ru"])

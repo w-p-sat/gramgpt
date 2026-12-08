@@ -17,6 +17,7 @@ from models import CoordinatorTask, RecruitingSourcePolicy, TelegramAccount, Tel
 from parser_catalog import CATALOG, iter_target_catalog, search as search_catalog, statistics as catalog_statistics
 from parser_exports import MEDIA_TYPES, csv_line, stream_xlsx
 from parser_service import write_transaction
+from parser_geography import group_country
 from parser_targets import TARGET_GROUPS, TargetCriteria, assess
 from parser_web_providers import PROVIDERS
 from parser_web_search import WEB_DB, candidate_audit, connect, configure as configure_web, observed_sources, preset_options, queries as web_queries, read_web_findings, status as web_status, verification_accounts, verification_owners
@@ -254,7 +255,10 @@ def group_discovery_router(get_db, web_path=None, *, get_settings=None):
                               "title": item.get("title"), "members": item.get("members"),
                               "kind": item.get("kind"), "reason": reason, "checked_at": item.get("checked_at"),
                               "first_seen_at": item.get("first_seen_at"), "language": item.get("language"),
-                              "country": item.get("country"), "topic": item.get("topic"),
+                              "country": group_country(item), "topic": item.get("topic"),
+                              "public_access": item.get("public_access"), "is_member": item.get("is_member"),
+                              "history_readable": item.get("history_readable"),
+                              "join_to_send": item.get("join_to_send"), "join_request": item.get("join_request"),
                               "verification_source": "telegram" if group else item.get("web_source"),
                               "verification_url": None if group else item.get("web_source_url"),
                               "sources": sorted({origin["source"] for origin in item.get("origins", []) if origin.get("source")}

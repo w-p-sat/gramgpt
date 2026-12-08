@@ -5,6 +5,7 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, Field
 from snowballstemmer import stemmer
+from parser_geography import country_key, group_country
 
 
 Term = Annotated[str, Field(min_length=1, max_length=160, pattern=r"\w")]
@@ -88,11 +89,12 @@ def assess(row, target, filters, *, public=False, checked=False, account_id=None
         return "irrelevant", "target_stop_word"
     geographic = target.countries or ([filters["geography"]] if filters.get("geography") else [])
     languages = target.languages or ([filters["language"]] if filters.get("language") else [])
-    attributes = (("language", languages), ("country", geographic))
-    for key, allowed in attributes:
-        value = row.get(key)
-        if value and allowed and terms(value) not in {terms(option) for option in allowed}:
-            return "irrelevant", "target_" + key
+    language = row.get("language")
+    if language and languages and terms(language) not in {terms(option) for option in languages}:
+        return "irrelevant", "target_language"
+    country = group_country(row) if geographic else None
+    if country and country not in {country_key(option) for option in geographic}:
+        return "irrelevant", "target_country"
     members = row.get("members")
     for key, compare in (("min_members", int.__lt__), ("max_members", int.__gt__)):
         bound = filters.get(key)
@@ -118,7 +120,9 @@ def assess(row, target, filters, *, public=False, checked=False, account_id=None
         return "candidate", "target_match"
     if not username or kind not in {"group", "supergroup"}:
         return "review", "target_missing_evidence"
-    if any(allowed and not row.get(key) for key, allowed in attributes):
+    if geographic and not country:
+        return "review", "target_country_unknown"
+    if languages and not language:
         return "review", "target_missing_evidence"
     if members is None and any(filters.get(key) is not None for key in ("min_members", "max_members")):
         return "review", "target_missing_evidence"
@@ -130,7 +134,10 @@ def assess(row, target, filters, *, public=False, checked=False, account_id=None
             return "review", "target_missing_evidence"
         if bound is not None and compare(row[field], bound):
             return "irrelevant", "target_activity"
-    if any(row.get(flag) for flag in ("captcha_required", "membership_required", "join_request")):
+    if row.get("public_access") is True and not target.verify_writing:
+        return "confirmed", "target_match"
+    needs_join = row.get("join_to_send", row.get("membership_required"))
+    if row.get("captcha_required") or needs_join or row.get("join_request"):
         return "manual_access", "target_access_required"
     required_rights = {"text", *target.rights} if target.verify_writing else {"text"}
     rights_checks = [rights]

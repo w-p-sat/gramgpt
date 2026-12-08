@@ -21,6 +21,7 @@ const targetReasons = { target_match: 'Відповідає критеріям',
   target_not_group: 'Бот або профіль', target_unavailable: 'Група недоступна', target_stop_word: 'Стоп-слово',
   target_language: 'Інша мова', target_country: 'Інша країна', target_members: 'Кількість поза діапазоном',
   target_keywords: 'Замало збігів', target_missing_evidence: 'Недостатньо даних',
+  target_country_unknown: 'Країну не визначено',
   target_activity: 'Поза межами активності',
   target_rights: 'Публікацію обмежено', target_rights_unknown: 'Право не підтверджено',
   target_access_required: 'Потрібна ручна перевірка умов доступу',
@@ -967,13 +968,18 @@ export default function GroupSearchPage({ apiUrl }) {
         </p>}
         <div className="group-search-table"><table>
           <thead><tr><th>Назва</th><th>Username</th><th>Тематика</th><th>Мова</th><th>Країна</th><th>Учасники</th>
-            <th>Джерела</th><th>Надсилання тексту</th><th>Дозвіл на вакансії</th><th>Перевірено</th><th>Результат</th><th>Дії</th></tr></thead>
+            <th>Джерела</th><th>Публічність</th><th>Членство акаунта</th><th>Читання історії</th>
+            <th>Надсилання тексту</th><th>Дозвіл на вакансії</th><th>Перевірено</th><th>Результат</th><th>Дії</th></tr></thead>
           <tbody>{targetCatalog.data.items.map(item => <tr key={item.key}>
             <td>{item.username ? <a href={`https://t.me/${encodeURIComponent(item.username)}`} target="_blank" rel="noreferrer">
               {item.title || '@' + item.username}</a> : 'Знеособлений запис'}</td>
             <td>{item.username ? '@' + item.username : '—'}</td><td>{known(item.topic)}</td><td>{known(item.language)}</td>
             <td>{known(item.country)}</td><td>{item.members ?? '—'}</td><td>{known(item.sources?.join(', '))}</td>
-            <td>{right(item.text)}</td><td>{item.publication ? 'Підтверджено' : 'Не погоджено'}</td>
+            <td>{item.public_access == null ? 'Не перевірено' : item.public_access ? 'Публічна' : 'Недоступна'}</td>
+            <td>{item.is_member == null ? 'Не перевірено' : item.is_member ? 'Є учасником' : 'Без членства'}</td>
+            <td>{item.history_readable == null ? 'Не перевірено' : right(item.history_readable)}</td>
+            <td>{item.join_to_send ? 'Потрібен вступ' : right(item.text)}</td>
+            <td>{item.publication ? 'Підтверджено' : 'Не погоджено'}</td>
             <td>{item.checked_at ? dateLabel(item.checked_at) : 'Невідомо'}</td>
             <td>{targetReasons[item.reason] ?? 'Історичний результат'}
               {item.verification_url && <> · <a href={item.verification_url} target="_blank" rel="noreferrer">Telediscover</a></>}
