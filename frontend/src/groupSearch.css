@@ -59,6 +59,14 @@
 .group-search td a { color: var(--search-accent); text-decoration: underline; }
 .group-search td button { margin-block: .15rem; }
 
+.group-target-catalog { display: grid; min-width: 0; gap: .55rem; }
+.group-target-controls { display: flex; flex-wrap: wrap; align-items: end; gap: .45rem; }
+.group-target-controls > .group-search-field { flex: 1 1 9rem; }
+.group-target-controls > [role=status] { color: var(--search-accent); align-self: center; }
+.group-target-controls .group-target-picker { padding: .38rem .55rem; }
+.group-target-options { display: grid; gap: .3rem; max-height: 12rem; overflow: auto; }
+.group-target-options label { white-space: normal; }
+
 @media (max-width: 850px) {
   .group-search-columns { grid-template-columns: minmax(0, 1fr); }
 }

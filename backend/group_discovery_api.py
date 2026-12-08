@@ -11,6 +11,7 @@ from sqlalchemy import delete, func, or_, select
 from sqlalchemy.dialects.sqlite import insert
 from starlette.responses import Response, StreamingResponse
 
+from group_catalog_filters import CatalogExport, CatalogQuery, filter_catalog, tri_state
 from group_discovery_models import AUTOMATIC_PRESET, NATIVE_BATCH, SEARCH_BOT, WEB_VERIFICATION, DiscoveredGroup, GroupSearchEvent, GroupSearchMatch, GroupSearchPreset, GroupSearchRun
 from group_discovery_service import ACTIVE, SearchFilters, SearchOptions, add_event, eligible_account, latest_native_batch, native_observations, new_run, normalized, now, rank_parser_accounts
 from models import CoordinatorTask, RecruitingSourcePolicy, TelegramAccount, TelegramChat, TelegramSourcePermission
@@ -247,11 +248,11 @@ def group_discovery_router(get_db, web_path=None, *, get_settings=None):
             else:
                 category, reason = item["audit_category"], item["audit_reason"]
             counts[category] += 1
-            matches_view = category in {
+            matches_view = view is None or category in {
                 "target": TARGET_GROUPS, "unconfirmed": ("candidate", "review"),
             }.get(view, (view,))
             if matches_view and normalized(q) in normalized(f"{item.get('username') or ''} {item.get('title') or ''} {item.get('description') or ''}"):
-                items.append({"key": ":".join(map(str, identity)), "username": item.get("username"),
+                entry = {"key": ":".join(map(str, identity)), "username": item.get("username"),
                               "title": item.get("title"), "members": item.get("members"),
                               "kind": item.get("kind"), "reason": reason, "checked_at": item.get("checked_at"),
                               "first_seen_at": item.get("first_seen_at"), "language": item.get("language"),
@@ -263,7 +264,11 @@ def group_discovery_router(get_db, web_path=None, *, get_settings=None):
                               "verification_url": None if group else item.get("web_source_url"),
                               "sources": sorted({origin["source"] for origin in item.get("origins", []) if origin.get("source")}
                                                 | sources.get(username, set())),
-                              "text": (item.get("rights") or {}).get("text"), "publication": bool(group and group.id in allowed)})
+                              "text": (item.get("rights") or {}).get("text"), "publication": bool(group and group.id in allowed)}
+                if view is None:
+                    entry.update(category=category, description=item.get("description"), city=item.get("city"),
+                                 city_names=target.cities, target_topics=target.categories)
+                items.append(entry)
         return items, counts
 
     @router.get("/presets/{preset_id}/catalog")
@@ -291,6 +296,51 @@ def group_discovery_router(get_db, web_path=None, *, get_settings=None):
         return {"items": items[offset:offset + limit], "total": len(items), "counts": counts,
                 "new_today_utc": sum(value >= today for value in created),
                 "new_24h": sum(value >= since for value in created), "by_source": per_source}
+
+    @router.post("/presets/{preset_id}/catalog/query")
+    async def query_target_catalog(preset_id: int, data: CatalogQuery, db: DB):
+        inventory, _ = await target_inventory(preset_id, db, None, "")
+        await db.rollback()
+        items, counts, facets = await asyncio.to_thread(filter_catalog, inventory, data, facets=True)
+        return {"items": items[data.offset:data.offset + data.limit], "total": len(items),
+                "counts": counts, "facets": facets}
+
+    @router.post("/presets/{preset_id}/catalog/export/{format}")
+    async def export_target_catalog(preset_id: int, format: Literal["txt", "csv"], data: CatalogExport, db: DB):
+        inventory, _ = await target_inventory(preset_id, db, None, "")
+        await db.rollback()
+        items, _, _ = await asyncio.to_thread(filter_catalog, inventory, data)
+        if not items:
+            return Response(status_code=204)
+        headers = {"Content-Disposition": f'attachment; filename="telegram-groups.{format}"'}
+        if format == "txt":
+            return StreamingResponse(
+                (f"@{item['username']}\n" if item["username"] else f"{item['key']}\n" for item in items),
+                media_type="text/plain", headers=headers,
+            )
+        columns = (
+            ("key", "Ідентифікатор"), ("username", "Ім’я Telegram"), ("title", "Назва"),
+            ("category", "Категорія"), ("country", "Країна"), ("cities", "Місто"),
+            ("topics", "Тематика"), ("language", "Мова"), ("members", "Учасники"),
+            ("first_seen_at", "Знайдено"), ("checked_at", "Перевірено"), ("sources", "Джерела"),
+            ("public_access", "Публічність"), ("history_readable", "Читання історії"),
+            ("text", "Надсилання тексту"), ("join_to_send", "Вступ для надсилання"),
+            ("join_request", "Заявка на вступ"),
+        )
+
+        def lines():
+            yield "\ufeff" + csv_line(label for _, label in columns)
+            for item in items:
+                values = {**item, **{key: ", ".join(item[key]) for key in ("cities", "topics", "sources")}}
+                for key in ("public_access", "history_readable", "text", "join_to_send", "join_request"):
+                    values[key] = {"yes": "Так", "no": "Ні", "unknown": "Невідомо"}[tri_state(item[key])]
+                values["category"] = {
+                    "confirmed": "Підтверджені", "manual_access": "Ручний доступ", "candidate": "Кандидати",
+                    "review": "На розгляді", "irrelevant": "Нерелевантні", "rejected": "Відхилені",
+                }[item["category"]]
+                yield csv_line(values[key] for key, _ in columns)
+
+        return StreamingResponse(lines(), media_type=MEDIA_TYPES["csv"], headers=headers)
 
     @router.post("/presets/{preset_id}/usernames")
     async def export_usernames(preset_id: int, data: UsernameExport, db: DB):

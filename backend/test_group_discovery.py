@@ -1,4 +1,5 @@
 import asyncio
+import csv
 import json
 import sqlite3
 import subprocess
@@ -57,6 +58,64 @@ def snapshot(group_id, name, rights):
 
 
 class GroupDiscoveryTests(unittest.IsolatedAsyncioTestCase):
+    async def test_target_catalog_filters_before_paging_and_every_export(self):
+        async with self.backend(automation_on=False) as (client, _):
+            async with self.sessions() as db:
+                preset = GroupSearchPreset(name="Synthetic catalog", options={
+                    "queries": ["astronomy"], "target": {
+                        "keywords": ["astronomy"], "categories": {"Science": ["astronomy"]},
+                    },
+                })
+                db.add(preset)
+                groups = [
+                    ("warsaw", "Astronomy Warszawa", "PL", 160, True, True, False),
+                    ("krakow", "Astronomy Kraków", "PL", 140, True, True, False),
+                    ("commercial", "Astronomy Kraków advertising", "PL", 150, True, True, False),
+                    ("wrong_country", "Astronomy Warsaw", "US", 170, True, True, False),
+                    ("legacy", "Astronomy Warsaw", "PL", 160, None, None, None),
+                    ("unknown_history", "Astronomy Warsaw", "PL", 155, True, None, False),
+                    ("small", "Astronomy Warsaw", "PL", 9, True, True, False),
+                    ("wrong_keywords", "Other subject Warsaw", "PL", 160, True, True, False),
+                ]
+                for index, (username, title, country, members, public, readable, join) in enumerate(groups, 1):
+                    db.add(DiscoveredGroup(
+                        id=-index, username=username, title=title, search_title=normalized(title),
+                        kind="supergroup", status="open", members=members, geography=country, language="en",
+                        first_seen_at="2026-02-02T10:00:00+00:00", checked_at="2026-02-03T11:00:00+00:00",
+                        metadata_json={"public_access": public, "history_readable": readable,
+                                       "join_to_send": join, "join_request": False,
+                                       "rights": {"text": True}, "origins": [{"source": "Fixture"}]},
+                    ))
+                await db.commit()
+            base = f"/presets/{preset.id}/catalog"
+            default = (await self.api(client, "POST", base + "/query", json={})).json()
+            self.assertEqual(default["total"], 6)
+            self.assertEqual(default["counts"]["review"], 1)
+            filters = {
+                "categories": ["confirmed", "review"], "countries": ["Polska"], "cities": ["Варшава", "Krakow"],
+                "topics": ["Science"], "languages": ["en"], "sources": ["Fixture"], "keywords": ["astronomy"],
+                "stop_words": ["advertising"], "min_members": 100, "max_members": 165,
+                "found_from": "2026-02-02", "found_to": "2026-02-02", "checked_from": "2026-02-03",
+                "checked_to": "2026-02-03", "public_access": ["yes"], "history_readable": ["yes"],
+                "text": ["yes"], "join_to_send": ["no"], "join_request": ["no"],
+            }
+            query = {"filters": filters, "sort": "members", "direction": "desc", "limit": 1, "offset": 1}
+            page = (await self.api(client, "POST", base + "/query", json=query)).json()
+            self.assertEqual((page["total"], [row["username"] for row in page["items"]]), (2, ["krakow"]))
+            self.assertIn("Warszawa", page["facets"]["cities"])
+            results = await self.api(client, "POST", base + "/export/txt", json=query)
+            self.assertEqual(results.text, "@warsaw\n@krakow\n")
+            selection = {"scope": "selected", "selected": ["id:-2", "id:-3", "id:-4", "id:-5", "id:-6"]}
+            selected = await self.api(client, "POST", base + "/export/txt", json={**query, **selection})
+            self.assertEqual(selected.text, "@krakow\n")
+            export = await self.api(client, "POST", base + "/export/csv", json={**query, "scope": "confirmed"})
+            self.assertEqual([row["Ім’я Telegram"] for row in csv.DictReader(export.text.lstrip("\ufeff").splitlines())],
+                             ["warsaw", "krakow"])
+            await self.api(client, "POST", base + "/export/csv", 204,
+                           json={**query, "filters": {**filters, "categories": ["review"]}, "scope": "confirmed"})
+            await self.api(client, "POST", base + "/query", 422,
+                           json={"filters": {"min_members": 200, "max_members": 100}})
+
     async def test_bot_partitions_pool_and_repeats_using_per_action_permission(self):
         from parser_web_api import bot_token
 

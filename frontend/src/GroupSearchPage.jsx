@@ -1,6 +1,7 @@
 import ActionButton from './ActionButton'
 import { actionFetch as fetch, cancelledAction, failedAction } from './buttonActions'
 import AccountPicker from './AccountPicker'
+import GroupTargetCatalog from './GroupTargetCatalog'
 import SearchBotSettings from './SearchBotSettings'
 import { useCallback, useState } from 'react'
 import { dateLabel, json, route, useData } from './mailingData'
@@ -13,22 +14,6 @@ const targetDefaults = { categories: '', keywords: '', stop_words: '', languages
   telegram_search: 'contacts', catalog_search: false }
 const targetLists = [['keywords', 'Ключові слова'], ['stop_words', 'Стоп-слова'], ['languages', 'Коди мов'],
   ['countries', 'Країни'], ['cities', 'Міста'], ['professions', 'Професії']]
-const targetViews = { confirmed: 'Підтверджені цільові групи', candidate: 'Кандидати на перевірку',
-  manual_access: 'Потребують ручної перевірки доступу',
-  review: 'Потребують уточнення', irrelevant: 'Нерелевантні записи', rejected: 'Відхилені кандидати' }
-const targetGroupViews = ['target', 'confirmed', 'manual_access']
-const targetReasons = { target_match: 'Відповідає критеріям', target_kind: 'Інший тип спільноти',
-  target_not_group: 'Бот або профіль', target_unavailable: 'Група недоступна', target_stop_word: 'Стоп-слово',
-  target_language: 'Інша мова', target_country: 'Інша країна', target_members: 'Кількість поза діапазоном',
-  target_keywords: 'Замало збігів', target_missing_evidence: 'Недостатньо даних',
-  target_country_unknown: 'Країну не визначено',
-  target_activity: 'Поза межами активності',
-  target_rights: 'Публікацію обмежено', target_rights_unknown: 'Право не підтверджено',
-  target_access_required: 'Потрібна ручна перевірка умов доступу',
-  web_evidence_conflict: 'Вебджерела суперечать одне одному',
-  web_evidence_insufficient: 'Недостатньо вебданих',
-  telegram_bot: 'Бот', telegram_profile: 'Особистий профіль', telegram_broadcast_channel: 'Канал',
-  legacy_no_verdict: 'Причина історичної перевірки невідома' }
 const lines = text => text.split(/\r?\n/).map(value => value.trim()).filter(Boolean)
 
 function editTarget(target) {
@@ -135,13 +120,6 @@ export default function GroupSearchPage({ apiUrl }) {
   const [catalogFilters, setCatalogFilters] = useState({ q: '', topic: '' })
   const [catalogOffset, setCatalogOffset] = useState(0)
   const [targetDraft, setTargetDraft] = useState(targetDefaults)
-  const [targetView, setTargetView] = useState('target')
-  const [targetQuery, setTargetQuery] = useState('')
-  const [targetOffset, setTargetOffset] = useState(0)
-  const [targetSort, setTargetSort] = useState('recent')
-  const [usernameScope, setUsernameScope] = useState('preset')
-  const [targetSelection, setTargetSelection] = useState([])
-  const [period, setPeriod] = useState({ since: '', until: '' })
   const [botEnabled, setBotEnabled] = useState(false)
   const [botHistoryAllowed, setBotHistoryAllowed] = useState(false)
   const [botFeedback, setBotFeedback] = useState(null)
@@ -196,8 +174,8 @@ export default function GroupSearchPage({ apiUrl }) {
   const account = nativeAccounts[0] ?? 0
   const activePreset = webSettings.data?.options?.preset_id
   const targetCatalog = useData(request, activePreset ? route(`${root}/presets/${activePreset}/catalog`, {
-    view: targetView, q: targetQuery, offset: targetOffset, limit: pageSize, sort: targetSort,
-  }) : null, revision, 5000)
+    view: 'confirmed', limit: 1,
+  }) : null, revision, 15000)
   const latest = useData(request, activePreset ? route(root + '/runs', { preset_id: activePreset, limit: 1 })
     : root + '/runs?limit=1', revision, 1500)
   const summary = useData(request, activePreset ? `${root}/presets/${activePreset}/search-summary` : null, revision, 1500)
@@ -463,30 +441,6 @@ export default function GroupSearchPage({ apiUrl }) {
     } catch (error) { setMessage({ error: true, text: error.message }) }
     finally { event.target.value = '' }
   }
-  function downloadUsernames(scope) {
-    return perform(async () => {
-      const path = `${root}/presets/${activePreset}/usernames`
-      const data = { scope, q: scope === 'filter' ? targetQuery : '',
-        selected: scope === 'selected' ? targetSelection : [],
-        since: scope === 'period' && period.since ? new Date(period.since).toISOString() : null,
-        until: scope === 'period' && period.until ? new Date(period.until).toISOString() : null }
-      const response = await rawRequest(path, json('POST', data))
-      const unconfirmed = scope === 'unconfirmed'
-      const empty = unconfirmed ? 'Немає непідтверджених кандидатів для експорту.' : 'Немає цільових груп для цього обсягу експорту.'
-      if (response.status === 204) return empty
-      const file = await response.blob()
-      if (!file.size) return empty
-      const url = URL.createObjectURL(file)
-      const link = document.createElement('a')
-      link.href = url
-      link.download = unconfirmed ? 'telegram-unconfirmed-candidates.txt' : 'telegram-usernames.txt'
-      document.body.appendChild(link)
-      link.click()
-      link.remove()
-      setTimeout(() => URL.revokeObjectURL(url), 1000)
-      return unconfirmed ? 'TXT з іменами непідтверджених кандидатів підготовлено.' : 'TXT з іменами груп підготовлено.'
-    })
-  }
   function savePreset(copy = false) {
     if (interval && !window.confirm('Увімкнути пошук за розкладом для цього акаунта?')) return
     return perform(async () => {
@@ -541,7 +495,7 @@ export default function GroupSearchPage({ apiUrl }) {
             ? 'Очікує придатних кандидатів' : displayStatus(verificationStatus.data?.state)}
           {verificationStatus.data && ` · У черзі ${verificationStatus.data.queued}`}</dd></div>
         <div><dt>Цільовий каталог</dt><dd>{targetCatalog.data?.counts
-          ? targetCatalog.data.counts.confirmed + targetCatalog.data.counts.manual_access : '—'}</dd></div>
+          ? targetCatalog.data.counts.confirmed : '—'}</dd></div>
       </dl>
     <details><summary>Пошукові пресети</summary><div className="group-search-row">
       <Field label="Редагувати пресет"><select value={preset} onChange={event => selectPreset(Number(event.target.value))}>
@@ -929,75 +883,12 @@ export default function GroupSearchPage({ apiUrl }) {
     </div>
     <CandidateVerification request={request} presetRevision={revision} period={statisticsPeriod} />
     <details open><summary>07. Готова база груп та експорт</summary>
-      <p>Підтверджені цільові групи, які відповідають вибраному пресету.</p>
-    {activePreset ? <details open>
-      <summary>Цільовий каталог · {webSettings.data.options.preset_name}</summary>
-      <div className="group-search-row">
-        <Field label="Категорія записів"><select value={targetView} onChange={event => {
-          setTargetView(event.target.value); setTargetOffset(0)
-        }}><option value="target">Усі цільові групи</option>
-          {Object.entries(targetViews).map(([key, label]) => <option key={key} value={key}>{label}</option>)}</select></Field>
-        <Field label="Фільтр записів"><input value={targetQuery} maxLength={160} onChange={event => {
-          setTargetQuery(event.target.value); setTargetOffset(0)
-        }} /></Field>
-        <Field label="Сортування каталогу"><select value={targetSort} onChange={event => {
-          setTargetSort(event.target.value); setTargetOffset(0)
-        }}><option value="recent">Дата перевірки</option><option value="title">Назва</option>
-          <option value="members">Учасники</option></select></Field>
-        <Field label="Обсяг TXT"><select value={usernameScope} onChange={event => setUsernameScope(event.target.value)}>
-          <option value="all">Усі цільові за збереженими пресетами</option><option value="preset">Активний пресет</option>
-          <option value="filter">Поточний текстовий фільтр</option><option value="selected">Вибрані групи</option>
-          <option value="period">Нові за період</option><option value="last_24h">Нові за останні 24 години</option>
-          <option value="unconfirmed">Непідтверджені кандидати</option>
-        </select></Field>
-        {usernameScope === 'period' && [['since', 'З дати'], ['until', 'До дати']].map(([key, label]) =>
-          <Field label={label} key={key}><input type="datetime-local" value={period[key]}
-            onChange={event => setPeriod({ ...period, [key]: event.target.value })} /></Field>)}
-        <ActionButton type="button" disabled={busy} onClick={() => downloadUsernames('all')}>Вивантажити всі username (.txt)</ActionButton>
-        <ActionButton type="button" disabled={busy || (usernameScope === 'selected' && !targetSelection.length)}
-          onClick={() => downloadUsernames(usernameScope)}>Вивантажити за вибраним обсягом</ActionButton>
-      </div>
-      {targetCatalog.error && <p role="alert">{targetCatalog.error}</p>}
-      {targetCatalog.data && <>
-        <dl className="group-search-metrics">{Object.entries(targetViews).map(([key, label]) =>
-          <div key={key}><dt>{label}</dt><dd>{targetCatalog.data.counts[key]}</dd></div>)}</dl>
-        {targetGroupViews.includes(targetView) && <p>Уперше знайдено сьогодні (UTC) · {targetCatalog.data.new_today_utc}.
-          За 24 години · {targetCatalog.data.new_24h} із цілі 500.</p>}
-        {targetGroupViews.includes(targetView) && Object.keys(targetCatalog.data.by_source ?? {}).length > 0 && <p>
-          {Object.entries(targetCatalog.data.by_source).map(([source, count]) => `${source} · ${count}`).join(' · ')}
-        </p>}
-        <div className="group-search-table"><table>
-          <thead><tr><th>Назва</th><th>Username</th><th>Тематика</th><th>Мова</th><th>Країна</th><th>Учасники</th>
-            <th>Джерела</th><th>Публічність</th><th>Членство акаунта</th><th>Читання історії</th>
-            <th>Надсилання тексту</th><th>Дозвіл на вакансії</th><th>Перевірено</th><th>Результат</th><th>Дії</th></tr></thead>
-          <tbody>{targetCatalog.data.items.map(item => <tr key={item.key}>
-            <td>{item.username ? <a href={`https://t.me/${encodeURIComponent(item.username)}`} target="_blank" rel="noreferrer">
-              {item.title || '@' + item.username}</a> : 'Знеособлений запис'}</td>
-            <td>{item.username ? '@' + item.username : '—'}</td><td>{known(item.topic)}</td><td>{known(item.language)}</td>
-            <td>{known(item.country)}</td><td>{item.members ?? '—'}</td><td>{known(item.sources?.join(', '))}</td>
-            <td>{item.public_access == null ? 'Не перевірено' : item.public_access ? 'Публічна' : 'Недоступна'}</td>
-            <td>{item.is_member == null ? 'Не перевірено' : item.is_member ? 'Є учасником' : 'Без членства'}</td>
-            <td>{item.history_readable == null ? 'Не перевірено' : right(item.history_readable)}</td>
-            <td>{item.join_to_send ? 'Потрібен вступ' : right(item.text)}</td>
-            <td>{item.publication ? 'Підтверджено' : 'Не погоджено'}</td>
-            <td>{item.checked_at ? dateLabel(item.checked_at) : 'Невідомо'}</td>
-            <td>{targetReasons[item.reason] ?? 'Історичний результат'}
-              {item.verification_url && <> · <a href={item.verification_url} target="_blank" rel="noreferrer">Telediscover</a></>}
-            </td>
-            <td>{targetGroupViews.includes(targetView) && <input type="checkbox" aria-label={`Вибрати @${item.username}`}
-              checked={targetSelection.includes(item.key)} onChange={event => setTargetSelection(event.target.checked
-                ? [...targetSelection, item.key] : targetSelection.filter(key => key !== item.key))} />}
-            {item.username && ['candidate', 'review'].includes(targetView) && <ActionButton type="button" disabled={busy || active}
-              onClick={() => perform(async () => {
-                await send(`presets/${activePreset}/verify`, { username: item.username, account_id: account || null })
-                return 'Запис додано до перевірки Telegram.'
-              })}>Перевірити</ActionButton>}</td>
-          </tr>)}</tbody>
-        </table></div>
-        {!targetCatalog.data.total && <p>У цій категорії немає записів за поточним фільтром.</p>}
-        <Pager offset={targetOffset} total={targetCatalog.data.total} setOffset={setTargetOffset} />
-      </>}
-    </details> : <details>
+      {activePreset ? <GroupTargetCatalog key={activePreset} presetId={activePreset}
+        presetName={webSettings.data.options.preset_name} request={request} rawRequest={rawRequest}
+        perform={perform} revision={revision} busy={busy} active={active} onVerify={username => perform(async () => {
+          await send(`presets/${activePreset}/verify`, { username, account_id: account || null })
+          return 'Запис додано до перевірки Telegram.'
+        })} /> : <details>
       <summary>Локальний каталог груп</summary>
       {catalogStats.data && <p>Унікальні групи: {catalogStats.data.unique} · Російськомовні: {catalogStats.data.russian}
         {catalogStats.data.sources.map(item => <span key={item.source}> · {item.source}: {item.groups}</span>)}</p>}
