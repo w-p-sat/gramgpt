@@ -43,8 +43,15 @@ export function useData(request, path, revision = 0, poll = 0) {
     if (!path) return
     const controller = new AbortController()
     const generation = { current: 0 }
+    const waiting = { current: false }
+    // A hidden tab skips polling and refreshes as soon as it becomes visible again.
+    const visible = () => {
+      if (waiting.current && document.visibilityState === 'visible') { waiting.current = false; load() }
+    }
+    document.addEventListener('visibilitychange', visible)
     async function load(refreshing = false) {
       if (controller.signal.aborted) return
+      if (!refreshing && poll && generation.current && document.visibilityState === 'hidden') { waiting.current = true; return }
       const current = ++generation.current
       try {
         const data = await request(path, { signal: controller.signal })
@@ -57,7 +64,7 @@ export function useData(request, path, revision = 0, poll = 0) {
     }
     manual.current = () => load(true)
     load()
-    return () => { controller.abort(); manual.current = null }
+    return () => { controller.abort(); manual.current = null; document.removeEventListener('visibilitychange', visible) }
   }, [path, poll, request, revision])
   return { ...(path && result.path === path ? result : {}), refresh: () => manual.current?.() }
 }

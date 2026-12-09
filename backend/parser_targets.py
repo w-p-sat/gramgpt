@@ -37,9 +37,21 @@ def terms(value):
     return " ".join(re.findall(r"[^\W_]+", unicodedata.normalize("NFKC", value or "").casefold()))
 
 
-def has_term(text, phrase):
+@lru_cache(maxsize=16384)
+def _padded_terms(phrase):
     keyword = terms(phrase)
-    return bool(keyword and f" {keyword} " in f" {text} ")
+    return f" {keyword} " if keyword else ""
+
+
+@lru_cache(maxsize=512)
+def _padded_words(words):
+    """(" term ", "term") for each phrase, computed once per word list instead of per group."""
+    return tuple((_padded_terms(word), terms(word)) for word in words)
+
+
+def has_term(text, phrase):
+    keyword = _padded_terms(phrase)
+    return bool(keyword and keyword in f" {text} ")
 
 
 @lru_cache(maxsize=4096)
@@ -86,7 +98,9 @@ def assess(row, target, filters, *, public=False, checked=False, account_id=None
         checked and username and kind in {"group", "supergroup"} and row.get("public_access") is False
     ):
         return "rejected", "target_unavailable"
-    if any(has_term(text, word) for word in [*target.stop_words, *filters.get("stop_words", "").split(",")]):
+    padded = f" {text} "
+    stops = _padded_words((*target.stop_words, *filters.get("stop_words", "").split(",")))
+    if any(word and word in padded for word, _ in stops):
         return "irrelevant", "target_stop_word"
     geographic = target.countries or ([filters["geography"]] if filters.get("geography") else [])
     languages = target.languages or ([filters["language"]] if filters.get("language") else [])
@@ -102,7 +116,7 @@ def assess(row, target, filters, *, public=False, checked=False, account_id=None
         if bound is not None and isinstance(members, int) and compare(members, bound):
             return "irrelevant", "target_members"
     required = target.keywords + [word for words in target.categories.values() for word in words]
-    matches = {terms(word) for word in required if has_term(text, word)}
+    matches = {term for word, term in _padded_words(tuple(required)) if word and word in padded}
     enough = len(matches) >= target.minimum_matches
     if not enough and "ru" in languages and row.get("language") in (None, "", "ru"):
         stemmed_text = russian_phrase(text)

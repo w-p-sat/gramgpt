@@ -37,6 +37,13 @@ class DispatchTests(unittest.TestCase):
             with closing(sqlite3.connect(path)) as db:
                 row = db.execute("SELECT due_at, owner, last_result FROM parser_dispatch WHERE kind='catalog_scan'").fetchone()
                 self.assertEqual(row, (1131, None, "completed"))
+            # Verification dispatch re-reads the whole web queue, so it runs less often.
+            with patch("parser_dispatch.time", return_value=2000):
+                self.assertTrue(claim(path, "telegram_dispatch", "verify"))
+                finish(path, "telegram_dispatch", "verify", "completed")
+            with closing(sqlite3.connect(path)) as db:
+                self.assertEqual(db.execute("SELECT due_at FROM parser_dispatch WHERE kind='telegram_dispatch'").fetchone(),
+                                 (2030,))
 
 
 class BotPreparationTests(unittest.IsolatedAsyncioTestCase):

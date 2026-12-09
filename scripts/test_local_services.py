@@ -5,7 +5,9 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
+import local_services
 from local_services import HOST, check_ports, healthy, request_stop, supervise
 
 
@@ -30,12 +32,10 @@ Path(f"closed-{port}").write_text("ok")
 
 
 CRASHING_SERVICE = FAKE_SERVICE.replace("""    while not marker.exists():
-        service.handle_request()""", """    crashed = Path(f"crashed-{port}")
-    served = 0
+        service.handle_request()""", """    crashed, trigger = Path(f"crashed-{port}"), Path(f"crash-{port}")
     while not marker.exists():
         service.handle_request()
-        served += 1
-        if served > 3 and not crashed.exists():
+        if trigger.exists() and not crashed.exists():
             crashed.write_text("1")
             sys.exit(3)""")
 
@@ -104,9 +104,16 @@ class WatchdogTests(unittest.TestCase):
                 except Exception as exc:
                     failures.append(exc)
 
+            announced = threading.Event()
+            printer = mock.patch.object(local_services, "print", create=True,
+                                        side_effect=lambda *args, **kwargs: announced.set())
+            printer.start()
+            self.addCleanup(printer.stop)
             thread = threading.Thread(target=run)
             thread.start()
             try:
+                self.assertTrue(announced.wait(10), failures)
+                (root / f"crash-{port}").write_text("1")
                 deadline = time.monotonic() + 15
                 while not (root / f"crashed-{port}").exists() or not healthy(port, "/api/health"):
                     self.assertLess(time.monotonic(), deadline, failures)

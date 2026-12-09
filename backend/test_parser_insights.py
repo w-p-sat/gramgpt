@@ -52,7 +52,7 @@ class InsightsDatabase(unittest.IsolatedAsyncioTestCase):
             return list(self.items), {}
 
         parser_insights.register_inventory(inventory)
-        parser_insights._state.update(checked_at=None, health=[], synced={}, heals=[])
+        parser_insights._state.update(checked_at=None, health=[], synced={}, first_synced={}, heals=[])
 
     async def asyncTearDown(self):
         parser_insights.register_inventory(None)
@@ -145,8 +145,27 @@ class DiagnosisTests(InsightsDatabase):
                                            confirmed_new=0, metrics={"telegram": {"returned": 3}}))
             await db.commit()
             codes = {item["code"]: item["kind"] for item in await parser_insights.diagnose(db, instant=NOW)}
+            stats = await parser_insights.native_statistics(db, 4, "contacts", NOW - timedelta(hours=1))
         self.assertEqual(codes["no_new_groups"], "natural")
         self.assertNotIn("search_empty", codes)
+        self.assertEqual((stats["empty"], stats["productive"]), (0, 0))
+        self.assertIsInstance(stats["empty"], int)
+
+    async def test_missing_catalog_entries_are_flagged_only_after_the_ledger_watched_long_enough(self):
+        async with self.sessions() as db:
+            db.add(GroupSearchRun(id=1, account_id=None, queries=["a", "b"], position=1, status="running",
+                                  started_at=NOW.isoformat(), filters={AUTOMATIC_PRESET: 4}, counters={}))
+            for index in range(4):
+                db.add(NativeSearchHistory(preset_id=4, mode="contacts", phrase_key=f"фраза {index}", phrase="ф",
+                                           completed_at=(NOW - timedelta(minutes=10 * index)).isoformat(),
+                                           new_groups=1, confirmed_new=1, metrics={"telegram": {"returned": 1}}))
+            await db.commit()
+            await parser_insights.sync_ledger(db, 4, NOW - timedelta(minutes=5))
+            codes = [item["code"] for item in await parser_insights.diagnose(db, instant=NOW)]
+            self.assertNotIn("catalog_not_growing", codes)
+            parser_insights._state["first_synced"][4] = NOW - timedelta(hours=1)
+            codes = [item["code"] for item in await parser_insights.diagnose(db, instant=NOW)]
+            self.assertIn("catalog_not_growing", codes)
 
 
 class VocabularyTests(unittest.TestCase):

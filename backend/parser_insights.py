@@ -12,7 +12,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, Query
-from sqlalchemy import func, select, update
+from sqlalchemy import case, func, select, update
 from sqlalchemy.dialects.sqlite import insert
 
 from automation_control import automation_allowed
@@ -32,7 +32,7 @@ HEAL_WINDOW = timedelta(hours=1)
 HEAL_LIMIT = {"coordinator": 3, "stale_tasks": 20}
 
 _inventory = None
-_state = {"checked_at": None, "health": [], "synced": {}, "heals": []}
+_state = {"checked_at": None, "health": [], "synced": {}, "first_synced": {}, "heals": []}
 
 
 def register_inventory(function):
@@ -76,6 +76,7 @@ async def sync_ledger(db, preset_id, instant=None):
         await db.execute(insert(CatalogLedger).on_conflict_do_nothing(), rows)
     await db.commit()
     _state["synced"][preset_id] = instant
+    _state["first_synced"].setdefault(preset_id, instant)
     return len(rows)
 
 
@@ -107,8 +108,9 @@ async def growth(db, preset_id, instant, since=None, until=None):
 async def native_statistics(db, preset_id, mode, since):
     rows = (await db.execute(select(
         func.count(), func.sum(NativeSearchHistory.confirmed_new), func.sum(NativeSearchHistory.new_groups),
-        func.sum(func.coalesce(func.json_extract(NativeSearchHistory.metrics, "$.telegram.returned"), 0) == 0),
-        func.sum(NativeSearchHistory.confirmed_new > 0),
+        func.sum(case((func.coalesce(func.json_extract(NativeSearchHistory.metrics, "$.telegram.returned"), 0) == 0, 1),
+                      else_=0)),
+        func.sum(case((NativeSearchHistory.confirmed_new > 0, 1), else_=0)),
     ).where(NativeSearchHistory.preset_id == preset_id, NativeSearchHistory.mode == mode,
             NativeSearchHistory.completed_at >= since.isoformat()))).one()
     return {"phrases": rows[0] or 0, "confirmed_new": rows[1] or 0, "new_groups": rows[2] or 0,
@@ -266,10 +268,13 @@ async def diagnose(db, coordinator=None, autostart_allowed=None, *, heal=False, 
                                  f"За 2 год {recent['phrases']} запитів не дали нових цільових груп",
                                  "Ймовірне вичерпання. Стратегія автоматично переходить до нових шаблонів"))
         synced = _state["synced"].get(preset_id)
-        if synced and recent["confirmed_new"] > 0:
+        # Compare only the time the ledger has been watching, at least 30 minutes of it.
+        watched = max(instant - timedelta(hours=2), _state["first_synced"].get(preset_id, instant))
+        found = (await native_statistics(db, preset_id, mode_for(preset.options), watched))["confirmed_new"]
+        if synced and instant - watched >= timedelta(minutes=30) and found >= 3:
             entered = await db.scalar(select(func.count()).select_from(CatalogLedger).where(
                 CatalogLedger.preset_id == preset_id, CatalogLedger.backfilled.is_(False),
-                CatalogLedger.entered_at >= (instant - timedelta(hours=2)).isoformat()))
+                CatalogLedger.entered_at >= watched.isoformat()))
             if entered == 0:
                 results.append(check("catalog_not_growing", "error", "technical",
                                      "Пошук знайшов нові підтверджені групи, але вони не з’явилися в каталозі",

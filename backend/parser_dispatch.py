@@ -8,6 +8,9 @@ from uuid import uuid4
 
 LEASE_SECONDS = 120
 INTERVAL_SECONDS = 10
+# Assigning candidates to verification re-reads the whole web queue (about a second of CPU);
+# verification runs one task at a time under the shared Telegram pace, so 30 s is soon enough.
+INTERVALS = {"telegram_dispatch": 30}
 
 
 def sqlite_busy(error):
@@ -44,7 +47,7 @@ def renew(path, kind, owner):
 def finish(path, kind, owner, result):
     with closing(sqlite3.connect(path, timeout=15)) as db, db:
         db.execute("""UPDATE parser_dispatch SET owner=NULL, lease_until=0, due_at=?, last_result=?
-            WHERE kind=? AND owner=?""", (time() + INTERVAL_SECONDS, result, kind, owner))
+            WHERE kind=? AND owner=?""", (time() + INTERVALS.get(kind, INTERVAL_SECONDS), result, kind, owner))
 
 
 async def run_periodic(path, kind, stop, operation):
@@ -80,6 +83,6 @@ async def run_periodic(path, kind, stop, operation):
         except sqlite3.Error as error:
             logger.error("Помилка черги парсера %s (%s)", kind, type(error).__name__)
         try:
-            await asyncio.wait_for(stop.wait(), INTERVAL_SECONDS)
+            await asyncio.wait_for(stop.wait(), INTERVALS.get(kind, INTERVAL_SECONDS))
         except TimeoutError:
             continue

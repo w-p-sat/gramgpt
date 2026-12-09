@@ -190,18 +190,31 @@ def country_key(value):
     return _COUNTRIES.get(key, key)
 
 
-@lru_cache(maxsize=8192)
+def _split_names(names):
+    single = {name: code for name, code in names.items() if " " not in name}
+    multi = {name: code for name, code in names.items() if " " in name}
+    return single, multi
+
+
+_COUNTRY_WORDS, _COUNTRY_PHRASES = _split_names(_COUNTRIES)
+_PL_WORDS, _PL_PHRASES = _split_names(dict.fromkeys(_PL_CITIES, "PL"))
+_WORLD_WORDS, _WORLD_PHRASES = _split_names(_WORLD_CITIES)
+
+
+@lru_cache(maxsize=16384)
 def mentioned_countries(*fields):
     text = " " + geographic_text(" ".join(field or "" for field in fields)) + " "
     tokens = text.split()
-    countries = {code for alias, code in _COUNTRIES.items() if f" {alias} " in text}
-    if any(f" {city} " in text for city in _PL_CITIES) or any(_inflected(token, _PL_STEMS) for token in tokens):
+    countries = {_COUNTRY_WORDS[token] for token in tokens if token in _COUNTRY_WORDS}
+    countries.update(code for name, code in _COUNTRY_PHRASES.items() if f" {name} " in text)
+    if (any(token in _PL_WORDS or _inflected(token, _PL_STEMS) for token in tokens)
+            or any(f" {name} " in text for name in _PL_PHRASES)):
         countries.add("PL")
     if countries:
         return frozenset(countries)
     # Weaker evidence: a city of another country, used only when nothing above matched.
-    cities = {code for name, code in _WORLD_CITIES.items() if " " in name and f" {name} " in text}
-    cities.update(code for token in tokens if (code := _WORLD_CITIES.get(token) or _inflected(token, _WORLD_STEMS)))
+    cities = {code for name, code in _WORLD_PHRASES.items() if f" {name} " in text}
+    cities.update(code for token in tokens if (code := _WORLD_WORDS.get(token) or _inflected(token, _WORLD_STEMS)))
     return frozenset(cities)
 
 

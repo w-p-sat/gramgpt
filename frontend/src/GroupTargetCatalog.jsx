@@ -98,7 +98,7 @@ export default function GroupTargetCatalog({ presetId, presetName, request, rawR
   const loadCatalog = useCallback((key, { signal }) => request(base + '/query', {
     ...json('POST', JSON.parse(key)), signal,
   }), [request, base])
-  const { data, error } = useData(loadCatalog, JSON.stringify({ ...query, offset, limit: pageSize }), revision, active ? 5000 : 0)
+  const { data, error } = useData(loadCatalog, JSON.stringify({ ...query, offset, limit: pageSize }), revision, active ? 30000 : 0)
   const [knownFacets, setKnownFacets] = useState({})
   const facets = data?.facets ?? knownFacets
   if (data?.facets && data.facets !== knownFacets) setKnownFacets(data.facets)

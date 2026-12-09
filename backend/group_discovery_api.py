@@ -1,5 +1,6 @@
 import asyncio
 import json
+import os
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from typing import Annotated, Literal
@@ -165,6 +166,11 @@ EXPORT_FIELDS = (
 )
 
 
+INVENTORY_TTL = 60
+# Polling pages reuse a catalog this young even while search keeps changing the data.
+INVENTORY_MIN_AGE = 15
+
+
 def group_discovery_router(get_db, web_path=None, *, get_settings=None):
     router = APIRouter(prefix="/api/group-search", tags=["Group Search"])
     DB = Annotated[object, Depends(get_db)]
@@ -211,8 +217,45 @@ def group_discovery_router(get_db, web_path=None, *, get_settings=None):
     async def telegram_load(db: DB):
         return await load_status(db)
 
+    # Building the target catalog re-assesses every known group (seconds of CPU on a small PC).
+    # Pages poll it; a short-lived copy per preset settings serves them without rebuilding.
+    inventory_cache = {}
+    query_cache = {}
+
     async def target_inventory(preset_id, db, view, q):
         preset = await lookup(db, GroupSearchPreset, preset_id)
+        key = (preset_id, view, q)
+        settings = json.dumps(preset.options, sort_keys=True, ensure_ascii=False)
+        version = await inventory_version(db)
+        cached = inventory_cache.get(key)
+        if cached and fresh(cached, settings, version):
+            return list(cached[3]), dict(cached[4])
+        items, counts = await build_inventory(preset, db, view, q)
+        if len(inventory_cache) > 8:
+            inventory_cache.clear()
+        inventory_cache[key] = (asyncio.get_running_loop().time(), settings, version, items, counts)
+        return list(items), dict(counts)
+
+    def fresh(cached, settings, version):
+        """Same preset settings, and either unchanged data or rebuilt less than INVENTORY_MIN_AGE ago."""
+        age = asyncio.get_running_loop().time() - cached[0]
+        return cached[1] == settings and age < INVENTORY_TTL and (cached[2] == version or age < INVENTORY_MIN_AGE)
+
+    async def inventory_version(db):
+        """Changes whenever groups, run outcomes or the web and catalog databases change."""
+        groups = (await db.execute(select(func.count(), func.max(DiscoveredGroup.checked_at),
+                                          func.max(DiscoveredGroup.first_seen_at)))).one()
+        runs = (await db.execute(select(func.max(GroupSearchRun.id), func.sum(GroupSearchRun.position)))).one()
+        files = []
+        for path in (web_database(), CATALOG):
+            for suffix in ("", "-wal"):
+                try:
+                    files.append(os.stat(f"{path}{suffix}").st_mtime_ns)
+                except OSError:
+                    files.append(None)
+        return (*groups, *runs, *files)
+
+    async def build_inventory(preset, db, view, q):
         target = TargetCriteria.model_validate(preset.options.get("target") or {"keywords": preset.options["queries"]})
         filters, account = preset.options.get("filters", {}), preset.options.get("account_id")
         saved = await db.scalars(select(DiscoveredGroup).where(DiscoveredGroup.username.is_not(None))
@@ -310,8 +353,19 @@ def group_discovery_router(get_db, web_path=None, *, get_settings=None):
     @router.post("/presets/{preset_id}/catalog/query")
     async def query_target_catalog(preset_id: int, data: CatalogQuery, db: DB):
         inventory, _ = await target_inventory(preset_id, db, None, "")
+        key = (preset_id, data.model_dump_json(exclude={"offset", "limit"}))
+        settings = (await lookup(db, GroupSearchPreset, preset_id)).options
+        settings = json.dumps(settings, sort_keys=True, ensure_ascii=False)
+        version = await inventory_version(db)
         await db.rollback()
-        items, counts, facets = await asyncio.to_thread(filter_catalog, inventory, data, facets=True)
+        cached = query_cache.get(key)
+        if cached and fresh(cached, settings, version):
+            items, counts, facets = cached[3]
+        else:
+            items, counts, facets = await asyncio.to_thread(filter_catalog, inventory, data, facets=True)
+            if len(query_cache) > 8:
+                query_cache.clear()
+            query_cache[key] = (asyncio.get_running_loop().time(), settings, version, (items, counts, facets))
         return {"items": items[data.offset:data.offset + data.limit], "total": len(items),
                 "counts": counts, "facets": facets}
 
