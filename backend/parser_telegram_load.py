@@ -18,6 +18,11 @@ MAX_PENALTY = 2
 QUIET_PERIOD = timedelta(hours=12)
 MAX_WAIT = timedelta(seconds=30)
 RETENTION = timedelta(days=2)
+# Time an RPC itself may take after its slot, kept free inside the task budget.
+RPC_MARGIN = timedelta(seconds=10)
+# Telethon's own session bookkeeping on every connection. They are counted, not paced:
+# pacing them made each task wait for several 9 s slots before its first search.
+SESSION_METHODS = frozenset({"GetStateRequest", "GetDifferenceRequest"})
 _scope = ContextVar("parser_telegram_load", default=None)
 
 
@@ -92,11 +97,12 @@ async def seed_existing_cooldown(db, instant):
         await apply_cooldown(db, account_id, until, instant)
 
 
-async def reserve_rpc(sessions, account_id, lane, methods, *, clock=None, sleep=None):
+async def reserve_rpc(sessions, account_id, lane, methods, *, clock=None, sleep=None, budget=None, paced=True):
     """Reserve the next shared and per-account RPC slot, then wait for it.
 
     Slots are handed out in order, so concurrent tasks never fire together after a pause.
-    A slot further than MAX_WAIT ahead returns the task to the queue instead of holding it.
+    A slot further than MAX_WAIT ahead, or one the task's remaining budget cannot fit,
+    returns the task to the queue instead of letting it time out. Unpaced calls are only counted.
     """
     from automation_control import automation_allowed
 
@@ -110,10 +116,13 @@ async def reserve_rpc(sessions, account_id, lane, methods, *, clock=None, sleep=
             raise ParserCoolingDown(cooldown)
         if not await db.scalar(select(automation_allowed())):
             raise ParserCoolingDown(instant + timedelta(seconds=30))
-        slot = max([instant, *(row.next_at for row in states if row and row.next_at)])
-        if slot - instant > MAX_WAIT:
-            raise ParserCoolingDown(slot)
+        slot = max([instant, *(row.next_at for row in states if row and row.next_at)]) if paced else instant
+        limit = MAX_WAIT if budget is None else min(MAX_WAIT, budget - RPC_MARGIN)
+        if slot - instant > limit:
+            raise ParserCoolingDown(max(slot, instant + timedelta(seconds=1)))
         for index, (identifier, spacing) in enumerate(((0, BASE_GLOBAL), (account_id, BASE_ACCOUNT))):
+            if not paced:
+                break
             row = states[index]
             if row is None:
                 row = ParserRpcState(account_id=identifier, penalty=0)
@@ -134,19 +143,29 @@ async def reserve_rpc(sessions, account_id, lane, methods, *, clock=None, sleep=
 
 
 @contextmanager
-def parser_load_scope(sessions, account_id, lane):
-    token = _scope.set((sessions, account_id, lane))
+def parser_load_scope(sessions, account_id, lane, *, budget=None):
+    """budget: seconds the surrounding task may still spend, so pacing never outlasts its timeout."""
+    deadline = None if budget is None else asyncio.get_running_loop().time() + budget
+    token = _scope.set((sessions, account_id, lane, deadline))
     try:
         yield
     finally:
         _scope.reset(token)
 
 
+def session_call(request):
+    name = type(request).__name__
+    if name in SESSION_METHODS:
+        return True
+    # get_me(): users.getUsers for the own account only.
+    return name == "GetUsersRequest" and all(type(item).__name__ == "InputUserSelf" for item in getattr(request, "id", ()) or ())
+
+
 def parser_client(client):
     scope = _scope.get()
     if scope is None or not hasattr(type(client), "_call"):
         return client
-    sessions, account_id, lane = scope
+    sessions, account_id, lane, deadline = scope
     original = client._call
     connect = client.connect
     client._request_retries = 0
@@ -156,18 +175,27 @@ def parser_client(client):
 
         async with sessions() as db:
             instant = utc_now()
-            state = await db.get(ParserRpcState, 0)
-            if state and state.cooldown_until and state.cooldown_until > instant:
-                raise ParserCoolingDown(state.cooldown_until)
+            states = [await db.get(ParserRpcState, identifier) for identifier in (0, account_id)]
+            cooldown = max((row.cooldown_until for row in states if row and row.cooldown_until), default=instant)
+            if cooldown > instant:
+                raise ParserCoolingDown(cooldown)
             if not await db.scalar(select(automation_allowed())):
                 raise ParserCoolingDown(instant + timedelta(seconds=30))
+            # Do not open a connection whose first paced request could not run in time.
+            slot = max([instant, *(row.next_at for row in states if row and row.next_at)])
+            limit = MAX_WAIT if deadline is None else min(
+                MAX_WAIT, timedelta(seconds=deadline - asyncio.get_running_loop().time()) - RPC_MARGIN)
+            if slot - instant > limit:
+                raise ParserCoolingDown(max(slot, instant + timedelta(seconds=1)))
         return await connect(*args, **kwargs)
 
     async def paced_call(sender, request, *args, **kwargs):
         requests = request if isinstance(request, (list, tuple)) else (request,)
         if not requests:
             return await original(sender, request, *args, **kwargs)
-        await reserve_rpc(sessions, account_id, lane, [type(item).__name__ for item in requests])
+        budget = None if deadline is None else timedelta(seconds=deadline - asyncio.get_running_loop().time())
+        await reserve_rpc(sessions, account_id, lane, [type(item).__name__ for item in requests],
+                          budget=budget, paced=not all(session_call(item) for item in requests))
         try:
             return await original(sender, request, *args, **kwargs)
         except FloodWaitError as error:
@@ -189,14 +217,19 @@ async def load_status(db, instant=None):
     deadline = state.cooldown_until if state and state.cooldown_until and state.cooldown_until > instant else None
     since = (instant - timedelta(minutes=5)).replace(second=0, microsecond=0)
     bucket = instant.replace(second=0, microsecond=0)
+    # Paced requests only; Telethon's per-connection bookkeeping is reported separately.
+    bookkeeping = ParserRpcMinute.method.in_(SESSION_METHODS | {"GetUsersRequest"})
+    window = (ParserRpcMinute.minute >= since, ParserRpcMinute.minute < bucket)
     rows = (await db.execute(select(ParserRpcMinute.lane, func.sum(ParserRpcMinute.calls)).where(
-        ParserRpcMinute.minute >= since, ParserRpcMinute.minute < bucket,
+        *window, ~bookkeeping,
     ).group_by(ParserRpcMinute.lane))).all()
     by_lane = {lane: round(count / 5, 2) for lane, count in rows}
+    session_calls = await db.scalar(select(func.sum(ParserRpcMinute.calls)).where(*window, bookkeeping)) or 0
     return {
         "cooldown_until": (deadline.isoformat() + "Z") if deadline else None,
         "cooldown_seconds": ceil((deadline - instant).total_seconds()) if deadline else 0,
         "server_time": instant.isoformat() + "Z",
         "rpc_per_minute": round(sum(by_lane.values()), 2), "by_lane": by_lane,
+        "session_calls_per_minute": round(session_calls / 5, 2),
         "global_interval_seconds": BASE_GLOBAL * (1 + remaining_penalty(state, instant)),
     }

@@ -35,6 +35,7 @@ from telegram_service import DialogSyncError, check_telegram_account
 from work_hours import working_revisions
 from parser_service import eligible_for_parser_task
 from group_discovery_models import GroupSearchRun
+from math import ceil
 from parser_dispatch import sqlite_busy
 from parser_telegram_load import PARSER_TASKS, ParserCoolingDown, dispatch_ready, parser_load_scope, seed_existing_cooldown
 
@@ -542,12 +543,14 @@ class AccountCoordinator:
         try:
             async with asyncio.timeout(45 if parser_recovery else 15):
                 if parser_recovery:
-                    with parser_load_scope(sessions, account_id, "recovery"):
+                    with parser_load_scope(sessions, account_id, "recovery", budget=40):
                         result = await check_telegram_account(phone)
                 else:
                     result = await check_telegram_account(phone)
-        except ParserCoolingDown:
-            return
+        except ParserCoolingDown as error:
+            # Keep the restriction and retry once the shared pacing allows a request.
+            pause = (error.until - datetime.now(timezone.utc).replace(tzinfo=None)).total_seconds()
+            delay = max(5, ceil(pause))
         except (DialogSyncError, FloodWaitError) as error:
             delay = max(delay, getattr(error, "retry_after", None) or getattr(error, "seconds", 0))
         except UnauthorizedError:
@@ -781,7 +784,7 @@ class AccountCoordinator:
             try:
                 async with asyncio.timeout(65):
                     if self.parser_rate_control and task.task_type in PARSER_TASKS:
-                        with parser_load_scope(sessions, task.account_id, task.module or task.task_type):
+                        with parser_load_scope(sessions, task.account_id, task.module or task.task_type, budget=50):
                             await handler(db, task)
                     else:
                         await handler(db, task)

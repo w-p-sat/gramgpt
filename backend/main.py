@@ -1,4 +1,5 @@
 import asyncio
+import logging
 import json
 from pathlib import Path
 from contextlib import asynccontextmanager, closing
@@ -9,7 +10,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from fastapi import FastAPI, Depends, HTTPException, Query, Request, Response
 from automation_control import AutomationSwitch, account_restricted, automation_allowed, coordinator_pause_condition, emergency_stop, get_automation, reset_emergency, set_automation
 from coordinator_service import (
-    BackgroundWorker, CoordinatorAlreadyRunning, CoordinatorScheduleEntry, CoordinatorScheduleRequest, CoordinatorScheduleToggle,
+    DISPATCH_LEASE_SECONDS, BackgroundWorker, CoordinatorAlreadyRunning, CoordinatorScheduleEntry, CoordinatorScheduleRequest, CoordinatorScheduleToggle,
     CoordinatorTaskEntry, TaskActivityEntry, TaskStatus, TaskType, account_coordinator,
 )
 from ai_service import (
@@ -168,16 +169,36 @@ async def lifespan(app: FastAPI):
             classification=BackgroundWorker(control.start, control.stop),
             coordinator=BackgroundWorker(start_dispatch_worker, stop_dispatch_worker),
         ):
-            async with AsyncSessionLocal() as db:
-                preferred = await db.get(CoordinatorDispatchPreference, 1)
-                autostart = bool(preferred and preferred.enabled and
-                                 await db.scalar(select(automation_allowed(allow_paused=True))))
-            if autostart:
+            async def autostart_allowed():
+                async with AsyncSessionLocal() as db:
+                    preferred = await db.get(CoordinatorDispatchPreference, 1)
+                    return bool(preferred and preferred.enabled and
+                                await db.scalar(select(automation_allowed(allow_paused=True))))
+
+            async def start_after_stale_lease():
+                # A previous process killed during shutdown keeps the dispatch lease until it expires.
+                for _ in range(DISPATCH_LEASE_SECONDS // 10 + 3):
+                    await asyncio.sleep(10)
+                    if account_coordinator.dispatch_running or not await autostart_allowed():
+                        return
+                    try:
+                        await account_coordinator.start_background_worker("coordinator")
+                        return
+                    except CoordinatorAlreadyRunning:
+                        continue
+                logging.getLogger(__name__).warning("Координатор не запущено: оренду диспетчера утримує інший процес")
+
+            delayed_start = None
+            if await autostart_allowed():
                 try:
                     await account_coordinator.start_background_worker("coordinator")
                 except CoordinatorAlreadyRunning:
-                    pass
-            yield
+                    delayed_start = asyncio.create_task(start_after_stale_lease())
+            try:
+                yield
+            finally:
+                if delayed_start is not None:
+                    delayed_start.cancel()
     finally:
         channel_monitor.enqueue_classification = None
         set_gemini_usage_tracker(None)

@@ -19,7 +19,7 @@ from database import Base
 from models import AutomationControl, CoordinatorTask
 from parser_telegram_load import (
     BASE_ACCOUNT, BASE_GLOBAL, MAX_WAIT, QUIET_PERIOD, ParserCoolingDown, ParserRpcMinute, ParserRpcState,
-    apply_cooldown, load_status, parser_client, parser_load_scope, remaining_penalty, reserve_rpc,
+    apply_cooldown, load_status, parser_client, parser_load_scope, remaining_penalty, reserve_rpc, session_call,
 )
 
 START = datetime(2026, 12, 9, 10, 0, 0)
@@ -230,6 +230,79 @@ class LoadTests(IsolatedDatabase):
         self.assertEqual(set(status["by_lane"]), {"native", "verification"})
         self.assertGreater(status["rpc_per_minute"], 0)
         self.assertEqual(status["global_interval_seconds"], BASE_GLOBAL * 2)
+
+    async def test_session_bookkeeping_is_counted_but_not_paced(self):
+        # Regression: every task waited 9 s slots for Telethon's GetState/GetDifference/get_me
+        # and timed out at 55 s before its first search.
+        await self.reserve(1)
+        before = (await self.state(0)).next_at
+        for name in ("GetStateRequest", "GetDifferenceRequest", "GetUsersRequest"):
+            await reserve_rpc(self.sessions, 1, "native", [name], clock=self.clock, sleep=self.clock.sleep,
+                              paced=False)
+        self.assertEqual(self.clock.instant, START)
+        self.assertEqual((await self.state(0)).next_at, before)
+        async with self.sessions() as db:
+            self.assertEqual(await db.scalar(select(func.sum(ParserRpcMinute.calls))), 4)
+
+    async def test_session_call_detection(self):
+        from telethon.tl.functions.updates import GetDifferenceRequest, GetStateRequest
+        from telethon.tl.functions.users import GetUsersRequest
+        from telethon.tl.functions.contacts import SearchRequest
+        from telethon.tl.types import InputUser, InputUserSelf
+
+        self.assertTrue(session_call(GetStateRequest()))
+        self.assertTrue(session_call(GetDifferenceRequest(pts=1, date=START, qts=0)))
+        self.assertTrue(session_call(GetUsersRequest([InputUserSelf()])))
+        self.assertFalse(session_call(GetUsersRequest([InputUser(1, 2)])))
+        self.assertFalse(session_call(SearchRequest("q", 10)))
+
+    async def test_slot_beyond_task_budget_requeues_instead_of_timing_out(self):
+        async with self.sessions() as db:
+            db.add(ParserRpcState(account_id=0, penalty=0, next_at=START + timedelta(seconds=20)))
+            await db.commit()
+        with self.assertRaises(ParserCoolingDown) as caught:
+            await reserve_rpc(self.sessions, 1, "native", ["SearchRequest"], clock=self.clock,
+                              sleep=self.clock.sleep, budget=timedelta(seconds=25))
+        self.assertEqual(caught.exception.until, START + timedelta(seconds=20))
+        self.assertEqual(self.clock.instant, START)
+        await reserve_rpc(self.sessions, 1, "native", ["SearchRequest"], clock=self.clock,
+                          sleep=self.clock.sleep, budget=timedelta(seconds=40))
+        self.assertEqual(self.clock.instant, START + timedelta(seconds=20))
+
+    async def test_task_with_connection_overhead_fits_budget_under_contention(self):
+        from telethon.tl.functions.updates import GetDifferenceRequest, GetStateRequest
+        from telethon.tl.functions.users import GetUsersRequest
+        from telethon.tl.types import InputUserSelf
+
+        async with self.sessions() as db:  # six-flood penalty, as after the live pause
+            for _ in range(3):
+                await apply_cooldown(db, 9, START - timedelta(seconds=1), START - timedelta(seconds=2))
+            await db.commit()
+        overhead = [GetStateRequest(), GetUsersRequest([InputUserSelf()]), GetStateRequest(),
+                    GetDifferenceRequest(pts=1, date=START, qts=0)]
+        outcomes = []
+        loop_clock = {"now": 0.0}
+
+        async def advance(seconds):
+            self.clock.instant += timedelta(seconds=seconds)
+            loop_clock["now"] += seconds
+
+        with patch("parser_telegram_load.utc_now", self.clock), \
+                patch("parser_telegram_load.asyncio.sleep", advance), \
+                patch.object(asyncio.get_running_loop(), "time", lambda: loop_clock["now"]):
+            for account in range(1, 7):
+                started = loop_clock["now"]
+                with parser_load_scope(self.sessions, account, "native", budget=50):
+                    client = parser_client(FakeClient())
+                    try:
+                        await client.connect()
+                        for request in overhead + [FakeRequest(), GetFullChannelRequest()]:
+                            await client._call(None, request)
+                        outcomes.append(("done", loop_clock["now"] - started))
+                    except ParserCoolingDown:
+                        outcomes.append(("requeued", loop_clock["now"] - started))
+        self.assertTrue(all(elapsed <= 40 for _, elapsed in outcomes), outcomes)
+        self.assertGreaterEqual([kind for kind, _ in outcomes].count("done"), 2, outcomes)
 
     async def test_guard_is_inactive_outside_parser_scope(self):
         client = FakeClient()

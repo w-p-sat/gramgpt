@@ -58,9 +58,10 @@ function TelegramLoad({ request, revision }) {
   const lanes = { native: 'Пошук', verification: 'Перевірка', bot: 'Search Bot',
     parser_read: 'Читання джерел', recovery: 'Відновлення', group_search: 'Пошук' }
   return <dl className="group-search-metrics">
-    <div><dt>Telegram · запитів/хв за останні 5 завершених хвилин</dt>
+    <div><dt>Telegram · пошукових запитів/хв за останні 5 завершених хвилин</dt>
       <dd>{data.rpc_per_minute}</dd>
       {Object.entries(data.by_lane).map(([key, value]) => <small key={key}>{lanes[key] ?? key} · {value}{' '}</small>)}
+      {data.session_calls_per_minute > 0 && <small>Службові виклики підключення · {data.session_calls_per_minute}</small>}
     </div>
     <div><dt>Мінімальний інтервал між запитами Parser V3</dt><dd>{data.global_interval_seconds} с</dd></div>
     {data.cooldown_until && <div><dt>Пауза Telegram для пошукових акаунтів</dt>
