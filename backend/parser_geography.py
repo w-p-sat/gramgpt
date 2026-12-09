@@ -4,7 +4,7 @@ from functools import lru_cache
 
 
 COUNTRY_NAMES = {
-    "PL": "Poland Polska Polski Polsce Polskę Polską Польща Польщі Польщу Польша Польше Польшу Польшча Польшчы Польшчу Polsha Polshcha Polshchi Polshchy",
+    "PL": "Poland Polska Polski Polsce Polskę Polską Польща Польщі Польщу Польщею Польша Польше Польшу Польши Польшей Польшча Польшчы Польшчу Polsha Polshcha Polshchi Polshchy",
     "UA": "Україна Україні Україну Украина Украине Ukraine Ukraina",
     "BY": "Білорусь Білорусі Беларусь Беларусі Белоруссия Беларуси Belarus Bialorus Białoruś",
     "DE": "Німеччина Німеччині Германия Германии Germany Deutschland Niemcy Niemczech",
@@ -88,11 +88,16 @@ def country_key(value):
 
 
 @lru_cache(maxsize=8192)
-def infer_country(*fields):
+def mentioned_countries(*fields):
     text = " " + geographic_text(" ".join(field or "" for field in fields)) + " "
     countries = {code for alias, code in _COUNTRIES.items() if f" {alias} " in text}
     if any(f" {city} " in text for city in _PL_CITIES):
         countries.add("PL")
+    return frozenset(countries)
+
+
+def infer_country(*fields):
+    countries = mentioned_countries(*fields)
     return next(iter(countries)) if len(countries) == 1 else None
 
 

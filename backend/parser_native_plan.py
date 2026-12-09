@@ -7,7 +7,7 @@ from group_discovery_models import (
     AUTOMATIC_PRESET, NATIVE_BATCH, SEARCH_BOT, WEB_VERIFICATION, GroupSearchRun, NativeSearchHistory,
 )
 from parser_geography import country_key, infer_country
-from parser_query_expansion import redundant_country_suffix, variants
+from parser_query_expansion import MAX_GENERATED_WORDS, redundant_country_suffix, variants
 from parser_targets import TargetCriteria, has_term, terms
 
 NATIVE_BATCH_SIZE = 24
@@ -70,6 +70,8 @@ def plan_phrases(options, history, reserved, *, expand, limit=None):
     blocked_words = [*(target.stop_words if target else []), *options.get("filters", {}).get("stop_words", "").split(",")]
     seen = set(reserved)
     selected = []
+    # Long preset phrases rarely match short group titles: run them after the short ones.
+    deferred = []
     skipped = 0
     filtered = 0
 
@@ -85,6 +87,10 @@ def plan_phrases(options, history, reserved, *, expand, limit=None):
             skipped += 1
             continue
         seen.add(key)
+        long = len(key.split()) > MAX_GENERATED_WORDS
+        if discovered and long:
+            filtered += 1
+            continue
         if (target and redundant_country_suffix(phrase, target.countries)
                 or any(has_term(key, word) for word in blocked_words)):
             filtered += 1
@@ -99,10 +105,11 @@ def plan_phrases(options, history, reserved, *, expand, limit=None):
         ):
             filtered += 1
             continue
-        selected.append(phrase)
+        (deferred if long else selected).append(phrase)
         if limit is not None and len(selected) >= limit:
             break
-    return selected, skipped, filtered
+    selected = [*selected, *deferred]
+    return (selected if limit is None else selected[:limit]), skipped, filtered
 
 
 async def native_plan(db, preset, *, expand=False, limit=None):

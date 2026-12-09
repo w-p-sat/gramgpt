@@ -1,7 +1,7 @@
 from itertools import chain, pairwise
 from functools import lru_cache
 
-from parser_geography import country_key, infer_country
+from parser_geography import POLISH_CITIES, country_key, infer_country, mentioned_countries as places_in
 from parser_targets import has_term, terms
 
 
@@ -30,6 +30,21 @@ COUNTRY_CITIES = {
     "беларусь": ("Минск", "Гомель", "Брест"),
 }
 ALIAS_BY_TERM = {word: group for group in ALIASES for word in group}
+# Telegram contacts search needs every word in a group title; titles are short.
+# Measured on preset history: 1-3 words return 1.5-7 groups per phrase, 4 words 0.5, 5 words 0.04.
+MAX_GENERATED_WORDS = 3
+
+
+def _city_names(block):
+    """Polish and first Cyrillic (Ukrainian nominative) name of each listed city."""
+    for line in block.strip().splitlines():
+        words = line.split()
+        cyrillic = next((word for word in words if any("а" <= char.lower() <= "я" or char in "іїєґ" for char in word)), None)
+        yield from (word.replace("_", " ") for word in (words[0], cyrillic) if word)
+
+
+# Fallback cities when a preset names a country but no cities.
+FALLBACK_CITIES = {"PL": tuple(dict.fromkeys(_city_names(POLISH_CITIES)))}
 
 
 def aliases(phrase):
@@ -84,12 +99,17 @@ def variants(query, target):
     mentioned_countries = tuple(country for country in COUNTRY_CITIES if any(
         has_term(key, form) for form in ALIAS_BY_TERM.get(country, (country,))))
     countries = target.countries or mentioned_countries
-    cities = target.cities or tuple(chain.from_iterable(
-        COUNTRY_CITIES.get(ALIAS_BY_TERM.get(terms(country), (terms(country),))[0], ()) for country in countries
-    ))
+    cities = target.cities or tuple(dict.fromkeys(chain.from_iterable(
+        FALLBACK_CITIES.get(country_key(country))
+        or COUNTRY_CITIES.get(ALIAS_BY_TERM.get(terms(country), (terms(country),))[0], ()) for country in countries
+    )))
+    # A seed that already names a place (in any case form) gets no further geography.
+    if places_in(key):
+        countries = cities = ()
     dimensions = [tuple(unique_phrases(chain(values, chain.from_iterable(map(aliases, values)))))
                   for values in (countries, cities, target.professions)]
-    for qualifier in chain.from_iterable(dimensions):
+    # Cities first: they split one broad country search into many distinct result sets.
+    for qualifier in chain(dimensions[1], dimensions[0], dimensions[2]):
         if not has_term(key, qualifier):
             yield f"{subject} {qualifier}"
     # Pair dimensions in preset order to keep the expansion finite even for large presets.
