@@ -1,12 +1,15 @@
+from datetime import datetime, timedelta, timezone
 from itertools import chain
+from math import ceil
 
 from sqlalchemy import func, or_, select
 from sqlalchemy.dialects.sqlite import insert
 
 from group_discovery_models import (
-    AUTOMATIC_PRESET, NATIVE_BATCH, SEARCH_BOT, WEB_VERIFICATION, GroupSearchRun, NativeSearchHistory,
+    AUTOMATIC_PRESET, NATIVE_BATCH, NATIVE_CONTINUOUS, SEARCH_BOT, WEB_VERIFICATION, GroupSearchRun,
+    NativeSearchHistory,
 )
-from parser_geography import country_key, infer_country
+from parser_geography import country_key, infer_country, mentioned_countries
 from parser_query_expansion import MAX_GENERATED_WORDS, redundant_country_suffix, variants
 from parser_targets import TargetCriteria, has_term, terms
 
@@ -15,6 +18,62 @@ NATIVE_BATCH_SIZE = 24
 # Telegram result is weaker evidence that a word leads somewhere.
 YIELD_WEIGHTS = (10.0, 2.0, 0.2)
 PRIOR_STRENGTH = 3
+# A template (the phrase without its place names) that found no new group in this many
+# phrases is retired; it is retried with a single phrase once its last attempt is this old.
+EXHAUST_TRIALS = 8
+RETEST_AFTER = timedelta(days=14)
+# Share of each batch reserved for short combinations whose template is barely tested.
+EXPLORE_SHARE = 0.25
+EXPLORE_TRIALS = 3
+TEMPLATE_WEIGHT = 2
+
+
+def template_of(key):
+    """The search pattern of a phrase: its words without place names ("pesel ukr" for "pesel ukr radom")."""
+    return " ".join(word for word in key.split() if not mentioned_countries(word))
+
+
+def gain_of(returned, new, confirmed):
+    return YIELD_WEIGHTS[0] * (confirmed or 0) + YIELD_WEIGHTS[1] * (new or 0) + YIELD_WEIGHTS[2] * (returned or 0)
+
+
+class YieldModel:
+    """Search strategy learned from executed phrases; rebuilt from stored history after every restart."""
+
+    def __init__(self, outcomes, instant=None):
+        outcomes = list(outcomes)
+        self.instant = instant or datetime.now(timezone.utc)
+        self.scores, self.prior = word_scores(outcomes)
+        self.templates = {}
+        for key, returned, new, confirmed, *rest in outcomes:
+            tries, gain, found, last = self.templates.get(template_of(key), (0, 0.0, 0, ""))
+            at = (rest[0] or "") if rest else ""
+            self.templates[template_of(key)] = (tries + 1, gain + gain_of(returned, new, confirmed),
+                                                found + (new or 0), max(last, at))
+
+    def tries(self, key):
+        return self.templates.get(template_of(key), (0,))[0]
+
+    def template_score(self, key):
+        tries, gain, _, _ = self.templates.get(template_of(key), (0, 0.0, 0, ""))
+        return (gain + PRIOR_STRENGTH * self.prior) / (tries + PRIOR_STRENGTH)
+
+    def retired(self, key):
+        """None for an open template, "retest" when a retired one is due for one more try, else "retired"."""
+        tries, _, found, last = self.templates.get(template_of(key), (0, 0.0, 0, ""))
+        if tries < EXHAUST_TRIALS or found:
+            return None
+        try:
+            stamp = datetime.fromisoformat(last)
+        except ValueError:
+            return "retired"
+        stamp = stamp if stamp.tzinfo else stamp.replace(tzinfo=timezone.utc)
+        return "retest" if self.instant - stamp >= RETEST_AFTER else "retired"
+
+    def predicted(self, key):
+        words = key.split()
+        total = TEMPLATE_WEIGHT * self.template_score(key) + sum(self.scores.get(word, self.prior) for word in words)
+        return total / (TEMPLATE_WEIGHT + len(words)) * (0.7 if len(words) > 2 else 1.0)
 
 
 def word_scores(outcomes):
@@ -25,8 +84,8 @@ def word_scores(outcomes):
     """
     totals = {}
     phrases = value = 0
-    for key, returned, new, confirmed in outcomes:
-        gain = YIELD_WEIGHTS[0] * (confirmed or 0) + YIELD_WEIGHTS[1] * (new or 0) + YIELD_WEIGHTS[2] * (returned or 0)
+    for key, returned, new, confirmed, *_ in outcomes:
+        gain = gain_of(returned, new, confirmed)
         phrases += 1
         value += gain
         for word in set(key.split()):
@@ -37,16 +96,16 @@ def word_scores(outcomes):
             for word, (count, total) in totals.items()}, prior
 
 
-def diversified(ranked, scores, prior, limit, *, window=600, repeat=0.6):
+def diversified(ranked, predict, limit, *, window=600, repeat=0.6, used=None):
     """Greedy pick from the best `window`: each word already picked lowers later phrases with it,
     so one batch tests several hypotheses instead of one word with every city."""
     if limit is None:
         return ranked
     pool, rest = ranked[:window], ranked[window:]
-    used = {}
+    used = {} if used is None else used
     picked = []
     while pool and len(picked) < limit:
-        best = max(range(len(pool)), key=lambda index: predicted_yield(terms(pool[index]), scores, prior)
+        best = max(range(len(pool)), key=lambda index: predict(terms(pool[index]))
                    * repeat ** sum(used.get(word, 0) for word in terms(pool[index]).split()))
         phrase = pool.pop(best)
         picked.append(phrase)
@@ -110,7 +169,40 @@ async def backfill_native_history(db):
         await db.execute(insert(NativeSearchHistory).on_conflict_do_nothing(), pending)
 
 
-def plan_phrases(options, history, reserved, *, expand, limit=None, outcomes=None):
+def adaptive_batch(selected, model, limit):
+    """Exploit what found groups, keep a quarter of the batch for short untested patterns,
+    and give a retired pattern at most one retest phrase."""
+    retests, candidates = set(), []
+    for phrase in selected:
+        state = model.retired(terms(phrase))
+        if state == "retired":
+            continue
+        if state == "retest":
+            if template_of(terms(phrase)) in retests:
+                continue
+            retests.add(template_of(terms(phrase)))
+        candidates.append(phrase)
+    ranked = sorted(candidates, key=lambda phrase: -model.predicted(terms(phrase)))
+    if limit is None:
+        return ranked, len(selected) - len(candidates)
+    quota = ceil(limit * EXPLORE_SHARE)
+    fresh = sorted((phrase for phrase in ranked if model.tries(terms(phrase)) < EXPLORE_TRIALS
+                    and len(terms(phrase).split()) <= 2),
+                   key=lambda phrase: (len(terms(phrase).split()), -model.predicted(terms(phrase))))
+    used = {}
+    explore = diversified(fresh, model.predicted, quota, used=used)[:quota]
+    chosen = set(explore)
+    exploit = diversified([phrase for phrase in ranked if phrase not in chosen], model.predicted,
+                          limit - len(explore), used=used)
+    batch, explore = [], list(explore)
+    for phrase in exploit:
+        if explore and len(batch) % 4 == 3:
+            batch.append(explore.pop(0))
+        batch.append(phrase)
+    return [*batch[:limit], *explore], len(selected) - len(candidates)
+
+
+def plan_phrases(options, history, reserved, *, expand, limit=None, outcomes=None, instant=None):
     target_data = options.get("target")
     target = TargetCriteria.model_validate(target_data) if target_data else None
     base = options["queries"]
@@ -158,9 +250,8 @@ def plan_phrases(options, history, reserved, *, expand, limit=None, outcomes=Non
             break
     if outcomes is not None:
         # Most productive first, from what this preset's phrases actually found.
-        scores, prior = word_scores(outcomes)
-        selected = diversified(sorted(selected, key=lambda phrase: -predicted_yield(terms(phrase), scores, prior)),
-                               scores, prior, limit)
+        selected, retired = adaptive_batch(selected, YieldModel(outcomes, instant), limit)
+        filtered += retired
     selected = [*selected, *deferred]
     return (selected if limit is None else selected[:limit]), skipped, filtered
 
@@ -169,10 +260,10 @@ async def native_plan(db, preset, *, expand=False, limit=None):
     mode = mode_for(preset.options)
     rows = (await db.execute(select(
         NativeSearchHistory.phrase_key, NativeSearchHistory.confirmed_new, NativeSearchHistory.new_groups,
-        func.json_extract(NativeSearchHistory.metrics, "$.telegram.returned"),
+        func.json_extract(NativeSearchHistory.metrics, "$.telegram.returned"), NativeSearchHistory.completed_at,
     ).where(NativeSearchHistory.preset_id == preset.id, NativeSearchHistory.mode == mode))).all()
-    history = {key: confirmed for key, confirmed, _, _ in rows}
-    outcomes = [(key, returned, new, confirmed) for key, confirmed, new, returned in rows]
+    history = {key: confirmed for key, confirmed, _, _, _ in rows}
+    outcomes = [(key, returned, new, confirmed, at) for key, confirmed, new, returned, at in rows]
     active = await db.scalars(native_runs(preset.id).where(
         or_(GroupSearchRun.status.in_(("running", "paused")), GroupSearchRun.task_id.is_not(None)),
     ))
@@ -180,3 +271,36 @@ async def native_plan(db, preset, *, expand=False, limit=None):
                 for phrase in run.queries[run.position:]}
     return plan_phrases(preset.options, history, reserved, expand=expand, limit=limit,
                         outcomes=outcomes if expand else None)
+
+
+async def yield_model(db, preset_id, mode):
+    rows = await db.execute(select(
+        NativeSearchHistory.phrase_key, func.json_extract(NativeSearchHistory.metrics, "$.telegram.returned"),
+        NativeSearchHistory.new_groups, NativeSearchHistory.confirmed_new, NativeSearchHistory.completed_at,
+    ).where(NativeSearchHistory.preset_id == preset_id, NativeSearchHistory.mode == mode))
+    return YieldModel(rows.all())
+
+
+async def prune_queue(db, run, instant=None):
+    """Drop queued phrases of a continuous run whose pattern the statistics have retired.
+
+    Dropped phrases stay in the run's history with the reason; nothing is re-run or deleted.
+    """
+    if not run.filters.get(NATIVE_CONTINUOUS) or run.position >= len(run.queries):
+        return []
+    model = await yield_model(db, run.filters[AUTOMATIC_PRESET], mode_for(run.filters))
+    if instant:
+        model.instant = instant
+    tail = run.queries[run.position:]
+    keep = [phrase for phrase in tail if phrase.startswith("@") or model.retired(terms(phrase)) != "retired"]
+    if len(keep) == len(tail):
+        return []
+    dropped = [phrase for phrase in tail if phrase not in keep]
+    stamp = model.instant.isoformat()
+    run.queries = [*run.queries[:run.position], *keep]
+    run.counters = {**run.counters, "dropped_queries": [
+        *run.counters.get("dropped_queries", []),
+        *({"phrase": phrase, "reason": "retired_template", "template": template_of(terms(phrase)), "at": stamp}
+          for phrase in dropped),
+    ]}
+    return dropped

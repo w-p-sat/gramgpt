@@ -15,7 +15,9 @@ from parser_catalog import CATALOG, lookup_usernames, search as search_catalog
 from parser_dispatch import sqlite_busy
 from parser_telegram_load import ParserCoolingDown
 from parser_geography import country_key, group_country
-from parser_native_plan import NATIVE_BATCH_SIZE, backfill_native_history, mode_for, native_plan, store_phrase
+from parser_native_plan import (
+    NATIVE_BATCH_SIZE, backfill_native_history, mode_for, native_plan, prune_queue, store_phrase,
+)
 from parser_service import write_transaction
 from parser_targets import TARGET_GROUPS, TargetCriteria, assess
 from parser_web_search import WEB_DB, read_web_findings, verification_owners
@@ -224,6 +226,17 @@ async def latest_native_batch(db, preset_id):
     return selected[::-1]
 
 
+async def refill_continuous(db, run):
+    """Append the next adaptive batch to a continuous native run; False when none is left."""
+    preset = await db.get(GroupSearchPreset, run.filters[AUTOMATIC_PRESET]) if run.filters.get(NATIVE_CONTINUOUS) else None
+    if not preset or mode_for(preset.options) != mode_for(run.filters) or preset.options.get("target") != run.filters.get("target"):
+        return False
+    phrases, skipped, filtered = await native_plan(db, preset, expand=True, limit=NATIVE_BATCH_SIZE)
+    run.counters = {**run.counters, "skipped_queries": skipped, "filtered_queries": filtered}
+    run.queries = [*run.queries, *phrases]
+    return bool(phrases)
+
+
 def add_event(db, run, category):
     db.add(GroupSearchEvent(run_id=run.id, position=run.position, category=category, at=now().isoformat()))
 
@@ -342,6 +355,12 @@ class GroupDiscovery:
                 run.status, run.finished_at = "completed", timestamp.isoformat()
                 run.counters = {**run.counters, "waiting_reason": "no_new_queries"}
             elif task is None:
+                if await prune_queue(db, run, timestamp):
+                    add_event(db, run, "queries_dropped")
+                    if run.position >= len(run.queries) and not await refill_continuous(db, run):
+                        run.status, run.finished_at = "completed", timestamp.isoformat()
+                        run.counters = {**run.counters, "waiting_reason": "no_new_queries"}
+                        continue
                 try:
                     task = await self.coordinator._insert_task(
                         db, "group_search", None, chat_id=None, dedupe_key=None, settings=settings,
@@ -642,20 +661,8 @@ class GroupDiscovery:
         if coordinated:
             await store_phrase(db, run.filters[AUTOMATIC_PRESET], mode_for(run.filters), keyword,
                                counts["query_metrics"][str(position)]["at"], counts["query_metrics"][str(position)])
-        if run.position == len(run.queries):
-            preset = await db.get(GroupSearchPreset, run.filters[AUTOMATIC_PRESET]) if (
-                coordinated and run.filters.get(NATIVE_CONTINUOUS)
-            ) else None
-            phrases = []
-            if preset and mode_for(preset.options) == mode_for(run.filters):
-                current_target = preset.options.get("target")
-                if current_target == run.filters.get("target"):
-                    phrases, skipped, filtered = await native_plan(db, preset, expand=True, limit=NATIVE_BATCH_SIZE)
-                    run.counters = {**run.counters, "skipped_queries": skipped, "filtered_queries": filtered}
-            if phrases:
-                run.queries = [*run.queries, *phrases]
-            else:
-                run.status, run.finished_at = "completed", now().isoformat()
-                if run.filters.get(NATIVE_CONTINUOUS):
-                    run.counters = {**run.counters, "waiting_reason": "no_new_queries"}
+        if run.position == len(run.queries) and not (coordinated and await refill_continuous(db, run)):
+            run.status, run.finished_at = "completed", now().isoformat()
+            if run.filters.get(NATIVE_CONTINUOUS):
+                run.counters = {**run.counters, "waiting_reason": "no_new_queries"}
         await db.commit()
