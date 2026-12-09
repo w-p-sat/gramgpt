@@ -349,6 +349,31 @@ class LoadTests(IsolatedDatabase):
             client = parser_client(FakeClient())
         self.assertEqual(await client._call(None, GetDifferenceRequest(pts=1, date=START, qts=0)), "ok")
 
+    def test_capacity_follows_shared_interval(self):
+        from parser_telegram_load import parser_capacity
+        self.assertEqual(parser_capacity(None, START), 4)
+        slowed = ParserRpcState(account_id=0, penalty=2, last_flood_at=START)
+        self.assertEqual(parser_capacity(slowed, START), 1)
+
+    async def test_pacing_requeue_keeps_pooled_connection(self):
+        made = []
+
+        def factory():
+            made.append(FakeClient())
+            return made[-1]
+
+        try:
+            with parser_load_scope(self.sessions, 1, "verification", budget=50):
+                with self.assertRaises(ParserCoolingDown):
+                    async with pooled_parser_client("000002", factory):
+                        raise ParserCoolingDown(START)
+            with parser_load_scope(self.sessions, 1, "verification", budget=50):
+                async with pooled_parser_client("000002", factory):
+                    pass
+            self.assertEqual(len(made), 1)
+        finally:
+            await close_parser_clients()
+
     async def test_admission_holds_claims_while_shared_backlog_is_long(self):
         async with self.sessions() as db:
             db.add(ParserRpcState(account_id=0, penalty=0, next_at=START + ADMIT_BACKLOG + timedelta(seconds=1)))

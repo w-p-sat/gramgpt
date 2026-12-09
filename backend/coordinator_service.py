@@ -37,7 +37,10 @@ from parser_service import eligible_for_parser_task
 from group_discovery_models import GroupSearchRun
 from math import ceil
 from parser_dispatch import sqlite_busy
-from parser_telegram_load import PARSER_TASKS, ParserCoolingDown, dispatch_ready, parser_load_scope, seed_existing_cooldown
+from parser_telegram_load import (
+    PARSER_TASKS, TASK_BUDGET, ParserCoolingDown, ParserRpcState, dispatch_ready, parser_capacity, parser_load_scope,
+    seed_existing_cooldown,
+)
 
 
 TaskType = Literal["monitoring", "inbound", "sync", "publication", "ai_analysis", "parser_read", "group_search"]
@@ -381,9 +384,14 @@ class AccountCoordinator:
             )
         )
         if self.parser_rate_control:
-            # A shared Telegram pause blocks parser claims; concurrency itself stays unchanged.
+            # A shared Telegram pause blocks parser claims, and parser tasks in flight stay
+            # within what the shared rate serves inside their budget (verification included).
+            limit = parser_capacity(await db.get(ParserRpcState, 0), now)
+            in_flight = select(func.count()).select_from(busy_task).where(
+                busy_task.status == "running", busy_task.task_type.in_(PARSER_TASKS),
+            ).correlate(None).scalar_subquery()
             next_task = next_task.where(or_(
-                CoordinatorTask.task_type.not_in(PARSER_TASKS), dispatch_ready(now),
+                CoordinatorTask.task_type.not_in(PARSER_TASKS), and_(dispatch_ready(now), in_flight < limit),
             ))
         if task_types is not None:
             next_task = next_task.where(CoordinatorTask.task_type.in_(task_types))
@@ -790,7 +798,8 @@ class AccountCoordinator:
             try:
                 async with asyncio.timeout(65):
                     if self.parser_rate_control and task.task_type in PARSER_TASKS:
-                        with parser_load_scope(sessions, task.account_id, task.module or task.task_type, budget=50):
+                        with parser_load_scope(sessions, task.account_id, task.module or task.task_type,
+                                               budget=TASK_BUDGET.total_seconds()):
                             await handler(db, task)
                     else:
                         await handler(db, task)

@@ -29,6 +29,17 @@ Path(f"closed-{port}").write_text("ok")
 """
 
 
+CRASHING_SERVICE = FAKE_SERVICE.replace("""    while not marker.exists():
+        service.handle_request()""", """    crashed = Path(f"crashed-{port}")
+    served = 0
+    while not marker.exists():
+        service.handle_request()
+        served += 1
+        if served > 3 and not crashed.exists():
+            crashed.write_text("1")
+            sys.exit(3)""")
+
+
 class LocalServiceTests(unittest.TestCase):
     def test_detects_occupied_port(self):
         with socket.socket() as held:
@@ -73,3 +84,37 @@ class LocalServiceTests(unittest.TestCase):
                     acknowledgement = root / f"closed-{port}"
                     self.assertTrue(acknowledgement.exists())
                     acknowledgement.unlink()
+
+class WatchdogTests(unittest.TestCase):
+    def test_crashed_service_is_restarted_after_ready(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            fixture = root / "fixture.py"
+            fixture.write_text(CRASHING_SERVICE)
+            runtime = root / "runtime"
+            with socket.socket() as probe:
+                probe.bind((HOST, 0))
+                port = probe.getsockname()[1]
+            failures = []
+
+            def run():
+                try:
+                    supervise(runtime, [([sys.executable, str(fixture), str(port)], root)], {port: "/api/health"},
+                              startup_timeout=6, shutdown_timeout=4, watch_interval=0.2)
+                except Exception as exc:
+                    failures.append(exc)
+
+            thread = threading.Thread(target=run)
+            thread.start()
+            try:
+                deadline = time.monotonic() + 15
+                while not (root / f"crashed-{port}").exists() or not healthy(port, "/api/health"):
+                    self.assertLess(time.monotonic(), deadline, failures)
+                    time.sleep(0.1)
+                self.assertEqual(failures, [])
+            finally:
+                request_stop(runtime, timeout=6)
+                thread.join(timeout=6)
+            self.assertFalse(thread.is_alive())
+            self.assertEqual(failures, [])
+

@@ -20,6 +20,7 @@ from parser_catalog import CATALOG, iter_target_catalog, search as search_catalo
 from parser_exports import MEDIA_TYPES, csv_line, stream_xlsx
 from parser_service import write_transaction
 from parser_geography import group_country
+from parser_insights import register_inventory
 from parser_native_plan import NATIVE_BATCH_SIZE, mode_for, native_plan
 from parser_telegram_load import load_status
 from parser_targets import TARGET_GROUPS, TargetCriteria, assess
@@ -278,6 +279,8 @@ def group_discovery_router(get_db, web_path=None, *, get_settings=None):
                 items.append(entry)
         return items, counts
 
+    register_inventory(target_inventory)
+
     @router.get("/presets/{preset_id}/catalog")
     async def target_catalog(preset_id: int, db: DB,
                              view: Literal["target", "confirmed", "manual_access", "candidate", "review", "irrelevant", "rejected"] = "target",
@@ -423,6 +426,8 @@ def group_discovery_router(get_db, web_path=None, *, get_settings=None):
             running = [run for run in runs if run.status == "running"]
             if not await db.scalar(select(automation_allowed())):
                 wait_reason = "coordinator_paused"
+            elif all(run.counters.get("waiting_reason") == "no_new_queries" for run in running):
+                wait_reason = "no_new_queries"
             elif all(run.counters.get("retry_not_before", "") > instant.isoformat() for run in running):
                 wait_reason = "connection_retry"
             elif all([await db.scalar(select(account_restricted(run.account_id, instant.replace(tzinfo=None))))

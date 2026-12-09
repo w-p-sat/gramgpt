@@ -18,6 +18,12 @@ ROOT = Path(__file__).resolve().parents[1]
 RUNTIME = ROOT / "data" / "runtime"
 HOST = "127.0.0.1"
 HEALTH = {8000: "/api/health", 5173: "/"}
+# After start-up a crashed or hung service is restarted, at most this many times per window,
+# so a persistent fault stops the stack instead of looping forever.
+MAX_RESTARTS = 5
+RESTART_WINDOW = 1800
+HANG_TIMEOUT = 120
+WATCH_INTERVAL = 5
 
 
 @contextmanager
@@ -48,10 +54,10 @@ def check_ports(ports):
                 raise RuntimeError(f"Порт {port} зайнятий або недоступний") from exc
 
 
-def healthy(port, path):
+def healthy(port, path, timeout=1):
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     try:
-        with opener.open(f"http://{HOST}:{port}{path}", timeout=1) as response:
+        with opener.open(f"http://{HOST}:{port}{path}", timeout=timeout) as response:
             return 200 <= response.status < 300 and (
                 path != "/api/health" or json.load(response).get("status") == "healthy"
             )
@@ -59,17 +65,37 @@ def healthy(port, path):
         return False
 
 
-def supervise(runtime, services, readiness, startup_timeout=30, shutdown_timeout=25):
+def log(message):
+    print(time.strftime("%Y-%m-%d %H:%M:%S"), message, file=sys.stderr, flush=True)
+
+
+def stop_child(child, timeout):
+    try:
+        child.wait(timeout=max(0, timeout))
+    except subprocess.TimeoutExpired:
+        log("Час завершення вичерпано. Зупиняю дочірній процес")
+        child.kill()
+        child.wait()
+
+
+def supervise(runtime, services, readiness, startup_timeout=30, shutdown_timeout=25, hang_timeout=HANG_TIMEOUT,
+              watch_interval=WATCH_INTERVAL, max_restarts=MAX_RESTARTS):
     state = runtime / "active"
     with run_lock(runtime) as acquired:
         if not acquired:
-            raise RuntimeError("GramGPT уже запущено")
+            if all(healthy(port, path, timeout=3) for port, path in readiness.items()):
+                raise RuntimeError("GramGPT уже запущено і працює")
+            raise RuntimeError("GramGPT уже запущено, але сервіс не відповідає. Наглядач перезапустить його "
+                               "автоматично; якщо стан не зміниться за 3 хв, виконайте stop.ps1 і start.ps1")
         check_ports(readiness)
         marker = runtime / f"stop-{uuid4().hex}"
         pending = runtime / "active.pending"
         pending.write_text(marker.name, encoding="ascii")
         pending.replace(state)
         children = []
+        checks = list(readiness.items())
+        restarts = []
+        silent = {}
         try:
             for command, cwd in services:
                 if marker.exists():
@@ -77,14 +103,37 @@ def supervise(runtime, services, readiness, startup_timeout=30, shutdown_timeout
                 children.append(subprocess.Popen([*command, str(marker)], cwd=cwd))
             deadline = time.monotonic() + startup_timeout
             ready = False
+            watched = 0.0
             while not marker.exists():
-                if any(child.poll() is not None for child in children):
-                    raise RuntimeError("Один із процесів завершився. Перевірте журнал у консолі")
-                if not ready and all(healthy(port, path) for port, path in readiness.items()):
+                instant = time.monotonic()
+                for index, child in enumerate(children):
+                    if child.poll() is None:
+                        continue
+                    if not ready:
+                        raise RuntimeError("Один із процесів завершився. Перевірте журнал у консолі")
+                    restarts = [at for at in restarts if instant - at < RESTART_WINDOW]
+                    if len(restarts) >= max_restarts:
+                        raise RuntimeError("Процес повторно аварійно завершується. Автоматичні перезапуски "
+                                           "зупинено, перевірте журнал")
+                    restarts.append(instant)
+                    log(f"Процес {index + 1} завершився з кодом {child.returncode}. Перезапускаю")
+                    command, cwd = services[index]
+                    children[index] = subprocess.Popen([*command, str(marker)], cwd=cwd)
+                    silent.pop(index, None)
+                if not ready and all(healthy(port, path) for port, path in checks):
                     ready = True
                     print(f"GramGPT доступний на http://{HOST}:5173", flush=True)
-                if not ready and time.monotonic() >= deadline:
+                if not ready and instant >= deadline:
                     raise RuntimeError("Не пройдено перевірку готовності")
+                if ready and instant - watched >= watch_interval:
+                    watched = instant
+                    for index, (port, path) in enumerate(checks[:len(children)]):
+                        if healthy(port, path, timeout=3):
+                            silent.pop(index, None)
+                        elif instant - silent.setdefault(index, instant) > hang_timeout:
+                            log(f"Сервіс на порту {port} не відповідає {hang_timeout} с. Перезапускаю")
+                            children[index].kill()
+                            children[index].wait()
                 time.sleep(0.25)
         except KeyboardInterrupt:
             pass
@@ -92,12 +141,7 @@ def supervise(runtime, services, readiness, startup_timeout=30, shutdown_timeout
             marker.touch()
             deadline = time.monotonic() + shutdown_timeout
             for child in children:
-                try:
-                    child.wait(timeout=max(0, deadline - time.monotonic()))
-                except subprocess.TimeoutExpired:
-                    print("Час завершення вичерпано. Зупиняю дочірній процес", file=sys.stderr)
-                    child.kill()
-                    child.wait()
+                stop_child(child, deadline - time.monotonic())
             state.unlink(missing_ok=True)
             marker.unlink(missing_ok=True)
 

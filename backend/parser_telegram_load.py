@@ -21,6 +21,11 @@ ADMIT_BACKLOG = timedelta(seconds=4)
 RETENTION = timedelta(days=2)
 # Time an RPC itself may take after its slot, kept free inside the task budget.
 RPC_MARGIN = timedelta(seconds=10)
+# Time budget of one parser task and the paced requests a typical task needs (resolve or
+# search, then full metadata, plus one spare). Together with the current shared interval they
+# bound how many parser tasks can run at once without returning each other to the queue.
+TASK_BUDGET = timedelta(seconds=50)
+RPC_PER_TASK = 3
 # Telethon's own session bookkeeping on every connection. They are counted, not paced:
 # pacing them made each task wait for several 9 s slots before its first search.
 SESSION_METHODS = frozenset({"GetStateRequest", "GetDifferenceRequest"})
@@ -74,6 +79,16 @@ def dispatch_ready(now, *, admit=True):
     if admit:
         busy = or_(busy, ParserRpcState.next_at > now + ADMIT_BACKLOG)
     return ~select(ParserRpcState.account_id).where(ParserRpcState.account_id == 0, busy).correlate(None).exists()
+
+
+def parser_capacity(state, instant):
+    """Parser tasks the shared rate can serve at once within their time budget.
+
+    Running more only makes them wait for each other's slots until their budget runs out;
+    every return to the queue then repeats the connection and the requests already made.
+    """
+    interval = BASE_GLOBAL * (1 + remaining_penalty(state, instant))
+    return max(1, int((TASK_BUDGET - RPC_MARGIN).total_seconds() // (interval * RPC_PER_TASK)))
 
 
 async def apply_cooldown(db, account_id, until, instant):
@@ -248,7 +263,7 @@ def parser_client(client):
 # One reusable connection per parser account. Reconnecting cost 3-4 Telethon bookkeeping
 # requests (getState, getDifference, getUsers) per task. Borrowing is exclusive: callers hold
 # the per-account lock of guarded_telegram_read, and an idle client closes after POOL_IDLE.
-POOL_IDLE = 45
+POOL_IDLE = 300
 _pool = {}
 
 
@@ -286,6 +301,10 @@ async def pooled_parser_client(phone, factory):
     try:
         yield client
         reusable = _scope.get() is not None
+    except ParserCoolingDown:
+        # Returned to the queue by pacing, not by Telegram: the connection stays valid.
+        reusable = _scope.get() is not None
+        raise
     finally:
         if reusable and client.is_connected():
             loop = asyncio.get_running_loop()

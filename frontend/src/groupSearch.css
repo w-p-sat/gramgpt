@@ -70,3 +70,8 @@
 @media (max-width: 850px) {
   .group-search-columns { grid-template-columns: minmax(0, 1fr); }
 }
+.group-search-health { list-style: none; margin: .4rem 0; padding: 0; display: grid; gap: .3rem; }
+.group-search-health li { padding: .35rem .5rem; border: 1px solid var(--search-line); border-left-width: 3px; border-radius: .35rem; }
+.group-search-health li[data-level="error"] { border-left-color: #e06c75; }
+.group-search-health li[data-level="warning"] { border-left-color: #e5c07b; }
+.group-search-health li[data-level="info"], .group-search-health li[data-level="ok"] { border-left-color: var(--search-accent); }

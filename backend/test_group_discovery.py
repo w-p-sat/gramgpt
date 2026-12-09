@@ -120,7 +120,11 @@ class GroupDiscoveryTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(progress["history_queries"], 4)
                 calls = [call.kwargs["query"] for call in self.search.await_args_list]
                 self.assertEqual(len(calls), len(set(calls)))
-                self.assertEqual((await self.api(client, "POST", route, 201)).json()["status"], "waiting")
+                # The exhausted continuous search stays active and waits for new data instead of
+                # ending; starting it again returns the same waiting run and replays nothing.
+                again = (await self.api(client, "POST", route, 201)).json()
+                self.assertEqual(again["status"], "running")
+                self.assertEqual(progress["status"], "running")
                 self.assertEqual(self.search.await_count, 4)
 
     async def test_native_history_survives_reload_skips_claims_and_expands(self):
@@ -982,22 +986,34 @@ class GroupDiscoveryTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((await self.api(client, "GET", "/runs")).json()[0]["status"], "stopped")
             self.search.assert_not_awaited()
 
-    async def test_restart_quarantines_incomplete_runs_until_explicit_resume(self):
+    async def test_restart_continues_running_searches_and_keeps_manual_pauses(self):
+        from group_discovery_models import SEARCH_BOT
+
         async with self.backend(automation_on=False) as (client, _):
             await self.seed()
             async with self.sessions() as db:
-                db.add(GroupSearchRun(account_id=1, queries=["перший", "другий"], filters={},
+                db.add(GroupSearchRun(id=1, account_id=1, queries=["перший", "другий"], filters={},
                                      status="running", position=1, started_at=now().isoformat(), counters={}))
+                db.add(GroupSearchRun(id=2, account_id=1, queries=["третій"], filters={},
+                                     status="paused", position=0, started_at=now().isoformat(), counters={}))
+                db.add(GroupSearchRun(id=3, account_id=1, queries=["бот"], filters={SEARCH_BOT: 1},
+                                     status="running", position=0, started_at=now().isoformat(), counters={}))
                 await db.commit()
         async with self.backend(automation_on=False) as (client, _):
             self.search.assert_not_awaited()
-            rows = (await self.api(client, "GET", "/runs")).json()
-            self.assertEqual((rows[0]["position"], rows[0]["status"]), (1, "paused"))
-            run_id = rows[0]["id"]
+            rows = {row["id"]: row for row in (await self.api(client, "GET", "/runs")).json()}
+            # A search the user left running continues from its position; a manual pause stays;
+            # a manual @en_SearchBot run, which spends the bot's limited searches, waits for the user.
+            self.assertEqual((rows[1]["position"], rows[1]["status"]), (1, "running"))
+            self.assertEqual(rows[2]["status"], "paused")
+            self.assertEqual(rows[3]["status"], "paused")
+            run_id = 1
+            await self.api(client, "POST", f"/runs/{run_id}/pause")
             await self.api(client, "POST", f"/runs/{run_id}/resume")
             await self.api(client, "POST", f"/runs/{run_id}/pause")
             await self.api(client, "POST", f"/runs/{run_id}/stop")
-            self.assertEqual((await self.api(client, "GET", "/runs")).json()[0]["status"], "stopped")
+            final = {row["id"]: row["status"] for row in (await self.api(client, "GET", "/runs")).json()}
+            self.assertEqual(final[run_id], "stopped")
             self.search.assert_not_awaited()
 
     async def test_floodwait_holds_the_same_account_and_persists_event(self):
@@ -1413,7 +1429,10 @@ class GroupDiscoveryTests(unittest.IsolatedAsyncioTestCase):
                             await asyncio.gather(*(execute(task) for task in tasks))
                     await reconcile(self.sessions, web, self.catalog)
                     elapsed = perf_counter() - start
-                    self.assertEqual(claimed, min(count, settings["task_concurrency"]))
+                    # Parser tasks in flight are bounded by what the shared Telegram pace serves
+                    # within one task's budget; more would only return each other to the queue.
+                    from parser_telegram_load import parser_capacity
+                    self.assertEqual(claimed, min(count, settings["task_concurrency"], parser_capacity(None, now())))
                     self.assertGreaterEqual(peak, min(count, 2))
                     self.assertLessEqual(peak, claimed)
                     self.assertEqual(set(seen.values()), set(pool))

@@ -6,8 +6,8 @@ from sqlalchemy import func, or_, select
 from sqlalchemy.dialects.sqlite import insert
 
 from group_discovery_models import (
-    AUTOMATIC_PRESET, NATIVE_BATCH, NATIVE_CONTINUOUS, SEARCH_BOT, WEB_VERIFICATION, GroupSearchRun,
-    NativeSearchHistory,
+    AUTOMATIC_PRESET, NATIVE_BATCH, NATIVE_CONTINUOUS, SEARCH_BOT, WEB_VERIFICATION, CatalogLedger, DiscoveredGroup,
+    GroupSearchRun, NativeSearchHistory,
 )
 from parser_geography import country_key, infer_country, mentioned_countries
 from parser_query_expansion import MAX_GENERATED_WORDS, redundant_country_suffix, variants
@@ -28,9 +28,58 @@ EXPLORE_TRIALS = 3
 TEMPLATE_WEIGHT = 2
 
 
+# Learned vocabulary: words that recur in confirmed target groups' titles far more than in
+# the other checked groups become new search seeds, so the preset grows without manual keywords.
+LEARNED_MIN_TARGETS = 3
+LEARNED_PRECISION = 0.5
+LEARNED_LIMIT = 12
+GENERIC_WORDS = {
+    "чат", "чати", "чаты", "група", "группа", "групи", "группы", "chat", "group", "grupa", "czat", "community",
+    "канал", "channel", "official", "офіційний", "официальный", "новини", "новости", "news", "telegram", "tg",
+    "для", "and", "the", "або", "или", "наш", "наша", "наші", "наши", "всех", "всіх", "только", "тільки",
+}
+
+
+def canonical(key):
+    """Phrases with the same words in another order return the same Telegram results."""
+    return " ".join(sorted(set(key.split())))
+
+
+def learned_terms(target_titles, other_titles, known=(), stop_words=(), limit=LEARNED_LIMIT):
+    """Words typical of confirmed targets: frequent there, rare among rejected groups."""
+    def words(title):
+        return {word for word in terms(title).split()
+                if len(word) >= 4 and word.isalpha() and word not in GENERIC_WORDS and not mentioned_countries(word)}
+
+    hits, misses = {}, {}
+    for title in target_titles:
+        for word in words(title):
+            hits[word] = hits.get(word, 0) + 1
+    for title in other_titles:
+        for word in words(title):
+            misses[word] = misses.get(word, 0) + 1
+    blocked = {terms(word) for word in stop_words}
+    known = {word for phrase in known for word in terms(phrase).split()}
+    ranked = []
+    for word, count in hits.items():
+        precision = count / (count + misses.get(word, 0))
+        if count >= LEARNED_MIN_TARGETS and precision >= LEARNED_PRECISION and word not in known and word not in blocked:
+            ranked.append((count * precision, word))
+    return [word for _, word in sorted(ranked, reverse=True)[:limit]]
+
+
 def template_of(key):
     """The search pattern of a phrase: its words without place names ("pesel ukr" for "pesel ukr radom")."""
-    return " ".join(word for word in key.split() if not mentioned_countries(word))
+    words = key.split()
+    kept, index = [], 0
+    while index < len(words):
+        if index + 1 < len(words) and mentioned_countries(f"{words[index]} {words[index + 1]}")                 and not mentioned_countries(words[index]) and not mentioned_countries(words[index + 1]):
+            index += 2  # a two-word place such as "zielona góra"
+            continue
+        if not mentioned_countries(words[index]):
+            kept.append(words[index])
+        index += 1
+    return " ".join(kept)
 
 
 def gain_of(returned, new, confirmed):
@@ -202,13 +251,14 @@ def adaptive_batch(selected, model, limit):
     return [*batch[:limit], *explore], len(selected) - len(candidates)
 
 
-def plan_phrases(options, history, reserved, *, expand, limit=None, outcomes=None, instant=None):
+def plan_phrases(options, history, reserved, *, expand, limit=None, outcomes=None, instant=None, learned=()):
     target_data = options.get("target")
     target = TargetCriteria.model_validate(target_data) if target_data else None
     base = options["queries"]
     allowed = {country_key(country) for country in target.countries} if target else set()
     blocked_words = [*(target.stop_words if target else []), *options.get("filters", {}).get("stop_words", "").split(",")]
-    seen = set(reserved)
+    seen = {canonical(key) for key in reserved}
+    executed = {canonical(key) for key in history}
     selected = []
     # Long preset phrases rarely match short group titles: run them after the short ones.
     deferred = []
@@ -216,17 +266,18 @@ def plan_phrases(options, history, reserved, *, expand, limit=None, outcomes=Non
     filtered = 0
 
     vocabulary = dict.fromkeys([*target.keywords, *(term for words in target.categories.values() for term in words)]) if target else {}
-    seeds = sorted(vocabulary or base, key=lambda query: -history.get(terms(query), 0))
+    seeds = [*sorted(vocabulary or base, key=lambda query: -history.get(terms(query), 0)),
+             *(word for word in learned if word not in vocabulary)]
     generated = ((variant, True) for seed in seeds for variant in variants(seed, target)) if target and expand else ()
     for phrase, discovered in chain(((phrase, False) for phrase in base), generated):
         phrase = " ".join(phrase.split())[:160].rstrip()
         key = terms(phrase)
         if not key or phrase.startswith("@"):
             continue
-        if key in history or key in seen:
+        if key in history or canonical(key) in executed or canonical(key) in seen:
             skipped += 1
             continue
-        seen.add(key)
+        seen.add(canonical(key))
         long = len(key.split()) > MAX_GENERATED_WORDS
         if discovered and long:
             filtered += 1
@@ -269,8 +320,22 @@ async def native_plan(db, preset, *, expand=False, limit=None):
     ))
     reserved = {terms(phrase) for run in active if mode_for(run.filters) == mode
                 for phrase in run.queries[run.position:]}
+    learned = await preset_learned_terms(db, preset) if expand else ()
     return plan_phrases(preset.options, history, reserved, expand=expand, limit=limit,
-                        outcomes=outcomes if expand else None)
+                        outcomes=outcomes if expand else None, learned=learned)
+
+
+async def preset_learned_terms(db, preset):
+    target_ids = select(CatalogLedger.telegram_id).where(
+        CatalogLedger.preset_id == preset.id, CatalogLedger.telegram_id.is_not(None))
+    targets = list(await db.scalars(select(DiscoveredGroup.title).where(DiscoveredGroup.id.in_(target_ids))))
+    if len(targets) < LEARNED_MIN_TARGETS:
+        return []
+    others = list(await db.scalars(select(DiscoveredGroup.title).where(DiscoveredGroup.id.not_in(target_ids))))
+    target = preset.options.get("target") or {}
+    known = [*preset.options.get("queries", []), *target.get("keywords", []),
+             *(word for words in target.get("categories", {}).values() for word in words)]
+    return learned_terms(targets, others, known, target.get("stop_words", []))
 
 
 async def yield_model(db, preset_id, mode):

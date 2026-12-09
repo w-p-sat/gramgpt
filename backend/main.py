@@ -35,7 +35,9 @@ from group_discovery_api import group_discovery_router
 from group_discovery_service import GroupDiscovery
 from parser_catalog_sources import auto_refresh
 from parser_source_api import router as parser_source_router, worker as parser_source_worker
+from parser_insights import insights_router, parser_health_worker
 from parser_web_api import router as parser_web_router, worker as parser_web_worker
+from parser_web_search import WEB_DB as PARSER_WEB_DB
 from mailing_api import mailing_router
 from account_dashboard import account_dashboard_router, account_rows
 from parser_service import ParserService
@@ -196,7 +198,9 @@ async def lifespan(app: FastAPI):
                 except CoordinatorAlreadyRunning:
                     delayed_start = asyncio.create_task(start_after_stale_lease())
             try:
-                yield
+                async with parser_health_worker(AsyncSessionLocal, account_coordinator, autostart_allowed,
+                                                PARSER_WEB_DB):
+                    yield
             finally:
                 if delayed_start is not None:
                     delayed_start.cancel()
@@ -254,6 +258,7 @@ async def get_db():
 app.include_router(vacancy_router(get_db))
 app.include_router(parser_router(get_db))
 app.include_router(group_discovery_router(get_db, get_settings=account_coordinator.get_settings))
+app.include_router(insights_router(get_db, PARSER_WEB_DB, account_coordinator))
 app.include_router(parser_source_router(sessions=lambda: AsyncSessionLocal()))
 app.include_router(parser_web_router(sessions=lambda: AsyncSessionLocal(),
                                      dispatch_ready=lambda: account_coordinator.dispatch_running))

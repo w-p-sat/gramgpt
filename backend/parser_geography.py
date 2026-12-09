@@ -22,6 +22,31 @@ COUNTRY_NAMES = {
     "RU": "Росія Росії Росію Россия России Россию Расія Расіі Russia Rossiya Rosiya",
     "KZ": "Казахстан Казахстані Казахстане Қазақстан Kazakhstan Qazaqstan",
     "TH": "Таїланд Таїланді Таиланд Таиланде Тайланд Тайланде Thailand",
+    "GE": "Грузія Грузії Грузия Грузии Georgia Sakartvelo",
+    "IL": "Ізраїль Ізраїлі Израиль Израиле Israel",
+    "VN": "В'єтнам В’єтнам Вʼєтнам Вьетнам Вьетнаме Vietnam",
+    "ID": "Індонезія Індонезії Индонезия Индонезии Indonesia",
+    "RS": "Сербія Сербії Сербия Сербии Serbia Srbija",
+    "TR": "Туреччина Туреччині Турция Турции Turkey Türkiye",
+    "AE": "ОАЕ ОАЭ Емірати Эмираты UAE",
+    "CY": "Кіпр Кіпрі Кипр Кипре Cyprus",
+    "ME": "Чорногорія Чорногорії Черногория Черногории Montenegro",
+    "BG": "Болгарія Болгарії Болгария Болгарии Bulgaria",
+    "PT": "Португалія Португалії Португалия Португалии Portugal",
+    "LV": "Латвія Латвії Латвия Латвии Latvia Latvija",
+    "EE": "Естонія Естонії Эстония Эстонии Estonia Eesti",
+    "MD": "Молдова Молдові Молдове Молдавия Moldova",
+    "AM": "Вірменія Вірменії Армения Армении Armenia",
+    "AZ": "Азербайджан Азербайджані Азербайджане Azerbaijan",
+    "AT": "Австрія Австрії Австрия Австрии Austria Österreich",
+    "SK": "Словаччина Словаччині Словакия Словакии Slovakia Slovensko",
+    "SE": "Швеція Швеції Швеция Швеции Sweden Sverige",
+    "FI": "Фінляндія Фінляндії Финляндия Финляндии Finland Suomi",
+    "IE": "Ірландія Ірландії Ирландия Ирландии Ireland",
+    "BE": "Бельгія Бельгії Бельгия Бельгии Belgium",
+    "GR": "Греція Греції Греция Греции Greece",
+    "UZ": "Узбекистан Узбекистані Узбекистане Uzbekistan",
+    "KG": "Киргизстан Кыргызстан Киргизия Kyrgyzstan",
 }
 
 POLISH_CITIES = """
@@ -29,7 +54,7 @@ Warszawa Warsaw Варшава Варшаві Варшаве Варшавы Ва
 Wrocław Wroclaw Вроцлав Вроцлаві Вроцлаве Уроцлаў Вроцлаў Vrotslav Vroclav Wroclav Breslau
 Kraków Krakow Cracow Краків Кракові Краков Кракове Кракаў Krakiv Krakov
 Poznań Познань Познані Познани
-Gdańsk Гданськ Гданську Гданьск Гданьске Hdansk Danzig
+Gdańsk Гданськ Гданську Гданьськ Гданьську Гданьск Гданьске Hdansk Danzig
 Łódź Лодзь Лодзі Лодзи Lodzh
 Katowice Катовіце Катовице Катавіцэ Katovitse Katovice
 Lublin Люблін Любліні Люблин Люблине Liublin Lyublin
@@ -74,7 +99,85 @@ _COUNTRIES = {
     for alias in (names.split("|") if "|" in names else names.split())
 }
 _COUNTRIES.update({"united kingdom": "GB", "great britain": "GB"})
-_PL_CITIES = {geographic_text(word) for word in POLISH_CITIES.split()}
+_PL_CITIES = {geographic_text(word.replace("_", " ")) for word in POLISH_CITIES.split()}
+
+# Major cities of other countries. They decide a group's country only when its metadata
+# names no country and no Polish city, so existing classifications never change.
+WORLD_CITIES = {
+    "UA": "Київ Киев Kyiv Kiev Харків Харьков Kharkiv Одеса Одесса Odesa Odessa Львів Львов Lviv Дніпро Днепр Dnipro "
+          "Запоріжжя Запорожье Вінниця Винница Полтава Чернігів Чернигов Житомир Рівне Тернопіль Тернополь "
+          "Луцьк Луцк Ужгород Чернівці Черновцы Миколаїв Николаев Херсон Кропивницький Черкаси Черкассы",
+    "BY": "Мінськ Минск Minsk Гомель Брест Гродно Гродна Вітебськ Витебск Віцебск Могилев Магілёў Бобруйск",
+    "RU": "Москва Москве Москвы Moscow Петербург СПб Питер Новосибирск Екатеринбург Казань Самара Омск Челябинск "
+          "Ростов Уфа Красноярск Пермь Воронеж Волгоград Краснодар Саратов Тюмень Ижевск Барнаул Иркутск "
+          "Ярославль Калининград Сочи Тула Курск Энгельс Липецк Пенза Рязань Хабаровск Владивосток Ставрополь "
+          "Махачкала Томск Оренбург Кемерово Набережные_Челны Нижний_Новгород",
+    "GE": "Тбілісі Тбилиси Tbilisi Батумі Батуми Batumi Кутаїсі Кутаиси",
+    "IL": "Тель-Авів Тель-Авив Хайфа Ашдод Нетанья Ришон Иерусалим Єрусалим",
+    "VN": "Нячанг Nha_Trang Дананг Danang Хошимін Хошимин Ханой Hanoi Фукуок",
+    "TH": "Пхукет Phuket Паттайя Pattaya Бангкок Bangkok Самуи Чиангмай",
+    "ID": "Балі Bali Джакарта",
+    "RS": "Белград Београд Belgrade Нови_Сад Novi_Sad",
+    "TR": "Стамбул Istanbul Анталья Анталия Antalya Аланья Алания Alanya Анкара Измир Мерсин",
+    "AE": "Дубай Дубаї Dubai Абу-Дабі Абу-Даби Шарджа",
+    "KZ": "Алмати Алматы Almaty Астана Astana Шымкент Караганда",
+    "DE": "Берлін Берлин Berlin Мюнхен München Munich Гамбург Hamburg Франкфурт Кельн Дюссельдорф",
+    "CZ": "Прага Praha Prague Брно Brno Острава",
+    "LT": "Вільнюс Вильнюс Vilnius Каунас Kaunas Клайпеда",
+    "LV": "Рига Rīga Riga Даугавпилс",
+    "EE": "Таллін Таллин Tallinn Тарту",
+    "MD": "Кишинів Кишинев Chișinău Chisinau Тирасполь",
+    "AM": "Єреван Ереван Yerevan",
+    "AZ": "Баку Baku",
+    "CY": "Лімасол Лимассол Limassol Ларнака Пафос",
+    "ME": "Будва Budva Подгорица Тиват",
+    "BG": "Софія София Sofia Варна Varna Бургас",
+    "PT": "Лісабон Лиссабон Lisbon Порту",
+    "ES": "Мадрид Барселона Barcelona Валенсія Валенсия Аликанте Малага",
+    "IT": "Рим Мілан Милан Milano Неаполь",
+    "FR": "Париж Paris Ліон Лион Марсель Ницца",
+    "GB": "Лондон London Манчестер",
+    "US": "Нью-Йорк Нью-Йорку Чикаго Майами Лос-Анджелес",
+    "CA": "Торонто Toronto Ванкувер Монреаль",
+    "NL": "Амстердам Amsterdam Роттердам",
+    "AT": "Відень Вена Wien Vienna",
+    "SK": "Братислава Bratislava Кошице",
+    "UZ": "Ташкент Tashkent Самарканд",
+    "KG": "Бішкек Бишкек Bishkek",
+}
+_WORLD_CITIES = {geographic_text(word.replace("_", " ")): code for code, words in WORLD_CITIES.items()
+                 for word in words.split()}
+# Case endings of Ukrainian, Russian, Belarusian and Polish place names ("Гданську", "Wrocławiu").
+_ENDINGS = {"", "а", "я", "у", "ю", "і", "и", "е", "ы", "ом", "ем", "ой", "ою", "ей", "ові", "ах",
+            "a", "u", "i", "e", "y", "ie", "iu", "em", "iem", "ia", "ach"}
+
+
+# Names that are also common words when inflected ("рівні" = equal).
+_EXACT_ONLY = {"рівне", "вена", "казань", "рим", "порту"}
+
+
+def _stems(names):
+    stems = {}
+    for name, code in names.items():
+        if " " in name or "-" in name or name in _EXACT_ONLY:
+            continue
+        stem = name[:-1] if name[-1] in "аяоеиыуюіїьйaeiouy" else name
+        for value in (stem, name[:-2] + "ов" if name.endswith("ів") else None):
+            if value and len(value) >= 4:
+                stems.setdefault(value, code)
+    return stems
+
+
+_PL_STEMS = _stems(dict.fromkeys(_PL_CITIES, "PL"))
+_WORLD_STEMS = _stems(_WORLD_CITIES)
+
+
+def _inflected(token, stems):
+    for cut in range(0, 4):
+        stem = token[:len(token) - cut] if cut else token
+        if stem in stems and token[len(stem):] in _ENDINGS:
+            return stems[stem]
+    return None
 
 
 def country_key(value):
@@ -90,10 +193,16 @@ def country_key(value):
 @lru_cache(maxsize=8192)
 def mentioned_countries(*fields):
     text = " " + geographic_text(" ".join(field or "" for field in fields)) + " "
+    tokens = text.split()
     countries = {code for alias, code in _COUNTRIES.items() if f" {alias} " in text}
-    if any(f" {city} " in text for city in _PL_CITIES):
+    if any(f" {city} " in text for city in _PL_CITIES) or any(_inflected(token, _PL_STEMS) for token in tokens):
         countries.add("PL")
-    return frozenset(countries)
+    if countries:
+        return frozenset(countries)
+    # Weaker evidence: a city of another country, used only when nothing above matched.
+    cities = {code for name, code in _WORLD_CITIES.items() if " " in name and f" {name} " in text}
+    cities.update(code for token in tokens if (code := _WORLD_CITIES.get(token) or _inflected(token, _WORLD_STEMS)))
+    return frozenset(cities)
 
 
 def infer_country(*fields):

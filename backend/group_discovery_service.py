@@ -226,6 +226,21 @@ async def latest_native_batch(db, preset_id):
     return selected[::-1]
 
 
+DATA_WAIT = timedelta(minutes=30)
+
+
+def wait_for_data(run, instant):
+    """A continuous search with nothing promising left waits for new data instead of ending:
+    new confirmed groups, a retired pattern due for its retest, or an edited preset."""
+    run.counters = {**run.counters, "waiting_reason": "no_new_queries",
+                    "retry_not_before": (instant + DATA_WAIT).isoformat()}
+
+
+def resume_after_data(run):
+    run.counters = {key: value for key, value in run.counters.items()
+                    if key not in {"waiting_reason", "retry_not_before"}}
+
+
 async def refill_continuous(db, run):
     """Append the next adaptive batch to a continuous native run; False when none is left."""
     preset = await db.get(GroupSearchPreset, run.filters[AUTOMATIC_PRESET]) if run.filters.get(NATIVE_CONTINUOUS) else None
@@ -272,8 +287,11 @@ class GroupDiscovery:
 
     async def recover(self, db):
         await backfill_native_history(db)
+        # Native searches the user left running continue after a restart; only manual
+        # @en_SearchBot runs, which spend the bot's limited searches, wait for the user again.
         recovered = await db.scalars(update(GroupSearchRun).where(
             GroupSearchRun.status == "running",
+            func.json_extract(GroupSearchRun.filters, "$." + SEARCH_BOT).is_not(None),
             ~recoverable_parser_retry(),
             func.coalesce(func.json_extract(GroupSearchRun.filters, "$._bot_use_settings"), False).is_(False),
             func.coalesce(func.json_extract(GroupSearchRun.filters, "$._bot_schedule.enabled"), False).is_(False),
@@ -352,14 +370,20 @@ class GroupDiscovery:
                         run.status = "paused"
                 run.task_id = None
             elif task is None and run.position >= len(run.queries):
+                if run.filters.get(NATIVE_CONTINUOUS) and run.filters.get(AUTOMATIC_PRESET):
+                    if await refill_continuous(db, run):
+                        resume_after_data(run)
+                        add_event(db, run, "queries_refilled")
+                    else:
+                        wait_for_data(run, timestamp)
+                    continue
                 run.status, run.finished_at = "completed", timestamp.isoformat()
                 run.counters = {**run.counters, "waiting_reason": "no_new_queries"}
             elif task is None:
                 if await prune_queue(db, run, timestamp):
                     add_event(db, run, "queries_dropped")
                     if run.position >= len(run.queries) and not await refill_continuous(db, run):
-                        run.status, run.finished_at = "completed", timestamp.isoformat()
-                        run.counters = {**run.counters, "waiting_reason": "no_new_queries"}
+                        wait_for_data(run, timestamp)
                         continue
                 try:
                     task = await self.coordinator._insert_task(
@@ -662,7 +686,8 @@ class GroupDiscovery:
             await store_phrase(db, run.filters[AUTOMATIC_PRESET], mode_for(run.filters), keyword,
                                counts["query_metrics"][str(position)]["at"], counts["query_metrics"][str(position)])
         if run.position == len(run.queries) and not (coordinated and await refill_continuous(db, run)):
-            run.status, run.finished_at = "completed", now().isoformat()
-            if run.filters.get(NATIVE_CONTINUOUS):
-                run.counters = {**run.counters, "waiting_reason": "no_new_queries"}
+            if coordinated and run.filters.get(NATIVE_CONTINUOUS):
+                wait_for_data(run, now())
+            else:
+                run.status, run.finished_at = "completed", now().isoformat()
         await db.commit()

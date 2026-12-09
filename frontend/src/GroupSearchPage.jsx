@@ -68,6 +68,77 @@ function TelegramLoad({ request, revision }) {
       <dd>{time} · до {dateLabel(data.cooldown_until)}</dd></div>}
   </dl>
 }
+const strategyLabels = { running: 'Виконується', waiting: 'Очікує нових даних', paused: 'На паузі', idle: 'Не запущено' }
+const templateStates = { active: 'Активний', exploring: 'Тестується', retired: 'Вимкнено як нерезультативний',
+  retest: 'Повторна перевірка' }
+const sourceStates = { ready: 'Готове', running: 'Виконується', error: 'Помилка, пауза до повтору', local_quota: 'Ліміт вичерпано',
+  low_yield: 'Низька результативність', disabled: 'Вимкнено', unavailable: 'Недоступне' }
+const healthLevels = { error: 'Несправність', warning: 'Попередження', info: 'Інформація' }
+const healthKinds = { technical: 'технічна причина', natural: 'природне вичерпання', external: 'зовнішнє обмеження',
+  manual: 'ручне налаштування' }
+const reasonLabels = { telegram_broadcast_channel: 'Канал, не група', target_country: 'Інша країна',
+  target_keywords: 'Немає ключових слів', target_stop_word: 'Стоп-слово', telegram_username_unavailable: 'Ім’я недоступне',
+  target_members: 'Кількість учасників', telegram_profile: 'Профіль, не група', target_country_unknown: 'Країну не визначено' }
+const localInput = value => value ? new Date(value.getTime() - value.getTimezoneOffset() * 60000).toISOString().slice(0, 16) : ''
+
+function ParserInsights({ request, revision, presetId, verification }) {
+  const [since, setSince] = useState(() => localInput(new Date(Date.now() - 86400000)))
+  const [until, setUntil] = useState('')
+  const query = { since: since ? new Date(since).toISOString() : undefined, until: until ? new Date(until).toISOString() : undefined }
+  const { data } = useData(request, route(`${root}/presets/${presetId}/insights`, query), revision, 30000)
+  if (!data) return null
+  const { growth, native, strategy, sources, health } = data
+  const problems = health.filter(item => item.level !== 'info')
+  return <details open={problems.length > 0}>
+    <summary>Аналітика і самодіагностика · {problems.length ? `${problems.length} проблем` : 'проблем не виявлено'}</summary>
+    <ul className="group-search-health">
+      {health.length ? health.map(item => <li key={item.code + (item.source ?? '')} data-level={item.level}>
+        <strong>{healthLevels[item.level]}</strong> · {item.message} <small>({healthKinds[item.kind] ?? item.kind})</small>
+        {item.until && <small> · до {dateLabel(item.until)}</small>}
+        {item.action && <div><small>Дія: {item.action}</small></div>}
+      </li>) : <li data-level="ok">Проблем не виявлено{data.checked_at && ` · перевірено ${dateLabel(data.checked_at)}`}</li>}
+    </ul>
+    <div className="group-search-row">
+      <Field label="Період з"><input type="datetime-local" value={since} onChange={event => setSince(event.target.value)} /></Field>
+      <Field label="по"><input type="datetime-local" value={until} onChange={event => setUntil(event.target.value)} /></Field>
+    </div>
+    <dl className="group-search-metrics">
+      <div><dt>Нові цільові групи</dt><dd>{growth.m15} · {growth.h1} · {growth.h24}</dd><small>за 15 хв · 1 год · 24 год</small></div>
+      <div><dt>За вибраний період</dt><dd>{growth.period ?? '—'}</dd><small>{growth.period_per_hour ?? '—'} груп/год</small></div>
+      <div><dt>Цільовий каталог</dt><dd>{growth.total}</dd>
+        <small>{growth.last_entered_at ? `останнє поповнення ${dateLabel(growth.last_entered_at)}` : 'нових поповнень ще немає'}</small></div>
+      <div><dt>Пошукові фрази за годину</dt><dd>{native.h1.phrases}</dd>
+        <small>{native.h1.productive} результативних · {native.h1.empty} без результату · {native.h1.confirmed_new} нових груп</small></div>
+      <div><dt>Фрази за період</dt><dd>{native.period.phrases}</dd>
+        <small>{native.period.productive} результативних · {native.period.empty} без результату · {native.period.confirmed_new} нових груп</small></div>
+      <div><dt>Стратегія пошуку</dt><dd>{strategyLabels[strategy.state] ?? strategy.state}</dd>
+        <small>{strategy.remaining} у черзі · {strategy.skipped_repeats} повторів пропущено · {strategy.dropped} нерезультативних прибрано</small></div>
+      <div><dt>Шаблони</dt><dd>{strategy.active} · {strategy.exploring} · {strategy.retired}</dd>
+        <small>активні · тестуються · вимкнені після {strategy.retire_after} спроб без нових груп</small></div>
+      <div><dt>Запити Telegram/хв</dt><dd>{data.load.rpc_per_minute}</dd>
+        <small>пошук {data.load.by_lane.native ?? 0} · перевірка {data.load.by_lane.verification ?? 0} · службові {data.load.session_calls_per_minute}</small></div>
+      {verification && <div><dt>Черга перевірки</dt><dd>{verification.queued}</dd>
+        <small>{verification.eligible_queued} готові · акаунти {verification.accounts?.active ?? 0} активні, {verification.accounts?.waiting ?? 0} очікують, {verification.accounts?.restricted ?? 0} обмежені</small></div>}
+    </dl>
+    {strategy.learned_terms.length > 0 && <p>Слова, вивчені з підтверджених груп: {strategy.learned_terms.join(', ')}</p>}
+    <div className="group-search-table"><table>
+      <thead><tr><th>Шаблон</th><th>Спроб</th><th>Нових груп</th><th>Оцінка</th><th>Стан</th></tr></thead>
+      <tbody>{strategy.templates.map(row => <tr key={row.template}><td>{row.template}</td><td>{row.tries}</td>
+        <td>{row.new_groups}</td><td>{row.score}</td><td>{templateStates[row.state] ?? row.state}</td></tr>)}</tbody>
+    </table></div>
+    <div className="group-search-table"><table>
+      <thead><tr><th>Джерело</th><th>Стан</th><th>Залишок</th><th>Знайдено</th><th>Дублікати</th><th>Перевірено</th><th>Нові цільові</th><th>Помилки</th></tr></thead>
+      <tbody>{sources.items.map(item => <tr key={item.id}><td>{item.name}</td>
+        <td>{sourceStates[item.status] ?? item.status}{item.next_retry_at && item.status !== 'ready' ? ` · до ${dateLabel(item.next_retry_at)}` : ''}</td>
+        <td>{item.remaining ?? '—'}</td><td>{item.found_candidates ?? 0}</td><td>{item.duplicates ?? 0}</td>
+        <td>{item.verified_groups ?? 0}</td><td>{item.confirmed_new ?? 0}</td><td>{item.errors ?? 0}</td></tr>)}</tbody>
+    </table></div>
+    {verification?.reasons && <p>Чому групи не потрапляють до каталогу: {Object.entries(verification.reasons)
+      .sort((left, right) => right[1] - left[1]).slice(0, 6)
+      .map(([key, value]) => `${reasonLabels[key] ?? key} · ${value}`).join('; ')}
+      {verification.unconfirmed ? `; потребують даних · ${verification.unconfirmed}` : ''}</p>}
+  </details>
+}
 const pageSize = 25
 const defaults = {
   kinds: ['group', 'supergroup'], limit: 20, open_only: true, available_only: true, check_rights: true,
@@ -537,6 +608,8 @@ export default function GroupSearchPage({ apiUrl }) {
         <div><dt>Цільовий каталог</dt><dd>{targetCatalog.data?.counts
           ? targetCatalog.data.counts.confirmed : '—'}</dd></div>
       </dl>
+      {activePreset && <ParserInsights request={request} revision={revision} presetId={activePreset}
+        verification={verificationStatus.data} />}
     <details><summary>Пошукові пресети</summary><div className="group-search-row">
       <Field label="Редагувати пресет"><select value={preset} onChange={event => selectPreset(Number(event.target.value))}>
         <option value={0}>Новий пресет</option>

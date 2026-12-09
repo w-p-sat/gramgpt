@@ -11,6 +11,18 @@ NATIVE_BATCH = "_native_batch"
 NATIVE_CONTINUOUS = "_native_continuous"
 
 
+class CatalogLedger(Base):
+    """When each group entered a preset's target catalog: the basis of growth statistics."""
+    __tablename__ = "parser_catalog_ledger"
+
+    preset_id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    key: Mapped[str] = mapped_column(String(200), primary_key=True)
+    telegram_id: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True)
+    username: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    entered_at: Mapped[str] = mapped_column(String(32), index=True)
+    backfilled: Mapped[bool] = mapped_column(Boolean, default=False)
+
+
 class NativeSearchHistory(Base):
     __tablename__ = "parser_native_history"
 
