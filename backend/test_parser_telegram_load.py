@@ -338,6 +338,17 @@ class LoadTests(IsolatedDatabase):
             await close_parser_clients()
         self.assertFalse(made[1].connected)
 
+    async def test_update_loop_outside_task_never_raises_on_pooled_client(self):
+        # Regression: Telethon's update loop sent GetDifference after the task ended; pacing
+        # raised ParserCoolingDown there and killed the loop ("Fatal error handling updates").
+        from telethon.tl.functions.updates import GetDifferenceRequest
+        async with self.sessions() as db:
+            db.add(ParserRpcState(account_id=0, penalty=0, cooldown_until=datetime.utcnow() + timedelta(days=3650)))
+            await db.commit()
+        with parser_load_scope(self.sessions, 1, "native", budget=50):
+            client = parser_client(FakeClient())
+        self.assertEqual(await client._call(None, GetDifferenceRequest(pts=1, date=START, qts=0)), "ok")
+
     async def test_admission_holds_claims_while_shared_backlog_is_long(self):
         async with self.sessions() as db:
             db.add(ParserRpcState(account_id=0, penalty=0, next_at=START + ADMIT_BACKLOG + timedelta(seconds=1)))

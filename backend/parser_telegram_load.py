@@ -125,7 +125,7 @@ async def reserve_rpc(sessions, account_id, lane, methods, *, clock=None, sleep=
             raise ParserCoolingDown(instant + timedelta(seconds=30))
         slot = max([instant, *(row.next_at for row in states if row and row.next_at)]) if paced else instant
         limit = MAX_WAIT if budget is None else (budget - RPC_MARGIN if patient else min(MAX_WAIT, budget - RPC_MARGIN))
-        if slot - instant > limit:
+        if paced and slot - instant > limit:
             raise ParserCoolingDown(max(slot, instant + timedelta(seconds=1)))
         for index, (identifier, spacing) in enumerate(((0, BASE_GLOBAL), (account_id, BASE_ACCOUNT))):
             if not paced:
@@ -219,6 +219,10 @@ def parser_client(client):
         if not requests:
             return await original(sender, request, *args, **kwargs)
         paced = not all(session_call(item) for item in requests)
+        if not paced and _scope.get() is None:
+            # Telethon's own update loop on a pooled client runs outside any task; its
+            # bookkeeping requests must not raise there, or the loop dies.
+            return await original(sender, request, *args, **kwargs)
         budget = scope.budget()
         # Once a task has spent requests, it waits for its whole remaining budget: finishing it
         # is cheaper than returning it to the queue and repeating them later.
