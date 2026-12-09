@@ -265,6 +265,8 @@ class GroupDiscovery:
             func.coalesce(func.json_extract(GroupSearchRun.filters, "$._bot_use_settings"), False).is_(False),
             func.coalesce(func.json_extract(GroupSearchRun.filters, "$._bot_schedule.enabled"), False).is_(False),
             func.coalesce(func.json_extract(GroupSearchRun.filters, "$." + NATIVE_CONTINUOUS), False).is_(False),
+            # Candidate verification batches continue with their verification process.
+            func.coalesce(func.json_extract(GroupSearchRun.filters, "$." + WEB_VERIFICATION), False).is_(False),
         )
                                      .values(status="paused").returning(GroupSearchRun))
         for run in recovered:

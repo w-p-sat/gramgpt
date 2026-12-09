@@ -2495,26 +2495,14 @@ async def worker(sessions, path=WEB_DB, catalog=CATALOG):
                 GroupSearchRun.id.in_([run_id for run_id, _ in batches]),
                 GroupSearchRun.status == "running", recoverable_parser_retry(),
             )))
-    if current["state"] == "running" and (current["run_id"] or batches) and not retrying:
-        await asyncio.to_thread(verification_state, path, "paused")
-    for run_id, started_at in batches:
-        if run_id == current["run_id"] or run_id in retrying:
-            continue
-        async with sessions() as db:
-            batch = await db.get(GroupSearchRun, run_id)
-        if batch and batch.started_at == started_at:
-            await control_verification(sessions, run_id, "pause")
+    # Verification is a standing automated process: a backend restart keeps its state and
+    # batches running, and the coordinator requeues their interrupted tasks.
     if current["run_id"] and current["run_id"] not in retrying:
         async with sessions() as db:
             run = await db.get(GroupSearchRun, current["run_id"])
-            legacy = run and not current["run_started_at"]
-            if legacy:
+            if run and not current["run_started_at"]:
                 run.filters = {**run.filters, WEB_VERIFICATION: True}
                 await db.commit()
-        if run and (legacy or run.started_at == current["run_started_at"]):
-            await control_verification(sessions, current["run_id"], "pause")
-            if legacy and run.status in ACTIVE:
-                await asyncio.to_thread(verification_state, path, "paused")
     stop = asyncio.Event()
 
     async def search():

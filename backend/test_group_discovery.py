@@ -1549,13 +1549,14 @@ class GroupDiscoveryTests(unittest.IsolatedAsyncioTestCase):
             self.assertIsNone(statuses[1]["last_limited_at"])
             await self.api(client, "PUT", "/web/settings", 409, json={"verification_accounts": [2]})
             async with web_worker(self.sessions, web, self.catalog):
+                # A backend restart keeps verification and its batches running.
                 current = (await self.api(client, "GET", "/web/verification")).json()
-                self.assertEqual(current["state"], "paused")
+                self.assertEqual(current["state"], "running")
                 restored = (await self.api(client, "GET", "/web/verification/accounts")).json()
                 self.assertEqual(restored[0]["last_limited_at"], statuses[0]["last_limited_at"])
                 async with self.sessions() as db:
                     self.assertEqual(list(await db.scalars(select(GroupSearchRun.status).order_by(GroupSearchRun.id))),
-                                     ["paused", "paused"])
+                                     ["running", "running"])
             await self.api(client, "POST", "/web/verification/stop")
             await self.api(client, "PUT", "/web/settings", json={"verification_accounts": [2]})
             with closing(connect(web)) as local:
@@ -1613,7 +1614,7 @@ class GroupDiscoveryTests(unittest.IsolatedAsyncioTestCase):
 
             async with web_worker(self.sessions, web, self.catalog):
                 state_after_restart = (await self.api(web_client, "GET", "/web/verification")).json()
-                self.assertEqual(state_after_restart["state"], "paused")
+                self.assertEqual(state_after_restart["state"], "running")
                 self.assertEqual(state_after_restart["processed"], 2)
             self.assertEqual(self.search.await_count, 3)
 

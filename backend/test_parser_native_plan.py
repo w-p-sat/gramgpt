@@ -2,7 +2,7 @@
 import unittest
 
 from parser_geography import infer_country, mentioned_countries
-from parser_native_plan import plan_phrases
+from parser_native_plan import plan_phrases, predicted_yield, word_scores
 from parser_query_expansion import FALLBACK_CITIES, MAX_GENERATED_WORDS
 from parser_targets import terms
 
@@ -51,6 +51,20 @@ class NativePlanTests(unittest.TestCase):
         first = self.plan(limit=10)
         second = self.plan(history=first, limit=10)
         self.assertFalse({terms(phrase) for phrase in first} & {terms(phrase) for phrase in second})
+
+    def test_words_that_found_groups_rank_first_and_batches_mix_words(self):
+        outcomes = [("українці гданськ", 9, 3, 2), ("переїзд варшава", 0, 0, 0), ("переїзд краків", 0, 0, 0)]
+        scores, prior = word_scores(outcomes)
+        self.assertGreater(predicted_yield("українці познань", scores, prior),
+                           predicted_yield("переїзд познань", scores, prior))
+        # An untried word is explored before a word that repeatedly found nothing.
+        self.assertGreater(predicted_yield("барахолка познань", scores, prior),
+                           predicted_yield("переїзд познань", scores, prior))
+        history = {key: confirmed for key, _, _, confirmed in outcomes}
+        batch = plan_phrases(OPTIONS, history, set(), expand=True, limit=12, outcomes=outcomes)[0]
+        self.assertEqual(terms(batch[0]).split()[0], "українці")
+        qualifiers = [terms(phrase).split()[-1] for phrase in batch]
+        self.assertEqual(len(set(qualifiers)), len(qualifiers))
 
 
 if __name__ == "__main__":

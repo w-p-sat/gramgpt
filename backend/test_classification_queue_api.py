@@ -90,8 +90,13 @@ class ClassificationQueueAPITests(unittest.IsolatedAsyncioTestCase):
             async with engine.begin() as db:
                 await db.run_sync(Base.metadata.create_all)
 
+        @asynccontextmanager
+        async def no_catalog_refresh():
+            # The real refresh downloads the TGSonar export; tests stay offline.
+            yield
+
         self.enterContext(patch.multiple(
-            main, init_db=init_db, close_db=engine.dispose,
+            main, init_db=init_db, close_db=engine.dispose, auto_refresh=no_catalog_refresh,
             AsyncSessionLocal=self.sessions, load_monitor_settings=lambda: None,
             ClassificationQueue=self.make_queue,
             parser_source_worker=lambda sessions: parser_source_worker(
@@ -103,6 +108,8 @@ class ClassificationQueueAPITests(unittest.IsolatedAsyncioTestCase):
             ),
         ))
         self.enterContext(patch("group_discovery_api.WEB_DB", Path(directory) / "web_search.db"))
+        # Approved catalog sources would download the real TGSonar export; tests stay offline.
+        self.enterContext(patch("parser_source_registry.refresh_tgsonar", side_effect=OSError("offline test")))
         self.result = JobRequestClassification(
             is_job_seeker=True, occupation=None, country=None,
             confidence=0.9, reason="Synthetic job search",

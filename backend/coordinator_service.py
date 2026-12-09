@@ -57,6 +57,7 @@ DEFAULT_TASK_PRIORITIES = {
 RESTARTABLE_TASK_TYPES = frozenset(("sync", "monitoring", "ai_analysis", "parser_read", "group_search"))
 DISPATCH_HEARTBEAT_SECONDS = 5
 DISPATCH_LEASE_SECONDS = 120
+SHUTDOWN_GRACE_SECONDS = 5
 
 
 class CoordinatorQueueFull(Exception):
@@ -750,9 +751,14 @@ class AccountCoordinator:
                     except TimeoutError:
                         pass
         finally:
-            if recovery is not None:
-                await self._collect_tasks((recovery,))
-            await self._collect_tasks(active)
+            pending = [*active, *((recovery,) if recovery is not None else ())]
+            if pending:
+                # Shutdown grace: unfinished tasks are cancelled and requeued as interrupted on the
+                # next start, so the process exits before the supervisor kills it with the lease held.
+                _, unfinished = await asyncio.wait(pending, timeout=SHUTDOWN_GRACE_SECONDS)
+                for task in unfinished:
+                    task.cancel()
+                await asyncio.gather(*pending, return_exceptions=True)
             async with sessions() as db:
                 await db.execute(delete(CoordinatorDispatchLease).where(
                     CoordinatorDispatchLease.id == 1, CoordinatorDispatchLease.owner == owner,

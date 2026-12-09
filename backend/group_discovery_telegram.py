@@ -11,7 +11,7 @@ from telegram_service import (
     DialogSyncError, TelegramClient, TELEGRAM_API_HASH, TELEGRAM_API_ID,
     get_session_path, guarded_telegram_read,
 )
-from parser_telegram_load import parser_client
+from parser_telegram_load import pooled_parser_client
 
 USERNAME = re.compile(r"[a-zA-Z0-9_]{1,32}\Z")
 
@@ -114,14 +114,13 @@ async def discover_public_groups(
     catalog_usernames=(), diagnose=None, global_groups=False, inspect_candidate=None, needs_details=None,
     search_metrics=None,
 ):
-    client = parser_client(TelegramClient(
-        str(get_session_path(phone)), TELEGRAM_API_ID, TELEGRAM_API_HASH,
-        receive_updates=False, flood_sleep_threshold=0, request_retries=0,
-    ))
     if search_metrics is not None:
         search_metrics["excluded"] = 0
-    try:
-        await client.connect()
+    factory = lambda: TelegramClient(  # noqa: E731
+        str(get_session_path(phone)), TELEGRAM_API_ID, TELEGRAM_API_HASH,
+        receive_updates=False, flood_sleep_threshold=0, request_retries=0,
+    )
+    async with pooled_parser_client(phone, factory) as client:
         if not await client.is_user_authorized():
             raise DialogSyncError("unauthorized")
         if can_continue and not await can_continue():
@@ -201,5 +200,4 @@ async def discover_public_groups(
             else:
                 snapshots.append(await inspect_channel(client, entity, check_rights, needs_details))
         return snapshots
-    finally:
-        await client.disconnect()
+

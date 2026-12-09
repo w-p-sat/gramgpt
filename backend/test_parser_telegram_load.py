@@ -19,7 +19,8 @@ from database import Base
 from models import AutomationControl, CoordinatorTask
 from parser_telegram_load import (
     BASE_ACCOUNT, BASE_GLOBAL, MAX_WAIT, QUIET_PERIOD, ParserCoolingDown, ParserRpcMinute, ParserRpcState,
-    apply_cooldown, load_status, parser_client, parser_load_scope, remaining_penalty, reserve_rpc, session_call,
+    ADMIT_BACKLOG, apply_cooldown, close_parser_clients, dispatch_ready, load_status, parser_client,
+    parser_load_scope, pooled_parser_client, remaining_penalty, reserve_rpc, session_call,
 )
 
 START = datetime(2026, 12, 9, 10, 0, 0)
@@ -62,6 +63,12 @@ class FakeClient:
 
     async def connect(self):
         self.connected = True
+
+    async def disconnect(self):
+        self.connected = False
+
+    def is_connected(self):
+        return self.connected
 
 
 class IsolatedDatabase(unittest.IsolatedAsyncioTestCase):
@@ -303,6 +310,52 @@ class LoadTests(IsolatedDatabase):
                         outcomes.append(("requeued", loop_clock["now"] - started))
         self.assertTrue(all(elapsed <= 40 for _, elapsed in outcomes), outcomes)
         self.assertGreaterEqual([kind for kind, _ in outcomes].count("done"), 2, outcomes)
+
+    async def test_pool_reuses_one_connection_per_account_and_drops_it_after_errors(self):
+        made = []
+
+        def factory():
+            made.append(FakeClient())
+            return made[-1]
+
+        try:
+            for _ in range(3):
+                with parser_load_scope(self.sessions, 1, "native", budget=50):
+                    async with pooled_parser_client("000001", factory) as client:
+                        await client._call(None, FakeRequest())
+            self.assertEqual(len(made), 1)
+            self.assertTrue(made[0].connected)
+            with parser_load_scope(self.sessions, 1, "native", budget=50):
+                with self.assertRaises(RuntimeError):
+                    async with pooled_parser_client("000001", factory):
+                        raise RuntimeError("task failed")
+            self.assertFalse(made[0].connected)
+            with parser_load_scope(self.sessions, 1, "native", budget=50):
+                async with pooled_parser_client("000001", factory):
+                    pass
+            self.assertEqual(len(made), 2)
+        finally:
+            await close_parser_clients()
+        self.assertFalse(made[1].connected)
+
+    async def test_admission_holds_claims_while_shared_backlog_is_long(self):
+        async with self.sessions() as db:
+            db.add(ParserRpcState(account_id=0, penalty=0, next_at=START + ADMIT_BACKLOG + timedelta(seconds=1)))
+            await db.commit()
+            self.assertFalse(await db.scalar(select(dispatch_ready(START))))
+            self.assertTrue(await db.scalar(select(dispatch_ready(START, admit=False))))
+            self.assertTrue(await db.scalar(select(dispatch_ready(START + timedelta(seconds=2)))))
+
+    async def test_started_task_waits_its_budget_instead_of_repeating(self):
+        async with self.sessions() as db:
+            db.add(ParserRpcState(account_id=0, penalty=0, next_at=START + MAX_WAIT + timedelta(seconds=5)))
+            await db.commit()
+        with self.assertRaises(ParserCoolingDown):
+            await reserve_rpc(self.sessions, 1, "verification", ["GetFullChannelRequest"], clock=self.clock,
+                              sleep=self.clock.sleep, budget=timedelta(seconds=50))
+        await reserve_rpc(self.sessions, 1, "verification", ["GetFullChannelRequest"], clock=self.clock,
+                          sleep=self.clock.sleep, budget=timedelta(seconds=50), patient=True)
+        self.assertEqual(self.clock.instant, START + MAX_WAIT + timedelta(seconds=5))
 
     async def test_guard_is_inactive_outside_parser_scope(self):
         client = FakeClient()

@@ -1,10 +1,10 @@
 import asyncio
-from contextlib import contextmanager
+from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from datetime import datetime, timedelta, timezone
 from math import ceil
 
-from sqlalchemy import DateTime, Integer, String, delete, func, select, text
+from sqlalchemy import DateTime, Integer, String, delete, func, or_, select, text
 from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.orm import Mapped, mapped_column
 from telethon.errors import FloodWaitError
@@ -17,6 +17,7 @@ BASE_ACCOUNT = 4
 MAX_PENALTY = 2
 QUIET_PERIOD = timedelta(hours=12)
 MAX_WAIT = timedelta(seconds=30)
+ADMIT_BACKLOG = timedelta(seconds=4)
 RETENTION = timedelta(days=2)
 # Time an RPC itself may take after its slot, kept free inside the task budget.
 RPC_MARGIN = timedelta(seconds=10)
@@ -63,11 +64,16 @@ def remaining_penalty(row, instant):
     return max(0, row.penalty - max(0, (instant - quiet_start) // QUIET_PERIOD))
 
 
-def dispatch_ready(now):
-    return ~select(ParserRpcState.account_id).where(
-        ParserRpcState.account_id == 0,
-        ParserRpcState.cooldown_until > now,
-    ).correlate(None).exists()
+def dispatch_ready(now, *, admit=True):
+    """No shared pause; with admit, also no backlog beyond ADMIT_BACKLOG.
+
+    Admission keeps the tasks in flight to what the shared rate can serve, so a started
+    task gets its next requests in time instead of being returned and repeated.
+    """
+    busy = ParserRpcState.cooldown_until > now
+    if admit:
+        busy = or_(busy, ParserRpcState.next_at > now + ADMIT_BACKLOG)
+    return ~select(ParserRpcState.account_id).where(ParserRpcState.account_id == 0, busy).correlate(None).exists()
 
 
 async def apply_cooldown(db, account_id, until, instant):
@@ -97,7 +103,8 @@ async def seed_existing_cooldown(db, instant):
         await apply_cooldown(db, account_id, until, instant)
 
 
-async def reserve_rpc(sessions, account_id, lane, methods, *, clock=None, sleep=None, budget=None, paced=True):
+async def reserve_rpc(sessions, account_id, lane, methods, *, clock=None, sleep=None, budget=None, paced=True,
+                      patient=False):
     """Reserve the next shared and per-account RPC slot, then wait for it.
 
     Slots are handed out in order, so concurrent tasks never fire together after a pause.
@@ -117,7 +124,7 @@ async def reserve_rpc(sessions, account_id, lane, methods, *, clock=None, sleep=
         if not await db.scalar(select(automation_allowed())):
             raise ParserCoolingDown(instant + timedelta(seconds=30))
         slot = max([instant, *(row.next_at for row in states if row and row.next_at)]) if paced else instant
-        limit = MAX_WAIT if budget is None else min(MAX_WAIT, budget - RPC_MARGIN)
+        limit = MAX_WAIT if budget is None else (budget - RPC_MARGIN if patient else min(MAX_WAIT, budget - RPC_MARGIN))
         if slot - instant > limit:
             raise ParserCoolingDown(max(slot, instant + timedelta(seconds=1)))
         for index, (identifier, spacing) in enumerate(((0, BASE_GLOBAL), (account_id, BASE_ACCOUNT))):
@@ -142,11 +149,24 @@ async def reserve_rpc(sessions, account_id, lane, methods, *, clock=None, sleep=
     await sleep(max(0.0, (slot - instant).total_seconds()))
 
 
+class LoadScope:
+    """Pacing context of one coordinator task; `started` turns on after its first paced request."""
+
+    def __init__(self, sessions, account_id, lane, deadline):
+        self.sessions, self.account_id, self.lane, self.deadline = sessions, account_id, lane, deadline
+        self.started = False
+
+    def budget(self):
+        if self.deadline is None:
+            return None
+        return timedelta(seconds=self.deadline - asyncio.get_running_loop().time())
+
+
 @contextmanager
 def parser_load_scope(sessions, account_id, lane, *, budget=None):
     """budget: seconds the surrounding task may still spend, so pacing never outlasts its timeout."""
     deadline = None if budget is None else asyncio.get_running_loop().time() + budget
-    token = _scope.set((sessions, account_id, lane, deadline))
+    token = _scope.set(LoadScope(sessions, account_id, lane, deadline))
     try:
         yield
     finally:
@@ -161,54 +181,122 @@ def session_call(request):
     return name == "GetUsersRequest" and all(type(item).__name__ == "InputUserSelf" for item in getattr(request, "id", ()) or ())
 
 
+async def _admit_connection(scope):
+    from automation_control import automation_allowed
+
+    async with scope.sessions() as db:
+        instant = utc_now()
+        states = [await db.get(ParserRpcState, identifier) for identifier in (0, scope.account_id)]
+        cooldown = max((row.cooldown_until for row in states if row and row.cooldown_until), default=instant)
+        if cooldown > instant:
+            raise ParserCoolingDown(cooldown)
+        if not await db.scalar(select(automation_allowed())):
+            raise ParserCoolingDown(instant + timedelta(seconds=30))
+        # Do not open a connection whose first paced request could not run in time.
+        slot = max([instant, *(row.next_at for row in states if row and row.next_at)])
+        budget = scope.budget()
+        limit = MAX_WAIT if budget is None else min(MAX_WAIT, budget - RPC_MARGIN)
+        if slot - instant > limit:
+            raise ParserCoolingDown(max(slot, instant + timedelta(seconds=1)))
+
+
 def parser_client(client):
-    scope = _scope.get()
-    if scope is None or not hasattr(type(client), "_call"):
+    """Route a client's requests through the pacing of whichever parser task is using it."""
+    created = _scope.get()
+    if created is None or not hasattr(type(client), "_call"):
         return client
-    sessions, account_id, lane, deadline = scope
     original = client._call
     connect = client.connect
     client._request_retries = 0
 
     async def guarded_connect(*args, **kwargs):
-        from automation_control import automation_allowed
-
-        async with sessions() as db:
-            instant = utc_now()
-            states = [await db.get(ParserRpcState, identifier) for identifier in (0, account_id)]
-            cooldown = max((row.cooldown_until for row in states if row and row.cooldown_until), default=instant)
-            if cooldown > instant:
-                raise ParserCoolingDown(cooldown)
-            if not await db.scalar(select(automation_allowed())):
-                raise ParserCoolingDown(instant + timedelta(seconds=30))
-            # Do not open a connection whose first paced request could not run in time.
-            slot = max([instant, *(row.next_at for row in states if row and row.next_at)])
-            limit = MAX_WAIT if deadline is None else min(
-                MAX_WAIT, timedelta(seconds=deadline - asyncio.get_running_loop().time()) - RPC_MARGIN)
-            if slot - instant > limit:
-                raise ParserCoolingDown(max(slot, instant + timedelta(seconds=1)))
+        await _admit_connection(_scope.get() or created)
         return await connect(*args, **kwargs)
 
     async def paced_call(sender, request, *args, **kwargs):
+        scope = _scope.get() or created
         requests = request if isinstance(request, (list, tuple)) else (request,)
         if not requests:
             return await original(sender, request, *args, **kwargs)
-        budget = None if deadline is None else timedelta(seconds=deadline - asyncio.get_running_loop().time())
-        await reserve_rpc(sessions, account_id, lane, [type(item).__name__ for item in requests],
-                          budget=budget, paced=not all(session_call(item) for item in requests))
+        paced = not all(session_call(item) for item in requests)
+        budget = scope.budget()
+        # Once a task has spent requests, it waits for its whole remaining budget: finishing it
+        # is cheaper than returning it to the queue and repeating them later.
+        await reserve_rpc(scope.sessions, scope.account_id, scope.lane, [type(item).__name__ for item in requests],
+                          budget=budget, paced=paced, patient=paced and scope.started)
+        scope.started = scope.started or paced
         try:
             return await original(sender, request, *args, **kwargs)
         except FloodWaitError as error:
             instant = utc_now()
-            async with sessions() as db:
+            async with scope.sessions() as db:
                 await db.execute(text("BEGIN IMMEDIATE"))
-                await apply_cooldown(db, account_id, instant + timedelta(seconds=max(1, error.seconds or 1)), instant)
+                await apply_cooldown(db, scope.account_id,
+                                     instant + timedelta(seconds=max(1, error.seconds or 1)), instant)
                 await db.commit()
             raise
 
     client._call = paced_call
     client.connect = guarded_connect
     return client
+
+
+# One reusable connection per parser account. Reconnecting cost 3-4 Telethon bookkeeping
+# requests (getState, getDifference, getUsers) per task. Borrowing is exclusive: callers hold
+# the per-account lock of guarded_telegram_read, and an idle client closes after POOL_IDLE.
+POOL_IDLE = 45
+_pool = {}
+
+
+async def close_parser_client(phone):
+    entry = _pool.pop(phone, None)
+    if entry is not None:
+        try:
+            await entry[0].disconnect()
+        except Exception:
+            pass
+
+
+async def close_parser_clients():
+    for phone in list(_pool):
+        await close_parser_client(phone)
+
+
+def _expire(phone, stamp):
+    entry = _pool.get(phone)
+    if entry is not None and entry[1] == stamp:
+        asyncio.get_running_loop().create_task(close_parser_client(phone))
+
+
+@asynccontextmanager
+async def pooled_parser_client(phone, factory):
+    entry = _pool.pop(phone, None)
+    client = entry[0] if entry is not None else None
+    if client is not None and (_scope.get() is None or not client.is_connected()):
+        await _disconnect_quietly(client)
+        client = None
+    if client is None:
+        client = parser_client(factory())
+        await client.connect()
+    reusable = False
+    try:
+        yield client
+        reusable = _scope.get() is not None
+    finally:
+        if reusable and client.is_connected():
+            loop = asyncio.get_running_loop()
+            stamp = loop.time()
+            _pool[phone] = (client, stamp)
+            loop.call_later(POOL_IDLE, _expire, phone, stamp)
+        else:
+            await _disconnect_quietly(client)
+
+
+async def _disconnect_quietly(client):
+    try:
+        await client.disconnect()
+    except Exception:
+        pass
 
 
 async def load_status(db, instant=None):

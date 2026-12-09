@@ -9,6 +9,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from fastapi import FastAPI, Depends, HTTPException, Query, Request, Response
 from automation_control import AutomationSwitch, account_restricted, automation_allowed, coordinator_pause_condition, emergency_stop, get_automation, reset_emergency, set_automation
+from parser_telegram_load import close_parser_clients
 from coordinator_service import (
     DISPATCH_LEASE_SECONDS, BackgroundWorker, CoordinatorAlreadyRunning, CoordinatorScheduleEntry, CoordinatorScheduleRequest, CoordinatorScheduleToggle,
     CoordinatorTaskEntry, TaskActivityEntry, TaskStatus, TaskType, account_coordinator,
@@ -203,6 +204,7 @@ async def lifespan(app: FastAPI):
         channel_monitor.enqueue_classification = None
         set_gemini_usage_tracker(None)
         try:
+            await close_parser_clients()
             await usage.close()
         finally:
             await close_db()

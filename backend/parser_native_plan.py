@@ -11,6 +11,54 @@ from parser_query_expansion import MAX_GENERATED_WORDS, redundant_country_suffix
 from parser_targets import TargetCriteria, has_term, terms
 
 NATIVE_BATCH_SIZE = 24
+# Yield weights per executed phrase: a confirmed target group is the goal, a new group or a
+# Telegram result is weaker evidence that a word leads somewhere.
+YIELD_WEIGHTS = (10.0, 2.0, 0.2)
+PRIOR_STRENGTH = 3
+
+
+def word_scores(outcomes):
+    """Smoothed yield per word from (phrase_key, returned, new_groups, confirmed_new) rows.
+
+    Untried words get an optimistic prior (1.5x the mean) so they are explored, while words
+    that repeatedly returned nothing sink.
+    """
+    totals = {}
+    phrases = value = 0
+    for key, returned, new, confirmed in outcomes:
+        gain = YIELD_WEIGHTS[0] * (confirmed or 0) + YIELD_WEIGHTS[1] * (new or 0) + YIELD_WEIGHTS[2] * (returned or 0)
+        phrases += 1
+        value += gain
+        for word in set(key.split()):
+            count, total = totals.get(word, (0, 0.0))
+            totals[word] = (count + 1, total + gain)
+    prior = 1.5 * value / phrases if phrases else 1.0
+    return {word: (total + PRIOR_STRENGTH * prior) / (count + PRIOR_STRENGTH)
+            for word, (count, total) in totals.items()}, prior
+
+
+def diversified(ranked, scores, prior, limit, *, window=600, repeat=0.6):
+    """Greedy pick from the best `window`: each word already picked lowers later phrases with it,
+    so one batch tests several hypotheses instead of one word with every city."""
+    if limit is None:
+        return ranked
+    pool, rest = ranked[:window], ranked[window:]
+    used = {}
+    picked = []
+    while pool and len(picked) < limit:
+        best = max(range(len(pool)), key=lambda index: predicted_yield(terms(pool[index]), scores, prior)
+                   * repeat ** sum(used.get(word, 0) for word in terms(pool[index]).split()))
+        phrase = pool.pop(best)
+        picked.append(phrase)
+        for word in terms(phrase).split():
+            used[word] = used.get(word, 0) + 1
+    return [*picked, *pool, *rest]
+
+
+def predicted_yield(key, scores, prior):
+    words = key.split()
+    mean = sum(scores.get(word, prior) for word in words) / len(words)
+    return mean * (0.7 if len(words) > 2 else 1.0)
 
 
 def mode_for(options):
@@ -62,7 +110,7 @@ async def backfill_native_history(db):
         await db.execute(insert(NativeSearchHistory).on_conflict_do_nothing(), pending)
 
 
-def plan_phrases(options, history, reserved, *, expand, limit=None):
+def plan_phrases(options, history, reserved, *, expand, limit=None, outcomes=None):
     target_data = options.get("target")
     target = TargetCriteria.model_validate(target_data) if target_data else None
     base = options["queries"]
@@ -106,21 +154,29 @@ def plan_phrases(options, history, reserved, *, expand, limit=None):
             filtered += 1
             continue
         (deferred if long else selected).append(phrase)
-        if limit is not None and len(selected) >= limit:
+        if outcomes is None and limit is not None and len(selected) >= limit:
             break
+    if outcomes is not None:
+        # Most productive first, from what this preset's phrases actually found.
+        scores, prior = word_scores(outcomes)
+        selected = diversified(sorted(selected, key=lambda phrase: -predicted_yield(terms(phrase), scores, prior)),
+                               scores, prior, limit)
     selected = [*selected, *deferred]
     return (selected if limit is None else selected[:limit]), skipped, filtered
 
 
 async def native_plan(db, preset, *, expand=False, limit=None):
     mode = mode_for(preset.options)
-    rows = await db.execute(select(NativeSearchHistory.phrase_key, NativeSearchHistory.confirmed_new).where(
-        NativeSearchHistory.preset_id == preset.id, NativeSearchHistory.mode == mode,
-    ))
-    history = {key: count for key, count in rows}
+    rows = (await db.execute(select(
+        NativeSearchHistory.phrase_key, NativeSearchHistory.confirmed_new, NativeSearchHistory.new_groups,
+        func.json_extract(NativeSearchHistory.metrics, "$.telegram.returned"),
+    ).where(NativeSearchHistory.preset_id == preset.id, NativeSearchHistory.mode == mode))).all()
+    history = {key: confirmed for key, confirmed, _, _ in rows}
+    outcomes = [(key, returned, new, confirmed) for key, confirmed, new, returned in rows]
     active = await db.scalars(native_runs(preset.id).where(
         or_(GroupSearchRun.status.in_(("running", "paused")), GroupSearchRun.task_id.is_not(None)),
     ))
     reserved = {terms(phrase) for run in active if mode_for(run.filters) == mode
                 for phrase in run.queries[run.position:]}
-    return plan_phrases(preset.options, history, reserved, expand=expand, limit=limit)
+    return plan_phrases(preset.options, history, reserved, expand=expand, limit=limit,
+                        outcomes=outcomes if expand else None)
