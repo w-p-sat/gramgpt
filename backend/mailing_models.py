@@ -106,3 +106,33 @@ class MailingSlot(Base):
     text_format: Mapped[str] = mapped_column(server_default="plain")
     deleted_confirmed_at: Mapped[datetime | None]
     expires_at: Mapped[datetime]
+    failure_reason: Mapped[str | None]
+    check_state: Mapped[str | None]
+    check_after: Mapped[datetime | None] = mapped_column(index=True)
+    checked_at: Mapped[datetime | None]
+    check_attempts: Mapped[int] = mapped_column(server_default=text("0"), default=0)
+
+
+class MailingAssignment(Base):
+    """Закріплення групи за одним акаунтом у межах запуску; account_id NULL — резерв."""
+
+    __tablename__ = "mailing_assignments"
+    __table_args__ = (Index("ix_mailing_assignment_account", "run_id", "account_id"),)
+
+    run_id: Mapped[int] = mapped_column(ForeignKey("mailing_runs.id"), primary_key=True)
+    chat_id: Mapped[int] = mapped_column(primary_key=True)
+    account_id: Mapped[int | None] = mapped_column(ForeignKey("telegram_accounts.id", ondelete="SET NULL"))
+    reserve_reason: Mapped[str | None]
+    created_at: Mapped[datetime]
+
+
+class MailingGroupCategory(Base):
+    """Категорія групи для розсилок. Чорний список зберігається в mailing_excluded_groups."""
+
+    __tablename__ = "mailing_group_categories"
+
+    chat_id: Mapped[int] = mapped_column(ForeignKey("telegram_chats.telegram_chat_id", ondelete="CASCADE"), primary_key=True)
+    category: Mapped[str]
+    manual: Mapped[bool] = mapped_column(server_default=false(), default=False)
+    reason: Mapped[str | None]
+    updated_at: Mapped[datetime]

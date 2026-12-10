@@ -393,6 +393,20 @@ async def read_parser_page(
         await client.disconnect()
 
 
+def rights_loss_reason(entity, dialog):
+    """Відрізняє заборону для всієї групи від обмеження конкретного акаунта."""
+    if dialog.chat_type == "channel":
+        return "admin_required"
+    if dialog.rights.get("is_admin"):
+        return "access_lost"
+    defaults = getattr(entity, "default_banned_rights", None)
+    if defaults and (defaults.send_messages or defaults.send_plain or defaults.view_messages):
+        return "posting_forbidden"
+    if getattr(entity, "banned_rights", None):
+        return "account_restricted"
+    return "access_lost"
+
+
 @serialized_telegram_session
 async def publish_recruiting_announcement(phone: str, chat_id: int, text: str, can_send, *,
                                           attachment=None, media_kind=None, text_format="plain") -> int:
@@ -412,7 +426,7 @@ async def publish_recruiting_announcement(phone: str, chat_id: int, text: str, c
             raise PublicationNotSent("Publication source is unavailable", source_reason=source_reason)
         permission = "can_post" if dialog.chat_type == "channel" else "can_send_text"
         if dialog.chat_type not in ("channel", "group", "supergroup") or dialog.rights.get(permission) is not True:
-            raise PublicationNotSent("Publication rights are unavailable", source_reason="access_lost")
+            raise PublicationNotSent("Publication rights are unavailable", source_reason=rights_loss_reason(entity, dialog))
         if not await can_send():
             raise PublicationNotSent("Publication approval was withdrawn")
         parse_mode = "md" if text_format == "markdown" else None

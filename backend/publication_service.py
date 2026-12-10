@@ -7,10 +7,14 @@ from telethon.errors import FloodWaitError, SlowModeWaitError
 from automation_control import automation_allowed
 from coordinator_service import account_coordinator
 from mailing_formats import MEDIA_RIGHTS, format_mailing_text
+from mailing_groups import (
+    GROUP_AMBIGUOUS, GROUP_FORBIDDEN, MailingAccountBlocked, account_daily_allowed, assigned_account_allowed,
+    record_failure, schedule_check, telegram_failure,
+)
 from mailing_media import available_media, media_path
 from mailing_models import MailingMedia, MailingRun, MailingRunAccount, MailingSlot, MailingSourceApproval
 from mailing_rules import (
-    MailingMaterialError, exclude_mailing_sources, finish_mailing_runs, fits_hours, mailing_dispatch_allowed,
+    MailingMaterialError, finish_mailing_runs, fits_hours, mailing_dispatch_allowed,
     mailing_plan_current, respects_interval,
 )
 from models import (
@@ -50,12 +54,16 @@ def publishing_account(task: CoordinatorTask):
 
 async def update_publication_outcome(
     db: AsyncSession, plan_id: int, expected_status: str, status: str, message_id: int | None = None,
-    *, pause_for_local_error: int | None = None,
+    *, pause_for_local_error: int | None = None, reason: str | None = None,
 ) -> None:
     now = utc_now()
     updated = await db.scalar(update(PublicationPlan).where(
         PublicationPlan.id == plan_id, PublicationPlan.status == expected_status,
     ).values(status=status, telegram_message_id=message_id, finished_at=now).returning(PublicationPlan.id))
+    if updated is not None and reason is not None:
+        await db.execute(update(MailingSlot).where(MailingSlot.plan_id == plan_id).values(failure_reason=reason))
+    if updated is not None and status == "published" and message_id is not None:
+        await db.execute(schedule_check(plan_id, now))
     if updated is not None and pause_for_local_error is not None:
         await db.execute(update(MailingRun).where(
             MailingRun.id == pause_for_local_error, MailingRun.status == "running",
@@ -108,6 +116,11 @@ async def run_publication_task(db: AsyncSession, task: CoordinatorTask) -> None:
             return False
         if not await db.get(MailingRunAccount, (run.id, task.account_id)):
             return False
+        if not await db.scalar(select(and_(
+            assigned_account_allowed(run.id, task.chat_id, task.account_id),
+            account_daily_allowed(run.id, task.account_id, now),
+        ))):
+            return False
         hours = (await db.get(TelegramAccountWorkHours, task.account_id, populate_existing=True)
                  or await db.get(CoordinatorRoleWorkHours, "recruiting", populate_existing=True))
         if hours and not fits_hours({"timezone": hours.timezone, "windows": hours.windows}, now):
@@ -129,19 +142,21 @@ async def run_publication_task(db: AsyncSession, task: CoordinatorTask) -> None:
         raise ValueError("Publication content is unavailable")
     displayed, _ = format_mailing_text(text, text_format)
     if not displayed.strip() or len(displayed.encode("utf-16-le")) // 2 > (1024 if media_id else 4096):
-        await update_publication_outcome(db, plan_id, "planned", "failed", pause_for_local_error=run_id)
+        await update_publication_outcome(db, plan_id, "planned", "failed", pause_for_local_error=run_id,
+                                         reason="content_invalid")
         if run_id is not None:
             raise MailingMaterialError("content_invalid")
         raise ValueError("Publication content is unavailable")
     if media_id and (media is None or not await asyncio.to_thread(available_media, media)):
-        await update_publication_outcome(db, plan_id, "planned", "failed", pause_for_local_error=run_id)
+        await update_publication_outcome(db, plan_id, "planned", "failed", pause_for_local_error=run_id,
+                                         reason="media_unavailable")
         raise MailingMaterialError("media_unavailable")
     settings = await asyncio.to_thread(account_coordinator.get_settings)
     now = utc_now()
     if not await campaign_ready(now):
         if await requeue_paused():
             return
-        await update_publication_outcome(db, plan_id, "planned", "failed")
+        await update_publication_outcome(db, plan_id, "planned", "failed", reason="campaign_checks")
         raise ValueError("Campaign checks failed")
     start, end = publication_day_bounds(now, policy.timezone)
     quota = min(policy.max_posts_per_day, settings["maxPostsPerGroupPerDay"])
@@ -164,7 +179,7 @@ async def run_publication_task(db: AsyncSession, task: CoordinatorTask) -> None:
     if reserved is None:
         if await requeue_paused():
             return
-        await update_publication_outcome(db, plan_id, "planned", "failed")
+        await update_publication_outcome(db, plan_id, "planned", "failed", reason="limit_changed")
         raise ValueError("Publication permission, account access, vacancy or limit changed")
     if dry_run and slot:
         await finish_mailing_runs(db, now, plan_id=plan_id)
@@ -191,15 +206,36 @@ async def run_publication_task(db: AsyncSession, task: CoordinatorTask) -> None:
         formatting = {"text_format": text_format} if text_format != "plain" else {}
         message_id = await publish_recruiting_announcement(phone, task.chat_id, text, can_send, **attachment, **formatting)
     except PublicationNotSent as error:
-        if run_id is not None and error.source_reason:
-            await exclude_mailing_sources(db, [task.chat_id], error.source_reason, utc_now())
-        await update_publication_outcome(db, plan_id, "processing", "failed")
+        reason = error.source_reason or "not_sent"
+        if run_id is not None:
+            scope = ("group" if reason in GROUP_FORBIDDEN else "ambiguous" if reason in GROUP_AMBIGUOUS
+                     else "account")
+            await record_failure(db, plan_id, task.chat_id, reason, scope)
+        await update_publication_outcome(db, plan_id, "processing", "failed", reason=reason if slot else None)
         raise
-    except (FloodWaitError, SlowModeWaitError):
+    except (FloodWaitError, SlowModeWaitError) as error:
         if run_id is None:
             await update_publication_outcome(db, plan_id, "processing", "review")
+        else:
+            await db.execute(update(MailingSlot).where(MailingSlot.plan_id == plan_id).values(
+                failure_reason="slow_mode" if isinstance(error, SlowModeWaitError) else "flood_wait",
+            ))
+            await db.commit()
         raise
-    except (Exception, asyncio.CancelledError):
-        await update_publication_outcome(db, plan_id, "processing", "review")
+    except Exception as error:
+        # Відмова Telegram означає, що повідомлення точно не надіслано; інакше результат невідомий.
+        failure = telegram_failure(error) if run_id is not None else None
+        if failure is None:
+            await update_publication_outcome(db, plan_id, "processing", "review",
+                                             reason="unknown_outcome" if slot else None)
+            raise
+        reason, scope = failure
+        await record_failure(db, plan_id, task.chat_id, reason, scope)
+        await update_publication_outcome(db, plan_id, "processing", "failed", reason=reason)
+        if scope == "account":
+            raise MailingAccountBlocked(reason) from error
+        raise
+    except asyncio.CancelledError:
+        await update_publication_outcome(db, plan_id, "processing", "review", reason="unknown_outcome" if slot else None)
         raise
     await update_publication_outcome(db, plan_id, "processing", "published", message_id=message_id)

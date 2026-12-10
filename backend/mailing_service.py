@@ -10,8 +10,12 @@ from sqlalchemy import func, or_, select
 from sqlalchemy.dialects.sqlite import insert
 
 from mailing_formats import MEDIA_APPROVALS, MEDIA_RIGHTS, format_mailing_text
+from mailing_groups import assign_groups, previous_assignment, rules_forbid_ads
 from mailing_media import available_media
-from mailing_models import MailingDialoguePreset, MailingExcludedGroup, MailingMedia, MailingRun, MailingRunAccount, MailingSlot, MailingSourceApproval
+from mailing_models import (
+    MailingAssignment, MailingDialoguePreset, MailingExcludedGroup, MailingGroupCategory, MailingMedia, MailingRun,
+    MailingRunAccount, MailingSlot, MailingSourceApproval,
+)
 from mailing_rules import fits_hours, respects_interval
 from models import (
     CoordinatorRoleWorkHours, PublicationDraft, PublicationPlan, PublicationTemplate,
@@ -99,6 +103,8 @@ class MailingOptions(BaseModel):
     min_interval_minutes: int = Field(1, ge=1, le=10080, strict=True)
     max_publications: int = Field(100, ge=1, le=100, strict=True)
     task_concurrency: int = Field(8, ge=1, le=8, strict=True)
+    max_groups_per_account: int | None = Field(None, ge=1, le=100, strict=True)
+    daily_posts_per_account: int | None = Field(None, ge=1, le=100, strict=True)
     skip_noncritical_errors: StrictBool = False
     dialogue: MailingDialogueOptions = Field(default_factory=MailingDialogueOptions)
     enabled: StrictBool = False
@@ -239,6 +245,7 @@ async def prepare_material(db, profile, coordinator, chat_ids):
         material_errors.append("campaign_publication_limit")
     previews = []
     revisions = []
+    choice_map = {}
     for index, (chat_id, scheduled, override) in enumerate(targets):
         policy = await db.get(RecruitingSourcePolicy, chat_id)
         approval = await db.get(MailingSourceApproval, chat_id)
@@ -266,6 +273,11 @@ async def prepare_material(db, profile, coordinator, chat_ids):
             errors.append("content_invalid")
         if await db.get(MailingExcludedGroup, chat_id):
             errors.append("source_excluded")
+        category = await db.get(MailingGroupCategory, chat_id)
+        if category and category.category == "rejected":
+            errors.append("source_rejected")
+        elif policy and rules_forbid_ads(policy.rules) and not (category and category.manual and category.category == "verified"):
+            errors.append("ads_forbidden")
         allowed = (
             chat and chat.chat_type in GROUPS and policy and approval and approval.enabled
             and approval.policy_updated_at == policy.updated_at and permission and permission.allowed
@@ -298,6 +310,7 @@ async def prepare_material(db, profile, coordinator, chat_ids):
             PublicationPlan.status.in_(("planned", "processing", "published", "review")),
         ).limit(1)):
             errors.append("duplicate")
+        choice_map.setdefault(chat_id, choices)
         previews.append({"chat_id": chat_id, "title": chat.title if chat else None,
                          "text": selected_text, "template_id": selected_template.id if selected_template else None,
                          "display_text": displayed, "entities": entities, "text_format": text_format,
@@ -310,9 +323,20 @@ async def prepare_material(db, profile, coordinator, chat_ids):
                           (vacancy_id, str(selected_vacancy.updated_at) if selected_vacancy else None),
                           None if selected_template is None else (selected_template.id, str(selected_template.updated_at)),
                           media_details(media)))
+    assignment, reserve = assign_groups(
+        [(item["chat_id"], item["scheduled_at"][:10]) for item in previews],
+        {chat_id: choices for chat_id, choices in choice_map.items() if choices},
+        max_groups=options.max_groups_per_account, daily_posts=options.daily_posts_per_account,
+        previous=await previous_assignment(db, profile.id) if profile.id else None,
+    )
+    for item in previews:
+        item["assigned_account_id"] = assignment.get(item["chat_id"])
+        item["reserve"] = reserve.get(item["chat_id"])
+    active = [item for item in previews if not item["reserve"]]
     proof = {"profile": profile.revision, "vacancy": str(vacancy.updated_at) if vacancy else None,
              "template": str(template.updated_at) if template else None, "text": text,
-             "sources": revisions, "media": media_details(shared_media)}
+             "sources": revisions, "media": media_details(shared_media),
+             "assignment": sorted(assignment.items()), "reserve": sorted(reserve.items())}
     token = hashlib.sha256(json.dumps(proof, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
     for source, revision in zip(previews, revisions, strict=True):
         source["material_token"] = hashlib.sha256(json.dumps([profile.revision, revision]).encode()).hexdigest()
@@ -320,7 +344,9 @@ async def prepare_material(db, profile, coordinator, chat_ids):
         "text": previews[0]["text"] if len(previews) == 1 else text,
         "scheduled_at": at.replace(tzinfo=timezone.utc).isoformat(),
         "media": previews[0]["media"] if len(previews) == 1 else media_details(shared_media),
-        "sources": previews, "approval_token": token, "eligible": all(not item["errors"] for item in previews),
+        "sources": previews, "approval_token": token,
+        "eligible": bool(active) and all(not item["errors"] for item in active),
+        "reserve": [{"chat_id": chat_id, "reason": reason} for chat_id, reason in reserve.items()],
     }
 
 
@@ -334,8 +360,15 @@ async def create_mailing_run(db, profile, preview, confirm_recruiters):
     await db.flush()
     db.add_all(MailingRunAccount(run_id=run.id, account_id=account) for account in options.account_ids)
     drafts = {}
+    pinned = {}
     for material in preview["sources"]:
         chat_id = material["chat_id"]
+        if chat_id not in pinned:
+            pinned[chat_id] = (material.get("assigned_account_id"), material.get("reserve"))
+            db.add(MailingAssignment(run_id=run.id, chat_id=chat_id, account_id=material.get("assigned_account_id"),
+                                     reserve_reason=material.get("reserve"), created_at=now))
+        if material.get("reserve"):
+            continue
         at = utc_naive(datetime.fromisoformat(material["scheduled_at"]))
         vacancy = await db.get(Vacancy, material["vacancy_id"])
         template = await db.get(PublicationTemplate, material["template_id"])

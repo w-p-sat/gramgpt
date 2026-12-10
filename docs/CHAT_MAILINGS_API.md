@@ -92,3 +92,36 @@ Pop-Location
 - `POST /preview?chat_id=…` перевіряє незбережений профіль і повертає відформатований текст без токена запуску. `GET /profiles/{id}/preview` підтримує фільтр окремого матеріалу через `vacancy_id`.
 - `text_format: "markdown"` використовує форматування Telegram. Звичайний текст лишається стандартним. Відправлення PDF і стікерів потребує окремого дозволу джерела та права акаунта. Якщо Telegram не підтвердив підпис до стікера, завдання переходить на ручну звірку.
 - `dialogue.mode` приймає `off`, `text` або `ai`. `/dialogue-presets/custom` керує користувацькими пресетами. У «Кандидатах» режим профілю застосовується лише після явного вибору оператора. AI потребує підтвердженої згоди та дозволу джерела. Він вибирає стиль вступу, а текст звернення й історія лишаються локальними.
+
+## Розподіл, перевірка й статистика
+
+- Профіль приймає `max_groups_per_account` і `daily_posts_per_account` (1–100 або `null`). Симуляція повертає для кожного джерела `assigned_account_id` і `reserve`, а також список `reserve`. `eligible` враховує лише нерезервні джерела.
+- Закріплення зберігаються в `mailing_assignments` (`run_id`, `chat_id`, `account_id`; `NULL` означає резерв з `reserve_reason`). Координатор видає завдання публікації лише закріпленому акаунту й лише в межах добового ліміту (доба UTC).
+- `mailing_slots` отримали поля:
+  - `failure_reason` — причина невдачі;
+  - `check_state` — `pending`, `present`, `missing`, `deleted` або `unverifiable`;
+  - `check_after`, `checked_at`, `check_attempts`.
+
+  Фонова перевірка (`mailing_groups.publication_check_worker`, раз на 30 с, одна публікація за цикл) читає повідомлення через `recruiting_publication_is_missing`. Вона не працює без спільної автоматизації і для обмежених акаунтів.
+- Відмови Telegram (`mailing_groups.telegram_failure`) мають сферу дії:
+
+  | Сфера | Помилки | Наслідок |
+  |---|---|---|
+  | `account` | `PeerFloodError` → `spam_block`, `UserBannedInChannelError`, втрата сесії | Обмеження акаунта в `coordinator_restrictions` на 24 год |
+  | `group` | `ChatSendPlainForbiddenError`, `ChatSendMediaForbiddenError`, `ChatAdminRequiredError`, `posting_forbidden` | Категорія `rejected`, слоти активних кампаній скасовуються |
+  | `ambiguous` | `ChatWriteForbiddenError`, `ChannelPrivateError`, `removed` | Категорія `manual_review` |
+
+  Після таких відмов план отримує `failed`, бо повідомлення точно не надіслано. Невідомі винятки ведуть до `review`.
+- Категорії зберігаються в `mailing_group_categories` (`category`, `manual`, `reason`). Чорний список лишається в `mailing_excluded_groups`.
+- Маршрути `/api/chat-mailings/stats/*`:
+
+  | Маршрут | Призначення |
+  |---|---|
+  | `summary` | Підсумкові показники |
+  | `publications` | Таблиця з `state`, `reason`, `telegram_message_id`, фільтрами `q`, `state`, `category`, `account_id`, `profile_id`, `run_id`, `date_from`, `date_until`, сортуванням `sort`/`order` і пагінацією |
+  | `accounts` | Стан акаунтів |
+  | `groups` | Категорії груп |
+  | `groups/ids` | Імпорт перевірених груп |
+  | `PUT`/`DELETE groups/{chat_id}/category` | Ручна категорія та її скидання |
+  | `export?kind=successful\|rejected\|unchecked\|blacklist\|verified\|all\|selected&format=txt\|csv\|xlsx` | Експорт |
+- Офлайн-перевірка вкладки в Chrome: `python browser_mailing_smoke.py <dist> --mailing-stats` (збірка з `VITE_API_URL=http://127.0.0.1:18783`).

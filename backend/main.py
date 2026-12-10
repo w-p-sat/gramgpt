@@ -36,6 +36,7 @@ from group_discovery_service import GroupDiscovery
 from parser_catalog_sources import auto_refresh
 from parser_source_api import router as parser_source_router, worker as parser_source_worker
 from parser_insights import insights_router, parser_health_worker
+from mailing_groups import publication_check_worker
 from parser_web_api import router as parser_web_router, worker as parser_web_worker
 from parser_web_search import WEB_DB as PARSER_WEB_DB
 from mailing_api import mailing_router
@@ -199,7 +200,7 @@ async def lifespan(app: FastAPI):
                     delayed_start = asyncio.create_task(start_after_stale_lease())
             try:
                 async with parser_health_worker(AsyncSessionLocal, account_coordinator, autostart_allowed,
-                                                PARSER_WEB_DB):
+                                                PARSER_WEB_DB), publication_check_worker(AsyncSessionLocal):
                     yield
             finally:
                 if delayed_start is not None:

@@ -35,6 +35,20 @@ export const errors = {
   flood_wait: 'Telegram FloodWait', slow_mode: 'Повільний режим Telegram (Slow Mode)', rate_limit: 'Обмеження Telegram',
   timeout: 'Вичерпано час очікування', permanent: 'Публікацію відхилено', unavailable: 'Сервіс недоступний',
   unauthorized: 'Акаунт не авторизовано', interrupted: 'Виконання перервано', task_cancelled: 'Завдання скасовано',
+  source_rejected: 'Група у відхилених: публікації заборонені', ads_forbidden: 'Правила групи забороняють рекламу',
+  account_group_limit: 'Вичерпано ліміт груп на акаунт', account_daily_limit: 'Вичерпано добовий ліміт публікацій акаунта',
+  spam_block: 'SpamBlock: Telegram обмежив акаунт', account_banned: 'Акаунту заборонено публікувати',
+  account_unauthorized: 'Сесію акаунта втрачено', account_restricted: 'Акаунт обмежено в цій групі',
+  posting_forbidden: 'Публікації в групі заборонені для учасників', plain_forbidden: 'Група забороняє текстові повідомлення',
+  media_forbidden: 'Група забороняє вкладення', admin_required: 'Публікувати можуть лише адміністратори',
+  write_forbidden: 'Telegram заборонив писати в групу', chat_restricted: 'Групу обмежено для акаунта',
+  guest_forbidden: 'Потрібно вступити до групи', access_lost: 'Доступ до групи втрачено',
+  removed: 'Акаунт більше не учасник групи', not_sent: 'Повідомлення не надіслано',
+  unknown_outcome: 'Результат невідомий, потрібна звірка', campaign_checks: 'Умови кампанії змінилися перед надсиланням',
+  limit_changed: 'Змінилися ліміти, доступ або погодження', group_rejected: 'Групу переведено до відхилених',
+  message_deleted: 'Повідомлення недоступне, причина не встановлена', message_not_visible: 'Повідомлення не видно: модерація або видалення',
+  manual: 'Встановлено вручну', disabled: 'Акаунт вимкнено', disconnected: 'Акаунт не підключено',
+  consent_revoked: 'Згоду відкликано', blocked: 'Заблоковано',
 }
 export function useData(request, path, revision = 0, poll = 0) {
   const [result, setResult] = useState({})

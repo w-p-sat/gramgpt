@@ -1,0 +1,468 @@
+"""Статистика, категорії груп і експорт для модуля «Чат-розсилки»."""
+
+from datetime import timedelta, timezone
+from typing import Annotated, Literal
+
+from fastapi import HTTPException, Query
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
+from sqlalchemy import String, and_, case, cast, delete, func, or_, select
+from starlette.responses import StreamingResponse
+
+from mailing_groups import ACCOUNT_BLOCKS, CATEGORIES, GROUP_FORBIDDEN, set_category
+from mailing_models import (
+    MailingAssignment, MailingExcludedGroup, MailingGroupCategory, MailingProfile, MailingRun, MailingSlot,
+)
+from mailing_rules import exclude_mailing_sources
+from models import (
+    CoordinatorRestriction, CoordinatorTask, PublicationPlan, TelegramAccount, TelegramAccountAvailability, TelegramChat,
+)
+from parser_api import stamp
+from parser_exports import MEDIA_TYPES, csv_line, stream_xlsx
+from parser_service import write_transaction
+from vacancy_api import utc_now
+
+GROUPS = ("group", "supergroup")
+STATES = ("published", "sent", "unverifiable", "moderation", "deleted", "forbidden", "failed", "review",
+          "planned", "processing", "expired", "cancelled", "simulated", "reserve")
+SUCCESS = ("published", "sent", "unverifiable")
+ATTEMPTED = (*SUCCESS, "moderation", "deleted", "forbidden", "failed", "review")
+PUBLICATION_FIELDS = ("plan_id", "run_id", "campaign", "chat_id", "title", "username", "link", "account_id",
+                      "account", "published_at", "scheduled_at", "state", "reason", "telegram_message_id", "category")
+GROUP_FIELDS = ("chat_id", "title", "username", "link", "category", "reason", "manual", "last_state",
+                "last_published_at", "account", "telegram_message_id", "published", "failed")
+ChatID = Annotated[int, Field(ge=-(2**63), lt=0)]
+Identity = Annotated[int, Field(gt=0, le=2**63 - 1)]
+
+
+def link(username):
+    return f"https://t.me/{username}" if username else None
+
+
+def publication_state(now):
+    published = PublicationPlan.status == "published"
+    return case(
+        (and_(published, or_(MailingSlot.check_state == "deleted", MailingSlot.deleted_confirmed_at.is_not(None))),
+         "deleted"),
+        (and_(published, MailingSlot.check_state == "missing"), "moderation"),
+        (and_(published, MailingSlot.check_state == "present"), "published"),
+        (and_(published, MailingSlot.check_state == "unverifiable"), "unverifiable"),
+        (published, "sent"),
+        (and_(PublicationPlan.status == "failed", MailingSlot.failure_reason.in_(GROUP_FORBIDDEN)), "forbidden"),
+        (and_(PublicationPlan.status == "planned", MailingSlot.expires_at < now), "expired"),
+        else_=PublicationPlan.status,
+    )
+
+
+def group_category():
+    return case(
+        (MailingExcludedGroup.chat_id.is_not(None), "blacklist"),
+        else_=func.coalesce(MailingGroupCategory.category, "unchecked"),
+    )
+
+
+def group_reason():
+    return case((MailingExcludedGroup.chat_id.is_not(None), MailingExcludedGroup.reason),
+                else_=MailingGroupCategory.reason)
+
+
+def failure_reason():
+    last_error = select(CoordinatorTask.last_error).where(
+        CoordinatorTask.publication_id == PublicationPlan.id,
+    ).order_by(CoordinatorTask.id.desc()).limit(1).correlate(PublicationPlan).scalar_subquery()
+    return func.coalesce(MailingSlot.failure_reason, case(
+        (PublicationPlan.status.in_(("failed", "review")), last_error), else_=None,
+    ))
+
+
+class StatsFilters(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)
+
+    q: str | None = Field(None, max_length=120)
+    state: Literal[STATES] | None = None
+    category: Literal[CATEGORIES] | None = None
+    account_id: Identity | None = None
+    profile_id: Identity | None = None
+    run_id: Identity | None = None
+    date_from: AwareDatetime | None = None
+    date_until: AwareDatetime | None = None
+    sort: Literal["date", "title", "account", "state", "category", "campaign"] = "date"
+    order: Literal["asc", "desc"] = "desc"
+
+    def scope(self, *, with_state=True):
+        conditions = []
+        for column, value in ((PublicationPlan.account_id, self.account_id), (MailingRun.profile_id, self.profile_id),
+                              (MailingSlot.run_id, self.run_id)):
+            if value is not None:
+                conditions.append(column == value)
+        moment = func.coalesce(PublicationPlan.started_at, PublicationPlan.scheduled_at)
+        if self.date_from:
+            conditions.append(moment >= utc(self.date_from))
+        if self.date_until:
+            conditions.append(moment < utc(self.date_until))
+        if self.q and (needle := self.q.casefold().removeprefix("@")):
+            conditions.append(or_(
+                func.gramgpt_casefold(TelegramChat.title).contains(needle, autoescape=True),
+                func.gramgpt_casefold(TelegramChat.username).contains(needle, autoescape=True),
+                cast(PublicationPlan.chat_id, String).contains(needle, autoescape=True),
+                func.gramgpt_casefold(TelegramAccount.name).contains(needle, autoescape=True),
+                func.gramgpt_casefold(MailingProfile.name).contains(needle, autoescape=True),
+            ))
+        if self.category:
+            conditions.append(group_category() == self.category)
+        if with_state and self.state:
+            conditions.append(publication_state(utc_now()) == self.state)
+        return conditions
+
+
+class PagedStats(StatsFilters):
+    limit: int = Field(50, ge=1, le=200)
+    offset: int = Field(0, ge=0, le=2**31 - 1)
+
+
+class GroupFilters(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)
+
+    q: str | None = Field(None, max_length=120)
+    category: Literal[CATEGORIES] | None = None
+    sort: Literal["title", "category", "date"] = "title"
+    order: Literal["asc", "desc"] = "asc"
+    limit: int = Field(50, ge=1, le=500)
+    offset: int = Field(0, ge=0, le=2**31 - 1)
+
+
+class ExportFilters(StatsFilters):
+    kind: Literal["successful", "rejected", "unchecked", "blacklist", "verified", "all", "selected"]
+    format: Literal["txt", "csv", "xlsx"]
+    chat_ids: list[ChatID] = Field(default_factory=list, max_length=5000)
+
+
+class CategoryInput(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+    category: Literal[CATEGORIES]
+    reason: str | None = Field(None, max_length=120)
+
+
+def utc(value):
+    return value.astimezone(timezone.utc).replace(tzinfo=None)
+
+
+def publication_query(now):
+    state = publication_state(now).label("state")
+    return (
+        select(
+            PublicationPlan.id.label("plan_id"), MailingSlot.run_id, MailingProfile.name.label("campaign"),
+            PublicationPlan.chat_id, TelegramChat.title, TelegramChat.username, PublicationPlan.account_id,
+            TelegramAccount.name.label("account"), PublicationPlan.started_at, PublicationPlan.finished_at,
+            PublicationPlan.scheduled_at, PublicationPlan.status, state, failure_reason().label("reason"),
+            PublicationPlan.telegram_message_id, group_category().label("category"),
+            MailingSlot.check_state, MailingSlot.checked_at, PublicationPlan.dry_run,
+        )
+        .select_from(PublicationPlan)
+        .join(MailingSlot, MailingSlot.plan_id == PublicationPlan.id)
+        .join(MailingRun, MailingRun.id == MailingSlot.run_id)
+        .join(MailingProfile, MailingProfile.id == MailingRun.profile_id)
+        .outerjoin(TelegramChat, TelegramChat.telegram_chat_id == PublicationPlan.chat_id)
+        .outerjoin(TelegramAccount, TelegramAccount.id == PublicationPlan.account_id)
+        .outerjoin(MailingGroupCategory, MailingGroupCategory.chat_id == PublicationPlan.chat_id)
+        .outerjoin(MailingExcludedGroup, MailingExcludedGroup.chat_id == PublicationPlan.chat_id)
+    )
+
+
+def publication_row(row):
+    published = row.finished_at if row.status == "published" else None
+    return {
+        "plan_id": row.plan_id, "run_id": row.run_id, "campaign": row.campaign, "chat_id": row.chat_id,
+        "title": row.title, "username": row.username, "link": link(row.username), "account_id": row.account_id,
+        "account": row.account, "published_at": stamp(published), "scheduled_at": stamp(row.scheduled_at),
+        "started_at": stamp(row.started_at), "state": row.state, "reason": row.reason,
+        "telegram_message_id": row.telegram_message_id, "category": row.category,
+        "checked_at": stamp(row.checked_at), "dry_run": row.dry_run,
+    }
+
+
+def sort_columns(filters, now):
+    columns = {
+        "date": func.coalesce(PublicationPlan.started_at, PublicationPlan.scheduled_at),
+        "title": func.gramgpt_casefold(TelegramChat.title), "account": func.gramgpt_casefold(TelegramAccount.name),
+        "state": publication_state(now), "category": group_category(),
+        "campaign": func.gramgpt_casefold(MailingProfile.name),
+    }
+    column = columns[filters.sort]
+    return [column.desc() if filters.order == "desc" else column.asc(),
+            PublicationPlan.id.desc() if filters.order == "desc" else PublicationPlan.id.asc()]
+
+
+def group_query():
+    last = (select(PublicationPlan.id).join(MailingSlot, MailingSlot.plan_id == PublicationPlan.id)
+            .where(PublicationPlan.chat_id == TelegramChat.telegram_chat_id, PublicationPlan.dry_run.is_(False),
+                   PublicationPlan.status.in_(("published", "failed", "review")))
+            .order_by(PublicationPlan.finished_at.desc(), PublicationPlan.id.desc()).limit(1)
+            .correlate(TelegramChat).scalar_subquery())
+
+    def tally(statuses):
+        return (select(func.count()).select_from(PublicationPlan).join(MailingSlot, MailingSlot.plan_id == PublicationPlan.id)
+                .where(PublicationPlan.chat_id == TelegramChat.telegram_chat_id, PublicationPlan.dry_run.is_(False),
+                       PublicationPlan.status.in_(statuses)).correlate(TelegramChat).scalar_subquery())
+    return (
+        select(TelegramChat.telegram_chat_id.label("chat_id"), TelegramChat.title, TelegramChat.username,
+               group_category().label("category"), group_reason().label("reason"),
+               func.coalesce(MailingGroupCategory.manual, False).label("manual"),
+               func.coalesce(MailingGroupCategory.updated_at, MailingExcludedGroup.created_at).label("updated_at"),
+               last.label("last_plan_id"), tally(("published",)).label("published"),
+               tally(("failed", "review")).label("failed"))
+        .select_from(TelegramChat)
+        .outerjoin(MailingGroupCategory, MailingGroupCategory.chat_id == TelegramChat.telegram_chat_id)
+        .outerjoin(MailingExcludedGroup, MailingExcludedGroup.chat_id == TelegramChat.telegram_chat_id)
+        .where(TelegramChat.chat_type.in_(GROUPS))
+    )
+
+
+def group_conditions(filters):
+    conditions = []
+    if filters.category:
+        conditions.append(group_category() == filters.category)
+    if filters.q and (needle := filters.q.casefold().removeprefix("@")):
+        conditions.append(or_(
+            func.gramgpt_casefold(TelegramChat.title).contains(needle, autoescape=True),
+            func.gramgpt_casefold(TelegramChat.username).contains(needle, autoescape=True),
+            cast(TelegramChat.telegram_chat_id, String).contains(needle, autoescape=True),
+        ))
+    return conditions
+
+
+async def group_rows(db, statement, now):
+    rows = (await db.execute(statement)).all()
+    plan_ids = [row.last_plan_id for row in rows if row.last_plan_id]
+    last = {}
+    if plan_ids:
+        details = await db.execute(publication_query(now).where(PublicationPlan.id.in_(plan_ids)))
+        last = {item.plan_id: item for item in details}
+    result = []
+    for row in rows:
+        plan = last.get(row.last_plan_id)
+        result.append({
+            "chat_id": row.chat_id, "title": row.title, "username": row.username, "link": link(row.username),
+            "category": row.category, "reason": row.reason, "manual": bool(row.manual),
+            "updated_at": stamp(row.updated_at), "published": row.published, "failed": row.failed,
+            "last_state": plan.state if plan else None,
+            "last_published_at": stamp(plan.finished_at) if plan and plan.status == "published" else None,
+            "account": plan.account if plan else None,
+            "telegram_message_id": plan.telegram_message_id if plan else None,
+        })
+    return result
+
+
+async def account_states(db, now):
+    restrictions = {row.subject_id: row for row in await db.execute(
+        select(CoordinatorRestriction.subject_id, CoordinatorRestriction.reason, CoordinatorRestriction.retry_at)
+        .where(CoordinatorRestriction.scope == "account", CoordinatorRestriction.recovered_at.is_(None),
+               or_(CoordinatorRestriction.retry_at > now, CoordinatorRestriction.reason.in_(tuple(ACCOUNT_BLOCKS)))))}
+    start = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    today = dict((await db.execute(
+        select(PublicationPlan.account_id, func.count()).join(MailingSlot, MailingSlot.plan_id == PublicationPlan.id)
+        .where(PublicationPlan.dry_run.is_(False), PublicationPlan.status.in_(("processing", "published", "review")),
+                PublicationPlan.started_at >= start, PublicationPlan.started_at < start + timedelta(days=1))
+        .group_by(PublicationPlan.account_id))).all())
+    assigned = dict((await db.execute(
+        select(MailingAssignment.account_id, func.count()).join(MailingRun, MailingRun.id == MailingAssignment.run_id)
+        .where(MailingRun.status.in_(("running", "paused")), MailingAssignment.account_id.is_not(None))
+        .group_by(MailingAssignment.account_id))).all())
+    rows = await db.execute(select(TelegramAccount.id, TelegramAccount.name, TelegramAccount.status,
+                                   TelegramAccount.enabled, TelegramAccountAvailability.state)
+                            .outerjoin(TelegramAccountAvailability)
+                            .order_by(TelegramAccount.id))
+    result = []
+    for identity, name, status, enabled, availability in rows:
+        restriction = restrictions.get(identity)
+        if not enabled:
+            state, reason = "disabled", "disabled"
+        elif status != "connected":
+            state, reason = "restricted", status or "disconnected"
+        elif availability not in (None, "available"):
+            state, reason = "restricted", availability
+        elif restriction:
+            state, reason = "restricted", restriction.reason
+        else:
+            state, reason = "active", None
+        result.append({"account_id": identity, "name": name, "state": state, "reason": reason,
+                       "until": stamp(restriction.retry_at) if restriction else None,
+                       "published_today": today.get(identity, 0), "assigned_groups": assigned.get(identity, 0)})
+    return result
+
+
+def add_stats_routes(router, DB):
+    @router.get("/stats/summary")
+    async def stats_summary(filters: Annotated[StatsFilters, Query()], db: DB):
+        now = utc_now()
+        base = publication_query(now).where(*filters.scope(with_state=False)).subquery()
+        counts = dict((await db.execute(select(base.c.state, func.count()).group_by(base.c.state))).all())
+        groups = await db.scalar(select(func.count(func.distinct(base.c.chat_id))))
+        unchecked_scope = await db.scalar(select(func.count(func.distinct(base.c.chat_id)))
+                                          .where(base.c.category == "unchecked"))
+        reserve = select(func.count()).select_from(MailingAssignment).join(
+            MailingRun, MailingRun.id == MailingAssignment.run_id,
+        ).where(MailingAssignment.account_id.is_(None))
+        if filters.run_id:
+            reserve = reserve.where(MailingAssignment.run_id == filters.run_id)
+        if filters.profile_id:
+            reserve = reserve.where(MailingRun.profile_id == filters.profile_id)
+        counts["reserve"] = await db.scalar(reserve) or 0
+        category_rows = await db.execute(select(group_category(), func.count()).select_from(TelegramChat)
+                                         .outerjoin(MailingGroupCategory, MailingGroupCategory.chat_id == TelegramChat.telegram_chat_id)
+                                         .outerjoin(MailingExcludedGroup, MailingExcludedGroup.chat_id == TelegramChat.telegram_chat_id)
+                                         .where(TelegramChat.chat_type.in_(GROUPS)).group_by(group_category()))
+        categories = {name: 0 for name in CATEGORIES} | dict(category_rows.all())
+        successful = sum(counts.get(key, 0) for key in SUCCESS)
+        attempted = sum(counts.get(key, 0) for key in ATTEMPTED)
+        accounts = await account_states(db, now)
+        return {
+            "groups": groups or 0, "states": {key: counts.get(key, 0) for key in STATES},
+            "successful": successful, "attempted": attempted,
+            "failed": counts.get("failed", 0) + counts.get("expired", 0),
+            "success_rate": round(successful * 100 / attempted, 1) if attempted else None,
+            "unchecked_groups": unchecked_scope or 0, "categories": categories,
+            "accounts": {"active": sum(item["state"] == "active" for item in accounts),
+                         "restricted": sum(item["state"] == "restricted" for item in accounts)},
+            "updated_at": stamp(now),
+        }
+
+    @router.get("/stats/publications")
+    async def stats_publications(filters: Annotated[PagedStats, Query()], db: DB):
+        now = utc_now()
+        if filters.state == "reserve":
+            statement = (select(MailingAssignment.run_id, MailingAssignment.chat_id, MailingAssignment.reserve_reason,
+                                MailingAssignment.created_at, TelegramChat.title, TelegramChat.username,
+                                MailingProfile.name.label("campaign"))
+                         .join(MailingRun, MailingRun.id == MailingAssignment.run_id)
+                         .join(MailingProfile, MailingProfile.id == MailingRun.profile_id)
+                         .outerjoin(TelegramChat, TelegramChat.telegram_chat_id == MailingAssignment.chat_id)
+                         .where(MailingAssignment.account_id.is_(None)))
+            if filters.run_id:
+                statement = statement.where(MailingAssignment.run_id == filters.run_id)
+            if filters.profile_id:
+                statement = statement.where(MailingRun.profile_id == filters.profile_id)
+            total = await db.scalar(select(func.count()).select_from(statement.subquery()))
+            rows = await db.execute(statement.order_by(MailingAssignment.run_id.desc(), MailingAssignment.chat_id)
+                                    .limit(filters.limit).offset(filters.offset))
+            return {"total": total, "rows": [{
+                "plan_id": None, "run_id": row.run_id, "campaign": row.campaign, "chat_id": row.chat_id,
+                "title": row.title, "username": row.username, "link": link(row.username), "account_id": None,
+                "account": None, "published_at": None, "scheduled_at": None, "started_at": None, "state": "reserve",
+                "reason": row.reserve_reason, "telegram_message_id": None, "category": None, "checked_at": None,
+                "dry_run": None,
+            } for row in rows]}
+        statement = publication_query(now).where(*filters.scope())
+        total = await db.scalar(select(func.count()).select_from(statement.subquery()))
+        rows = await db.execute(statement.order_by(*sort_columns(filters, now)).limit(filters.limit).offset(filters.offset))
+        return {"total": total, "rows": [publication_row(row) for row in rows]}
+
+    @router.get("/stats/accounts")
+    async def stats_accounts(db: DB):
+        return await account_states(db, utc_now())
+
+    @router.get("/stats/groups")
+    async def stats_groups(filters: Annotated[GroupFilters, Query()], db: DB):
+        now = utc_now()
+        statement = group_query().where(*group_conditions(filters))
+        total = await db.scalar(select(func.count()).select_from(statement.subquery()))
+        column = {"title": func.gramgpt_casefold(TelegramChat.title), "category": group_category(),
+                  "date": func.coalesce(MailingGroupCategory.updated_at, MailingExcludedGroup.created_at)}[filters.sort]
+        order = column.desc() if filters.order == "desc" else column.asc()
+        rows = await group_rows(db, statement.order_by(order, TelegramChat.telegram_chat_id)
+                                .limit(filters.limit).offset(filters.offset), now)
+        return {"total": total, "rows": rows}
+
+    @router.get("/stats/groups/ids")
+    async def stats_group_ids(db: DB, category: Literal[CATEGORIES] = "verified",
+                              limit: Annotated[int, Query(ge=1, le=100)] = 100):
+        statement = group_query().where(group_category() == category).order_by(TelegramChat.title, TelegramChat.telegram_chat_id)
+        ids = [row.chat_id for row in await db.execute(statement.limit(limit))]
+        total = await db.scalar(select(func.count()).select_from(group_query().where(group_category() == category).subquery()))
+        return {"chat_ids": ids, "total": total}
+
+    @router.put("/stats/groups/{chat_id}/category")
+    async def change_category(chat_id: int, data: CategoryInput, db: DB):
+        await write_transaction(db)
+        chat = await db.get(TelegramChat, chat_id)
+        if chat is None or chat.chat_type not in GROUPS:
+            raise HTTPException(404, "Групу не знайдено")
+        now = utc_now()
+        reason = data.reason or "manual"
+        if data.category == "blacklist":
+            await exclude_mailing_sources(db, [chat_id], "manual", now)
+            await db.execute(delete(MailingGroupCategory).where(MailingGroupCategory.chat_id == chat_id))
+        else:
+            # Вихід із чорного списку не відновлює погодження групи: його потрібно надати повторно.
+            await db.execute(delete(MailingExcludedGroup).where(MailingExcludedGroup.chat_id == chat_id))
+            await set_category(db, chat_id, data.category, reason, manual=True, now=now)
+        await db.commit()
+        return {"chat_id": chat_id, "category": data.category, "reason": reason, "manual": True}
+
+    @router.delete("/stats/groups/{chat_id}/category", status_code=200)
+    async def reset_category(chat_id: int, db: DB):
+        await write_transaction(db)
+        await db.execute(delete(MailingGroupCategory).where(MailingGroupCategory.chat_id == chat_id))
+        await db.commit()
+        return {"chat_id": chat_id, "category": "blacklist" if await db.get(MailingExcludedGroup, chat_id) else "unchecked"}
+
+    @router.get("/stats/export")
+    async def stats_export(filters: Annotated[ExportFilters, Query()], db: DB):
+        now = utc_now()
+        if filters.kind == "all":
+            fields = PUBLICATION_FIELDS
+            statement = publication_query(now).where(*filters.scope()).order_by(*sort_columns(filters, now))
+
+            async def rows():
+                offset = 0
+                while True:
+                    batch = (await db.execute(statement.limit(500).offset(offset))).all()
+                    if not batch:
+                        return
+                    for row in batch:
+                        yield publication_row(row)
+                    offset += len(batch)
+        else:
+            fields = GROUP_FIELDS
+            if filters.kind == "successful":
+                success = publication_query(now).where(*filters.scope(with_state=False)).subquery()
+                ids = select(success.c.chat_id).where(success.c.state.in_(SUCCESS))
+                statement = group_query().where(TelegramChat.telegram_chat_id.in_(ids))
+            elif filters.kind == "selected":
+                if not filters.chat_ids:
+                    raise HTTPException(422, "Виберіть групи для експорту")
+                statement = group_query().where(TelegramChat.telegram_chat_id.in_(filters.chat_ids))
+            else:
+                category = filters.kind
+                statement = group_query().where(group_category() == category)
+            statement = statement.order_by(TelegramChat.title, TelegramChat.telegram_chat_id)
+
+            async def rows():
+                offset = 0
+                while True:
+                    batch = await group_rows(db, statement.limit(500).offset(offset), now)
+                    if not batch:
+                        return
+                    for row in batch:
+                        yield row
+                    offset += len(batch)
+
+        name = f"chat-mailings-{filters.kind}.{filters.format}"
+        if filters.format == "xlsx":
+            content = stream_xlsx(rows(), fields, sheet_name="Chat Mailings")
+        else:
+            async def content_rows():
+                if filters.format == "csv":
+                    yield "﻿" + csv_line(fields)
+                async for row in rows():
+                    if filters.format == "csv":
+                        yield csv_line(row[key] for key in fields)
+                    else:
+                        yield f"{row['link'] or row['chat_id']}\n"
+            content = content_rows()
+        media = "text/plain; charset=utf-8" if filters.format == "txt" else MEDIA_TYPES[filters.format]
+        return StreamingResponse(content, media_type=media,
+                                 headers={"Content-Disposition": f"attachment; filename={name}"})
+
+    return router
+

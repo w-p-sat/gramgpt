@@ -19,6 +19,7 @@ from mailing_models import (
     MailingRun, MailingSlot, MailingSourceApproval, MailingStorage,
 )
 from mailing_rules import exclude_mailing_sources, finish_mailing_runs
+from mailing_stats import add_stats_routes
 from mailing_service import (
     DIALOGUE_PRESETS, GROUPS, MailingOptions, PositiveID, SourceApprovalInput, create_mailing_run, get_options,
     prepare_material, utc_naive, validate_references,
@@ -886,4 +887,4 @@ def mailing_router(get_db):
         return StreamingResponse(content, media_type=MEDIA_TYPES[format],
                                  headers={"Content-Disposition": f"attachment; filename=chat-mailings.{format}"})
 
-    return router
+    return add_stats_routes(router, DB)

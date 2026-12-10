@@ -9,6 +9,7 @@ import { CatalogPicker, Field, Check, Feedback, Hours, PanePages } from './Maili
 import { Media, Sources } from './MailingEditor'
 import { Counts, History, RunJournal, TaskTable } from './MailingHistory'
 import MailingExclusions from './MailingExclusions'
+import MailingStatistics from './MailingStatistics'
 import './chatMailings.css'
 
 const size = 20
@@ -18,6 +19,7 @@ const defaultProfile = {
   extra_materials: [], text_format: 'plain',
   scheduled_at: '', hours: null, grace_minutes: 30, enabled: false, dry_run: true,
   min_interval_minutes: 1, max_publications: 100, task_concurrency: 8,
+  max_groups_per_account: '', daily_posts_per_account: '',
   skip_noncritical_errors: false,
   dialogue: { mode: 'off', text: '', preset: 'recruiter', custom_preset_id: null, instruction: '' },
 }
@@ -45,6 +47,8 @@ const localTime = value => {
   return new Date(date.getTime() - date.getTimezoneOffset() * 60_000).toISOString().slice(0, 16)
 }
 
+const optionalNumber = value => value === '' || value == null ? null : Number(value)
+
 function profilePayload(form) {
   if (!form.name.trim() || !form.account_ids.length || !form.chat_ids.length || !form.vacancy_id || !form.template_id || !form.scheduled_at) return null
   if (form.extra_materials.some(item => !item.chat_id || !item.template_id || !item.vacancy_id || !item.scheduled_at)) return null
@@ -54,6 +58,8 @@ function profilePayload(form) {
     ...form, scheduled_at: new Date(form.scheduled_at).toISOString(), grace_minutes: Number(form.grace_minutes),
     min_interval_minutes: Number(form.min_interval_minutes), max_publications: Number(form.max_publications),
     task_concurrency: Number(form.task_concurrency),
+    max_groups_per_account: optionalNumber(form.max_groups_per_account),
+    daily_posts_per_account: optionalNumber(form.daily_posts_per_account),
     extra_materials: form.extra_materials.map(item => ({ ...item, scheduled_at: new Date(item.scheduled_at).toISOString() })),
   }
 }
@@ -232,6 +238,8 @@ function Preview({ value, accounts, apiUrl }) {
         {source.errors.length ? <ul className="text-amber-300">{source.errors.map(error => <li key={error}>{errors[error] ?? 'Помилка перевірки джерела'}</li>)}</ul>
           : <p className="text-[#a3ff12]">Джерело доступне для публікації</p>}
         {source.eligible_account_ids.length > 0 && <p className="text-gray-400">Придатні рекрутери {source.eligible_account_ids.map(id => accounts.find(a => a.id === id)?.name ?? id).join(', ')}</p>}
+        {source.reserve ? <p className="text-amber-300">Резерв: {errors[source.reserve] ?? 'немає вільного акаунта'}. Група не ввійде в запуск.</p>
+          : source.assigned_account_id && <p className="text-gray-300">Закріплено за акаунтом {accounts.find(a => a.id === source.assigned_account_id)?.name ?? source.assigned_account_id}</p>}
       </li>)}
     </ul>
   </div>
@@ -589,6 +597,7 @@ function HistoryDialog({ onClose, historyProps }) {
 
 export default function ChatMailingsPage({ SourceImportPanel, apiUrl, openCandidates }) {
   const [accountPicker, setAccountPicker] = useState(false)
+  const [tab, setTab] = useState('campaign')
   const [showHistory, setShowHistory] = useState(false)
   const [profile, setProfile] = useState(null)
   const [form, setForm] = useState(defaultProfile)
@@ -678,7 +687,24 @@ export default function ChatMailingsPage({ SourceImportPanel, apiUrl, openCandid
     missing.push(['dialogue', 'Додайте текст стандартної відповіді або вимкніть цей режим'])
   }
   const historyProps = { Section, apiUrl, request, revision, chats: catalog, accounts: recruiters, perform }
+  function importGroups(ids) {
+    setTab('campaign')
+    setProfile(null)
+    setForm({ ...defaultProfile, name: 'Перевірені групи', chat_ids: ids })
+    setDirty(true)
+  }
+  const tabs = <div className="mailing-tabs" role="tablist" aria-label="Розділи чат-розсилок">
+    {[['campaign', 'Кампанія', SlidersHorizontal], ['stats', 'Статистика', BarChart3]].map(([key, label, Icon]) =>
+      <button key={key} type="button" role="tab" aria-selected={tab === key} aria-pressed={tab === key}
+        className={button} onClick={() => setTab(key)}><Icon aria-hidden="true" className="mailing-inline-icon" />{label}</button>)}
+  </div>
+  if (tab === 'stats') return <div className="mailing-workspace">
+    {tabs}
+    <Feedback result={result} />
+    <MailingStatistics apiUrl={apiUrl} request={request} revision={revision} perform={perform} busy={busy} onImport={importGroups} />
+  </div>
   return <div className="mailing-workspace">
+    {tabs}
     <div className="mailing-card mailing-account-strip">
       <div className="mailing-card-header">
         <h2 className="mailing-heading"><Users aria-hidden="true" />Акаунти <span className="mailing-count">{form.account_ids.length}</span></h2>
@@ -781,6 +807,11 @@ export default function ChatMailingsPage({ SourceImportPanel, apiUrl, openCandid
           value={form.max_publications} onChange={e => edit('max_publications', e.target.value)} /></Field>
         <Field label="Максимум одночасних завдань профілю"><input className={input} type="number" min="1" max="8"
           value={form.task_concurrency} onChange={e => edit('task_concurrency', e.target.value)} /></Field>
+        <Field label="Максимум груп на один акаунт (порожньо — без обмеження)"><input className={input} type="number" min="1" max="100"
+          value={form.max_groups_per_account ?? ''} onChange={e => edit('max_groups_per_account', e.target.value)} /></Field>
+        <Field label="Публікацій на один акаунт за добу (порожньо — без обмеження)"><input className={input} type="number" min="1" max="100"
+          value={form.daily_posts_per_account ?? ''} onChange={e => edit('daily_posts_per_account', e.target.value)} /></Field>
+        <p className="text-sm text-gray-400">Кожна група закріплюється за одним акаунтом. Групи понад ліміти потрапляють у резерв і не публікуються.</p>
       </Section>
       <Section title="Розклад і вікна">
         <div className={grid}>
@@ -812,7 +843,7 @@ export default function ChatMailingsPage({ SourceImportPanel, apiUrl, openCandid
       </div>
       <Control key={`${profile?.id}:${profile?.revision}`} {...historyProps} profile={profile} dirty={dirty} busy={busy} coordinator={status} history={history} />
     </Fold>
-    <Fold id="mailing-history" title="Статистика" Icon={BarChart3}
+    <Fold id="mailing-history" title="Підсумок запуску" Icon={BarChart3}
       action={<ActionButton type="button" className={button + ' mailing-fold-action'} onClick={() => setShowHistory(true)}>Історія розсилок</ActionButton>}>
       <p className="text-sm text-gray-400">{currentRun ? `Запуск №${currentRun.id} · ${statuses[currentRun.status]}` : 'Статистика вибраного профілю з’явиться після запуску.'}</p>
       <dl className="mailing-metrics">

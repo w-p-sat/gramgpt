@@ -6,6 +6,7 @@ from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.orm import aliased
 
 from mailing_formats import MEDIA_APPROVALS, MEDIA_RIGHTS
+from mailing_groups import account_daily_allowed, assigned_account_allowed, group_rejected
 from mailing_models import MailingExcludedGroup, MailingMedia, MailingRun, MailingRunAccount, MailingSlot, MailingSourceApproval
 from models import (
     CoordinatorTask, PublicationDraft, PublicationPlan, PublicationTemplate,
@@ -55,6 +56,7 @@ def mailing_plan_current(now):
             ~select(MailingExcludedGroup.chat_id).where(
                 MailingExcludedGroup.chat_id == PublicationPlan.chat_id,
             ).correlate(PublicationPlan).exists(),
+            ~group_rejected(),
             or_(MailingSlot.media_id.is_(None), (
                 (MailingMedia.sha256 == MailingSlot.media_sha256) &
                 or_(*((MailingMedia.kind == kind) & getattr(MailingSourceApproval, field).is_(True)
@@ -86,7 +88,7 @@ def mailing_task_capacity():
     return or_(run_id.is_(None), running < limit)
 
 
-def mailing_account_allowed():
+def mailing_account_allowed(now=None):
     scoped = select(MailingSlot.plan_id).where(
         MailingSlot.plan_id == CoordinatorTask.publication_id,
     ).correlate(CoordinatorTask).exists()
@@ -98,6 +100,8 @@ def mailing_account_allowed():
     ).where(
         MailingSlot.plan_id == CoordinatorTask.publication_id,
         MailingRunAccount.account_id == TelegramAccount.id,
+        assigned_account_allowed(MailingSlot.run_id, CoordinatorTask.chat_id, TelegramAccount.id),
+        *([account_daily_allowed(MailingSlot.run_id, TelegramAccount.id, now)] if now is not None else []),
         or_(
             MailingSlot.media_id.is_(None),
             *((MailingMedia.kind == kind) & TelegramAccountChat.rights[field].as_boolean().is_(True)

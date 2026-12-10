@@ -120,6 +120,28 @@
 .mailing-workspace input, .mailing-workspace select, .mailing-workspace textarea { color-scheme: dark; }
 .mailing-workspace :is(button, a)[aria-disabled="true"] { opacity: .5; }
 
+.mailing-tabs { display: flex; gap: .4rem; }
+.mailing-tabs > button, .mailing-stats-exports > a { display: inline-flex; align-items: center; gap: .35rem; }
+.mailing-inline-icon { width: 1rem; height: 1rem; flex: none; }
+.mailing-workspace .mailing-icon-button { display: inline-flex; align-items: center; justify-self: start; gap: .35rem; white-space: nowrap; }
+.mailing-stats-metrics { grid-template-columns: repeat(auto-fill, minmax(10.5rem, 1fr)); }
+.mailing-metric-ok dd { color: #5eead4; }
+.mailing-metric-bad dd { color: #fda4af; }
+.mailing-metric-warn dd { color: #f8cf8a; }
+.mailing-stats-filters { display: grid; grid-template-columns: repeat(auto-fill, minmax(11rem, 1fr)); gap: .5rem; align-items: end; }
+.mailing-stats-exports { display: flex; flex-wrap: wrap; align-items: end; gap: .4rem; }
+.mailing-stats-table { width: 100%; border-collapse: collapse; font-size: .8rem; color: #d7e1ec; }
+.mailing-stats-table th { padding: .4rem; border-bottom: 1px solid var(--mailing-line); text-align: left; color: var(--mailing-muted); font-weight: 600; white-space: nowrap; }
+.mailing-stats-table td { padding: .4rem; border-top: 1px solid #22324a; vertical-align: top; overflow-wrap: anywhere; }
+.mailing-stats-table td select { min-width: 10rem; }
+.mailing-sort { color: inherit; font: inherit; }
+.mailing-sort:hover { color: var(--mailing-accent); }
+.mailing-link { display: block; color: var(--mailing-accent); font-size: .74rem; }
+.mailing-link:hover { text-decoration: underline; }
+.mailing-ok, .mailing-state-published, .mailing-state-sent { color: #5eead4; }
+.mailing-bad, .mailing-state-deleted, .mailing-state-forbidden, .mailing-state-failed, .mailing-state-expired { color: #fda4af; }
+.mailing-state-moderation, .mailing-state-review, .mailing-state-unverifiable, .mailing-state-reserve { color: #f8cf8a; }
+
 @media (max-width: 62rem) {
   .mailing-columns { grid-template-columns: minmax(0, 1fr); }
 }

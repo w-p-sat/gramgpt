@@ -31,6 +31,7 @@ from mailing_rules import (
     mailing_plan_current, mailing_task_capacity,
 )
 from mailing_models import MailingRun, MailingSlot
+from mailing_groups import MailingAccountBlocked
 from telegram_service import DialogSyncError, check_telegram_account
 from work_hours import working_revisions
 from parser_service import eligible_for_parser_task
@@ -131,6 +132,8 @@ class CoordinatorScheduleEntry(BaseModel):
 
 def classify_task_error(error: Exception) -> tuple[str, int | None]:
     if isinstance(error, MailingMaterialError):
+        return error.category, None
+    if isinstance(error, MailingAccountBlocked):
         return error.category, None
     if isinstance(error, (FloodWaitError, SlowModeWaitError)):
         return "rate_limit", max(1, error.seconds)
@@ -345,7 +348,7 @@ class AccountCoordinator:
                     source_access,
                 ),
                 or_(CoordinatorTask.task_type != "parser_read", eligible_for_parser_task(CoordinatorTask, TelegramAccount)),
-                or_(CoordinatorTask.task_type != "publication", mailing_account_allowed()),
+                or_(CoordinatorTask.task_type != "publication", mailing_account_allowed(now)),
             )
             .correlate(CoordinatorTask)
             .order_by(account_task_load(TelegramAccount.id, ("pending", "running")),
@@ -499,6 +502,18 @@ class AccountCoordinator:
             self._record_task_activity(db, failed, now)
         if failed is not None and category == "rate_limit":
             await self.record_restriction(db, failed, error, now, available_at)
+        if failed is not None and isinstance(error, MailingAccountBlocked) and error.hold and failed.account_id:
+            # Обмеження акаунта зупиняє всі його операції до повторної перевірки; інші акаунти не підміняють його.
+            retry_at = now + error.hold
+            restriction = insert(CoordinatorRestriction).values(
+                scope="account", subject_id=failed.account_id, operation="", retry_at=retry_at,
+                reason=error.category, task_id=failed.id,
+            )
+            await db.execute(restriction.on_conflict_do_update(
+                index_elements=["scope", "subject_id", "operation"],
+                set_={"retry_at": retry_at, "reason": error.category, "task_id": failed.id, "recovered_at": None},
+                where=or_(CoordinatorRestriction.retry_at < retry_at, CoordinatorRestriction.recovered_at.is_not(None)),
+            ))
         await db.commit()
         return failed is not None
 

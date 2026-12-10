@@ -294,7 +294,7 @@ async def exercise(page, fixture, base_url, downloads, video):
     async with asyncio.timeout(15):
         while (await page.request(f"chat-mailings/runs/{runs[0]['id']}"))["status"] != "completed":
             await asyncio.sleep(0.1)
-    await page.click("Статистика")
+    await page.click("Підсумок запуску")
     await page.evaluate("document.querySelector('#mailing-history').scrollIntoView({block: 'center'})")
     await page.capture("06-statistics")
     fixture.sender.assert_not_awaited()
@@ -1145,6 +1145,81 @@ async def exercise_parser_start_copy(page, base, fixture, web, catalog):
           flush=True)
 
 
+async def exercise_mailing_stats(page, base, fixture, client):
+    """Вкладка «Статистика»: показники, автооновлення, категорії, фільтри, експорт та імпорт перевірених груп."""
+    from sqlalchemy import update as sql_update
+
+    from mailing_models import MailingSlot
+    from models import PublicationPlan
+
+    await fixture.approve(client)
+    await fixture.request(client, "PUT", "/coordinator/automation", base="/api", json={"enabled": True})
+    fixture.sender.side_effect = None
+    fixture.sender.return_value = 4242
+    _, run = await fixture.live(client, account_ids=[1, 2])
+    await fixture.request(client, "POST", "/coordinator/start", base="/api")
+    await fixture.await_state(client, run, "published")
+    await fixture.request(client, "POST", "/coordinator/stop", base="/api")
+    await page.call("Page.enable")
+    await page.call("Emulation.setDeviceMetricsOverride", width=1536, height=1000, deviceScaleFactor=1, mobile=False)
+    await page.call("Page.navigate", url=base + "/index.html")
+    await page.click("Розсилки в чати")
+    await page.contains("Заготовки запуску")
+    await page.click("Статистика")
+    await page.contains("Статистика розсилки")
+    for text in ("Успішно опубліковано", "Відсоток успішних", "100%", f"Fixture {CHAT}",
+                 "Опубліковано, очікує перевірки", "4242", "https://t.me/fixture_group", "Recruiter 1"):
+        await page.contains(text)
+    await page.capture("stats-01-publications")
+    # Автооновлення без перезавантаження: підтверджене видалення з’являється після чергового опитування.
+    async with fixture.sessions() as db:
+        await db.execute(sql_update(MailingSlot).values(check_state="deleted",
+                                                        deleted_confirmed_at=fixture.aware_now().replace(tzinfo=None)))
+        await db.commit()
+    await page.wait("document.body.innerText.includes('Видалено')")
+    await page.wait("""[...document.querySelectorAll('.mailing-stats-metrics > div')].some(
+        item => item.querySelector('dt').textContent === 'Видалені повідомлення' && item.querySelector('dd').textContent === '1')""")
+    await page.fill("Статус", "deleted")
+    await page.contains("Записів 1")
+    await page.fill("Статус", "failed")
+    await page.contains("Публікацій за цими умовами немає.")
+    await page.fill("Статус", "")
+    await page.click("Сортувати: Група")
+    await page.contains("Записів 1")
+    href = await page.evaluate("[...document.querySelectorAll('.mailing-stats-exports a')].find(a => a.textContent.includes('Уся статистика')).href")
+    exported = await page.evaluate(f"fetch({json.dumps(href)}).then(r => r.text())")
+    assert "4242" in exported and "deleted" in exported, exported
+    await page.click("Категорії груп")
+    await page.contains("Знайдено")
+    await page.evaluate(f"""(() => {{
+      const select = document.querySelector('select[aria-label="Категорія групи Fixture {CHAT}"]');
+      Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value').set.call(select, 'verified');
+      select.dispatchEvent(new Event('change', {{ bubbles: true }}));
+    }})()""")
+    await page.contains("Категорію групи змінено.")
+    await page.contains("Встановлено вручну")
+    await page.wait("""[...document.querySelectorAll('.mailing-stats-metrics > div')].some(
+        item => item.querySelector('dt').textContent === 'Не перевірені групи' && item.querySelector('dd').textContent === '0')""")
+    await page.capture("stats-02-groups")
+    await page.evaluate(f"document.querySelector('input[aria-label=\"Вибрати Fixture {CHAT}\"]').click()")
+    await page.contains("Вибрані групи (1)")
+    selected = await page.evaluate("[...document.querySelectorAll('.mailing-stats-exports a')].find(a => a.textContent.includes('Вибрані групи')).href")
+    assert "chat_ids=" in selected, selected
+    await page.fill("Формат", "txt")
+    successful = await page.evaluate("[...document.querySelectorAll('.mailing-stats-exports a')].find(a => a.textContent.includes('Успішні групи')).href")
+    assert "format=txt" in successful
+    text = await page.evaluate(f"fetch({json.dumps(successful)}).then(r => r.text())")
+    assert text == "", text  # повідомлення видалено: успішних публікацій у межах фільтрів немає
+    await page.click("Імпортувати перевірені групи в нову кампанію")
+    await page.contains("Збережіть профіль.")
+    await page.contains("Нова заготовка · Незбережені зміни")
+    await page.wait("document.querySelector('#mailing-sources .mailing-count')?.textContent === '1'")
+    async with fixture.sessions() as db:
+        statuses = list(await db.scalars(select(PublicationPlan.status)))
+    assert statuses == ["published"], statuses
+    fixture.sender.assert_awaited_once()
+
+
 async def run(dist, fixture):
     async with asyncio.timeout(240):
         base = "http://127.0.0.1:18783"
@@ -1263,6 +1338,8 @@ async def run(dist, fixture):
                         await page.call("Emulation.setTimezoneOverride", timezoneId="UTC")
                         if parser_copy:
                             await exercise_parser_start_copy(page, base, fixture, web, catalog)
+                        elif "--mailing-stats" in sys.argv:
+                            await exercise_mailing_stats(page, base, fixture, client)
                         elif "--account-dashboard" in sys.argv:
                             await exercise_account_dashboard(page, base, fixture)
                         elif "--action-feedback" in sys.argv:

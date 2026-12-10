@@ -669,15 +669,28 @@ class MailingAPITests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("source_not_approved", preview["sources"][0]["errors"])
             self.sender.assert_not_awaited()
 
-    async def test_confirmed_loss_of_group_access_excludes_source(self):
+    async def test_account_loss_of_group_access_needs_review_without_blacklist(self):
+        # Втрата доступу конкретного акаунта не відсіює групу: її переведено на ручну перевірку.
         async with self.backend() as (client, _):
             await self.seed(client)
             _, run = await self.live(client)
             self.sender.side_effect = PublicationNotSent("Synthetic group access loss", source_reason="removed")
             await self.request(client, "POST", "/coordinator/start", base="/api")
             await self.await_state(client, run, "failed")
-            rows = await self.request(client, "GET", "/exclusions")
-            self.assertEqual([(row["chat_id"], row["reason"]) for row in rows], [(CHAT, "removed")])
+            self.assertEqual(await self.request(client, "GET", "/exclusions"), [])
+            group = (await self.request(client, "GET", "/stats/groups"))["rows"][0]
+            self.assertEqual((group["chat_id"], group["category"], group["reason"]), (CHAT, "manual_review", "removed"))
+            self.sender.assert_awaited_once()
+
+    async def test_group_wide_posting_ban_rejects_source(self):
+        async with self.backend() as (client, _):
+            await self.seed(client)
+            _, run = await self.live(client)
+            self.sender.side_effect = PublicationNotSent("Synthetic posting ban", source_reason="posting_forbidden")
+            await self.request(client, "POST", "/coordinator/start", base="/api")
+            await self.await_state(client, run, "failed")
+            group = (await self.request(client, "GET", "/stats/groups"))["rows"][0]
+            self.assertEqual((group["category"], group["reason"]), ("rejected", "posting_forbidden"))
             self.sender.assert_awaited_once()
 
     async def test_chat_template_is_previewed_and_frozen_in_shared_plan(self):
