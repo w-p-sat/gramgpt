@@ -265,6 +265,10 @@ async def account_states(db, now):
         select(CoordinatorRestriction.subject_id, CoordinatorRestriction.reason, CoordinatorRestriction.retry_at)
         .where(CoordinatorRestriction.scope == "account", CoordinatorRestriction.recovered_at.is_(None),
                or_(CoordinatorRestriction.retry_at > now, CoordinatorRestriction.reason.in_(tuple(ACCOUNT_BLOCKS)))))}
+    # Окремі обмеження Telegram на вступ до груп (FloodWait на вступ, забагато груп).
+    joins = {row.subject_id: row for row in await db.execute(
+        select(CoordinatorRestriction.subject_id, CoordinatorRestriction.reason, CoordinatorRestriction.retry_at)
+        .where(CoordinatorRestriction.scope == "mailing_join", CoordinatorRestriction.retry_at > now))}
     start = now.replace(hour=0, minute=0, second=0, microsecond=0)
     today = dict((await db.execute(
         select(PublicationPlan.account_id, func.count()).join(MailingSlot, MailingSlot.plan_id == PublicationPlan.id)
@@ -295,7 +299,9 @@ async def account_states(db, now):
         result.append({"account_id": identity, "name": name, "state": state, "reason": reason,
                        "until": stamp(restriction.retry_at) if restriction else None,
                        "needs_confirmation": bool(restriction and restriction.reason in MANUAL_RECOVERY),
-                       "published_today": today.get(identity, 0), "assigned_groups": assigned.get(identity, 0)})
+                       "published_today": today.get(identity, 0), "assigned_groups": assigned.get(identity, 0),
+                       "join_reason": joins[identity].reason if identity in joins else None,
+                       "join_until": stamp(joins[identity].retry_at) if identity in joins else None})
     return result
 
 

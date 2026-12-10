@@ -6,7 +6,7 @@ from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.orm import aliased
 
 from mailing_formats import MEDIA_APPROVALS, MEDIA_RIGHTS
-from mailing_groups import account_daily_allowed, assigned_account_allowed, group_rejected
+from mailing_groups import account_daily_allowed, assigned_account_allowed, group_rejected, membership_hold
 from mailing_models import MailingExcludedGroup, MailingMedia, MailingRun, MailingRunAccount, MailingSlot, MailingSourceApproval
 from models import (
     CoordinatorTask, PublicationDraft, PublicationPlan, PublicationTemplate,
@@ -101,6 +101,7 @@ def mailing_account_allowed(now=None):
         MailingSlot.plan_id == CoordinatorTask.publication_id,
         MailingRunAccount.account_id == TelegramAccount.id,
         assigned_account_allowed(MailingSlot.run_id, CoordinatorTask.chat_id, TelegramAccount.id),
+        ~membership_hold(TelegramAccount.id, CoordinatorTask.chat_id),
         *([account_daily_allowed(MailingSlot.run_id, TelegramAccount.id, now)] if now is not None else []),
         or_(
             MailingSlot.media_id.is_(None),

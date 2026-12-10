@@ -9,7 +9,7 @@ from coordinator_service import account_coordinator
 from mailing_formats import MEDIA_RIGHTS, format_mailing_text
 from mailing_groups import (
     GROUP_AMBIGUOUS, GROUP_FORBIDDEN, MailingAccountBlocked, account_daily_allowed, assigned_account_allowed,
-    record_failure, rules_forbid_ads, schedule_check, telegram_failure,
+    membership_hold, record_failure, rules_forbid_ads, schedule_check, telegram_failure,
 )
 from mailing_media import available_media, media_path
 from mailing_models import (
@@ -131,6 +131,8 @@ async def run_publication_task(db: AsyncSession, task: CoordinatorTask) -> None:
         if not await db.scalar(select(and_(
             assigned_account_allowed(run.id, task.chat_id, task.account_id),
             account_daily_allowed(run.id, task.account_id, now, exclude_plan=plan_id),
+            # Новий учасник не публікує, доки не завершено перевірку після вступу.
+            ~membership_hold(task.account_id, task.chat_id),
         ))):
             return False
         hours = (await db.get(TelegramAccountWorkHours, task.account_id, populate_existing=True)

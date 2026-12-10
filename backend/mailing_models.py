@@ -1,6 +1,6 @@
 from datetime import datetime
 
-from sqlalchemy import ForeignKey, Index, JSON, false, text
+from sqlalchemy import ForeignKey, Index, JSON, String, false, text
 from sqlalchemy.orm import Mapped, mapped_column
 
 from database import Base
@@ -135,4 +135,43 @@ class MailingGroupCategory(Base):
     category: Mapped[str]
     manual: Mapped[bool] = mapped_column(server_default=false(), default=False)
     reason: Mapped[str | None]
+    updated_at: Mapped[datetime]
+
+
+class MailingMembership(Base):
+    """Підготовка групи для акаунта: вступ за підтвердженням оператора та перевірка нового учасника.
+
+    Наявне членство береться з telegram_account_chats; тут зберігаються лише стани, що потребують уваги.
+    """
+
+    __tablename__ = "mailing_memberships"
+    __table_args__ = (Index("ix_mailing_membership_status", "status", "retry_at"),)
+
+    account_id: Mapped[int] = mapped_column(ForeignKey("telegram_accounts.id", ondelete="CASCADE"), primary_key=True)
+    chat_id: Mapped[int] = mapped_column(ForeignKey("telegram_chats.telegram_chat_id", ondelete="CASCADE"), primary_key=True)
+    status: Mapped[str]
+    reason: Mapped[str | None]
+    profile_id: Mapped[int | None]
+    requested_at: Mapped[datetime | None]
+    attempted_at: Mapped[datetime | None]
+    attempts: Mapped[int] = mapped_column(server_default=text("0"), default=0)
+    joined_at: Mapped[datetime | None]
+    verify_after: Mapped[datetime | None]
+    verified_at: Mapped[datetime | None]
+    retry_at: Mapped[datetime | None]
+    checked_at: Mapped[datetime | None]
+    updated_at: Mapped[datetime]
+
+
+class MailingImportReference(Base):
+    """Імпортоване в кампанію посилання на групу, якої ще немає в каталозі GramGPT."""
+
+    __tablename__ = "mailing_import_references"
+
+    profile_id: Mapped[int] = mapped_column(ForeignKey("mailing_profiles.id", ondelete="CASCADE"), primary_key=True)
+    reference: Mapped[str] = mapped_column(String(64), primary_key=True)
+    status: Mapped[str]
+    reason: Mapped[str | None]
+    chat_id: Mapped[int | None]
+    created_at: Mapped[datetime]
     updated_at: Mapped[datetime]

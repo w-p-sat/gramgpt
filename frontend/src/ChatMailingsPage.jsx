@@ -10,6 +10,7 @@ import { Media, Sources } from './MailingEditor'
 import { Counts, History, RunJournal, TaskTable } from './MailingHistory'
 import MailingExclusions from './MailingExclusions'
 import MailingStatistics from './MailingStatistics'
+import MailingPreparation from './MailingPreparation'
 import './chatMailings.css'
 
 const size = 20
@@ -756,6 +757,10 @@ export default function ChatMailingsPage({ SourceImportPanel, apiUrl, openCandid
       chats={catalog} accountIds={form.account_ids} selected={form.chat_ids}
       setSelected={ids => edit('chat_ids', ids)} request={request} perform={perform} revision={revision} SourceImportPanel={SourceImportPanel}
       mediaKind={media.data?.kind} vacancyId={form.vacancy_id} /></Fold>
+    <Fold id="mailing-preparation" title="Підготовка груп і членство акаунтів" Icon={ShieldCheck}>
+      <MailingPreparation profile={profile} dirty={dirty} request={request} perform={perform} busy={busy}
+        revision={revision} onProfile={select} />
+    </Fold>
         <div className="mailing-card mailing-options">
           <Check label="Пропускати некритичні помилки" checked={form.skip_noncritical_errors}
             onChange={value => edit('skip_noncritical_errors', value)} />

@@ -1,8 +1,9 @@
 import ActionButton from './ActionButton'
 import { useState } from 'react'
 import { Download, RotateCcw, Upload } from 'lucide-react'
-import { button, input, root, route, json, useData, errors, dateLabel } from './mailingData'
+import { button, input, root, route, json, useData, errors, dateLabel, preparationStates, membershipStates } from './mailingData'
 import { Field, Feedback, PanePages } from './MailingControls'
+import { MembershipList, PreparationMetrics } from './MailingPreparation'
 
 const size = 25
 const publicationStates = {
@@ -59,18 +60,19 @@ function Accounts({ result, request, perform, busy }) {
     <Feedback result={result} />
     <div className="overflow-x-auto">
       <table className="mailing-stats-table">
-        <thead><tr>{['Акаунт', 'Стан', 'Причина', 'До', 'Опубліковано сьогодні', 'Закріплено груп', 'Дії'].map(label => <th key={label}>{label}</th>)}</tr></thead>
+        <thead><tr>{['Акаунт', 'Стан', 'Причина', 'До', 'Опубліковано сьогодні', 'Закріплено груп', 'Вступ до груп', 'Дії'].map(label => <th key={label}>{label}</th>)}</tr></thead>
         <tbody>{result.data?.map(item => <tr key={item.account_id}>
           <td>{item.name}</td>
           <td className={item.state === 'active' ? 'mailing-ok' : 'mailing-bad'}>{accountStates[item.state] ?? item.state}</td>
           <td>{reason(item.reason)}</td><td>{item.needs_confirmation ? 'До підтвердження оператора' : dateLabel(item.until)}</td>
           <td>{item.published_today}</td><td>{item.assigned_groups}</td>
+          <td className={item.join_reason ? 'mailing-bad' : undefined}>{item.join_reason ? `${reason(item.join_reason)} до ${dateLabel(item.join_until)}` : 'Без обмежень'}</td>
           <td>{item.needs_confirmation && <ActionButton type="button" className={button + ' mailing-icon-button'} disabled={busy}
             onClick={() => confirm(item)}>Підтвердити зняття обмеження</ActionButton>}</td>
         </tr>)}</tbody>
       </table>
     </div>
-    <p className="mailing-state">Обмежений акаунт не публікує до завершення обмеження. Після SpamBlock чи бану роботу відновлює лише підтвердження оператора. Групи не передаються іншим акаунтам.</p>
+    <p className="mailing-state">Обмежений акаунт не публікує й не вступає до груп до завершення обмеження. Після SpamBlock чи бану роботу відновлює лише підтвердження оператора. Групи не передаються іншим акаунтам.</p>
   </details>
 }
 
@@ -132,6 +134,71 @@ function Publications({ result, selected, toggle, filters, setSort, request, per
       </tr>)}</tbody>
     </table>
     {result.data && !rows.length && <p className="py-3 text-sm text-gray-400">Публікацій за цими умовами немає.</p>}
+  </div>
+}
+
+function Preparation({ apiUrl, request, revision, accounts, profiles, format }) {
+  const [filters, setFilters] = useState({ q: '', status: '', membership: '', account_id: '', profile_id: '' })
+  const [page, setPage] = useState(0)
+  const result = useData(request, route(root + '/stats/preparation', { ...filters, limit: size, offset: page * size }), revision, 10000)
+  const data = result.data
+  const rows = data?.rows ?? []
+  function filter(name, value) { setFilters(current => ({ ...current, [name]: value })); setPage(0) }
+  const href = kind => `${apiUrl}/api/${route(root + '/stats/preparation/export', { ...filters, kind, format })}`
+  return <div className="space-y-2">
+    <PreparationMetrics summary={data?.summary} />
+    {data?.restrictions?.length > 0 && <details className="mailing-subpanel" open>
+      <summary>Обмеження акаунтів ({data.restrictions.length})</summary>
+      <ul className="text-sm">{data.restrictions.map(item => <li key={item.account_id} className="mailing-bad">{item.name}:
+        {item.reason ? ` ${reason(item.reason)} ${item.needs_confirmation ? '(до підтвердження оператора)' : `до ${dateLabel(item.until)}`}` : ''}
+        {item.join_reason ? ` · вступ обмежено: ${reason(item.join_reason)} до ${dateLabel(item.join_until)}` : ''}</li>)}</ul>
+    </details>}
+    {data && Object.keys(data.summary.reasons).length > 0 && <details className="mailing-subpanel">
+      <summary>Причини недоступності груп</summary>
+      <ul className="text-sm">{Object.entries(data.summary.reasons).map(([key, count]) => <li key={key}>{reason(key)} — {count}</li>)}</ul>
+    </details>}
+    <div className="mailing-stats-filters">
+      <Field label="Пошук групи"><input className={input} value={filters.q} maxLength={120} placeholder="Назва, @username або ID"
+        onChange={e => filter('q', e.target.value)} /></Field>
+      <Field label="Статус підготовки"><select className={input} value={filters.status} onChange={e => filter('status', e.target.value)}>
+        <option value="">Усі статуси</option>
+        {Object.entries(preparationStates).map(([key, label]) => <option key={key} value={key}>{label}</option>)}
+      </select></Field>
+      <Field label="Членство акаунта"><select className={input} value={filters.membership} onChange={e => filter('membership', e.target.value)}>
+        <option value="">Будь-яке</option>
+        {Object.entries(membershipStates).map(([key, label]) => <option key={key} value={key}>{label}</option>)}
+      </select></Field>
+      <Field label="Акаунт"><select className={input} value={filters.account_id} onChange={e => filter('account_id', e.target.value)}>
+        <option value="">Усі акаунти</option>
+        {accounts?.map(item => <option key={item.account_id} value={item.account_id}>{item.name}</option>)}
+      </select></Field>
+      <Field label="Кампанія"><select className={input} value={filters.profile_id} onChange={e => filter('profile_id', e.target.value)}>
+        <option value="">Усі кампанії</option>
+        {profiles?.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}
+      </select></Field>
+    </div>
+    <Feedback result={result} />
+    <div className="overflow-x-auto">
+      <table className="mailing-stats-table">
+        <thead><tr>{['Група', 'Статус підготовки', 'Членство акаунтів', 'Кампанії'].map(label => <th key={label}>{label}</th>)}</tr></thead>
+        <tbody>{rows.map(group => <tr key={group.chat_id}>
+          <td><strong>{group.title ?? group.chat_id}</strong>
+            {group.link ? <a className="mailing-link" href={group.link} target="_blank" rel="noreferrer">{group.link}</a>
+              : <small className="block text-gray-400">{group.chat_id}</small>}</td>
+          <td className={`mailing-prep-${group.status}`}>{preparationStates[group.status] ?? group.status}
+            {group.reason && <small className="block text-gray-400">{reason(group.reason)}</small>}</td>
+          <td><MembershipList group={group} /></td>
+          <td>{group.campaigns.join(', ')}</td>
+        </tr>)}</tbody>
+      </table>
+      {data && !rows.length && <p className="py-3 text-sm text-gray-400">Груп за цими умовами немає.</p>}
+    </div>
+    <PanePages page={page} size={size} length={rows.length} onPage={setPage} />
+    {data && <p className="mailing-state">Знайдено {data.total}</p>}
+    <div className="mailing-stats-exports">
+      <a className={button} href={href('memberships')}><Download aria-hidden="true" className="mailing-inline-icon" />Членство за фільтрами</a>
+      <a className={button} href={href('groups')}><Download aria-hidden="true" className="mailing-inline-icon" />Групи за фільтрами</a>
+    </div>
   </div>
 }
 
@@ -252,7 +319,7 @@ export default function MailingStatistics({ apiUrl, request, revision, perform, 
     <section className="mailing-card">
       <div className="mailing-card-body">
         <div className="mailing-segments" role="tablist" aria-label="Розділ статистики">
-          {[['publications', 'Публікації'], ['groups', 'Категорії груп']].map(([key, label]) => <button key={key} type="button" role="tab"
+          {[['publications', 'Публікації'], ['groups', 'Категорії груп'], ['preparation', 'Підготовка груп']].map(([key, label]) => <button key={key} type="button" role="tab"
             className={button} aria-selected={view === key} aria-pressed={view === key} onClick={() => setView(key)}>{label}</button>)}
         </div>
         {view === 'publications' ? <>
@@ -283,7 +350,8 @@ export default function MailingStatistics({ apiUrl, request, revision, perform, 
             request={request} perform={perform} busy={busy} />
           <PanePages page={page} size={size} length={publications.data?.rows.length ?? 0} onPage={setPage} />
           {publications.data && <p className="mailing-state">Записів {publications.data.total}</p>}
-        </> : <Groups request={request} revision={revision} perform={perform} busy={busy} selected={selected} toggle={toggle} />}
+        </> : view === 'groups' ? <Groups request={request} revision={revision} perform={perform} busy={busy} selected={selected} toggle={toggle} />
+          : <Preparation apiUrl={apiUrl} request={request} revision={revision} accounts={accounts.data} profiles={profiles.data} format={format} />}
       </div>
     </section>
     <section className="mailing-card">

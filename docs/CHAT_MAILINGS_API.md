@@ -130,3 +130,40 @@ Pop-Location
   | `export?kind=successful\|rejected\|unchecked\|blacklist\|verified\|all\|selected&format=txt\|csv\|xlsx` | Експорт |
 - `publication_service` повторно перевіряє `rules_forbid_ads` перед запуском і перед кожним надсиланням (`ads_forbidden`). Експорт усуває дублікати за `plan_id` (статистика) або `chat_id` (списки груп).
 - Офлайн-перевірка вкладки в Chrome: `python browser_mailing_smoke.py <dist> --mailing-stats` (збірка з `VITE_API_URL=http://127.0.0.1:18783`).
+
+
+## Підготовка груп
+
+Модуль `mailing_preparation.py` підключено до `/api/chat-mailings` через `add_preparation_routes`. Фоновий `preparation_worker` запускається разом із застосунком і робить не більше одного запиту до Telegram за цикл (5 с).
+
+- **Таблиці SQLite** (створюються автоматично; перед міграцією діє наявна резервна копія):
+  - `mailing_memberships` (`account_id`, `chat_id`, `status`, `reason`, `requested_at`, `attempted_at`, `attempts`, `joined_at`, `verify_after`, `verified_at`, `retry_at`, `checked_at`). Наявне членство береться з `telegram_account_chats`, а тут зберігаються лише стани підготовки;
+  - `mailing_import_references` (`profile_id`, `reference`, `status`: `pending`, `rate_limited`, `resolved`, `not_found`, `not_group`, `overflow`).
+- **Утримання публікацій.** `mailing_groups.membership_hold` діє для станів `captcha_required`, `join_pending` і `joined` без `verified_at`. Умову перевіряють:
+  - `account_choices` (симуляція);
+  - `mailing_dispatch_allowed` (видача завдань координатором);
+  - `campaign_ready` (перед надсиланням).
+- **Резерв.** `prepare_material` переносить у резерв групи з помилками `GROUP_RESERVE` (`source_not_approved`, `no_account`, `media_not_allowed`, `source_excluded`, `source_rejected`, `ads_forbidden`). Групи обмеженого акаунта отримують причину `account_blocked`. `eligible` враховує лише нерезервні групи.
+- **Маршрути:**
+
+  | Маршрут | Призначення |
+  |---|---|
+  | `GET profiles/{id}/preparation` | Стани груп, членство акаунтів, пропозиція акаунта для вступу, посилання поза каталогом |
+  | `POST profiles/{id}/preparation/import` (`entries`) | Імпорт `@username`, `t.me/…` та ID у кампанію |
+  | `POST profiles/{id}/preparation/sync` | Синхронізація діалогів вибраних акаунтів, узгодження станів |
+  | `POST profiles/{id}/preparation/resolve` (`confirm`) | Пошук до 20 невідомих `@username` (лише читання) |
+  | `POST profiles/{id}/preparation/join` (`confirm`, `chat_ids`) | Постановка підтвердженого вступу в чергу |
+  | `POST preparation/memberships/{account}/{chat}/check` (`confirm`) | Ручне оновлення статусу після CAPTCHA чи схвалення |
+  | `POST preparation/memberships/{account}/{chat}/captcha` | Позначка «потрібна CAPTCHA» |
+  | `POST preparation/memberships/{account}/{chat}/cancel` | Скасування вступу з черги |
+  | `GET stats/preparation` | Підсумок, обмеження, фільтри `profile_id`, `account_id`, `status`, `membership`, `q` |
+  | `GET stats/preparation/export?kind=memberships\|groups&format=txt\|csv\|xlsx` | Експорт за тими самими фільтрами |
+
+- **Відмови Telegram під час вступу** (`join_failure`):
+  - `FloodWaitError` → `coordinator_restrictions` зі scope `mailing_join`;
+  - `ChannelsTooMuchError` → `mailing_join` на 7 днів;
+  - `PeerFloodError`, бан і втрата авторизації → scope `account` (ручне підтвердження);
+  - `InviteRequestSentError` → `join_pending`;
+  - приватна група, недійсне посилання → `join_failed`.
+- **Перевірка обмежень в інших модулях.** Ручні запити `POST /api/accounts/{id}/comments`, `GET /api/channels/{id}/posts` і `verify-deletion` повертають 409 для акаунта з активним обмеженням Telegram.
+- **Тести:** `test_mailing_preparation.py`. Chrome: `browser_mailing_smoke.py <dist> --mailing-stats` перевіряє розділ «Підготовка груп» і імпорт у збережену кампанію.

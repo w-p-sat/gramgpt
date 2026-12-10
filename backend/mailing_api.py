@@ -10,7 +10,7 @@ from sqlalchemy import String, cast, delete, func, or_, select, text, union_all,
 from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.responses import FileResponse, StreamingResponse
 
-from automation_control import automation_allowed, emergency_latched
+from automation_control import account_restricted, automation_allowed, emergency_latched
 from chat_sync_service import SourceImportRequest, get_chat_catalog, import_source_references, normalize_source_reference
 from coordinator_service import account_coordinator
 from mailing_media import available_media, media_path, media_usage, upload_media
@@ -20,6 +20,7 @@ from mailing_models import (
 )
 from mailing_rules import exclude_mailing_sources, finish_mailing_runs
 from mailing_groups import set_category
+from mailing_preparation import add_preparation_routes
 from mailing_stats import add_stats_routes
 from mailing_service import (
     DIALOGUE_PRESETS, GROUPS, MailingOptions, PositiveID, SourceApprovalInput, create_mailing_run, get_options,
@@ -631,7 +632,8 @@ def mailing_router(get_db):
             raise HTTPException(409, "Кампанія вже має активний запуск")
         material = await prepare_material(db, row, account_coordinator, options.chat_ids)
         if not material["eligible"]:
-            raise HTTPException(409, {"sources": material["sources"]})
+            failing = [source for source in material["sources"] if source["errors"] and not source.get("reserve")]
+            raise HTTPException(409, {"sources": failing or material["sources"]})
         if not options.dry_run and (
             not data.confirm_publish or not data.confirm_recruiters or not data.approval_token
             or not compare_digest(data.approval_token, material["approval_token"])
@@ -802,6 +804,8 @@ def mailing_router(get_db):
             PublicationPlan.telegram_message_id.is_not(None), TelegramAccount.enabled.is_(True),
             TelegramAccount.status == "connected",
             TelegramAccountChat.active.is_(True), TelegramAccountChat.rights["can_read"].as_boolean().is_(True),
+            # Обмежений Telegram акаунт не виконує навіть перевірки: обмеження діє для всіх операцій.
+            ~account_restricted(TelegramAccount.id, utc_now()),
         )
         observed = (await db.execute(scope)).one_or_none()
         if observed is None:
@@ -891,4 +895,5 @@ def mailing_router(get_db):
         return StreamingResponse(content, media_type=MEDIA_TYPES[format],
                                  headers={"Content-Disposition": f"attachment; filename=chat-mailings.{format}"})
 
+    add_preparation_routes(router, DB, required=required, save_profile=save_profile, profile_data=profile_data)
     return add_stats_routes(router, DB)

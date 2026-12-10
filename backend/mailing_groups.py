@@ -6,11 +6,11 @@ import re
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 
-from sqlalchemy import case, func, or_, select, update
+from sqlalchemy import and_, case, func, or_, select, update
 from sqlalchemy.dialects.sqlite import insert
 
 from mailing_models import (
-    MailingAssignment, MailingExcludedGroup, MailingGroupCategory, MailingRun, MailingSlot,
+    MailingAssignment, MailingExcludedGroup, MailingGroupCategory, MailingMembership, MailingRun, MailingSlot,
 )
 from models import CoordinatorRestriction, PublicationPlan, TelegramAccount
 
@@ -190,6 +190,19 @@ async def previous_assignment(db, profile_id):
         MailingAssignment.run_id == run_id, MailingAssignment.account_id.is_not(None),
     ))
     return dict(rows.all())
+
+
+# Стани підготовки, за яких акаунт ще не може публікувати в групі.
+MEMBERSHIP_HOLD = ("captcha_required", "join_pending")
+
+
+def membership_hold(account_id, chat_id):
+    """SQL-умова: новий учасник ще не пройшов перевірку (CAPTCHA, заявка або очікування після вступу)."""
+    return select(MailingMembership.account_id).where(
+        MailingMembership.account_id == account_id, MailingMembership.chat_id == chat_id,
+        or_(MailingMembership.status.in_(MEMBERSHIP_HOLD),
+            and_(MailingMembership.status == "joined", MailingMembership.verified_at.is_(None))),
+    ).correlate_except(MailingMembership).exists()
 
 
 def assigned_account_allowed(run_id, chat_id, account_id):

@@ -1214,10 +1214,53 @@ async def exercise_mailing_stats(page, base, fixture, client):
     assert "format=txt" in successful
     text = await page.evaluate(f"fetch({json.dumps(successful)}).then(r => r.text())")
     assert text == "", text  # повідомлення видалено: успішних публікацій у межах фільтрів немає
+    # Підготовка груп: членство акаунтів, фільтри та експорт за статусами.
+    await page.click("Підготовка груп")
+    await page.contains("Готові до розсилки")
+    await page.contains("Готова до розсилки")
+    await page.contains("Recruiter 1:")
+    await page.fill("Статус підготовки", "not_member")
+    await page.contains("Груп за цими умовами немає.")
+    await page.fill("Статус підготовки", "ready")
+    await page.contains("Знайдено 1")
+    membership = await page.evaluate("[...document.querySelectorAll('.mailing-stats-exports a')].find(a => a.textContent.includes('Членство за фільтрами')).href")
+    assert "status=ready" in membership and "kind=memberships" in membership, membership
+    exported = await page.evaluate(f"fetch({json.dumps(membership)}).then(r => r.text())")
+    assert "https://t.me/fixture_group" in exported, exported
+    await page.capture("stats-03-preparation")
+    # Збережена кампанія: стан підготовки та імпорт @username безпосередньо в кампанію.
+    await page.click("Кампанія")
+    await page.wait("Boolean(document.querySelector('#mailing-profiles'))")
+    await page.evaluate("document.querySelector('#mailing-profiles').open = true")
+    await page.wait("[...document.querySelectorAll('#mailing-profiles button')].some(b => b.innerText.startsWith('Fixture'))")
+    await page.evaluate("""void setTimeout(() => {
+      document.querySelector('#mailing-profiles').open = true;
+      [...document.querySelectorAll('#mailing-profiles button')].find(b => b.innerText.startsWith('Fixture')).click();
+    }, 0)""")
+    await page.wait("document.querySelector('.mailing-profile-state')?.textContent === 'Fixture'")
+    await page.click("Підготовка груп і членство акаунтів")
+    await page.contains("Готова до розсилки")
+    await page.contains("Синхронізувати членство акаунтів")
+    await page.evaluate("""(() => {
+      const area = document.querySelector('textarea[aria-label="Посилання на групи для імпорту в кампанію"]');
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(area, '@unknown_group\\nhttps://t.me/+Invite');
+      area.dispatchEvent(new Event('input', { bubbles: true }));
+    })()""")
+    await page.click("Додати до кампанії")
+    await page.contains("потребують пошуку в Telegram: 1")
+    await page.contains("Знайти нові групи в Telegram (1)")
+    await page.click("Імпортовані посилання поза каталогом (1)")
+    await page.contains("Очікує пошуку в Telegram")
+    await page.capture("campaign-preparation")
+    await page.click("Статистика")
+    await page.contains("Статистика розсилки")
+    await page.click("Публікації")
     await page.click("Імпортувати перевірені групи в нову кампанію")
     await page.contains("Збережіть профіль.")
     await page.contains("Нова заготовка · Незбережені зміни")
     await page.wait("document.querySelector('#mailing-sources .mailing-count')?.textContent === '1'")
+    await page.click("Підготовка груп і членство акаунтів")
+    await page.contains("Збережіть кампанію, щоб імпортувати посилання на групи")
     async with fixture.sessions() as db:
         statuses = list(await db.scalars(select(PublicationPlan.status)))
     assert statuses == ["published"], statuses

@@ -10,7 +10,8 @@ from sqlalchemy import func, or_, select
 from sqlalchemy.dialects.sqlite import insert
 
 from mailing_formats import MEDIA_APPROVALS, MEDIA_RIGHTS, format_mailing_text
-from mailing_groups import assign_groups, previous_assignment, rules_forbid_ads
+from automation_control import account_restricted
+from mailing_groups import assign_groups, membership_hold, previous_assignment, rules_forbid_ads
 from mailing_media import available_media
 from mailing_models import (
     MailingAssignment, MailingDialoguePreset, MailingExcludedGroup, MailingGroupCategory, MailingMedia, MailingRun,
@@ -28,6 +29,10 @@ from vacancy_api import is_current_vacancy, utc_now
 from work_hours import WorkHours
 
 GROUPS = ("group", "supergroup")
+# Причини, через які окрема група йде в резерв, а не блокує всю кампанію:
+# немає членства, погодження чи потрібних дозволів.
+GROUP_RESERVE = ("source_not_approved", "no_account", "media_not_allowed", "source_excluded", "source_rejected",
+                 "ads_forbidden")
 PositiveID = Annotated[int, Field(strict=True, gt=0, le=2**63 - 1)]
 ChatID = Annotated[int, Field(strict=True, ge=-(2**63), lt=0)]
 
@@ -194,7 +199,7 @@ async def account_choices(db, chat_id, ids, instant, media_kind):
             TelegramAccount.id.in_(ids),
             TelegramAccount.status == "connected", TelegramAccount.enabled.is_(True),
             TelegramAccountChat.telegram_chat_id == chat_id, TelegramAccountChat.active.is_(True),
-            rights["can_read"].as_boolean().is_(True), predicate,
+            rights["can_read"].as_boolean().is_(True), predicate, ~membership_hold(TelegramAccount.id, chat_id),
             or_(TelegramAccountAvailability.account_id.is_(None), TelegramAccountAvailability.state == "available"),
         ).order_by(TelegramAccount.id)
     )
@@ -326,12 +331,34 @@ async def prepare_material(db, profile, coordinator, chat_ids):
                           (vacancy_id, str(selected_vacancy.updated_at) if selected_vacancy else None),
                           None if selected_template is None else (selected_template.id, str(selected_template.updated_at)),
                           media_details(media)))
+    previous = await previous_assignment(db, profile.id) if profile.id else {}
+    restricted = set(await db.scalars(select(TelegramAccount.id).where(
+        TelegramAccount.id.in_(options.account_ids), account_restricted(TelegramAccount.id, utc_now()),
+    ))) if options.account_ids else set()
+    blocked = {}
+    for item in previews:
+        reasons = [error for error in item["errors"] if error in GROUP_RESERVE]
+        if reasons:
+            blocked.setdefault(item["chat_id"], reasons[0])
+    usable = {}
+    for chat_id, choices in choice_map.items():
+        if chat_id in blocked or not choices:
+            continue
+        if previous.get(chat_id) in restricted:
+            # Групу обмеженого акаунта не передаємо іншому акаунту: вона чекає в резерві.
+            blocked[chat_id] = "account_blocked"
+            continue
+        allowed = [account for account in choices if account not in restricted]
+        if allowed:
+            usable[chat_id] = allowed
+        else:
+            blocked[chat_id] = "account_blocked"
     assignment, reserve = assign_groups(
-        [(item["chat_id"], item["scheduled_at"][:10]) for item in previews],
-        {chat_id: choices for chat_id, choices in choice_map.items() if choices},
-        max_groups=options.max_groups_per_account, daily_posts=options.daily_posts_per_account,
-        previous=await previous_assignment(db, profile.id) if profile.id else None,
+        [(item["chat_id"], item["scheduled_at"][:10]) for item in previews if item["chat_id"] not in blocked],
+        usable, max_groups=options.max_groups_per_account, daily_posts=options.daily_posts_per_account,
+        previous=previous,
     )
+    reserve.update(blocked)
     for item in previews:
         item["assigned_account_id"] = assignment.get(item["chat_id"])
         item["reserve"] = reserve.get(item["chat_id"])

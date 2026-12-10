@@ -37,6 +37,7 @@ from parser_catalog_sources import auto_refresh
 from parser_source_api import router as parser_source_router, worker as parser_source_worker
 from parser_insights import insights_router, parser_health_worker
 from mailing_groups import publication_check_worker
+from mailing_preparation import preparation_worker
 from parser_web_api import router as parser_web_router, worker as parser_web_worker
 from parser_web_search import WEB_DB as PARSER_WEB_DB
 from mailing_api import mailing_router
@@ -200,7 +201,8 @@ async def lifespan(app: FastAPI):
                     delayed_start = asyncio.create_task(start_after_stale_lease())
             try:
                 async with parser_health_worker(AsyncSessionLocal, account_coordinator, autostart_allowed,
-                                                PARSER_WEB_DB), publication_check_worker(AsyncSessionLocal):
+                                                PARSER_WEB_DB), publication_check_worker(AsyncSessionLocal), \
+                        preparation_worker(AsyncSessionLocal):
                     yield
             finally:
                 if delayed_start is not None:
@@ -289,6 +291,12 @@ async def get_account(account_id: int, db: AsyncSession):
 def require_enabled_account(account: TelegramAccount) -> None:
     if not account.enabled:
         raise HTTPException(status_code=409, detail="Telegram account is disabled")
+
+
+async def require_unrestricted_account(account_id: int, db: AsyncSession) -> None:
+    """Обмеження Telegram (SpamBlock, FloodWait тощо) діє і для ручних запитів читання."""
+    if await db.scalar(select(account_restricted(account_id, datetime.now(timezone.utc).replace(tzinfo=None)))):
+        raise HTTPException(409, "Акаунт обмежено Telegram: дочекайтеся завершення обмеження")
 
 
 @app.get("/")
@@ -769,6 +777,7 @@ async def get_comments(
 ):
     account = await get_account(account_id, db)
     require_enabled_account(account)
+    await require_unrestricted_account(account_id, db)
 
     try:
         comments = await get_post_comments(
@@ -1019,6 +1028,7 @@ async def get_channel_posts_api(
             detail="Telegram account is not connected"
         )
     require_enabled_account(account)
+    await require_unrestricted_account(account_id, db)
 
     try:
         posts = await get_channel_posts(

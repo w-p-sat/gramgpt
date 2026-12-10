@@ -141,6 +141,12 @@
 .mailing-ok, .mailing-state-published, .mailing-state-sent { color: #5eead4; }
 .mailing-bad, .mailing-state-deleted, .mailing-state-forbidden, .mailing-state-failed, .mailing-state-expired { color: #fda4af; }
 .mailing-state-moderation, .mailing-state-review, .mailing-state-unverifiable, .mailing-state-reserve { color: #f8cf8a; }
+.mailing-prep-ready, .mailing-prep-posting_allowed, .mailing-prep-member, .mailing-prep-joined { color: #5eead4; }
+.mailing-prep-posting_forbidden, .mailing-prep-join_failed, .mailing-prep-telegram_restricted { color: #fda4af; }
+.mailing-prep-captcha_required, .mailing-prep-join_pending, .mailing-prep-join_queued, .mailing-prep-not_member { color: #f8cf8a; }
+.mailing-prep-accounts { display: grid; gap: .3rem; }
+.mailing-prep-accounts > li { display: flex; flex-wrap: wrap; align-items: center; gap: .3rem; }
+.mailing-prep-actions { display: flex; flex-wrap: wrap; gap: .4rem; align-items: center; }
 
 @media (max-width: 62rem) {
   .mailing-columns { grid-template-columns: minmax(0, 1fr); }

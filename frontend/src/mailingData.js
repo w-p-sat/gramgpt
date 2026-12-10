@@ -51,6 +51,30 @@ export const errors = {
   message_deleted: 'Повідомлення недоступне, причина не встановлена', message_not_visible: 'Повідомлення не видно: модерація або видалення',
   manual: 'Встановлено вручну', disabled: 'Акаунт вимкнено', disconnected: 'Акаунт не підключено',
   consent_revoked: 'Згоду відкликано', blocked: 'Заблоковано',
+  account_blocked: 'Акаунт обмежено Telegram: група чекає в резерві', invite_link: 'Посилання-запрошення: вступіть вручну й синхронізуйте членство',
+  invalid_reference: 'Некоректне посилання або @username', not_group: 'Це не група (канал або користувач)',
+  unknown_id: 'ID невідомий GramGPT: додайте групу через @username', not_found: 'Групу не знайдено в Telegram',
+  private_group: 'Приватна група: вступ лише вручну за запрошенням', new_member_check: 'Перевірка нового учасника після вступу',
+  new_member_restricted: 'Новий учасник обмежений: пройдіть CAPTCHA вручну', manual_captcha: 'Оператор позначив CAPTCHA',
+  captcha: 'Потрібно пройти CAPTCHA вручну', admin_approval: 'Заявку на вступ надіслано адміністратору',
+  channels_too_much: 'Акаунт досяг ліміту груп Telegram', join_forbidden: 'Telegram не дозволяє вступ до групи',
+  no_available_account: 'Немає акаунта без обмежень для вступу', not_in_campaign: 'Групи немає в кампанії',
+  sync_conflict: 'Синхронізацію перервано змінами акаунта', rate_limited: 'Обмеження Telegram, повторіть пізніше',
+}
+export const preparationStates = {
+  ready: 'Готова до розсилки', posting_allowed: 'Публікації дозволені', posting_forbidden: 'Публікації заборонені',
+  member: 'Уже є учасником', not_member: 'Не є учасником', join_queued: 'У черзі на вступ', joined: 'Вступ виконано',
+  captcha_required: 'Потрібно пройти CAPTCHA вручну', join_pending: 'Очікує схвалення адміністратора',
+  telegram_restricted: 'Обмеження Telegram', join_failed: 'Вступ неможливий',
+}
+export const membershipStates = {
+  member: 'Уже є учасником', not_member: 'Не є учасником', join_queued: 'У черзі на вступ', joined: 'Вступ виконано',
+  captcha_required: 'Потрібно пройти CAPTCHA вручну', join_pending: 'Очікує схвалення адміністратора',
+  telegram_restricted: 'Обмеження Telegram', join_failed: 'Вступ неможливий',
+}
+export const referenceStates = {
+  pending: 'Очікує пошуку в Telegram', rate_limited: 'Пошук відкладено через обмеження', not_found: 'Не знайдено',
+  not_group: 'Не група', overflow: 'Перевищено ліміт 100 груп кампанії',
 }
 export function useData(request, path, revision = 0, poll = 0) {
   const [result, setResult] = useState({})
