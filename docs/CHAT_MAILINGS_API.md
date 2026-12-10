@@ -95,19 +95,21 @@ Pop-Location
 
 ## Розподіл, перевірка й статистика
 
-- Профіль приймає `max_groups_per_account` і `daily_posts_per_account` (1–100 або `null`). Симуляція повертає для кожного джерела `assigned_account_id` і `reserve`, а також список `reserve`. `eligible` враховує лише нерезервні джерела.
+- Профіль приймає `max_groups_per_account` і `daily_posts_per_account` (1–100). Значення `null` дозволено під час збереження, але `prepare_material` повертає помилку `account_limits_missing` і запуск блокується. Симуляція повертає для кожного джерела `assigned_account_id` і `reserve`, а також список `reserve`. `eligible` враховує лише нерезервні джерела.
 - Закріплення зберігаються в `mailing_assignments` (`run_id`, `chat_id`, `account_id`; `NULL` означає резерв з `reserve_reason`). Координатор видає завдання публікації лише закріпленому акаунту й лише в межах добового ліміту (доба UTC).
 - `mailing_slots` отримали поля:
   - `failure_reason` — причина невдачі;
-  - `check_state` — `pending`, `present`, `missing`, `deleted` або `unverifiable`;
+  - `check_state` — `pending`, `present`, `missing`, `absent`, `deleted` або `unverifiable`;
   - `check_after`, `checked_at`, `check_attempts`.
 
   Фонова перевірка (`mailing_groups.publication_check_worker`, раз на 30 с, одна публікація за цикл) читає повідомлення через `recruiting_publication_is_missing`. Вона не працює без спільної автоматизації і для обмежених акаунтів.
+
+  Друга відсутність дає `absent` (категорія `manual_review`, причина `message_not_found`). Стан `deleted` і `deleted_confirmed_at` встановлює лише `POST runs/{run_id}/verify-deletion` після повторної перевірки. `finish_overdue_checks` без запитів до Telegram закриває перевірки скасованих планів і публікацій, старших за 72 год (`unverifiable`).
 - Відмови Telegram (`mailing_groups.telegram_failure`) мають сферу дії:
 
   | Сфера | Помилки | Наслідок |
   |---|---|---|
-  | `account` | `PeerFloodError` → `spam_block`, `UserBannedInChannelError`, втрата сесії | Обмеження акаунта в `coordinator_restrictions` на 24 год |
+  | `account` | `PeerFloodError` → `spam_block`, `UserBannedInChannelError`, втрата сесії | Обмеження акаунта в `coordinator_restrictions` на 24 год. Причини з `MANUAL_RECOVERY` (`spam_block`, `account_banned`, `account_unauthorized`) `recover_account` автоматично не знімає |
   | `group` | `ChatSendPlainForbiddenError`, `ChatSendMediaForbiddenError`, `ChatAdminRequiredError`, `posting_forbidden` | Категорія `rejected`, слоти активних кампаній скасовуються |
   | `ambiguous` | `ChatWriteForbiddenError`, `ChannelPrivateError`, `removed` | Категорія `manual_review` |
 
@@ -119,9 +121,12 @@ Pop-Location
   |---|---|
   | `summary` | Підсумкові показники |
   | `publications` | Таблиця з `state`, `reason`, `telegram_message_id`, фільтрами `q`, `state`, `category`, `account_id`, `profile_id`, `run_id`, `date_from`, `date_until`, сортуванням `sort`/`order` і пагінацією |
-  | `accounts` | Стан акаунтів |
+  | `accounts` | Стан акаунтів, `needs_confirmation` |
+  | `POST accounts/{account_id}/confirm-recovery` (`{"confirm": true}`) | Ручне зняття обмеження з `MANUAL_RECOVERY`; 409, якщо такого обмеження немає |
   | `groups` | Категорії груп |
   | `groups/ids` | Імпорт перевірених груп |
   | `PUT`/`DELETE groups/{chat_id}/category` | Ручна категорія та її скидання |
+  | `summary.groups` | Унікальні групи планів і резерву (резерв лише без фільтрів акаунта, пошуку, категорії й дати) |
   | `export?kind=successful\|rejected\|unchecked\|blacklist\|verified\|all\|selected&format=txt\|csv\|xlsx` | Експорт |
+- `publication_service` повторно перевіряє `rules_forbid_ads` перед запуском і перед кожним надсиланням (`ads_forbidden`). Експорт усуває дублікати за `plan_id` (статистика) або `chat_id` (списки груп).
 - Офлайн-перевірка вкладки в Chrome: `python browser_mailing_smoke.py <dist> --mailing-stats` (збірка з `VITE_API_URL=http://127.0.0.1:18783`).

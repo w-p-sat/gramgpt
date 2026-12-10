@@ -120,7 +120,8 @@ class MailingAPITests(unittest.IsolatedAsyncioTestCase):
     def profile_body(self, **changes):
         return {"name": "Fixture", "account_ids": [2], "chat_ids": [CHAT],
                 "vacancy_id": self.vacancy, "template_id": self.template,
-                "scheduled_at": (self.aware_now() + timedelta(minutes=5)).isoformat(), **changes}
+                "scheduled_at": (self.aware_now() + timedelta(minutes=5)).isoformat(),
+                "max_groups_per_account": 100, "daily_posts_per_account": 100, **changes}
 
     async def profile(self, client, **changes):
         return await self.request(client, "POST", "/profiles", 201, json=self.profile_body(**changes))

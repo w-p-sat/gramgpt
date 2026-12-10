@@ -243,6 +243,9 @@ async def prepare_material(db, profile, coordinator, chat_ids):
     material_errors = []
     if len(options.chat_ids) + len(options.extra_materials) > options.max_publications:
         material_errors.append("campaign_publication_limit")
+    if options.max_groups_per_account is None or options.daily_posts_per_account is None:
+        # Запуск без явних лімітів на акаунт заборонено; збереження заготовки дозволене.
+        material_errors.append("account_limits_missing")
     previews = []
     revisions = []
     choice_map = {}

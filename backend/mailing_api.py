@@ -19,6 +19,7 @@ from mailing_models import (
     MailingRun, MailingSlot, MailingSourceApproval, MailingStorage,
 )
 from mailing_rules import exclude_mailing_sources, finish_mailing_runs
+from mailing_groups import set_category
 from mailing_stats import add_stats_routes
 from mailing_service import (
     DIALOGUE_PRESETS, GROUPS, MailingOptions, PositiveID, SourceApprovalInput, create_mailing_run, get_options,
@@ -824,9 +825,12 @@ def mailing_router(get_db):
             MailingSlot.plan_id == plan_id, scope.where(
                 TelegramAccount.phone == phone, PublicationPlan.telegram_message_id == message_id,
             ).correlate(None).exists(),
-        ).values(deleted_confirmed_at=verified_at).returning(MailingSlot.plan_id))
+        ).values(deleted_confirmed_at=verified_at, check_state="deleted" if missing else "present",
+                 check_after=None, checked_at=utc_now()).returning(MailingSlot.plan_id))
         if updated is None:
             raise HTTPException(409, "Доступ до публікації змінився під час перевірки")
+        if missing:
+            await set_category(db, chat_id, "manual_review", "message_deleted")
         await db.commit()
         return {"plan_id": plan_id, "deleted_confirmed_at": stamp(verified_at)}
 

@@ -9,10 +9,12 @@ from coordinator_service import account_coordinator
 from mailing_formats import MEDIA_RIGHTS, format_mailing_text
 from mailing_groups import (
     GROUP_AMBIGUOUS, GROUP_FORBIDDEN, MailingAccountBlocked, account_daily_allowed, assigned_account_allowed,
-    record_failure, schedule_check, telegram_failure,
+    record_failure, rules_forbid_ads, schedule_check, telegram_failure,
 )
 from mailing_media import available_media, media_path
-from mailing_models import MailingMedia, MailingRun, MailingRunAccount, MailingSlot, MailingSourceApproval
+from mailing_models import (
+    MailingGroupCategory, MailingMedia, MailingRun, MailingRunAccount, MailingSlot, MailingSourceApproval,
+)
 from mailing_rules import (
     MailingMaterialError, finish_mailing_runs, fits_hours, mailing_dispatch_allowed,
     mailing_plan_current, respects_interval,
@@ -105,9 +107,19 @@ async def run_publication_task(db: AsyncSession, task: CoordinatorTask) -> None:
         await db.commit()
         return True
 
+    async def ads_forbidden():
+        """Чинні правила групи забороняють рекламу, і оператор не підтвердив групу вручну."""
+        current = await db.get(RecruitingSourcePolicy, task.chat_id, populate_existing=True)
+        if current is None or not rules_forbid_ads(current.rules):
+            return False
+        category = await db.get(MailingGroupCategory, task.chat_id, populate_existing=True)
+        return not (category and category.manual and category.category == "verified")
+
     async def campaign_ready(now):
         if run_id is None:
             return True
+        if await ads_forbidden():
+            return False
         run = await db.get(MailingRun, run_id, populate_existing=True)
         approval = await db.get(MailingSourceApproval, task.chat_id, populate_existing=True)
         if not run or run.status != "running" or not approval:
@@ -118,7 +130,7 @@ async def run_publication_task(db: AsyncSession, task: CoordinatorTask) -> None:
             return False
         if not await db.scalar(select(and_(
             assigned_account_allowed(run.id, task.chat_id, task.account_id),
-            account_daily_allowed(run.id, task.account_id, now),
+            account_daily_allowed(run.id, task.account_id, now, exclude_plan=plan_id),
         ))):
             return False
         hours = (await db.get(TelegramAccountWorkHours, task.account_id, populate_existing=True)
@@ -153,6 +165,12 @@ async def run_publication_task(db: AsyncSession, task: CoordinatorTask) -> None:
         raise MailingMaterialError("media_unavailable")
     settings = await asyncio.to_thread(account_coordinator.get_settings)
     now = utc_now()
+    if run_id is not None and await ads_forbidden():
+        # Заборона реклами діє і під час виконання, а не лише в симуляції.
+        await update_publication_outcome(db, plan_id, "planned", "failed", reason="ads_forbidden")
+        await record_failure(db, plan_id, task.chat_id, "ads_forbidden", "group")
+        await db.commit()
+        raise MailingMaterialError("ads_forbidden")
     if not await campaign_ready(now):
         if await requeue_paused():
             return

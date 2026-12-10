@@ -6,7 +6,7 @@ import re
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 
-from sqlalchemy import and_, func, or_, select, update
+from sqlalchemy import case, func, or_, select, update
 from sqlalchemy.dialects.sqlite import insert
 
 from mailing_models import (
@@ -24,12 +24,15 @@ GROUP_AMBIGUOUS = ("write_forbidden", "chat_restricted", "removed", "access_lost
 # Обмеження самого акаунта: групу не відсіюємо, операції акаунта зупиняємо.
 ACCOUNT_BLOCKS = {"spam_block": timedelta(hours=24), "account_banned": timedelta(hours=24),
                   "account_unauthorized": timedelta(hours=24), "account_restricted": None}
+# Ці обмеження знімаються лише після підтвердження оператора, а не автоматичною перевіркою з’єднання.
+MANUAL_RECOVERY = ("spam_block", "account_banned", "account_unauthorized")
 
 CHECK_DELAY = timedelta(minutes=10)
 FINAL_CHECK = timedelta(hours=24)
 MISSING_RECHECK = timedelta(minutes=60)
 UNVERIFIABLE_RETRY = timedelta(minutes=30)
 CHECK_LIMIT = 3
+CHECK_DEADLINE = timedelta(hours=72)
 CHECK_INTERVAL = 30
 
 _ADS_RULES = re.compile(
@@ -197,8 +200,11 @@ def assigned_account_allowed(run_id, chat_id, account_id):
     return or_(pinned.is_(None), pinned == account_id)
 
 
-def account_daily_allowed(run_id, account_id, now):
-    """SQL-умова: акаунт не перевищив добовий ліміт публікацій запуску (UTC-доба)."""
+def account_daily_allowed(run_id, account_id, now, exclude_plan=None):
+    """SQL-умова: акаунт не перевищив добовий ліміт публікацій запуску (UTC-доба).
+
+    exclude_plan не враховує поточну публікацію, яка вже зарезервована (status=processing).
+    """
     limit = select(MailingRun.snapshot["daily_posts_per_account"].as_integer()).where(
         MailingRun.id == run_id,
     ).correlate_except(MailingRun).scalar_subquery()
@@ -208,6 +214,7 @@ def account_daily_allowed(run_id, account_id, now):
         usage.c.account_id == account_id, usage.c.dry_run.is_(False),
         usage.c.status.in_(("processing", "published", "review")),
         usage.c.started_at >= start, usage.c.started_at < start + timedelta(days=1),
+        *([usage.c.id != exclude_plan] if exclude_plan is not None else []),
     ).correlate_except(usage).scalar_subquery()
     return or_(limit.is_(None), used < limit)
 
@@ -224,6 +231,7 @@ async def check_publication(sessions, *, instant=None):
     from telegram_service import DialogSyncError, recruiting_publication_is_missing, telegram_read_retry_after
 
     now = instant or utc_now()
+    await finish_overdue_checks(sessions, now)
     restricted = select(CoordinatorRestriction.subject_id).where(
         CoordinatorRestriction.scope == "account", CoordinatorRestriction.subject_id == PublicationPlan.account_id,
         CoordinatorRestriction.recovered_at.is_(None), CoordinatorRestriction.retry_at > now,
@@ -279,8 +287,9 @@ async def check_publication(sessions, *, instant=None):
                           check_after=checked + UNVERIFIABLE_RETRY)
     elif result:
         if state == "missing":
-            values.update(check_state="deleted", check_after=None, deleted_confirmed_at=checked)
-            category = ("manual_review", "message_deleted")
+            # Дві відсутності поспіль ще не є підтвердженим видаленням: потрібне підтвердження оператора.
+            values.update(check_state="absent", check_after=None)
+            category = ("manual_review", "message_not_found")
         else:
             values.update(check_state="missing", check_after=checked + MISSING_RECHECK)
             category = ("moderation", "message_not_visible")
@@ -295,6 +304,24 @@ async def check_publication(sessions, *, instant=None):
             await set_category(db, chat_id, *category, now=checked)
         await db.commit()
     return True
+
+
+async def finish_overdue_checks(sessions, now):
+    """Завершує перевірки, які не вдалося виконати до кінцевого терміну (акаунт обмежено, автоматизацію вимкнено,
+    кампанію завершено чи зупинено). Видалення при цьому не фіксується."""
+    overdue = select(PublicationPlan.id).where(
+        PublicationPlan.id == MailingSlot.plan_id,
+        or_(PublicationPlan.status != "published", PublicationPlan.finished_at < now - CHECK_DEADLINE),
+    ).correlate(MailingSlot).exists()
+    async with sessions() as db:
+        # Спершу лише читання: транзакція запису потрібна тільки за наявності прострочених перевірок.
+        if await db.scalar(select(MailingSlot.plan_id).where(MailingSlot.check_after.is_not(None), overdue).limit(1)) is None:
+            return
+        await db.execute(update(MailingSlot).where(MailingSlot.check_after.is_not(None), overdue).values(
+            check_after=None,
+            check_state=case((MailingSlot.check_state == "present", "present"), else_="unverifiable"),
+        ))
+        await db.commit()
 
 
 @asynccontextmanager
@@ -319,9 +346,3 @@ async def publication_check_worker(sessions, interval=CHECK_INTERVAL):
         except (asyncio.CancelledError, Exception):
             pass
 
-
-def account_restrictions(now):
-    return select(CoordinatorRestriction.subject_id, CoordinatorRestriction.reason, CoordinatorRestriction.retry_at).where(
-        CoordinatorRestriction.scope == "account", CoordinatorRestriction.recovered_at.is_(None),
-        or_(CoordinatorRestriction.retry_at > now, and_(CoordinatorRestriction.reason.in_(tuple(ACCOUNT_BLOCKS)))),
-    )

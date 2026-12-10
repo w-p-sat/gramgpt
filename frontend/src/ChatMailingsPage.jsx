@@ -683,6 +683,9 @@ export default function ChatMailingsPage({ SourceImportPanel, apiUrl, openCandid
     ['scheduled_at', 'Вкажіть майбутній час публікації'],
   ].filter(([field]) => field === 'scheduled_at' ? !Number.isFinite(Date.parse(form.scheduled_at))
     : !form[field] || form[field].length === 0)
+  if (!Number(form.max_groups_per_account) || !Number(form.daily_posts_per_account)) {
+    missing.push(['account_limits', 'Вкажіть ліміти груп і публікацій на акаунт'])
+  }
   if (form.dialogue.mode === 'text' && !form.dialogue.text.trim()) {
     missing.push(['dialogue', 'Додайте текст стандартної відповіді або вимкніть цей режим'])
   }
@@ -807,11 +810,11 @@ export default function ChatMailingsPage({ SourceImportPanel, apiUrl, openCandid
           value={form.max_publications} onChange={e => edit('max_publications', e.target.value)} /></Field>
         <Field label="Максимум одночасних завдань профілю"><input className={input} type="number" min="1" max="8"
           value={form.task_concurrency} onChange={e => edit('task_concurrency', e.target.value)} /></Field>
-        <Field label="Максимум груп на один акаунт (порожньо — без обмеження)"><input className={input} type="number" min="1" max="100"
+        <Field label="Максимум груп на один акаунт"><input className={input} type="number" min="1" max="100" required
           value={form.max_groups_per_account ?? ''} onChange={e => edit('max_groups_per_account', e.target.value)} /></Field>
-        <Field label="Публікацій на один акаунт за добу (порожньо — без обмеження)"><input className={input} type="number" min="1" max="100"
+        <Field label="Публікацій на один акаунт за добу"><input className={input} type="number" min="1" max="100" required
           value={form.daily_posts_per_account ?? ''} onChange={e => edit('daily_posts_per_account', e.target.value)} /></Field>
-        <p className="text-sm text-gray-400">Кожна група закріплюється за одним акаунтом. Групи понад ліміти потрапляють у резерв і не публікуються.</p>
+        <p className="text-sm text-gray-400">Обидва ліміти обов’язкові для запуску. Кожна група закріплюється за одним акаунтом. Групи понад ліміти потрапляють у резерв і не публікуються.</p>
       </Section>
       <Section title="Розклад і вікна">
         <div className={grid}>

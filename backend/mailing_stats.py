@@ -5,10 +5,10 @@ from typing import Annotated, Literal
 
 from fastapi import HTTPException, Query
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
-from sqlalchemy import String, and_, case, cast, delete, func, or_, select
+from sqlalchemy import String, and_, case, cast, delete, func, or_, select, update
 from starlette.responses import StreamingResponse
 
-from mailing_groups import ACCOUNT_BLOCKS, CATEGORIES, GROUP_FORBIDDEN, set_category
+from mailing_groups import ACCOUNT_BLOCKS, CATEGORIES, GROUP_FORBIDDEN, MANUAL_RECOVERY, set_category
 from mailing_models import (
     MailingAssignment, MailingExcludedGroup, MailingGroupCategory, MailingProfile, MailingRun, MailingSlot,
 )
@@ -22,10 +22,10 @@ from parser_service import write_transaction
 from vacancy_api import utc_now
 
 GROUPS = ("group", "supergroup")
-STATES = ("published", "sent", "unverifiable", "moderation", "deleted", "forbidden", "failed", "review",
+STATES = ("published", "sent", "unverifiable", "moderation", "absent", "deleted", "forbidden", "failed", "review",
           "planned", "processing", "expired", "cancelled", "simulated", "reserve")
 SUCCESS = ("published", "sent", "unverifiable")
-ATTEMPTED = (*SUCCESS, "moderation", "deleted", "forbidden", "failed", "review")
+ATTEMPTED = (*SUCCESS, "moderation", "absent", "deleted", "forbidden", "failed", "review")
 PUBLICATION_FIELDS = ("plan_id", "run_id", "campaign", "chat_id", "title", "username", "link", "account_id",
                       "account", "published_at", "scheduled_at", "state", "reason", "telegram_message_id", "category")
 GROUP_FIELDS = ("chat_id", "title", "username", "link", "category", "reason", "manual", "last_state",
@@ -41,9 +41,10 @@ def link(username):
 def publication_state(now):
     published = PublicationPlan.status == "published"
     return case(
-        (and_(published, or_(MailingSlot.check_state == "deleted", MailingSlot.deleted_confirmed_at.is_not(None))),
-         "deleted"),
+        # «Видалено» лише після підтвердження оператора; автоматична відсутність — «Не знайдено».
+        (and_(published, MailingSlot.deleted_confirmed_at.is_not(None)), "deleted"),
         (and_(published, MailingSlot.check_state == "missing"), "moderation"),
+        (and_(published, MailingSlot.check_state == "absent"), "absent"),
         (and_(published, MailingSlot.check_state == "present"), "published"),
         (and_(published, MailingSlot.check_state == "unverifiable"), "unverifiable"),
         (published, "sent"),
@@ -134,6 +135,12 @@ class ExportFilters(StatsFilters):
     kind: Literal["successful", "rejected", "unchecked", "blacklist", "verified", "all", "selected"]
     format: Literal["txt", "csv", "xlsx"]
     chat_ids: list[ChatID] = Field(default_factory=list, max_length=5000)
+
+
+class RecoveryInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    confirm: bool = False
 
 
 class CategoryInput(BaseModel):
@@ -287,6 +294,7 @@ async def account_states(db, now):
             state, reason = "active", None
         result.append({"account_id": identity, "name": name, "state": state, "reason": reason,
                        "until": stamp(restriction.retry_at) if restriction else None,
+                       "needs_confirmation": bool(restriction and restriction.reason in MANUAL_RECOVERY),
                        "published_today": today.get(identity, 0), "assigned_groups": assigned.get(identity, 0)})
     return result
 
@@ -297,7 +305,17 @@ def add_stats_routes(router, DB):
         now = utc_now()
         base = publication_query(now).where(*filters.scope(with_state=False)).subquery()
         counts = dict((await db.execute(select(base.c.state, func.count()).group_by(base.c.state))).all())
-        groups = await db.scalar(select(func.count(func.distinct(base.c.chat_id))))
+        chats = select(base.c.chat_id)
+        if filters.account_id is None and not (filters.q or filters.category or filters.date_from or filters.date_until):
+            # Резервні групи не мають публікацій, але входять до охоплення кампанії.
+            reserved = select(MailingAssignment.chat_id).join(MailingRun, MailingRun.id == MailingAssignment.run_id).where(
+                MailingAssignment.account_id.is_(None))
+            if filters.run_id:
+                reserved = reserved.where(MailingAssignment.run_id == filters.run_id)
+            if filters.profile_id:
+                reserved = reserved.where(MailingRun.profile_id == filters.profile_id)
+            chats = chats.union(reserved)
+        groups = await db.scalar(select(func.count()).select_from(chats.subquery()))
         unchecked_scope = await db.scalar(select(func.count(func.distinct(base.c.chat_id)))
                                           .where(base.c.category == "unchecked"))
         reserve = select(func.count()).select_from(MailingAssignment).join(
@@ -361,6 +379,22 @@ def add_stats_routes(router, DB):
     async def stats_accounts(db: DB):
         return await account_states(db, utc_now())
 
+    @router.post("/stats/accounts/{account_id}/confirm-recovery")
+    async def confirm_recovery(account_id: int, data: RecoveryInput, db: DB):
+        """Оператор підтверджує, що Telegram зняв обмеження (наприклад, перевірено через @SpamBot)."""
+        if not data.confirm:
+            raise HTTPException(422, "Підтвердьте, що обмеження Telegram знято")
+        await write_transaction(db)
+        now = utc_now()
+        updated = await db.scalar(update(CoordinatorRestriction).where(
+            CoordinatorRestriction.scope == "account", CoordinatorRestriction.subject_id == account_id,
+            CoordinatorRestriction.reason.in_(MANUAL_RECOVERY), CoordinatorRestriction.recovered_at.is_(None),
+        ).values(recovered_at=now).returning(CoordinatorRestriction.subject_id))
+        if updated is None:
+            raise HTTPException(409, "Для акаунта немає обмеження, що потребує підтвердження")
+        await db.commit()
+        return {"account_id": account_id, "recovered_at": stamp(now)}
+
     @router.get("/stats/groups")
     async def stats_groups(filters: Annotated[GroupFilters, Query()], db: DB):
         now = utc_now()
@@ -414,13 +448,15 @@ def add_stats_routes(router, DB):
             statement = publication_query(now).where(*filters.scope()).order_by(*sort_columns(filters, now))
 
             async def rows():
-                offset = 0
+                offset, seen = 0, set()
                 while True:
                     batch = (await db.execute(statement.limit(500).offset(offset))).all()
                     if not batch:
                         return
                     for row in batch:
-                        yield publication_row(row)
+                        if row.plan_id not in seen:
+                            seen.add(row.plan_id)
+                            yield publication_row(row)
                     offset += len(batch)
         else:
             fields = GROUP_FIELDS
@@ -438,13 +474,15 @@ def add_stats_routes(router, DB):
             statement = statement.order_by(TelegramChat.title, TelegramChat.telegram_chat_id)
 
             async def rows():
-                offset = 0
+                offset, seen = 0, set()
                 while True:
                     batch = await group_rows(db, statement.limit(500).offset(offset), now)
                     if not batch:
                         return
                     for row in batch:
-                        yield row
+                        if row["chat_id"] not in seen:
+                            seen.add(row["chat_id"])
+                            yield row
                     offset += len(batch)
 
         name = f"chat-mailings-{filters.kind}.{filters.format}"

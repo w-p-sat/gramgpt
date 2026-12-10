@@ -31,7 +31,7 @@ from mailing_rules import (
     mailing_plan_current, mailing_task_capacity,
 )
 from mailing_models import MailingRun, MailingSlot
-from mailing_groups import MailingAccountBlocked
+from mailing_groups import MANUAL_RECOVERY, MailingAccountBlocked
 from telegram_service import DialogSyncError, check_telegram_account
 from work_hours import working_revisions
 from parser_service import eligible_for_parser_task
@@ -552,6 +552,7 @@ class AccountCoordinator:
             .outerjoin(CoordinatorTask, CoordinatorTask.id == CoordinatorRestriction.task_id).where(
                 CoordinatorRestriction.scope == "account", CoordinatorRestriction.recovered_at.is_(None),
                 CoordinatorRestriction.retry_at <= instant, TelegramAccount.enabled.is_(True),
+                CoordinatorRestriction.reason.not_in(MANUAL_RECOVERY),
                 TelegramAccount.status == "connected", automation_allowed(),
                 or_(CoordinatorTask.task_type.is_(None), CoordinatorTask.task_type.not_in(PARSER_TASKS),
                     dispatch_ready(instant)) if self.parser_rate_control else literal(True),

@@ -7,7 +7,7 @@ import { Field, Feedback, PanePages } from './MailingControls'
 const size = 25
 const publicationStates = {
   published: 'Опубліковано й підтверджено', sent: 'Опубліковано, очікує перевірки', unverifiable: 'Не вдалося перевірити',
-  moderation: 'Очікує модерації', deleted: 'Видалено', forbidden: 'Публікації заборонені', failed: 'Помилка',
+  moderation: 'Очікує модерації', absent: 'Не знайдено, потребує підтвердження', deleted: 'Видалено (підтверджено)', forbidden: 'Публікації заборонені', failed: 'Помилка',
   review: 'Невідомий результат', planned: 'Заплановано', processing: 'В обробці', expired: 'Прострочено',
   cancelled: 'Скасовано', simulated: 'Симуляція', reserve: 'Резерв (не розподілено)',
 }
@@ -34,6 +34,7 @@ function Summary({ data }) {
     <Metric label="Успішно опубліковано" value={data.successful} tone="ok" />
     <Metric label="Невдалі публікації" value={data.failed} tone="bad" />
     <Metric label="Видалені повідомлення" value={states.deleted} tone="bad" />
+    <Metric label="Не знайдено, без підтвердження" value={states.absent} tone="warn" />
     <Metric label="Очікують модерації" value={states.moderation} tone="warn" />
     <Metric label="Публікації заборонені" value={states.forbidden} tone="bad" />
     <Metric label="Не перевірені групи" value={data.unchecked_groups} />
@@ -45,22 +46,31 @@ function Summary({ data }) {
   </dl>
 }
 
-function Accounts({ result }) {
+function Accounts({ result, request, perform, busy }) {
+  function confirm(item) {
+    if (!window.confirm(`Підтвердити, що Telegram зняв обмеження з акаунта «${item.name}»? Перевірте це, наприклад, через @SpamBot. Після підтвердження акаунт знову отримуватиме завдання.`)) return
+    return perform(async () => {
+      await request(`${root}/stats/accounts/${item.account_id}/confirm-recovery`, json('POST', { confirm: true }))
+      return 'Зняття обмеження підтверджено.'
+    })
+  }
   return <details className="mailing-subpanel">
     <summary>Стан акаунтів {result.data ? `· активні ${result.data.filter(item => item.state === 'active').length} з ${result.data.length}` : ''}</summary>
     <Feedback result={result} />
     <div className="overflow-x-auto">
       <table className="mailing-stats-table">
-        <thead><tr>{['Акаунт', 'Стан', 'Причина', 'До', 'Опубліковано сьогодні', 'Закріплено груп'].map(label => <th key={label}>{label}</th>)}</tr></thead>
+        <thead><tr>{['Акаунт', 'Стан', 'Причина', 'До', 'Опубліковано сьогодні', 'Закріплено груп', 'Дії'].map(label => <th key={label}>{label}</th>)}</tr></thead>
         <tbody>{result.data?.map(item => <tr key={item.account_id}>
           <td>{item.name}</td>
           <td className={item.state === 'active' ? 'mailing-ok' : 'mailing-bad'}>{accountStates[item.state] ?? item.state}</td>
-          <td>{reason(item.reason)}</td><td>{dateLabel(item.until)}</td>
+          <td>{reason(item.reason)}</td><td>{item.needs_confirmation ? 'До підтвердження оператора' : dateLabel(item.until)}</td>
           <td>{item.published_today}</td><td>{item.assigned_groups}</td>
+          <td>{item.needs_confirmation && <ActionButton type="button" className={button + ' mailing-icon-button'} disabled={busy}
+            onClick={() => confirm(item)}>Підтвердити зняття обмеження</ActionButton>}</td>
         </tr>)}</tbody>
       </table>
     </div>
-    <p className="mailing-state">Обмежений акаунт не публікує до завершення обмеження. Його групи не передаються іншим акаунтам.</p>
+    <p className="mailing-state">Обмежений акаунт не публікує до завершення обмеження. Після SpamBlock чи бану роботу відновлює лише підтвердження оператора. Групи не передаються іншим акаунтам.</p>
   </details>
 }
 
@@ -81,7 +91,16 @@ function Selector({ checked, onChange, label }) {
   return <input type="checkbox" aria-label={label} checked={checked} onChange={e => onChange(e.target.checked)} />
 }
 
-function Publications({ result, selected, toggle, filters, setSort }) {
+const checkable = ['published', 'sent', 'unverifiable', 'moderation', 'absent']
+
+function Publications({ result, selected, toggle, filters, setSort, request, perform, busy }) {
+  function verify(row) {
+    if (!window.confirm('Перевірити в Telegram наявність цього повідомлення? Якщо його немає, видалення буде підтверджено.')) return
+    return perform(async () => {
+      const outcome = await request(`${root}/plans/${row.plan_id}/verify-deletion`, json('POST', { confirm: true }))
+      return outcome.deleted_confirmed_at ? 'Видалення підтверджено.' : 'Повідомлення доступне в групі.'
+    })
+  }
   const rows = result.data?.rows ?? []
   const header = (label, key) => key ? <button type="button" className="mailing-sort" onClick={() => setSort(key)}
     aria-label={`Сортувати: ${label}`}>{label}{filters.sort === key ? (filters.order === 'desc' ? ' ↓' : ' ↑') : ''}</button> : label
@@ -105,7 +124,10 @@ function Publications({ result, selected, toggle, filters, setSort }) {
           {row.checked_at && <small className="block text-gray-400">Перевірено {dateLabel(row.checked_at)}</small>}</td>
         <td className={`mailing-state-${row.state}`}>{publicationStates[row.state] ?? row.state}</td>
         <td>{reason(row.reason)}</td>
-        <td>{row.telegram_message_id ?? '—'}</td>
+        <td>{row.telegram_message_id ?? '—'}
+          {checkable.includes(row.state) && !row.dry_run && row.telegram_message_id &&
+            <ActionButton type="button" className={button + ' mailing-icon-button'} disabled={busy} onClick={() => verify(row)}>
+              Підтвердити видалення</ActionButton>}</td>
         <td>{groupCategories[row.category] ?? '—'}</td>
       </tr>)}</tbody>
     </table>
@@ -224,7 +246,7 @@ export default function MailingStatistics({ apiUrl, request, revision, perform, 
       <div className="mailing-card-body">
         <Feedback result={summary} />
         <Summary data={summary.data} />
-        <Accounts result={accounts} />
+        <Accounts result={accounts} request={request} perform={perform} busy={busy} />
       </div>
     </section>
     <section className="mailing-card">
@@ -257,7 +279,8 @@ export default function MailingStatistics({ apiUrl, request, revision, perform, 
             <Field label="До"><input className={input} type="datetime-local" value={filters.date_until} onChange={e => filter('date_until', e.target.value)} /></Field>
           </div>
           <Feedback result={publications} />
-          <Publications result={publications} selected={selected} toggle={toggle} filters={filters} setSort={setSort} />
+          <Publications result={publications} selected={selected} toggle={toggle} filters={filters} setSort={setSort}
+            request={request} perform={perform} busy={busy} />
           <PanePages page={page} size={size} length={publications.data?.rows.length ?? 0} onPage={setPage} />
           {publications.data && <p className="mailing-state">Записів {publications.data.total}</p>}
         </> : <Groups request={request} revision={revision} perform={perform} busy={busy} selected={selected} toggle={toggle} />}

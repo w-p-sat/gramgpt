@@ -137,7 +137,7 @@ class MailingGroupsAPITests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(rows, pinned)
             self.assertEqual(planned, {CHAT, SECOND})
             summary = await self.stats(client, "summary", run_id=run["id"])
-            self.assertEqual((summary["groups"], summary["states"]["reserve"]), (2, 1))
+            self.assertEqual((summary["groups"], summary["states"]["reserve"]), (3, 1))  # унікальні групи разом із резервом
             reserve = await self.stats(client, "publications", state="reserve", run_id=run["id"])
             self.assertEqual([(row["chat_id"], row["reason"]) for row in reserve["rows"]], [(THIRD, "account_group_limit")])
             self.sender.assert_not_awaited()
@@ -179,9 +179,23 @@ class MailingGroupsAPITests(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(await check_publication(self.sessions, instant=later))
             rows = (await self.stats(client, "publications", sort="title", order="asc"))["rows"]
             states = {row["chat_id"]: row["state"] for row in rows}
-            self.assertEqual(states, {CHAT: "moderation", SECOND: "deleted"})
+            # Дві відсутності поспіль не є підтвердженим видаленням.
+            self.assertEqual(states, {CHAT: "moderation", SECOND: "absent"})
+            counts = (await self.request(client, "GET", f"/runs/{run['id']}"))["counts"]
+            self.assertNotIn("confirmed_deleted", counts)
+            summary = await self.stats(client, "summary")
+            self.assertEqual((summary["states"]["deleted"], summary["states"]["absent"]), (0, 1))
+            group = next(row for row in (await self.stats(client, "groups"))["rows"] if row["chat_id"] == SECOND)
+            self.assertEqual((group["category"], group["reason"]), ("manual_review", "message_not_found"))
+            async with self.sessions() as db:
+                plan_id = await db.scalar(select(PublicationPlan.id).where(PublicationPlan.chat_id == SECOND))
+            with patch("mailing_api.recruiting_publication_is_missing", AsyncMock(return_value=True)) as confirm:
+                await self.request(client, "POST", f"/plans/{plan_id}/verify-deletion", json={"confirm": True})
+            confirm.assert_awaited_once()
+            rows = (await self.stats(client, "publications", sort="title", order="asc"))["rows"]
             deleted = next(row for row in rows if row["chat_id"] == SECOND)
-            self.assertEqual((deleted["telegram_message_id"], deleted["account"]), (502, "Recruiter 2"))
+            self.assertEqual((deleted["state"], deleted["telegram_message_id"], deleted["account"]),
+                             ("deleted", 502, "Recruiter 2"))
             counts = (await self.request(client, "GET", f"/runs/{run['id']}"))["counts"]
             self.assertEqual(counts["confirmed_deleted"], 1)
             group = next(row for row in (await self.stats(client, "groups"))["rows"] if row["chat_id"] == SECOND)
