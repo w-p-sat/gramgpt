@@ -1422,6 +1422,39 @@ async def exercise_mailing_bulk(page, base, fixture, client):
     fixture.sender.assert_not_awaited()
 
 
+async def exercise_mailing_language(page, base, fixture, client):
+    await fixture.approve(client)
+    profile = await fixture.profile(
+        client, enabled=True, material_selection="ordered", library_materials=[
+            {"id": "a" * 32, "name": "Український варіант", "text": "Шукаємо працівників сьогодні"},
+            {"id": "b" * 32, "name": "Польський варіант", "text": "Szukamy pracowników, oferujemy pracę"},
+        ],
+    )
+    await page.call("Page.navigate", url=base + "/index.html")
+    await page.click("Розсилки в чати")
+    await page.contains("Fixture")
+    await page.click("З каталогу")
+    await page.click(f"Права та правила Fixture {CHAT}")
+    await page.fill("Мова групи вручну", "pl")
+    await page.contains("Мову групи збережено.")
+    await page.click("Бібліотека матеріалів (2)")
+    await page.fill("Автоматичний вибір мови публікації", True)
+    await page.fill("Фільтр бібліотеки за мовою", "pl")
+    await page.wait("document.body.innerText.includes('Польський варіант') && !document.body.innerText.includes('Український варіант')")
+    await page.wait(f"""fetch('/api/chat-mailings/profiles/{profile['id']}').then(r=>r.json()).then(
+        row => row.auto_publication_language)""")
+    await page.click("Новий запуск")
+    await page.click("Симулювати кампанію")
+    await page.contains("Мова групи — Польська · Мова матеріалу — Польська")
+    await page.contains("Szukamy pracowników, oferujemy pracę")
+    await page.click("Статистика")
+    await page.fill("Мова групи", "pl")
+    await page.click("Статистика за мовами")
+    await page.contains("Погоджені групи · Польська")
+    assert not await page.request("chat-mailings/runs")
+    fixture.sender.assert_not_awaited()
+
+
 async def launch_chrome(profile, client):
     debugger = profile / "DevToolsActivePort"
     debugger.unlink(missing_ok=True)
@@ -1561,6 +1594,8 @@ async def run(dist, fixture):
                             await socket.send(json.dumps({"id": 1000000, "method": "Browser.close"}))
                         elif "--mailing-bulk" in sys.argv:
                             await exercise_mailing_bulk(page, base, fixture, client)
+                        elif "--mailing-language" in sys.argv:
+                            await exercise_mailing_language(page, base, fixture, client)
                         elif "--mailing-stats" in sys.argv:
                             await exercise_mailing_stats(page, base, fixture, client)
                         elif "--account-dashboard" in sys.argv:

@@ -1,7 +1,8 @@
 import ActionButton from './ActionButton'
 import { useState } from 'react'
 import { Download, RotateCcw, Upload } from 'lucide-react'
-import { button, input, root, route, json, useData, errors, dateLabel, preparationStates, membershipStates, materialFormats } from './mailingData'
+import { button, input, root, route, json, useData, errors, dateLabel, preparationStates, membershipStates,
+  materialFormats, materialLanguages, groupLanguages } from './mailingData'
 import { Field, Feedback, PanePages } from './MailingControls'
 import { MembershipList, PreparationMetrics } from './MailingPreparation'
 import { MaterialImage } from './MailingLibrary'
@@ -114,7 +115,8 @@ function Publications({ apiUrl, result, selected, toggle, filters, setSort, requ
           onChange={value => toggle(rows.map(row => row.chat_id), value)} /></th>
         <th>{header('Група', 'title')}</th><th>{header('Кампанія', 'campaign')}</th><th>{header('Акаунт', 'account')}</th>
         <th>{header('Дата й час', 'date')}</th><th>{header('Статус', 'state')}</th><th>Причина</th><th>ID повідомлення</th>
-        <th>{header('Категорія', 'category')}</th><th>Матеріал</th><th>Перегляди / реакції / відповіді</th>
+        <th>{header('Категорія', 'category')}</th><th>Мова групи</th><th>Мова публікації</th>
+        <th>Матеріал</th><th>Перегляди / реакції / відповіді</th>
       </tr></thead>
       <tbody>{rows.map(row => <tr key={row.plan_id ?? `${row.run_id}:${row.chat_id}`}>
         <td><Selector label={`Вибрати ${row.title ?? row.chat_id}`} checked={selected.includes(row.chat_id)} onChange={value => toggle([row.chat_id], value)} /></td>
@@ -133,6 +135,8 @@ function Publications({ apiUrl, result, selected, toggle, filters, setSort, requ
             <ActionButton type="button" className={button + ' mailing-icon-button'} disabled={busy} onClick={() => verify(row)}>
               Підтвердити видалення</ActionButton>}</td>
         <td>{groupCategories[row.category] ?? '—'}</td>
+        <td>{groupLanguages[row.group_language] ?? '—'}</td>
+        <td>{materialLanguages[row.material_language] ?? '—'}</td>
         <td>{row.material_id ? <>
           <MaterialImage apiUrl={apiUrl} id={row.media_id} alt="Зображення матеріалу" />
           <small>{row.material_id}</small><div>{materialFormats[row.material_format]}</div>
@@ -149,12 +153,47 @@ const materialMetrics = {
   views: 'Перегляди', reactions: 'Реакції', replies: 'Відповіді', clicks: 'Переходи', leads: 'Ліди',
 }
 
+function LanguageSelect({ label, value, onChange, languages }) {
+  return <Field label={label}><select className={input} value={value}
+    onChange={event => onChange(event.target.value)}>
+    <option value="">Усі мови</option>
+    {Object.entries(languages).map(([id, name]) => <option key={id} value={id}>{name}</option>)}
+  </select></Field>
+}
+
+function LanguageReport({ request, revision, scope }) {
+  const result = useData(request, route(root + '/stats/languages', scope), revision)
+  const data = result.data
+  return <details className="mailing-subpanel">
+    <summary>Статистика за мовами</summary>
+    <Feedback result={result} />
+    {data && <>
+      <dl className="mailing-metrics">
+        {Object.entries(groupLanguages).map(([id, title]) =>
+          <div key={id}><dt>Погоджені групи · {title}</dt><dd>{data.catalog_groups[id] ?? 0}</dd></div>)}
+      </dl>
+      <div className="overflow-x-auto"><table className="mailing-stats-table">
+        <thead><tr>{['Мова групи', 'Мова публікації', 'Групи', 'Успішні', 'Невдалі', 'Перегляди', 'Реакції',
+          'Відповіді', 'Ліди'].map(title => <th key={title}>{title}</th>)}</tr></thead>
+        <tbody>{data.publications.map(row => <tr key={`${row.group_language}:${row.material_language}`}>
+          <td>{groupLanguages[row.group_language]}</td><td>{materialLanguages[row.material_language]}</td>
+          {['groups', 'successful', 'failed', 'views', 'reactions', 'replies', 'leads'].map(metric =>
+            <td key={metric}>{row[metric] ?? 'Недоступно'}</td>)}
+        </tr>)}</tbody>
+      </table></div>
+    </>}
+  </details>
+}
+
 function MaterialPerformance({ apiUrl, request, revision, campaigns }) {
   const [sort, setSort] = useState('successful')
   const [profile, setProfile] = useState('')
   const [page, setPage] = useState(0)
+  const [language, setLanguage] = useState('')
+  const [groupLanguage, setGroupLanguage] = useState('')
   const result = useData(request, route(`${root}/stats/materials`,
-    { sort, profile_id: profile, limit: size, offset: page * size }), revision)
+    { sort, profile_id: profile, publication_language: language, group_language: groupLanguage,
+      limit: size, offset: page * size }), revision)
   return <>
     <div className="mailing-stats-filters">
       <Field label="Кампанія"><select className={input} value={profile}
@@ -162,6 +201,10 @@ function MaterialPerformance({ apiUrl, request, revision, campaigns }) {
         <option value="">Усі кампанії</option>
         {campaigns?.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}
       </select></Field>
+      <LanguageSelect label="Мова опублікованого матеріалу" value={language} languages={materialLanguages}
+        onChange={value => { setLanguage(value); setPage(0) }} />
+      <LanguageSelect label="Мова групи" value={groupLanguage} languages={groupLanguages}
+        onChange={value => { setGroupLanguage(value); setPage(0) }} />
       <Field label="Сортувати за"><select className={input} value={sort}
         onChange={event => { setSort(event.target.value); setPage(0) }}>
         {Object.entries(materialMetrics).slice(0, 7).map(([key, title]) => <option key={key} value={key}>{title}</option>)}
@@ -173,6 +216,8 @@ function MaterialPerformance({ apiUrl, request, revision, campaigns }) {
         {Object.values(materialMetrics).map(title => <th key={title}>{title}</th>)}</tr></thead>
       <tbody>{result.data?.map(item => <tr key={item.material_id}>
         <td><strong>{item.name}</strong><small className="block">{item.material_id}</small>
+          <small className="block">{(item.published_languages?.length ? item.published_languages : [item.material_language])
+            .map(id => materialLanguages[id]).join(', ')}</small>
           <MaterialImage apiUrl={apiUrl} id={item.media_id} alt={item.name} />
           <div className="max-w-72 whitespace-pre-wrap break-words">{item.body}</div></td>
         <td>{item.groups.join(', ') || '—'}</td><td>{item.accounts.join(', ') || '—'}</td>
@@ -322,7 +367,8 @@ function Groups({ request, revision, perform, busy, selected, toggle }) {
 export default function MailingStatistics({ apiUrl, request, revision, perform, busy, onImport }) {
   const [view, setView] = useState('publications')
   const [filters, setFilters] = useState({ q: '', state: '', category: '', account_id: '', profile_id: '', chat_id: '',
-    material_id: '', material_format: '', date_from: '', date_until: '', sort: 'date', order: 'desc' })
+    material_id: '', material_format: '', group_language: '', material_language: '',
+    date_from: '', date_until: '', sort: 'date', order: 'desc' })
   const [page, setPage] = useState(0)
   const [selected, setSelected] = useState([])
   const [format, setFormat] = useState('csv')
@@ -331,6 +377,7 @@ export default function MailingStatistics({ apiUrl, request, revision, perform, 
     chat_id: /^-[1-9]\d*$/.test(filters.chat_id) ? filters.chat_id : '',
     material_id: filters.material_id.length === 32 ? filters.material_id : '',
     material_format: filters.material_format,
+    group_language: filters.group_language, material_language: filters.material_language,
     date_from: iso(filters.date_from), date_until: iso(filters.date_until) }
   const summary = useData(request, route(root + '/stats/summary', scope), revision, 5000)
   const publications = useData(request, route(root + '/stats/publications', {
@@ -404,7 +451,12 @@ export default function MailingStatistics({ apiUrl, request, revision, perform, 
             </select></Field>
             <Field label="ID групи"><input className={input} value={filters.chat_id}
               onChange={e => filter('chat_id', e.target.value)} /></Field>
+            <LanguageSelect label="Мова групи" value={filters.group_language} languages={groupLanguages}
+              onChange={value => filter('group_language', value)} />
+            <LanguageSelect label="Мова публікації" value={filters.material_language} languages={materialLanguages}
+              onChange={value => filter('material_language', value)} />
           </div>
+          <LanguageReport request={request} revision={revision} scope={{ ...scope, state: filters.state }} />
           <Feedback result={publications} />
           <Publications apiUrl={apiUrl} result={publications} selected={selected} toggle={toggle} filters={filters} setSort={setSort}
             request={request} perform={perform} busy={busy} />

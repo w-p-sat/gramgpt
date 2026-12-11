@@ -127,6 +127,24 @@ class MailingPublicationMaterial(Base):
     replies: Mapped[int | None]
 
 
+class MailingGroupLanguage(Base):
+    __tablename__ = "mailing_group_languages"
+
+    chat_id: Mapped[int] = mapped_column(ForeignKey("telegram_chats.telegram_chat_id", ondelete="CASCADE"), primary_key=True)
+    detected: Mapped[str | None]
+    manual: Mapped[str | None]
+    samples: Mapped[int] = mapped_column(default=0)
+    analyzed_at: Mapped[datetime | None]
+
+
+class MailingPublicationLanguage(Base):
+    __tablename__ = "mailing_publication_languages"
+
+    plan_id: Mapped[int] = mapped_column(ForeignKey("mailing_slots.plan_id", ondelete="CASCADE"), primary_key=True)
+    group_language: Mapped[str] = mapped_column(index=True)
+    material_language: Mapped[str] = mapped_column(index=True)
+
+
 class MailingAssignment(Base):
     """Закріплення групи за одним акаунтом у межах запуску; account_id NULL — резерв."""
 

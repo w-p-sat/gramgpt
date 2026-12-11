@@ -10,10 +10,12 @@ from sqlalchemy import String, and_, case, cast, delete, func, or_, select, upda
 from starlette.responses import StreamingResponse
 
 from mailing_groups import ACCOUNT_BLOCKS, CATEGORIES, GROUP_FORBIDDEN, MANUAL_RECOVERY, set_category
+from mailing_languages import GroupLanguage, PublicationLanguage, group_language_expression, material_language
 from mailing_models import (
-    MailingAssignment, MailingExcludedGroup, MailingGroupCategory, MailingProfile, MailingPublicationMaterial,
-    MailingRun, MailingSlot,
+    MailingAssignment, MailingExcludedGroup, MailingGroupCategory, MailingGroupLanguage, MailingProfile,
+    MailingPublicationLanguage, MailingPublicationMaterial, MailingRun, MailingSlot, MailingSourceApproval,
 )
+from mailing_preparation import source_reasons
 from mailing_rules import exclude_mailing_sources
 from models import (
     CoordinatorRestriction, CoordinatorTask, PublicationPlan, TelegramAccount, TelegramAccountAvailability, TelegramChat,
@@ -31,9 +33,9 @@ ATTEMPTED = (*SUCCESS, "moderation", "absent", "deleted", "forbidden", "failed",
 PUBLICATION_FIELDS = ("plan_id", "run_id", "campaign", "chat_id", "title", "username", "link", "account_id",
                       "account", "published_at", "scheduled_at", "state", "reason", "telegram_message_id", "category",
                       "material_id", "material_format", "media_id", "message_link", "views", "reactions", "replies",
-                      "clicks", "leads")
+                      "clicks", "leads", "group_language", "material_language")
 GROUP_FIELDS = ("chat_id", "title", "username", "link", "category", "reason", "manual", "last_state",
-                "last_published_at", "account", "telegram_message_id", "published", "failed")
+                "last_published_at", "account", "telegram_message_id", "published", "failed", "group_language")
 ChatID = Annotated[int, Field(ge=-(2**63), lt=0)]
 Identity = Annotated[int, Field(gt=0, le=2**63 - 1)]
 
@@ -91,6 +93,8 @@ class StatsFilters(BaseModel):
     chat_id: ChatID | None = None
     material_id: str | None = Field(None, pattern=r"^[0-9a-f]{32}$")
     material_format: Literal["text", "photo", "captioned_photo"] | None = None
+    group_language: GroupLanguage | None = None
+    material_language: PublicationLanguage | None = None
     date_from: AwareDatetime | None = None
     date_until: AwareDatetime | None = None
     sort: Literal["date", "title", "account", "state", "category", "campaign"] = "date"
@@ -102,7 +106,9 @@ class StatsFilters(BaseModel):
                               (MailingRun.profile_id, self.profile_id),
                               (MailingSlot.run_id, self.run_id), (PublicationPlan.chat_id, self.chat_id),
                               (MailingPublicationMaterial.material_id, self.material_id),
-                              (MailingPublicationMaterial.format, self.material_format)):
+                              (MailingPublicationMaterial.format, self.material_format),
+                              (func.coalesce(MailingPublicationLanguage.group_language, "unknown"), self.group_language),
+                              (func.coalesce(MailingPublicationLanguage.material_language, "unknown"), self.material_language)):
             if value is not None:
                 conditions.append(column == value)
         moment = func.coalesce(PublicationPlan.started_at, PublicationPlan.scheduled_at)
@@ -178,12 +184,15 @@ def publication_query(now):
             MailingPublicationMaterial.material_id, MailingPublicationMaterial.format.label("material_format"),
             MailingPublicationMaterial.media_id, MailingPublicationMaterial.views, MailingPublicationMaterial.reactions,
             MailingPublicationMaterial.replies,
+            func.coalesce(MailingPublicationLanguage.group_language, "unknown").label("group_language"),
+            func.coalesce(MailingPublicationLanguage.material_language, "unknown").label("material_language"),
         )
         .select_from(PublicationPlan)
         .join(MailingSlot, MailingSlot.plan_id == PublicationPlan.id)
         .join(MailingRun, MailingRun.id == MailingSlot.run_id)
         .join(MailingProfile, MailingProfile.id == MailingRun.profile_id)
         .outerjoin(MailingPublicationMaterial, MailingPublicationMaterial.plan_id == PublicationPlan.id)
+        .outerjoin(MailingPublicationLanguage, MailingPublicationLanguage.plan_id == PublicationPlan.id)
         .outerjoin(MailingAssignment, and_(
             MailingAssignment.run_id == MailingSlot.run_id, MailingAssignment.chat_id == PublicationPlan.chat_id,
         ))
@@ -212,23 +221,27 @@ def publication_row(row):
         "material_id": row.material_id, "material_format": row.material_format, "media_id": row.media_id,
         "message_link": message_link, "views": row.views, "reactions": row.reactions, "replies": row.replies,
         "clicks": None, "leads": None,
+        "group_language": row.group_language, "material_language": row.material_language,
     }
 
 
 def reserve_query(filters):
     statement = (select(MailingAssignment.run_id, MailingAssignment.chat_id, MailingAssignment.reserve_reason,
                         MailingAssignment.created_at, TelegramChat.title, TelegramChat.username,
-                        MailingProfile.name.label("campaign"), group_category().label("category"))
+                        MailingProfile.name.label("campaign"), group_category().label("category"),
+                        group_language_expression().label("group_language"))
                  .join(MailingRun, MailingRun.id == MailingAssignment.run_id)
                  .join(MailingProfile, MailingProfile.id == MailingRun.profile_id)
                  .outerjoin(TelegramChat, TelegramChat.telegram_chat_id == MailingAssignment.chat_id)
                  .outerjoin(MailingGroupCategory, MailingGroupCategory.chat_id == MailingAssignment.chat_id)
                  .outerjoin(MailingExcludedGroup, MailingExcludedGroup.chat_id == MailingAssignment.chat_id)
+                 .outerjoin(MailingGroupLanguage, MailingGroupLanguage.chat_id == MailingAssignment.chat_id)
                  .where(MailingAssignment.account_id.is_(None)))
-    if filters.account_id or filters.material_id or filters.material_format:
+    if filters.account_id or filters.material_id or filters.material_format or filters.material_language:
         return statement.where(False)
     for column, value in ((MailingAssignment.run_id, filters.run_id), (MailingRun.profile_id, filters.profile_id),
-                          (MailingAssignment.chat_id, filters.chat_id), (group_category(), filters.category)):
+                          (MailingAssignment.chat_id, filters.chat_id), (group_category(), filters.category),
+                          (group_language_expression(), filters.group_language)):
         if value is not None:
             statement = statement.where(column == value)
     if filters.date_from:
@@ -251,6 +264,7 @@ def reserve_row(row):
         "run_id": row.run_id, "campaign": row.campaign, "chat_id": row.chat_id,
         "title": row.title, "username": row.username, "link": link(row.username),
         "state": "reserve", "reason": row.reserve_reason, "category": row.category,
+        "group_language": row.group_language,
     }
 
 
@@ -280,6 +294,7 @@ def group_query():
     return (
         select(TelegramChat.telegram_chat_id.label("chat_id"), TelegramChat.title, TelegramChat.username,
                group_category().label("category"), group_reason().label("reason"),
+               group_language_expression().label("group_language"),
                func.coalesce(MailingGroupCategory.manual, False).label("manual"),
                func.coalesce(MailingGroupCategory.updated_at, MailingExcludedGroup.created_at).label("updated_at"),
                last.label("last_plan_id"), tally(("published",)).label("published"),
@@ -287,6 +302,7 @@ def group_query():
         .select_from(TelegramChat)
         .outerjoin(MailingGroupCategory, MailingGroupCategory.chat_id == TelegramChat.telegram_chat_id)
         .outerjoin(MailingExcludedGroup, MailingExcludedGroup.chat_id == TelegramChat.telegram_chat_id)
+        .outerjoin(MailingGroupLanguage, MailingGroupLanguage.chat_id == TelegramChat.telegram_chat_id)
         .where(TelegramChat.chat_type.in_(GROUPS))
     )
 
@@ -317,6 +333,7 @@ async def group_rows(db, statement, now):
         result.append({
             "chat_id": row.chat_id, "title": row.title, "username": row.username, "link": link(row.username),
             "category": row.category, "reason": row.reason, "manual": bool(row.manual),
+            "group_language": row.group_language,
             "updated_at": stamp(row.updated_at), "published": row.published, "failed": row.failed,
             "last_state": plan.state if plan else None,
             "last_published_at": stamp(plan.finished_at) if plan and plan.status == "published" else None,
@@ -419,17 +436,46 @@ def add_stats_routes(router, DB):
         rows = await db.execute(statement.order_by(*sort_columns(filters, now)).limit(filters.limit).offset(filters.offset))
         return {"total": total, "rows": [publication_row(row) for row in rows]}
 
+    @router.get("/stats/languages")
+    async def stats_languages(filters: Annotated[StatsFilters, Query()], db: DB):
+        catalog = (await db.execute(select(
+            MailingSourceApproval.chat_id, group_language_expression(),
+        ).outerjoin(MailingGroupLanguage, MailingGroupLanguage.chat_id == MailingSourceApproval.chat_id)
+          .where(MailingSourceApproval.enabled.is_(True)))).all()
+        reasons = await source_reasons(db, [chat_id for chat_id, _ in catalog])
+        catalog_counts = {}
+        for chat_id, language in catalog:
+            if reasons[chat_id] is None:
+                catalog_counts[language] = catalog_counts.get(language, 0) + 1
+        base = publication_query(utc_now()).where(*filters.scope(), PublicationPlan.dry_run.is_(False)).subquery()
+        rows = (await db.execute(select(
+            base.c.group_language, base.c.material_language,
+            func.count(func.distinct(base.c.chat_id)).label("groups"),
+            func.count().filter(base.c.status == "published").label("successful"),
+            func.count().filter(base.c.status == "failed").label("failed"),
+            func.sum(base.c.views).label("views"), func.sum(base.c.reactions).label("reactions"),
+            func.sum(base.c.replies).label("replies"),
+        ).group_by(base.c.group_language, base.c.material_language)
+         .order_by(base.c.group_language, base.c.material_language))).mappings()
+        return {"catalog_groups": catalog_counts, "publications": [{**row, "leads": None} for row in rows]}
+
     @router.get("/stats/materials")
     async def stats_materials(
         db: DB,
         sort: Literal["planned", "successful", "failed", "deleted", "views", "reactions", "replies"] = "successful",
         profile_id: Identity | None = None,
+        group_language: GroupLanguage | None = None,
+        publication_language: PublicationLanguage | None = None,
         limit: Annotated[int, Query(ge=1, le=200)] = 25,
         offset: Annotated[int, Query(ge=0)] = 0,
     ):
         base = publication_query(utc_now()).where(MailingPublicationMaterial.material_id.is_not(None))
         if profile_id is not None:
             base = base.where(MailingRun.profile_id == profile_id)
+        if group_language is not None:
+            base = base.where(func.coalesce(MailingPublicationLanguage.group_language, "unknown") == group_language)
+        if publication_language is not None:
+            base = base.where(func.coalesce(MailingPublicationLanguage.material_language, "unknown") == publication_language)
         base = base.subquery()
         totals = select(
             base.c.material_id, func.max(base.c.plan_id).label("latest"),
@@ -437,6 +483,7 @@ def add_stats_routes(router, DB):
             func.count().filter(base.c.status == "published").label("successful"),
             func.count().filter(base.c.status == "failed").label("failed"),
             func.count().filter(base.c.state == "deleted").label("deleted"),
+            func.json_group_array(func.distinct(base.c.material_language)).label("published_languages"),
             func.sum(base.c.views).label("views"), func.sum(base.c.reactions).label("reactions"),
             func.sum(base.c.replies).label("replies"),
             func.json_group_array(func.distinct(base.c.chat_id)).filter(base.c.status == "published").label("groups"),
@@ -453,13 +500,14 @@ def add_stats_routes(router, DB):
             body.label("body"), media_id.label("media_id"),
             case((media_id.is_(None), "text"), (func.trim(body) == "", "photo"),
                  else_="captioned_photo").label("format"),
+            func.coalesce(func.json_extract(material.c.value, "$.language"), "auto").label("configured_language"),
         ).select_from(MailingProfile, material).where(MailingProfile.archived_at.is_(None))
         if profile_id is not None:
             catalog = catalog.where(MailingProfile.id == profile_id)
         catalog = catalog.subquery()
         history = select(
             totals.c.material_id, MailingPublicationMaterial.name, MailingPublicationMaterial.body,
-            MailingPublicationMaterial.media_id, MailingPublicationMaterial.format,
+            MailingPublicationMaterial.media_id, MailingPublicationMaterial.format, cast("auto", String),
         ).join(MailingPublicationMaterial, MailingPublicationMaterial.plan_id == totals.c.latest).where(
             ~select(catalog.c.material_id).where(catalog.c.material_id == totals.c.material_id).exists(),
         )
@@ -467,13 +515,18 @@ def add_stats_routes(router, DB):
         query = select(
             entries, *(func.coalesce(totals.c[key], 0).label(key) for key in ("planned", "successful", "failed", "deleted")),
             totals.c.views, totals.c.reactions, totals.c.replies, totals.c.groups, totals.c.accounts,
+            totals.c.published_languages,
         ).outerjoin(totals, totals.c.material_id == entries.c.material_id)
+        if group_language is not None or publication_language is not None:
+            query = query.where(totals.c.material_id.is_not(None))
         rows = (await db.execute(query.order_by(query.selected_columns[sort].desc().nulls_last(),
                                                query.selected_columns.successful.desc(),
                                                entries.c.material_id)
                                  .limit(limit).offset(offset))).mappings()
         return [
             {**row, "groups": json.loads(row["groups"] or "[]"), "accounts": json.loads(row["accounts"] or "[]"),
+             "material_language": material_language(row["configured_language"], row["body"], row["media_id"]),
+             "published_languages": json.loads(row["published_languages"] or "[]"),
              "clicks": None, "leads": None}
             for row in rows
         ]

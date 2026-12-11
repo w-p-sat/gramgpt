@@ -13,9 +13,10 @@ from mailing_formats import MEDIA_APPROVALS, MEDIA_RIGHTS, format_mailing_text
 from automation_control import account_restricted
 from mailing_groups import assign_groups, membership_hold, previous_assignment, rules_forbid_ads
 from mailing_media import available_media
+from mailing_languages import MaterialLanguage, MixedLanguage, detect_language, group_language_expression, material_language
 from mailing_models import (
-    MailingAssignment, MailingDialoguePreset, MailingExcludedGroup, MailingGroupCategory, MailingImportReference,
-    MailingMedia, MailingPublicationMaterial, MailingRun,
+    MailingAssignment, MailingDialoguePreset, MailingExcludedGroup, MailingGroupCategory, MailingGroupLanguage,
+    MailingImportReference, MailingMedia, MailingPublicationLanguage, MailingPublicationMaterial, MailingRun,
     MailingRunAccount, MailingSlot, MailingSourceApproval,
 )
 from mailing_rules import fits_hours, respects_account_interval, respects_interval
@@ -33,7 +34,7 @@ GROUPS = ("group", "supergroup")
 # Причини, через які окрема група йде в резерв, а не блокує всю кампанію:
 # немає членства, погодження чи потрібних дозволів.
 GROUP_RESERVE = ("source_not_approved", "no_account", "media_not_allowed", "source_excluded", "source_rejected",
-                 "ads_forbidden")
+                 "ads_forbidden", "group_language_unknown", "material_language_unavailable")
 PositiveID = Annotated[int, Field(strict=True, gt=0, le=2**63 - 1)]
 ChatID = Annotated[int, Field(strict=True, ge=-(2**63), lt=0)]
 GroupSourceMode = Literal["existing", "imported", "combined"]
@@ -48,11 +49,14 @@ class LibraryMaterial(BaseModel):
     text: str = Field("", max_length=4096)
     media_id: MaterialID | None = None
     enabled: StrictBool = True
+    language: MaterialLanguage = "auto"
 
     @model_validator(mode="after")
     def content_required(self):
         if not self.text.strip() and not self.media_id:
             raise ValueError("Додайте текст або зображення")
+        if self.language == "universal" and (not self.media_id or self.text.strip()):
+            raise ValueError("Універсальну мову можна вибрати лише для фото без тексту")
         return self
 
     @property
@@ -124,6 +128,8 @@ class MailingOptions(BaseModel):
     account_group_sources: dict[int, GroupSourceMode] = Field(default_factory=dict, max_length=5000)
     library_materials: list[LibraryMaterial] = Field(default_factory=list)
     material_selection: Literal["legacy", "single", "ordered", "ab"] = "legacy"
+    auto_publication_language: StrictBool = False
+    mixed_group_language: MixedLanguage = "uk"
     selected_material_id: MaterialID | None = None
     chat_ids: list[ChatID] = Field(default_factory=list, max_length=100)
     vacancy_id: PositiveID | None = None
@@ -321,6 +327,20 @@ async def prepare_material(db, profile, coordinator, chat_ids):
             f"{profile.revision}:{chat_id}".encode(),
         ).digest())
     campaign_positions = {chat_id: index for index, chat_id in enumerate(campaign_chats)}
+    group_languages = dict((await db.execute(select(
+        MailingGroupLanguage.chat_id, group_language_expression(),
+    ).where(MailingGroupLanguage.chat_id.in_(options.chat_ids)))).all())
+    language_positions = {}
+    language_counts = {}
+    by_language = {}
+    if options.auto_publication_language:
+        for chat_id in campaign_chats:
+            language = group_languages.get(chat_id, "unknown")
+            target_language = options.mixed_group_language if language == "mixed" else language
+            language_positions[chat_id] = (target_language, language_counts.get(target_language, 0))
+            language_counts[target_language] = language_positions[chat_id][1] + 1
+        for item in library:
+            by_language.setdefault(material_language(item.language, item.text, item.media_id), []).append(item)
     shared_media, _ = await resolve_media(options.media_id)
     settings = await asyncio.to_thread(coordinator.get_settings)
     material_errors = []
@@ -366,14 +386,29 @@ async def prepare_material(db, profile, coordinator, chat_ids):
         use_shared_media = override is None or isinstance(override, ChatTemplate) and override.use_shared_media
         media_id = options.media_id if use_shared_media else override.media_id
         chosen = None
+        group_language = group_languages.get(chat_id, "unknown")
+        target_language, position = language_positions.get(chat_id, (None, campaign_positions[chat_id]))
+        if target_language == "unknown":
+            errors.append("group_language_unknown")
         if override is None and options.material_selection != "legacy":
-            if not library or (options.material_selection == "ab" and len(library) < 2):
-                errors.append("library_material_unavailable")
+            candidates = library
+            if target_language is not None:
+                candidates = [] if target_language == "unknown" else (
+                    by_language.get(target_language) or by_language.get("universal", [])
+                )
+            if not candidates or (options.material_selection == "ab" and len(candidates) < 2):
+                errors.append("material_language_unavailable" if target_language else "library_material_unavailable")
             else:
-                chosen = library[campaign_positions[chat_id] % len(library)]
+                chosen = candidates[position % len(candidates)]
                 selected_text = chosen.text if chosen.text.strip() else ""
                 media_id, text_format = chosen.media_id, "plain"
                 displayed, entities = format_mailing_text(selected_text, text_format)
+        publication_language = (material_language(chosen.language, chosen.text, chosen.media_id) if chosen
+                                else detect_language(displayed) if override or options.material_selection == "legacy"
+                                else "unknown")
+        if target_language not in (None, "unknown") and (override or options.material_selection == "legacy"):
+            if publication_language != target_language:
+                errors.append("material_language_unavailable")
         media, media_verified = await resolve_media(media_id)
         if not media_verified:
             errors.append("media_unavailable")
@@ -428,12 +463,13 @@ async def prepare_material(db, profile, coordinator, chat_ids):
                          "scheduled_at": scheduled.replace(tzinfo=timezone.utc).isoformat(),
                          "media": media_details(media),
                          "library_material": {"id": chosen.id, "name": chosen.name, "format": chosen.format} if chosen else None,
+                         "group_language": group_language, "material_language": publication_language,
                          "rules": policy.rules if policy else None, "eligible_account_ids": choices,
                          "errors": errors})
         revisions.append((chat_id, scheduled.isoformat(), approval.revision if approval else None, selected_text, text_format,
                           (vacancy_id, str(selected_vacancy.updated_at) if selected_vacancy else None),
                           None if selected_template is None else (selected_template.id, str(selected_template.updated_at)),
-                          media_details(media), chosen.id if chosen else None))
+                          media_details(media), chosen.id if chosen else None, group_language, publication_language))
     previous = await previous_assignment(db, profile.id) if profile.id else {}
     restricted = set(await db.scalars(select(TelegramAccount.id).where(
         TelegramAccount.id.in_(options.account_ids), account_restricted(TelegramAccount.id, utc_now()),
@@ -543,8 +579,13 @@ async def create_mailing_run(db, profile, preview, confirm_recruiters):
                            text_format=material["text_format"],
                            expires_at=at + timedelta(minutes=options.grace_minutes)))
         library_material = material["library_material"]
-        if library_material:
+        language_recorded = material["group_language"] != "unknown" or material["material_language"] != "unknown"
+        if library_material or language_recorded:
             await db.flush()
+        if language_recorded:
+            db.add(MailingPublicationLanguage(plan_id=plan_id, group_language=material["group_language"],
+                                              material_language=material["material_language"]))
+        if library_material:
             db.add(MailingPublicationMaterial(
                 plan_id=plan_id, material_id=library_material["id"], name=library_material["name"],
                 body=material["text"], format=library_material["format"], media_id=attachment["id"] if attachment else None,

@@ -1,6 +1,6 @@
 import ActionButton, { ActionForm } from './ActionButton'
 import { useCallback, useRef, useState } from 'react'
-import { button, primary, grid, input, root, route, json, useData, mediaNames } from './mailingData'
+import { button, primary, grid, input, root, route, json, useData, mediaNames, groupLanguages, dateLabel } from './mailingData'
 import { CatalogPicker, Field, Check, Feedback, Hours, PanePages } from './MailingControls'
 
 const mediaRights = { photo: 'can_send_photos', video: 'can_send_videos', document: 'can_send_docs', sticker: 'can_send_stickers' }
@@ -56,7 +56,38 @@ function ApprovalForm({ chat, approval, policy, request, perform }) {
   </ActionForm>
 }
 
-function SourceDetails({ chat, request, revision, perform, accountIds, mediaKind }) {
+function SourceLanguage({ chatId, request, revision, perform, busy }) {
+  const path = `${root}/sources/${chatId}/language`
+  const result = useData(request, path, revision)
+  const data = result.data
+  return <div className="space-y-2 border-t border-white/10 pt-2">
+    <Feedback result={result} />
+    {data && <>
+      <p className="text-sm">Мова групи — {groupLanguages[data.language]}
+        {data.analyzed_at && <> · Проаналізовано {dateLabel(data.analyzed_at)} · Розпізнано повідомлень {data.samples}</>}
+      </p>
+      <Field label="Мова групи вручну"><select className={input} value={data.manual ?? ''} disabled={busy}
+        onChange={event => {
+          const language = event.target.value || null
+          return perform(async () => {
+            await request(path, json('PUT', { language }))
+            return 'Мову групи збережено.'
+          })
+        }}>
+        <option value="">Використовувати результат аналізу</option>
+        {Object.entries(groupLanguages).map(([id, label]) => <option key={id} value={id}>{label}</option>)}
+      </select></Field>
+      <ActionButton type="button" className={button} disabled={busy || !data.reading_allowed}
+        onClick={() => perform(async () => {
+          const result = await request(path + '/analyze', json('POST'))
+          return `Мова групи — ${groupLanguages[result.language]}.`
+        })}>Визначити мову за збереженими повідомленнями</ActionButton>
+      {!data.reading_allowed && <p className="text-sm text-gray-400">Для аналізу потрібен дозвіл парсера на читання цієї групи.</p>}
+    </>}
+  </div>
+}
+
+function SourceDetails({ chat, request, revision, perform, accountIds, mediaKind, busy }) {
   const result = useData(request, groupType(chat) ? `${root}/sources/${chat.telegram_chat_id}/approval` : null, revision)
   const policyResult = useData(request, groupType(chat) ? route('publication-sources', { chat_id: chat.telegram_chat_id }) : null, revision)
   const policy = policyResult.data?.[0]
@@ -79,6 +110,8 @@ function SourceDetails({ chat, request, revision, perform, accountIds, mediaKind
       <Feedback result={policyResult} />
       {result.data && policyResult.data && <ApprovalForm key={JSON.stringify([result.data, policy])} chat={chat} approval={result.data}
         policy={policy} request={request} perform={perform} />}
+      {result.data?.current && <SourceLanguage chatId={chat.telegram_chat_id} request={request}
+        revision={revision} perform={perform} busy={busy} />}
     </>}
   </div>
 }
@@ -180,7 +213,7 @@ export function Sources({ chats, accountIds, selected, setSelected, request, per
     {!current.length && (!historical || history.data) && <p className="text-sm text-gray-400">Джерел на цій сторінці немає.</p>}
     <PanePages page={page} size={size} length={current.length} onPage={setPage} />
     {details && <SourceDetails key={focus} chat={details} request={request} revision={revision} perform={perform}
-      accountIds={accountIds} mediaKind={mediaKind} />}
+      accountIds={accountIds} mediaKind={mediaKind} busy={busy} />}
     </details>
   </div>
 }

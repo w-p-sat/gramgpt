@@ -4,7 +4,8 @@ import AccountPicker from './AccountPicker'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { BarChart3, Ban, CalendarClock, Eye, Hash, MessageSquare, Play, ShieldCheck, SlidersHorizontal, Users, X } from 'lucide-react'
 import { uiError } from './uk'
-import { button, primary, grid, input, root, route, json, useData, statuses, errors, dateLabel, mediaNames, profileValidationError } from './mailingData'
+import { button, primary, grid, input, root, route, json, useData, statuses, errors, dateLabel, mediaNames,
+  groupLanguages, materialLanguages, profileValidationError } from './mailingData'
 import { CatalogPicker, Field, Check, Feedback, Hours, PanePages } from './MailingControls'
 import { Media, Sources } from './MailingEditor'
 import { Counts, History, RunJournal, TaskTable } from './MailingHistory'
@@ -21,6 +22,7 @@ const defaultProfile = {
   extra_materials: [], text_format: 'plain',
   scheduled_at: '', group_schedule: {}, hours: null, grace_minutes: 30, enabled: false, dry_run: true,
   library_materials: [], material_selection: 'legacy', selected_material_id: null,
+  auto_publication_language: false, mixed_group_language: 'uk',
   min_interval_minutes: 1, account_min_interval_minutes: 0, max_publications: 100, task_concurrency: 8,
   max_groups_per_account: '', daily_posts_per_account: '',
   skip_noncritical_errors: false,
@@ -63,6 +65,7 @@ function profilePayload(form) {
   return {
     ...form, scheduled_at: form.scheduled_at ? new Date(form.scheduled_at).toISOString() : null,
     vacancy_id: form.vacancy_id || null, template_id: form.template_id || null,
+    library_materials: form.library_materials.map(item => ({ ...item, language: item.language ?? 'auto' })),
     grace_minutes: Number(form.grace_minutes),
     min_interval_minutes: Number(form.min_interval_minutes), max_publications: Number(form.max_publications),
     account_min_interval_minutes: Number(form.account_min_interval_minutes),
@@ -302,6 +305,9 @@ function Preview({ value, accounts, apiUrl }) {
     <ul className="max-h-64 space-y-2 overflow-auto">
       {value.sources?.map(source => <li key={source.material_token ?? `${source.chat_id}:${source.vacancy_id}`} className="border-t border-white/10 pt-2 text-sm">
         <strong>{source.title ?? source.chat_id}</strong>
+        {source.group_language && <p className="text-gray-400">
+          Мова групи — {groupLanguages[source.group_language]} · Мова матеріалу — {materialLanguages[source.material_language]}
+        </p>}
         {source.library_material && <small className="ml-2 text-gray-400">{source.library_material.name} · {source.library_material.id}</small>}
         {source.scheduled_at && <small className="ml-2 text-gray-400">{dateLabel(source.scheduled_at)}</small>}
         {value.sources.length > 1 && <FormattedText source={source} />}

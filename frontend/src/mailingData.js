@@ -8,6 +8,10 @@ export const grid = 'grid gap-3 sm:grid-cols-2'
 export const root = 'chat-mailings'
 export const mediaNames = { photo: 'Фото', video: 'Відео', document: 'Документ PDF', sticker: 'Стікер WebP' }
 export const materialFormats = { text: 'Текст', photo: 'Зображення', captioned_photo: 'Зображення з підписом' }
+export const groupLanguages = {
+  uk: 'Українська', ru: 'Російська', pl: 'Польська', mixed: 'Змішана', other: 'Інша', unknown: 'Не визначено',
+}
+export const materialLanguages = { ...groupLanguages, universal: 'Універсальний' }
 export const json = (method, value = {}) => ({
   method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(value),
 })
@@ -24,6 +28,8 @@ const profileFields = {
   group_schedule: 'Окремий час для груп',
   library_materials: 'Бібліотека матеріалів',
   material_selection: 'Вибір матеріалу',
+  auto_publication_language: 'Автоматичний вибір мови публікації',
+  mixed_group_language: 'Мова для змішаних груп',
   selected_material_id: 'Вибраний матеріал',
   account_min_interval_minutes: 'Інтервал між різними групами',
   min_interval_minutes: 'Інтервал в одній групі',
@@ -35,7 +41,7 @@ const profileFields = {
 
 const draftFields = new Set([
   'draft_key', 'account_group_sources', 'group_schedule', 'library_materials', 'material_selection',
-  'selected_material_id', 'account_min_interval_minutes',
+  'selected_material_id', 'account_min_interval_minutes', 'auto_publication_language', 'mixed_group_language',
 ])
 
 export function profileValidationError(detail) {
@@ -80,6 +86,8 @@ export const statuses = {
   cancelled: 'Скасовано', failed: 'Помилка', review: 'Потребує звірки',
 }
 export const errors = {
+  group_language_unknown: 'Потребує перевірки: мову групи не визначено',
+  material_language_unavailable: 'Потребує перевірки: бракує матеріалів потрібною мовою для вибраного режиму',
   template_unavailable: 'Збережений шаблон недоступний',
   account_group_source: 'Режим джерел акаунта не дозволяє вступ для цієї групи',
   library_material_unavailable: 'Виберіть доступний матеріал. Для A/B-тестування увімкніть щонайменше два матеріали',

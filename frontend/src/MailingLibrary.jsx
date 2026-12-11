@@ -1,7 +1,7 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import ActionButton from './ActionButton'
-import { Field, PanePages } from './MailingControls'
-import { button, grid, input, materialFormats, root, route } from './mailingData'
+import { Check, Field, PanePages } from './MailingControls'
+import { button, grid, input, materialFormats, materialLanguages, groupLanguages, json, root, route } from './mailingData'
 
 export function MaterialImage({ apiUrl, id, alt }) {
   return id ? <img className="max-h-24 max-w-32 rounded object-contain" loading="lazy"
@@ -17,9 +17,41 @@ export default function MailingLibrary({ apiUrl, form, edit, request, perform, b
   const [lines, setLines] = useState('')
   const [checked, setChecked] = useState([])
   const [page, setPage] = useState(0)
+  const [languageFilter, setLanguageFilter] = useState('')
+  const [bulkLanguage, setBulkLanguage] = useState('auto')
+  const [detected, setDetected] = useState({})
+  const [detectionError, setDetectionError] = useState('')
   const materials = form.library_materials
-  const pageIndex = Math.min(page, Math.max(0, Math.ceil(materials.length / pageSize) - 1))
-  const shown = materials.slice(pageIndex * pageSize, (pageIndex + 1) * pageSize)
+  const languageOf = item => item.language && item.language !== 'auto' ? item.language
+    : item.media_id && !item.text.trim() ? 'universal' : detected[item.id]?.text === item.text ? detected[item.id].language : 'unknown'
+  const filtered = languageFilter ? materials.filter(item => languageOf(item) === languageFilter) : materials
+  const pageIndex = Math.min(page, Math.max(0, Math.ceil(filtered.length / pageSize) - 1))
+  const shown = filtered.slice(pageIndex * pageSize, (pageIndex + 1) * pageSize)
+
+  useEffect(() => {
+    const pending = materials.filter(item => (!item.language || item.language === 'auto') && item.text.trim())
+    if (!pending.length) return
+    const controller = new AbortController()
+    const timer = setTimeout(async () => {
+      try {
+        const batch = []
+        for (let offset = 0; offset < pending.length; offset += 200) {
+          const items = pending.slice(offset, offset + 200)
+          const result = await request(root + '/languages/materials', {
+            ...json('POST', { texts: items.map(item => item.text) }), signal: controller.signal,
+          })
+          batch.push(...items.map((item, index) => [item.id, { text: item.text, language: result[index] }]))
+        }
+        if (!controller.signal.aborted) {
+          setDetected(Object.fromEntries(batch))
+          setDetectionError('')
+        }
+      } catch {
+        if (!controller.signal.aborted) setDetectionError('Не вдалося визначити мову текстів.')
+      }
+    }, 350)
+    return () => { clearTimeout(timer); controller.abort() }
+  }, [materials, request])
 
   function append(items) {
     if (!items.length) return
@@ -73,6 +105,18 @@ export default function MailingLibrary({ apiUrl, form, edit, request, perform, b
   return <details className="mailing-subpanel">
     <summary>Бібліотека матеріалів ({materials.length})</summary>
     <div className={grid}>
+      <Check label="Автоматичний вибір мови публікації" checked={form.auto_publication_language}
+        onChange={value => edit('auto_publication_language', value)} />
+      {form.auto_publication_language && <Field label="Мова публікації для змішаних груп">
+        <select className={input} value={form.mixed_group_language} onChange={event => edit('mixed_group_language', event.target.value)}>
+          {['uk', 'ru', 'pl', 'other'].map(id => <option key={id} value={id}>{groupLanguages[id]}</option>)}
+        </select>
+      </Field>}
+      <Field label="Фільтр бібліотеки за мовою"><select className={input} value={languageFilter}
+        onChange={event => { setLanguageFilter(event.target.value); setPage(0) }}>
+        <option value="">Усі мови</option>
+        {Object.entries(materialLanguages).map(([id, label]) => <option key={id} value={id}>{label}</option>)}
+      </select></Field>
       <Field label="Вибір матеріалу"><select className={input} value={form.material_selection}
         onChange={event => edit('material_selection', event.target.value)}>
         <option value="legacy">Шаблон кампанії</option><option value="single">Один матеріал</option>
@@ -94,6 +138,7 @@ export default function MailingLibrary({ apiUrl, form, edit, request, perform, b
           if (file) perform(async () => { importText(await file.text()); return 'Тексти додано до чернетки' })
         }} /></Field>
     </div>
+    {detectionError && <p role="status" className="text-sm text-amber-300">{detectionError}</p>}
     <Field label="Список текстів, один матеріал у рядку"><textarea className={input} value={lines}
       onChange={event => setLines(event.target.value)} /></Field>
     <div className="my-2 flex flex-wrap gap-2">
@@ -103,13 +148,34 @@ export default function MailingLibrary({ apiUrl, form, edit, request, perform, b
       <ActionButton type="button" className={button} disabled={busy || !checked.length}
         onClick={() => remove(checked)}>Видалити вибрані ({checked.length})</ActionButton>
     </div>
+    {checked.length > 0 && <div className={grid}>
+      <Field label="Мова для вибраних матеріалів"><select className={input} value={bulkLanguage}
+        onChange={event => setBulkLanguage(event.target.value)}>
+        <option value="auto">Автоматично</option>
+        {Object.entries(materialLanguages).map(([id, label]) =>
+          <option key={id} value={id} disabled={id === 'universal' && materials.some(item =>
+            checked.includes(item.id) && (!item.media_id || item.text.trim()))}>{label}</option>)}
+      </select></Field>
+      <ActionButton type="button" className={button} disabled={busy || (bulkLanguage === 'universal' && materials.some(item =>
+        checked.includes(item.id) && (!item.media_id || item.text.trim())))}
+        onClick={() => edit('library_materials', materials.map(item => checked.includes(item.id)
+          ? { ...item, language: bulkLanguage } : item))}>Призначити мову вибраним</ActionButton>
+    </div>}
     {shown.map(item => <details className="mailing-subpanel" key={item.id}>
       <summary>{item.name} · {materialFormats[item.media_id ? (item.text.trim() ? 'captioned_photo' : 'photo') : 'text']}</summary>
+      <p className="text-sm text-gray-400">Мова матеріалу — {materialLanguages[languageOf(item)]}</p>
       <div className={grid}>
         <Field label="Назва"><input className={input} value={item.name} maxLength={160} disabled={busy}
           onChange={event => update(item.id, { name: event.target.value })} /></Field>
         <Field label="Текст або підпис"><textarea className={input} value={item.text} maxLength={item.media_id ? 1024 : 4096} disabled={busy}
-          onChange={event => update(item.id, { text: event.target.value })} /></Field>
+          onChange={event => update(item.id, { text: event.target.value,
+            language: item.language === 'universal' && event.target.value.trim() ? 'auto' : item.language })} /></Field>
+        <Field label="Мова публікації"><select className={input} value={item.language ?? 'auto'} disabled={busy}
+          onChange={event => update(item.id, { language: event.target.value })}>
+          <option value="auto">Автоматично · {materialLanguages[languageOf(item)]}</option>
+          {Object.entries(materialLanguages).map(([id, label]) => <option key={id} value={id}
+            disabled={id === 'universal' && (!item.media_id || Boolean(item.text.trim()))}>{label}</option>)}
+        </select></Field>
         <Field label="Зображення для матеріалу"><input type="file" accept="image/jpeg,image/png" disabled={busy}
           onChange={event => { const file = event.target.files[0]; event.target.value = ''; if (file) upload([file], item.id) }} /></Field>
         <div>
@@ -126,7 +192,7 @@ export default function MailingLibrary({ apiUrl, form, edit, request, perform, b
       </div>
       <div className="flex flex-wrap gap-2">
         {item.media_id && <ActionButton type="button" className={button} disabled={busy}
-          onClick={() => update(item.id, { media_id: null })}>Відкріпити зображення</ActionButton>}
+          onClick={() => update(item.id, { media_id: null, language: item.language === 'universal' ? 'auto' : item.language })}>Відкріпити зображення</ActionButton>}
         <ActionButton type="button" className={button} disabled={busy} onClick={() => remove([item.id])}>Видалити матеріал</ActionButton>
       </div>
     </details>)}

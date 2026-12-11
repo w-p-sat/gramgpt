@@ -14,8 +14,9 @@ from automation_control import account_restricted, automation_allowed, emergency
 from chat_sync_service import SourceImportRequest, get_chat_catalog, import_source_references, normalize_source_reference
 from coordinator_service import account_coordinator
 from mailing_media import available_media, media_path, media_usage, upload_media
+from mailing_languages import GroupLanguage, analyze_group, detect_language, group_language_expression
 from mailing_models import (
-    MailingDialoguePreset, MailingExcludedGroup, MailingImportReference, MailingMedia, MailingProfile,
+    MailingDialoguePreset, MailingExcludedGroup, MailingGroupLanguage, MailingImportReference, MailingMedia, MailingProfile,
     MailingPublicationMaterial,
     MailingRun, MailingSlot, MailingSourceApproval, MailingStorage,
 )
@@ -33,7 +34,7 @@ from models import (
 )
 from parser_api import stamp
 from parser_exports import MEDIA_TYPES, csv_line, stream_xlsx
-from parser_service import write_transaction
+from parser_service import allowed_source, write_transaction
 from publication_sources_api import require_approved_publication_source
 from publication_plans_api import PlanStatus
 from telegram_service import DialogSyncError, recruiting_publication_is_missing, telegram_read_retry_after
@@ -93,6 +94,14 @@ class GroupSelectionQuery(BaseModel):
     account_ids: list[PositiveID] = Field(default_factory=list, max_length=5000)
     selected: list[ChatID] = Field(default_factory=list, max_length=CAMPAIGN_LIMIT)
     extra_materials: int = Field(0, ge=0, lt=CAMPAIGN_LIMIT)
+
+
+class GroupLanguageInput(BaseModel):
+    language: GroupLanguage | None
+
+
+class MaterialLanguageInput(BaseModel):
+    texts: list[Annotated[str, Field(max_length=4096)]] = Field(max_length=200)
 
 
 def catalog_filter(stmt, q):
@@ -478,6 +487,54 @@ def mailing_router(get_db):
         total = await db.scalar(select(func.count()).select_from(stmt.subquery()))
         return {"chat_ids": list(await db.scalars(ordered.limit(capacity))), "overflow": max(0, total - capacity)}
 
+    async def language_data(db, chat_id):
+        row = await db.get(MailingGroupLanguage, chat_id)
+        language = await db.scalar(select(group_language_expression()).where(MailingGroupLanguage.chat_id == chat_id))
+        return {
+            "language": language or "unknown", "manual": row.manual if row else None,
+            "analyzed_at": stamp(row.analyzed_at) if row else None, "samples": row.samples if row else 0,
+            "reading_allowed": bool(await db.scalar(select(allowed_source(chat_id)))),
+        }
+
+    async def require_language_source(db, chat_id):
+        chat = await db.get(TelegramChat, chat_id)
+        if chat is None or chat.chat_type not in GROUPS:
+            raise HTTPException(404, "Групу не знайдено")
+        if (await source_reasons(db, [chat_id]))[chat_id] is not None:
+            raise HTTPException(409, "Налаштування мови доступне для погоджених груп")
+
+    @router.get("/sources/{chat_id}/language")
+    async def read_group_language(chat_id: int, db: DB):
+        await require_language_source(db, chat_id)
+        return await language_data(db, chat_id)
+
+    @router.put("/sources/{chat_id}/language")
+    async def set_group_language(chat_id: int, data: GroupLanguageInput, db: DB):
+        await write_transaction(db)
+        await require_language_source(db, chat_id)
+        row = await db.get(MailingGroupLanguage, chat_id) or MailingGroupLanguage(chat_id=chat_id)
+        row.manual = data.language
+        db.add(row)
+        await db.commit()
+        return await language_data(db, chat_id)
+
+    @router.post("/sources/{chat_id}/language/analyze")
+    async def refresh_group_language(chat_id: int, db: DB):
+        await write_transaction(db)
+        await require_language_source(db, chat_id)
+        if not await db.scalar(select(allowed_source(chat_id))):
+            raise HTTPException(409, "Для аналізу потрібен дозвіл на читання повідомлень цієї групи в парсері")
+        row = await db.get(MailingGroupLanguage, chat_id) or MailingGroupLanguage(chat_id=chat_id)
+        row.detected, row.samples = await analyze_group(db, chat_id)
+        row.analyzed_at = utc_now()
+        db.add(row)
+        await db.commit()
+        return await language_data(db, chat_id)
+
+    @router.post("/languages/materials")
+    async def detect_material_languages(data: MaterialLanguageInput):
+        return await asyncio.to_thread(lambda: [detect_language(text) for text in data.texts])
+
     @router.get("/sources/unpublished")
     async def unpublished_groups(
         db: DB, vacancy_id: Annotated[int, Query(gt=0, lt=2**63)],
@@ -708,6 +765,21 @@ def mailing_router(get_db):
     @router.post("/profiles/{profile_id}/simulate")
     async def simulate(profile_id: int, db: DB):
         row = await required(db, MailingProfile, profile_id)
+        options = get_options(row)
+        if options.auto_publication_language and options.chat_ids:
+            await write_transaction(db)
+            pending = list(await db.scalars(select(TelegramChat.telegram_chat_id).outerjoin(MailingGroupLanguage).where(
+                TelegramChat.telegram_chat_id.in_(options.chat_ids), allowed_source(TelegramChat.telegram_chat_id),
+                MailingGroupLanguage.manual.is_(None), MailingGroupLanguage.analyzed_at.is_(None),
+            )))
+            reasons = await source_reasons(db, pending)
+            for chat_id in pending:
+                if reasons[chat_id] is None:
+                    language = await db.get(MailingGroupLanguage, chat_id) or MailingGroupLanguage(chat_id=chat_id)
+                    language.detected, language.samples = await analyze_group(db, chat_id)
+                    language.analyzed_at = utc_now()
+                    db.add(language)
+            await db.commit()
         return await prepare_material(db, row, account_coordinator, row.options["chat_ids"])
 
     @router.post("/profiles/{profile_id}/start", status_code=201)

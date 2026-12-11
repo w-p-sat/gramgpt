@@ -19,13 +19,14 @@ from telethon.tl.types import Channel, ChatPhotoEmpty, DocumentAttributeSticker
 import database
 import test_classification_queue_api as fixtures
 from backup_sqlite import restore
-from mailing_models import MailingProfile, MailingRun, MailingSlot, MailingSourceApproval
+from mailing_models import MailingProfile, MailingPublicationMaterial, MailingRun, MailingSlot, MailingSourceApproval
 from mailing_rules import MailingMaterialError, mailing_task_capacity
 from models import (
     Candidate, CandidateInquiry, CoordinatorTask, PublicationDraft, PublicationPlan,
     TelegramAccount, TelegramAccountChat, TelegramChat, TelegramSourcePermission,
 )
 from publication_plans_api import publication_day_bounds
+from parser_models import ParserMessage, ParserProfile, ParserRun, ParserRunMessage
 from publication_service import run_publication_task
 from telegram_service import PublicationNotSent, publish_recruiting_announcement
 
@@ -48,6 +49,97 @@ def mp4_fixture():
 
 
 class MailingAPITests(unittest.IsolatedAsyncioTestCase):
+    async def test_language_cache_manual_override_matching_and_filtered_exports(self):
+        async with self.backend() as (client, _):
+            await self.seed(client)
+            route = f"/sources/{CHAT}/language"
+            await self.request(client, "POST", route + "/analyze", 409)
+            now = self.aware_now().replace(tzinfo=None)
+            async with self.sessions() as db:
+                db.add(TelegramSourcePermission(telegram_chat_id=CHAT, operation="parser_read", allowed=True))
+                parser = ParserProfile(name="Локальний тест джерела", options={})
+                db.add(parser)
+                await db.flush()
+                run = ParserRun(profile_id=parser.id, options={}, status="completed", trigger="manual", created_at=now)
+                db.add(run)
+                await db.flush()
+                for index, content in enumerate(("Шукаємо працівників, робота сьогодні", "Доброго дня, пропонуємо роботу")):
+                    message = ParserMessage(chat_id=CHAT, message_id=index + 1, published_at=now, imported_at=now,
+                                            kind="text", content=content, search_text=content, text_hash=str(index))
+                    db.add(message)
+                    await db.flush()
+                    db.add(ParserRunMessage(run_id=run.id, record_id=message.id, expires_at=now + timedelta(days=1)))
+                await db.commit()
+            detected = await self.request(client, "POST", "/languages/materials", json={"texts": [
+                "Шукаємо працівників сьогодні", "Ищем сотрудников, работа сегодня", "Szukamy pracowników, praca od zaraz",
+                "42",
+            ]})
+            self.assertEqual(detected, ["uk", "ru", "pl", "unknown"])
+            materials = [
+                {"id": "a" * 32, "name": "Польський", "text": "Szukamy pracowników, oferujemy pracę"},
+                {"id": "b" * 32, "name": "Український", "text": "Шукаємо працівників, пропонуємо роботу"},
+            ]
+            profile = await self.profile(client, enabled=True, auto_publication_language=True,
+                                         mixed_group_language="pl", material_selection="ordered", library_materials=materials)
+            simulation = f"/profiles/{profile['id']}/simulate"
+            first = (await self.request(client, "POST", simulation))["sources"][0]
+            self.assertEqual((first["group_language"], first["material_language"]), ("uk", "uk"))
+            cached = await self.request(client, "GET", route)
+            self.assertEqual((cached["language"], cached["samples"]), ("uk", 2))
+            await self.request(client, "POST", simulation)
+            self.assertEqual(await self.request(client, "GET", route), cached)
+            await self.request(client, "PUT", route, json={"language": "mixed"})
+            mixed = (await self.request(client, "POST", simulation))["sources"][0]
+            self.assertEqual((mixed["group_language"], mixed["material_language"]), ("mixed", "pl"))
+            await self.request(client, "PUT", route, json={"language": "ru"})
+            unavailable = await self.request(client, "POST", simulation)
+            self.assertFalse(unavailable["eligible"])
+            self.assertEqual(unavailable["sources"][0]["reserve"], "material_language_unavailable")
+            await self.request(client, "PUT", route, json={"language": None})
+            async with self.sessions() as db:
+                await db.execute(update(TelegramSourcePermission).where(
+                    TelegramSourcePermission.telegram_chat_id == CHAT, TelegramSourcePermission.operation == "parser_read",
+                ).values(allowed=False))
+                await db.commit()
+            unauthorized = await self.request(client, "POST", simulation)
+            self.assertFalse(unauthorized["eligible"])
+            self.assertEqual(unauthorized["sources"][0]["reserve"], "group_language_unknown")
+            await self.request(client, "PUT", route, json={"language": "mixed"})
+            await self.start(client, profile)
+            rows = await self.request(client, "GET", "/stats/publications", params={
+                "group_language": "mixed", "material_language": "pl",
+            })
+            self.assertEqual(rows["total"], 1)
+            self.assertEqual(rows["rows"][0]["material_id"], materials[0]["id"])
+            stats = await self.request(client, "GET", "/stats/materials", params={"publication_language": "pl"})
+            self.assertEqual(stats[0]["published_languages"], ["pl"])
+            async with self.sessions() as db:
+                # Синтетичний запис для перевірки аналітики Telegram без надсилання.
+                await db.execute(update(PublicationPlan).values(dry_run=False, status="published", finished_at=now))
+                await db.execute(update(MailingPublicationMaterial).values(views=12, reactions=3))
+                await db.commit()
+            languages = await self.request(client, "GET", "/stats/languages")
+            self.assertEqual(languages["catalog_groups"], {"mixed": 1})
+            self.assertEqual(languages["publications"], [{
+                "group_language": "mixed", "material_language": "pl", "groups": 1, "successful": 1, "failed": 0,
+                "views": 12, "reactions": 3, "replies": None, "leads": None,
+            }])
+            exported = await client.get(ROOT + "/stats/export", params={
+                "kind": "all", "format": "csv", "group_language": "mixed", "material_language": "pl",
+            })
+            rows = list(csv.DictReader(io.StringIO(exported.text.lstrip("﻿"))))
+            self.assertEqual([(row["group_language"], row["material_language"]) for row in rows], [("mixed", "pl")])
+            workbook = await client.get(ROOT + "/stats/export", params={
+                "kind": "all", "format": "xlsx", "material_language": "pl",
+            })
+            self.assertEqual(workbook.status_code, 200)
+            with ZipFile(io.BytesIO(workbook.content)) as archive:
+                sheet = archive.read("xl/worksheets/sheet1.xml")
+                self.assertIn(b"group_language", sheet)
+                self.assertIn(b"material_language", sheet)
+                self.assertIn(b">pl<", sheet)
+            self.sender.assert_not_awaited()
+
     async def test_draft_retries_and_concurrent_revision_are_safe(self):
         async with self.backend() as (client, _):
             payload = {"name": "Чернетка", "draft_key": "b" * 32}
