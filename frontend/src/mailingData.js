@@ -11,6 +11,61 @@ export const materialFormats = { text: 'Текст', photo: 'Зображенн�
 export const json = (method, value = {}) => ({
   method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(value),
 })
+
+const profileFields = {
+  name: 'Назва кампанії',
+  account_ids: 'Акаунти',
+  account_group_sources: 'Джерела груп акаунтів',
+  chat_ids: 'Групи',
+  vacancy_id: 'Вакансія',
+  template_id: 'Шаблон',
+  scheduled_at: 'Дата й час публікації',
+  group_schedule: 'Окремий час для груп',
+  library_materials: 'Бібліотека матеріалів',
+  material_selection: 'Вибір матеріалу',
+  selected_material_id: 'Вибраний матеріал',
+  account_min_interval_minutes: 'Інтервал між різними групами',
+  min_interval_minutes: 'Інтервал в одній групі',
+  max_groups_per_account: 'Ліміт груп на акаунт',
+  daily_posts_per_account: 'Добовий ліміт публікацій',
+  extra_materials: 'Додаткові повідомлення',
+  hours: 'Робочі години',
+}
+
+const draftFields = new Set([
+  'account_group_sources', 'group_schedule', 'library_materials', 'material_selection',
+  'selected_material_id', 'account_min_interval_minutes',
+])
+
+export function profileValidationError(detail) {
+  const problems = detail.map(({ loc, type, ctx, msg }) => {
+    const [field, ...nested] = Array.isArray(loc) ? loc.slice(1) : []
+    const label = profileFields[field] ?? field ?? 'Профіль кампанії'
+    const position = nested.length ? ` (${nested.join('.')})` : ''
+    const reasons = {
+      missing: 'обов’язкове поле',
+      extra_forbidden: 'поле не підтримується сервером',
+      int_type: 'очікується ціле число',
+      list_type: 'очікується список',
+      bool_type: 'очікується значення «так» або «ні»',
+      datetime_type: 'очікується дата й час',
+      datetime_from_date_parsing: 'некоректна дата або час',
+      timezone_aware: 'потрібно вказати часовий пояс',
+      string_too_short: `мінімум символів — ${ctx?.min_length}`,
+      string_too_long: `максимум символів — ${ctx?.max_length}`,
+      too_short: `мінімум елементів — ${ctx?.min_length}`,
+      too_long: `максимум елементів — ${ctx?.max_length}`,
+      greater_than_equal: `мінімальне значення — ${ctx?.ge}`,
+      less_than_equal: `максимальне значення — ${ctx?.le}`,
+    }
+    return `${label}${position} — ${reasons[type] ?? (msg?.replace(/^Value error, /, '') || 'некоректне значення')}`
+  })
+  if (detail.some(error => error.type === 'extra_forbidden' && draftFields.has(error.loc?.[1]))) {
+    problems.unshift('Запущена версія backend не підтримує поля чернетки. Потрібен перезапуск GramGPT із поточного коду.')
+  }
+  return problems.join(' · ')
+}
+
 export function route(path, params = {}) {
   const query = new URLSearchParams(Object.entries(params).flatMap(([key, value]) => {
     if (value === '' || value == null) return []

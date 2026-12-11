@@ -4,7 +4,7 @@ import AccountPicker from './AccountPicker'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { BarChart3, Ban, CalendarClock, Eye, Hash, MessageSquare, Play, ShieldCheck, SlidersHorizontal, Users, X } from 'lucide-react'
 import { uiError } from './uk'
-import { button, primary, grid, input, root, route, json, useData, statuses, errors, dateLabel, mediaNames } from './mailingData'
+import { button, primary, grid, input, root, route, json, useData, statuses, errors, dateLabel, mediaNames, profileValidationError } from './mailingData'
 import { CatalogPicker, Field, Check, Feedback, Hours, PanePages } from './MailingControls'
 import { Media, Sources } from './MailingEditor'
 import { Counts, History, RunJournal, TaskTable } from './MailingHistory'
@@ -669,6 +669,9 @@ export default function ChatMailingsPage({ SourceImportPanel, apiUrl, openCandid
     const data = response.status === 204 ? null : await response.json().catch(() => null)
     if (!response.ok) {
       const detail = data?.detail
+      if (Array.isArray(detail) && detail.length && /^chat-mailings\/profiles(?:\/\d+)?$/.test(path)) {
+        throw new Error(profileValidationError(detail))
+      }
       const reasons = detail?.sources?.flatMap(source => source.errors.map(key => `${source.title ?? source.chat_id} — ${errors[key] ?? 'Помилка перевірки джерела'}`))
       throw new Error(uiError(detail, reasons?.join(' · ') || undefined))
     }
