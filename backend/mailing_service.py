@@ -119,19 +119,19 @@ class MailingOptions(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
 
     name: str = Field(min_length=1, max_length=120)
-    account_ids: list[PositiveID] = Field(min_length=1, max_length=5000)
+    account_ids: list[PositiveID] = Field(default_factory=list, max_length=5000)
     account_group_sources: dict[int, GroupSourceMode] = Field(default_factory=dict, max_length=5000)
     library_materials: list[LibraryMaterial] = Field(default_factory=list)
     material_selection: Literal["legacy", "single", "ordered", "ab"] = "legacy"
     selected_material_id: MaterialID | None = None
-    chat_ids: list[ChatID] = Field(min_length=1, max_length=100)
-    vacancy_id: PositiveID
-    template_id: PositiveID
+    chat_ids: list[ChatID] = Field(default_factory=list, max_length=100)
+    vacancy_id: PositiveID | None = None
+    template_id: PositiveID | None = None
     chat_templates: list[ChatTemplate] = Field(default_factory=list, max_length=100)
     text_format: Literal["plain", "markdown"] = "plain"
     extra_materials: list[ExtraMaterial] = Field(default_factory=list, max_length=99)
     media_id: str | None = Field(None, pattern=r"^[0-9a-f]{32}$")
-    scheduled_at: AwareDatetime
+    scheduled_at: AwareDatetime | None = None
     hours: WorkHours | None = None
     group_schedule: dict[int, AwareDatetime] = Field(default_factory=dict, max_length=100)
     grace_minutes: int = Field(30, ge=1, le=120, strict=True)
@@ -197,11 +197,14 @@ async def validate_references(db, options):
     groups = set(await db.scalars(select(TelegramChat.telegram_chat_id).where(
         TelegramChat.telegram_chat_id.in_(options.chat_ids), TelegramChat.chat_type.in_(GROUPS),
     )))
-    vacancy = await db.get(Vacancy, options.vacancy_id)
     if accounts != set(options.account_ids) or groups != set(options.chat_ids):
         raise HTTPException(422, "Потрібні відомі акаунти та групи зі спільного каталогу")
-    if vacancy is None or not is_current_vacancy(vacancy) or await db.get(PublicationTemplate, options.template_id) is None:
-        raise HTTPException(422, "Потрібна чинна перевірена вакансія і збережений шаблон")
+    if options.vacancy_id is not None:
+        vacancy = await db.get(Vacancy, options.vacancy_id)
+        if vacancy is None or not is_current_vacancy(vacancy):
+            raise HTTPException(422, "Потрібна чинна перевірена вакансія")
+    if options.template_id is not None and await db.get(PublicationTemplate, options.template_id) is None:
+        raise HTTPException(422, "Потрібен збережений шаблон")
     if options.dialogue.mode == "ai" and options.dialogue.custom_preset_id is not None:
         preset = await db.get(MailingDialoguePreset, options.dialogue.custom_preset_id)
         if preset is None or preset.archived_at is not None:
@@ -270,6 +273,14 @@ async def imported_group_ids(db, profile_id):
 
 async def prepare_material(db, profile, coordinator, chat_ids):
     options = get_options(profile)
+    missing = [field for field in ("account_ids", "chat_ids", "vacancy_id", "template_id", "scheduled_at")
+               if not getattr(options, field)]
+    if missing:
+        return {
+            "text": "", "scheduled_at": options.scheduled_at.isoformat() if options.scheduled_at else None,
+            "media": None, "sources": [], "approval_token": None, "eligible": False, "reserve": [],
+            "missing_fields": missing,
+        }
     vacancy = await db.get(Vacancy, options.vacancy_id)
     template = await db.get(PublicationTemplate, options.template_id)
     media_cache = {None: (None, True)}
@@ -342,6 +353,8 @@ async def prepare_material(db, profile, coordinator, chat_ids):
         if not fits_hours(options.hours.model_dump() if options.hours else None, scheduled):
             errors.append("outside_campaign_hours")
         selected_template = await db.get(PublicationTemplate, override.template_id) if override else template
+        if selected_template is None:
+            errors.append("template_unavailable")
         vacancy_id = override.vacancy_id if override and override.vacancy_id else options.vacancy_id
         selected_vacancy = await db.get(Vacancy, vacancy_id) if vacancy_id != options.vacancy_id else vacancy
         if selected_vacancy is None or not is_current_vacancy(selected_vacancy) or selected_vacancy.valid_until < scheduled.date():

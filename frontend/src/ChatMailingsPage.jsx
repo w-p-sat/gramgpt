@@ -53,12 +53,14 @@ const localTime = value => {
 const optionalNumber = value => value === '' || value == null ? null : Number(value)
 
 function profilePayload(form) {
-  if (!form.name.trim() || !form.account_ids.length || !form.chat_ids.length || !form.vacancy_id || !form.template_id || !form.scheduled_at) return null
+  if (!form.name.trim()) return null
   if (form.extra_materials.some(item => !item.chat_id || !item.template_id || !item.vacancy_id || !item.scheduled_at)) return null
-  if ([form.scheduled_at, ...Object.values(form.group_schedule), ...form.extra_materials.map(item => item.scheduled_at)]
+  if ([...(form.scheduled_at ? [form.scheduled_at] : []), ...Object.values(form.group_schedule), ...form.extra_materials.map(item => item.scheduled_at)]
     .some(value => !Number.isFinite(Date.parse(value)))) return null
   return {
-    ...form, scheduled_at: new Date(form.scheduled_at).toISOString(), grace_minutes: Number(form.grace_minutes),
+    ...form, scheduled_at: form.scheduled_at ? new Date(form.scheduled_at).toISOString() : null,
+    vacancy_id: form.vacancy_id || null, template_id: form.template_id || null,
+    grace_minutes: Number(form.grace_minutes),
     min_interval_minutes: Number(form.min_interval_minutes), max_publications: Number(form.max_publications),
     account_min_interval_minutes: Number(form.account_min_interval_minutes),
     group_schedule: Object.fromEntries(Object.entries(form.group_schedule)
@@ -280,7 +282,8 @@ function Preview({ value, accounts, apiUrl }) {
   if (!value) return null
   return <div className="space-y-3 rounded-xl border border-white/10 bg-black/20 p-3">
     <p className="font-semibold">{value.eligible ? 'Умови виконано' : 'Публікацію заблоковано'}</p>
-    <p className="text-sm text-gray-400">{dateLabel(value.scheduled_at)}{value.media ? ' · З вкладенням' : ''}</p>
+    {value.missing_fields?.length > 0 && <p className="text-sm text-gray-400">Заповніть поля зі списку «Перед запуском».</p>}
+    {value.scheduled_at && <p className="text-sm text-gray-400">{dateLabel(value.scheduled_at)}{value.media ? ' · З вкладенням' : ''}</p>}
     {value.sources?.length <= 1 && <FormattedText source={value.sources?.[0]} fallback={value.text} />}
     {value.sources?.length === 1 && <AttachmentPreview media={value.media} apiUrl={apiUrl} />}
     <ul className="max-h-64 space-y-2 overflow-auto">
@@ -724,7 +727,7 @@ export default function ChatMailingsPage({ SourceImportPanel, apiUrl, openCandid
   async function save() {
     return perform(async () => {
       const payload = profilePayload(form)
-      if (!payload) throw new Error('Заповніть назву, акаунти, групи, матеріали та коректний час публікацій.')
+      if (!payload) throw new Error('Вкажіть назву й перевірте заповненість додаткових повідомлень і введений час.')
       select(await request(profile ? `${root}/profiles/${profile.id}` : root + '/profiles', json(profile ? 'PUT' : 'POST', payload)))
       return 'Профіль кампанії збережено.'
     })

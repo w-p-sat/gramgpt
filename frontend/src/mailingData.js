@@ -24,6 +24,7 @@ export const statuses = {
   cancelled: 'Скасовано', failed: 'Помилка', review: 'Потребує звірки',
 }
 export const errors = {
+  template_unavailable: 'Збережений шаблон недоступний',
   account_group_source: 'Режим джерел акаунта не дозволяє вступ для цієї групи',
   library_material_unavailable: 'Виберіть доступний матеріал. Для A/B-тестування увімкніть щонайменше два матеріали',
   account_minimum_interval: 'Час публікацій у різних групах порушує мінімальний інтервал акаунта',

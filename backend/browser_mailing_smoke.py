@@ -1282,6 +1282,31 @@ async def exercise_mailing_stats(page, base, fixture, client):
     fixture.sender.assert_awaited_once()
 
 
+async def exercise_mailing_draft(page, base, fixture):
+    await page.call("Page.enable")
+    await page.call("Page.navigate", url=base + "/index.html")
+    await page.click("Розсилки в чати")
+    await page.click("Заготовки запуску")
+    await page.fill("Назва кампанії", "Чернетка для синхронізації")
+    await page.click("Вибрати акаунти")
+    await page.pick_account(2)
+    await page.click("Зберегти акаунти")
+    await page.click("Зберегти профіль")
+    await page.contains("Профіль кампанії збережено.")
+    await page.click("Підготовка груп і членство акаунтів")
+    await page.click("Синхронізувати членство акаунтів")
+    await page.contains("Членство синхронізовано для акаунтів: 1")
+    await page.fill("За чатами вибраних акаунтів", True)
+    await page.fill(f"Fixture {CHAT}", True)
+    await page.click("Зберегти профіль")
+    await page.contains("Профіль кампанії збережено.")
+    profiles = await page.request("chat-mailings/profiles")
+    draft = next(row for row in profiles if row["name"] == "Чернетка для синхронізації")
+    assert draft["chat_ids"] == [CHAT], draft["chat_ids"]
+    assert draft["scheduled_at"] is None and not draft["library_materials"]
+    fixture.sender.assert_not_awaited()
+
+
 async def run(dist, fixture):
     async with asyncio.timeout(240):
         base = "http://127.0.0.1:18783"
@@ -1400,6 +1425,8 @@ async def run(dist, fixture):
                         await page.call("Emulation.setTimezoneOverride", timezoneId="UTC")
                         if parser_copy:
                             await exercise_parser_start_copy(page, base, fixture, web, catalog)
+                        elif "--mailing-draft" in sys.argv:
+                            await exercise_mailing_draft(page, base, fixture)
                         elif "--mailing-stats" in sys.argv:
                             await exercise_mailing_stats(page, base, fixture, client)
                         elif "--account-dashboard" in sys.argv:

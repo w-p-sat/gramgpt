@@ -660,6 +660,8 @@ def mailing_router(get_db):
             raise HTTPException(409, "Кампанія вже має активний запуск")
         material = await prepare_material(db, row, account_coordinator, options.chat_ids)
         if not material["eligible"]:
+            if material.get("missing_fields"):
+                raise HTTPException(409, "Заповніть акаунти, групи, вакансію, шаблон і час публікації перед запуском")
             failing = [source for source in material["sources"] if source["errors"] and not source.get("reserve")]
             raise HTTPException(409, {"sources": failing or material["sources"]})
         if not options.dry_run and (

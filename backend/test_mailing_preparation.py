@@ -143,6 +143,46 @@ class MailingPreparationTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(after["sources"][0]["eligible_account_ids"], [1, 2])
             self.join.assert_not_awaited()
 
+    async def test_empty_campaign_can_be_saved_synced_and_completed(self):
+        async with self.backend() as (client, _):
+            await self.seed(client)
+            draft = await self.request(client, "POST", "/profiles", 201, json={"name": "Чернетка"})
+            path = f"/profiles/{draft['id']}"
+            self.assertEqual(draft["account_ids"], [])
+            self.assertEqual(draft["chat_ids"], [])
+            self.assertEqual(draft["library_materials"], [])
+            self.assertIsNone(draft["scheduled_at"])
+            draft_fields = {"name": draft["name"], "account_ids": [2], "enabled": True}
+            await self.request(client, "PUT", path, json=draft_fields)
+            preview = await self.request(client, "POST", f"{path}/simulate")
+            self.assertFalse(preview["eligible"])
+            self.assertEqual(set(preview["missing_fields"]), {"chat_ids", "vacancy_id", "template_id", "scheduled_at"})
+            await self.request(client, "POST", f"{path}/start", 409, json={})
+            dialogs = [AccountDialog(A, "Нова група", "new_draft_group", "supergroup",
+                                     {"can_read": True, "can_send_text": True})]
+            with patch("chat_sync_service.list_account_dialogs", AsyncMock(return_value=dialogs)) as fetch:
+                result = await self.request(client, "POST", f"{path}/preparation/sync")
+            fetch.assert_awaited_once()
+            self.assertTrue(result["sync"][0]["synced"])
+            catalog = await self.request(client, "GET", "/sources/page", params={
+                "scope": "memberships", "account_ids": 2,
+            })
+            self.assertEqual([group["telegram_chat_id"] for group in catalog], [A])
+            completed = await self.request(client, "PUT", path, json=self.profile_body(
+                **draft_fields, chat_ids=[A],
+            ))
+            self.assertEqual(completed["id"], draft["id"])
+            preview = await self.request(client, "POST", f"{path}/simulate")
+            self.assertEqual(preview["sources"][0]["errors"], ["source_not_approved"])
+            policy = await self.request(client, "PUT", f"/publication-sources/{A}", base="/api", json=self.policy_data)
+            await self.request(client, "PUT", f"/sources/{A}/approval", json={
+                "enabled": True, "rules_reviewed_at": policy["updated_at"],
+            })
+            self.assertTrue((await self.request(client, "POST", f"{path}/simulate"))["eligible"])
+            await self.request(client, "POST", f"{path}/start", 201, json={})
+            self.join.assert_not_awaited()
+            self.sender.assert_not_awaited()
+
     async def test_existing_membership_reserve_and_sync_without_rejoin(self):
         async with self.backend() as (client, _):
             await self.seed(client)

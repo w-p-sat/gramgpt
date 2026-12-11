@@ -52,7 +52,7 @@ export default function MailingPreparation({ profile, dirty, request, perform, b
   const [selected, setSelected] = useState([])
   const path = profile ? `${root}/profiles/${profile.id}/preparation` : null
   const result = useData(request, path, revision, 15000)
-  if (!profile) return <p className="mailing-state">Збережіть кампанію, щоб імпортувати посилання на групи, синхронізувати членство акаунтів і підготувати групи до розсилки.</p>
+  if (!profile) return <p className="mailing-state">Збережіть кампанію, щоб імпортувати посилання на групи або синхронізувати членство. Для чернетки достатньо назви. Для синхронізації виберіть акаунти й збережіть їх у чернетці.</p>
   const view = result.data
   const groups = view?.groups ?? []
   const visible = status ? groups.filter(group => group.status === status) : groups
@@ -137,7 +137,7 @@ export default function MailingPreparation({ profile, dirty, request, perform, b
       <ActionButton type="button" className={button} disabled={busy} onClick={importLinks}>Додати до кампанії</ActionButton>
     </div>
     <div className="mailing-prep-actions">
-      <ActionButton type="button" className={button + ' mailing-icon-button'} disabled={busy} onClick={sync}>
+      <ActionButton type="button" className={button + ' mailing-icon-button'} disabled={busy || !profile.account_ids.length} onClick={sync}>
         <RefreshCw aria-hidden="true" className="mailing-inline-icon" />Синхронізувати членство акаунтів</ActionButton>
       {pending.length > 0 && <ActionButton type="button" className={button + ' mailing-icon-button'} disabled={busy} onClick={resolve}>
         <Search aria-hidden="true" className="mailing-inline-icon" />Знайти нові групи в Telegram ({pending.length})</ActionButton>}
