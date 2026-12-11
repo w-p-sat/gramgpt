@@ -83,7 +83,8 @@ function SourceDetails({ chat, request, revision, perform, accountIds, mediaKind
   </div>
 }
 
-export function Sources({ chats, accountIds, selected, setSelected, request, perform, revision, SourceImportPanel, mediaKind, vacancyId }) {
+export function Sources({ chats, accountIds, selected, setSelected, request, perform, revision, SourceImportPanel,
+  mediaKind, vacancyId, busy, extraCount }) {
   const groupPicker = useRef(null)
   const [query, setQuery] = useState('')
   const [scope, setScope] = useState('')
@@ -101,13 +102,25 @@ export function Sources({ chats, accountIds, selected, setSelected, request, per
   const catalog = useData(scope === 'memberships' ? membershipRequest : request,
     historical || (scope === 'selected' && !selected.length) ? null : scope === 'memberships'
       ? root + '/sources/memberships' : route(root + '/sources/page', {
-    scope: !scope || scope === 'selected' ? 'all' : scope,
+    scope: !scope || scope === 'selected' ? 'groups' : scope,
     q: query, limit: size, offset: page * size,
     chat_ids: scope === 'selected' ? selected : undefined,
   }), revision)
   const current = (historical ? history.data : catalog.data) ?? []
   const detail = useData(request, focus ? route(root + '/sources/page', { chat_ids: [focus] }) : null, revision)
   const details = detail.data?.[0]
+  const capacity = 100 - extraCount
+  function bulkSelect(mode) {
+    return perform(async () => {
+      const { chat_ids, overflow } = await request(root + '/sources/selection', json('POST', {
+        mode, scope: scope || 'all', q: query, account_ids: accountIds, selected, extra_materials: extraCount,
+      }))
+      if (chat_ids.length) setSelected([...selected, ...chat_ids])
+      return overflow
+        ? `Вибрано груп — ${selected.length + chat_ids.length}. Понад ліміт — ${overflow}.`
+        : chat_ids.length ? `Вибрано груп — ${selected.length + chat_ids.length}.` : 'Додаткових груп за цими умовами немає.'
+    })
+  }
   function changeScope(value) {
     setScope(value)
     setPage(0)
@@ -129,12 +142,25 @@ export function Sources({ chats, accountIds, selected, setSelected, request, per
     <div className={grid}>
       <Field label="Пошук джерел"><input className={input} maxLength={120} value={query} onChange={e => { setQuery(e.target.value); setPage(0) }} /></Field>
       <Field label="Тип джерела"><select className={input} value={scope} onChange={e => changeScope(e.target.value)}>
-        <option value="">Усі групи й канали</option><option value="groups">Групи</option><option value="selected">Вибрані</option>
+        <option value="">Усі групи каталогу</option><option value="selected">Вибрані</option>
         <option value="memberships">Спільні чати вибраних акаунтів</option>
         <option value="delivered">Історія доставлених</option><option value="failed">Історія помилок і звірки</option>
       </select></Field>
     </div>
-    <p className="text-sm text-gray-300">{selected.length} / 100 джерел вибрано</p>
+    <div className="flex flex-wrap gap-2" role="group" aria-label="Масовий вибір груп">
+      <ActionButton type="button" className={button} disabled={busy || selected.length >= capacity}
+        onClick={() => bulkSelect('all')}>Вибрати всі</ActionButton>
+      <ActionButton type="button" className={button} disabled={busy || selected.length >= capacity}
+        onClick={() => bulkSelect('filtered')}>Вибрати всі за фільтром</ActionButton>
+      <ActionButton type="button" className={button} disabled={busy || selected.length >= capacity}
+        onClick={() => bulkSelect('approved')}>Вибрати всі погоджені</ActionButton>
+      <ActionButton type="button" className={button} disabled={busy || !selected.length}
+        onClick={() => {
+          if (extraCount && !window.confirm(`Зняти вибір з усіх груп? Додаткові публікації, прив’язані до цих груп, буде також прибрано з чернетки.`)) return
+          setSelected([])
+        }}>Зняти весь вибір</ActionButton>
+    </div>
+    <p className="text-sm text-gray-300" aria-live="polite">Вибрано груп {selected.length} / {capacity}</p>
     {unpublished.data && <p className="text-sm text-gray-300">Вакансію ще не опубліковано в погоджених групах: {unpublished.data.count}</p>}
     <Feedback result={unpublished} />
     {historical && <Feedback result={history} />}
@@ -145,7 +171,7 @@ export function Sources({ chats, accountIds, selected, setSelected, request, per
         const id = chat.telegram_chat_id
         const checked = selected.includes(id)
         return <div key={id} className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-white/10 p-2">
-          <Check label={chat.title} disabled={!groupType(chat) || (!checked && selected.length >= 100)} checked={checked}
+          <Check label={chat.title} disabled={busy || !groupType(chat) || (!checked && selected.length >= capacity)} checked={checked}
             onChange={yes => setSelected(yes ? [...selected, id] : selected.filter(item => item !== id))} />
           <ActionButton className={button} type="button" aria-label={`Права та правила ${chat.title}`} onClick={() => setFocus(id)}>Права й правила</ActionButton>
         </div>

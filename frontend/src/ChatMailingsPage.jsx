@@ -790,19 +790,24 @@ export default function ChatMailingsPage({ SourceImportPanel, apiUrl, openCandid
     }))
     setDirty(true)
   }
-  const perform = useCallback(async operation => {
+  const perform = useCallback(async (operation, { quiet = false } = {}) => {
+    // Дія користувача чекає завершення фонового автозбереження, а не губиться.
+    while (!quiet && operationLock.current?.quiet) await operationLock.current.done
     if (operationLock.current) return cancelledAction
-    operationLock.current = true
+    let release
+    operationLock.current = { quiet, done: new Promise(resolve => { release = resolve }) }
     setBusy(true)
-    setResult(null)
+    if (!quiet) setResult(null)
     try {
       const message = await operation()
-      if (message) setResult({ message })
+      // Автозбереження не затирає повідомлення про результат попередньої дії.
+      if (message) setResult(current => quiet && current ? current : { message })
     } catch (error) {
       setResult({ error: uiError(error.message) })
       return failedAction(error)
     } finally {
-      operationLock.current = false
+      operationLock.current = null
+      release()
       setBusy(false)
       setRevision(current => current + 1)
     }
@@ -832,7 +837,7 @@ export default function ChatMailingsPage({ SourceImportPanel, apiUrl, openCandid
         failedDraft.current = null
       }
       return automatic ? 'Чернетку збережено автоматично.' : 'Профіль кампанії збережено.'
-    })
+    }, { quiet: automatic })
   }, [draftKey, form, keepDraft, perform, profile, request, select])
   useEffect(() => {
     if (restoring || !dirty || busy || failedDraft.current === form || !profilePayload(form)) return
@@ -931,7 +936,7 @@ export default function ChatMailingsPage({ SourceImportPanel, apiUrl, openCandid
       <Feedback result={chats} /><Feedback result={selectedChats} /><Sources
       chats={catalog} accountIds={form.account_ids} selected={form.chat_ids}
       setSelected={ids => edit('chat_ids', ids)} request={request} perform={perform} revision={revision} SourceImportPanel={SourceImportPanel}
-      mediaKind={media.data?.kind} vacancyId={form.vacancy_id} /></Fold>
+      mediaKind={media.data?.kind} vacancyId={form.vacancy_id} busy={busy} extraCount={form.extra_materials.length} /></Fold>
     <Fold id="mailing-preparation" title="Підготовка груп і членство акаунтів" Icon={ShieldCheck}>
       <MailingPreparation profile={profile} dirty={dirty} request={request} perform={perform} busy={busy}
         revision={revision} onProfile={select} />

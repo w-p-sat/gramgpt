@@ -12,14 +12,14 @@ from unittest.mock import AsyncMock, patch
 from xml.etree import ElementTree
 from zipfile import ZipFile
 
-from sqlalchemy import event, select, update
+from sqlalchemy import event, func, select, update
 from telethon.errors import FloodWaitError, SlowModeWaitError
 from telethon.tl.types import Channel, ChatPhotoEmpty, DocumentAttributeSticker
 
 import database
 import test_classification_queue_api as fixtures
 from backup_sqlite import restore
-from mailing_models import MailingProfile, MailingRun, MailingSlot
+from mailing_models import MailingProfile, MailingRun, MailingSlot, MailingSourceApproval
 from mailing_rules import MailingMaterialError, mailing_task_capacity
 from models import (
     Candidate, CandidateInquiry, CoordinatorTask, PublicationDraft, PublicationPlan,
@@ -226,6 +226,35 @@ class MailingAPITests(unittest.IsolatedAsyncioTestCase):
                 await db.commit()
             results = await self.request(client, "GET", route, params={"state": "failed"})
             self.assertEqual([item["telegram_chat_id"] for item in results], [CHAT])
+            self.sender.assert_not_awaited()
+
+    async def test_bulk_group_selection_spans_catalog_without_granting_access(self):
+        async with self.backend() as (client, _):
+            await self.seed(client)
+            async with self.sessions() as db:
+                now = self.aware_now().replace(tzinfo=None)
+                db.add_all(TelegramChat(telegram_chat_id=identity, title=title, chat_type=kind, observed_at=now)
+                           for identity, title, kind in ((-31, "Fixture extra", "group"), (-30, "Other group", "supergroup"),
+                                                         (-32, "Fixture service", "service"), (33, "Fixture bot", "bot")))
+                await db.commit()
+
+            async def pick(mode, **body):
+                return await self.request(client, "POST", "/sources/selection", json={"mode": mode, **body})
+
+            self.assertEqual(await pick("filtered", q="fixture"), {"chat_ids": [CHAT, -31], "overflow": 0})
+            self.assertEqual(await pick("all", selected=[CHAT]), {"chat_ids": [-31, -30], "overflow": 0})
+            self.assertEqual(await pick("approved"), {"chat_ids": [CHAT], "overflow": 0})
+            self.assertEqual(await pick("approved", selected=[CHAT]), {"chat_ids": [], "overflow": 0})
+            self.assertEqual(await pick("all", extra_materials=99), {"chat_ids": [CHAT], "overflow": 2})
+            self.assertEqual(await pick("all", selected=[CHAT], extra_materials=99), {"chat_ids": [], "overflow": 2})
+            self.assertEqual((await pick("filtered", scope="memberships", account_ids=[2]))["chat_ids"], [CHAT])
+            self.assertEqual((await pick("filtered", scope="memberships"))["chat_ids"], [])
+            self.assertEqual((await pick("filtered", scope="selected", q="fixture"))["chat_ids"], [])
+            await self.request(client, "POST", "/sources/selection", 422, json={"mode": "all", "extra_materials": 100})
+            async with self.sessions() as db:
+                self.assertEqual(await db.scalar(select(func.count()).select_from(MailingSourceApproval)), 1)
+                self.assertIsNone(await db.scalar(select(MailingProfile.id)))
+                self.assertIsNone(await db.scalar(select(MailingRun.id)))
             self.sender.assert_not_awaited()
 
     async def test_country_and_run_filters_keep_account_scope(self):

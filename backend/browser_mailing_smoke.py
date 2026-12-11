@@ -25,7 +25,7 @@ from telethon.errors import FloodWaitError, SlowModeWaitError
 from test_classification_queue_api import AsyncClient, main
 from test_mailing_api import CHAT, MailingAPITests, mp4_fixture, png_fixture
 from mailing_models import MailingMedia
-from models import CoordinatorRestriction, CoordinatorTask, PublicationTemplate, Vacancy
+from models import CoordinatorRestriction, CoordinatorTask, PublicationTemplate, TelegramChat, Vacancy
 
 
 async def seed_catalog(fixture, client):
@@ -1299,6 +1299,8 @@ async def exercise_mailing_draft(page, base, fixture):
     await page.click("Розсилки в чати")
     await page.click("Заготовки запуску")
     await page.fill("Назва кампанії", "Чернетка для синхронізації")
+    await page.wait("(state => state && !state.textContent.includes('Незбережені зміни'))"
+                    "(document.querySelector('.mailing-profile-state'))")
     await page.contains("Чернетку збережено автоматично.")
     created = (await page.request("chat-mailings/profiles"))[0]
     assert not created["account_ids"] and not created["chat_ids"]
@@ -1308,7 +1310,8 @@ async def exercise_mailing_draft(page, base, fixture):
     await page.click("Позначити всі")
     await page.fill("Режим для позначених акаунтів", "existing")
     await page.click("Застосувати до позначених")
-    await page.contains("Чернетку збережено автоматично.")
+    await page.wait("(state => state && !state.textContent.includes('Незбережені зміни'))"
+                    "(document.querySelector('.mailing-profile-state'))")
     await page.call("Page.reload", ignoreCache=True)
     await page.click("Розсилки в чати")
     await page.wait("document.querySelector('.mailing-profile-state')?.textContent === 'Чернетка для синхронізації'")
@@ -1317,7 +1320,8 @@ async def exercise_mailing_draft(page, base, fixture):
     await page.contains("Членство синхронізовано для акаунтів: 1")
     await page.fill("За чатами вибраних акаунтів", True)
     await page.fill(f"Fixture {CHAT}", True)
-    await page.contains("Чернетку збережено автоматично.")
+    await page.wait("(state => state && !state.textContent.includes('Незбережені зміни'))"
+                    "(document.querySelector('.mailing-profile-state'))")
     profiles = await page.request("chat-mailings/profiles")
     draft = next(row for row in profiles if row["name"] == "Чернетка для синхронізації")
     assert draft["id"] == created["id"] and len(profiles) == 1
@@ -1339,7 +1343,8 @@ async def exercise_mailing_draft(page, base, fixture):
     await page.fill("Увімкнено", False)
     await page.click("one.png · Зображення з підписом")
     await page.fill("Вибір матеріалу", "ab")
-    await page.contains("Чернетку збережено автоматично.")
+    await page.wait("(state => state && !state.textContent.includes('Незбережені зміни'))"
+                    "(document.querySelector('.mailing-profile-state'))")
     await page.click("Темп і режим роботи")
     await page.fill("Мінімальний інтервал в одній групі, хв", "18")
     await page.fill("Максимум груп на один акаунт", "3")
@@ -1347,7 +1352,8 @@ async def exercise_mailing_draft(page, base, fixture):
     await page.fill("Погоджена дата й час (UTC)", await page.evaluate("new Date(Date.now()+3600000).toISOString().slice(0,16)"))
     await page.fill("Власні робочі години", True)
     await page.click("Додати проміжок")
-    await page.contains("Чернетку збережено автоматично.")
+    await page.wait("(state => state && !state.textContent.includes('Незбережені зміни'))"
+                    "(document.querySelector('.mailing-profile-state'))")
     await page.fill("Мінімальний інтервал одного акаунта між різними групами, хв (0 — вимкнено)", "4")
     await page.click("Акаунти")
     await page.click("Розсилки в чати")
@@ -1371,6 +1377,49 @@ async def exercise_mailing_draft(page, base, fixture):
     print("Draft Chrome Network:", page.api_statuses, flush=True)
     fixture.sender.assert_not_awaited()
     return stored
+
+
+async def exercise_mailing_bulk(page, base, fixture, client):
+    async with fixture.sessions() as db:
+        db.add_all(TelegramChat(
+            telegram_chat_id=-100000010000 - index,
+            title=f"{'Вибір' if index < 22 else 'Інша група'} {index:03d}",
+            chat_type="group",
+            observed_at=fixture.aware_now().replace(tzinfo=None),
+        ) for index in range(105))
+        db.add_all(TelegramChat(telegram_chat_id=identity, title=f"Вибір {kind}", chat_type=kind,
+                               observed_at=fixture.aware_now().replace(tzinfo=None))
+                   for identity, kind in ((-100000099901, "channel"), (99002, "service"), (99003, "private")))
+        await db.commit()
+    for chat_id in (-100000010000, -100000010021):
+        policy = await fixture.request(client, "PUT", f"/publication-sources/{chat_id}",
+                                       base="/api", json=fixture.policy_data)
+        await fixture.request(client, "PUT", f"/sources/{chat_id}/approval", json={
+            "enabled": True, "rules_reviewed_at": policy["updated_at"],
+        })
+    await page.call("Page.navigate", url=base + "/index.html")
+    await page.click("Розсилки в чати")
+    await page.click("Вибір груп, пошук і правила")
+    await page.fill("Пошук джерел", "Вибір")
+    await page.click("Вибрати всі за фільтром")
+    await page.contains("Вибрано груп 22 / 100")
+    await page.click("Наступна")
+    await page.wait("""[...document.querySelectorAll('#mailing-sources label')].some(label =>
+        label.innerText.trim() === 'Вибір 021' && label.querySelector('input')?.checked)""")
+    await page.click("Зняти весь вибір")
+    await page.contains("Вибрано груп 0 / 100")
+    await page.click("Вибрати всі погоджені")
+    await page.contains("Вибрано груп 2 / 100")
+    await page.fill("Тип джерела", "selected")
+    await page.contains("Вибір 000")
+    await page.contains("Вибір 021")
+    await page.click("Зняти весь вибір")
+    await page.click("Вибрати всі")
+    await page.contains("Вибрано груп 100 / 100")
+    await page.contains("Понад ліміт — 6")
+    assert not await page.request("chat-mailings/profiles")
+    assert not await page.request("chat-mailings/runs")
+    fixture.sender.assert_not_awaited()
 
 
 async def launch_chrome(profile, client):
@@ -1510,6 +1559,8 @@ async def run(dist, fixture):
                         elif "--mailing-draft" in sys.argv:
                             stored_draft = await exercise_mailing_draft(page, base, fixture)
                             await socket.send(json.dumps({"id": 1000000, "method": "Browser.close"}))
+                        elif "--mailing-bulk" in sys.argv:
+                            await exercise_mailing_bulk(page, base, fixture, client)
                         elif "--mailing-stats" in sys.argv:
                             await exercise_mailing_stats(page, base, fixture, client)
                         elif "--account-dashboard" in sys.argv:

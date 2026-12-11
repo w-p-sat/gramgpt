@@ -21,10 +21,10 @@ from mailing_models import (
 )
 from mailing_rules import exclude_mailing_sources, finish_mailing_runs
 from mailing_groups import set_category
-from mailing_preparation import add_preparation_routes
+from mailing_preparation import CAMPAIGN_LIMIT, add_preparation_routes, source_reasons
 from mailing_stats import add_stats_routes
 from mailing_service import (
-    DIALOGUE_PRESETS, GROUPS, MailingOptions, PositiveID, SourceApprovalInput, create_mailing_run, get_options,
+    ChatID, DIALOGUE_PRESETS, GROUPS, MailingOptions, PositiveID, SourceApprovalInput, create_mailing_run, get_options,
     prepare_material, utc_naive, validate_references,
 )
 from models import (
@@ -84,6 +84,40 @@ class MembershipCatalogQuery(BaseModel):
     q: str = Field("", max_length=120)
     limit: int = Field(50, ge=1, le=200)
     offset: int = Field(0, ge=0, le=2**31 - 1)
+
+
+class GroupSelectionQuery(BaseModel):
+    mode: Literal["all", "filtered", "approved"]
+    scope: Literal["all", "groups", "memberships", "selected", "delivered", "failed"] = "all"
+    q: str = Field("", max_length=120)
+    account_ids: list[PositiveID] = Field(default_factory=list, max_length=5000)
+    selected: list[ChatID] = Field(default_factory=list, max_length=CAMPAIGN_LIMIT)
+    extra_materials: int = Field(0, ge=0, lt=CAMPAIGN_LIMIT)
+
+
+def catalog_filter(stmt, q):
+    if term := q.strip().casefold().removeprefix("@"):
+        stmt = stmt.where(or_(
+            func.gramgpt_casefold(TelegramChat.title).contains(term, autoescape=True),
+            func.gramgpt_casefold(TelegramChat.username).contains(term, autoescape=True),
+            cast(TelegramChat.telegram_chat_id, String).contains(term, autoescape=True),
+        ))
+    return stmt
+
+
+def catalog_group_scope(stmt, scope, account_ids=()):
+    if scope == "memberships":
+        stmt = stmt.where(select(TelegramAccountChat.account_id).where(
+            TelegramAccountChat.telegram_chat_id == TelegramChat.telegram_chat_id,
+            TelegramAccountChat.account_id.in_(account_ids), TelegramAccountChat.active.is_(True),
+        ).exists())
+    if scope in ("delivered", "failed"):
+        states = ("published",) if scope == "delivered" else ("failed", "review")
+        stmt = stmt.where(select(PublicationPlan.id).join(MailingSlot).where(
+            PublicationPlan.chat_id == TelegramChat.telegram_chat_id,
+            PublicationPlan.status.in_(states), PublicationPlan.dry_run.is_(False),
+        ).exists())
+    return stmt
 
 
 class DialoguePresetInput(BaseModel):
@@ -398,19 +432,10 @@ def mailing_router(get_db):
     ):
         types = (*GROUPS, "channel") if scope == "all" else GROUPS
         stmt = select(TelegramChat.telegram_chat_id).where(TelegramChat.chat_type.in_(types))
-        if scope == "memberships":
-            stmt = stmt.where(select(TelegramAccountChat.account_id).where(
-                TelegramAccountChat.telegram_chat_id == TelegramChat.telegram_chat_id,
-                TelegramAccountChat.account_id.in_(account_ids or []), TelegramAccountChat.active.is_(True),
-            ).exists())
+        stmt = catalog_group_scope(stmt, scope, account_ids or [])
         if chat_ids is not None:
             stmt = stmt.where(TelegramChat.telegram_chat_id.in_(chat_ids))
-        if term := q.strip().casefold().removeprefix("@"):
-            stmt = stmt.where(or_(
-                func.gramgpt_casefold(TelegramChat.title).contains(term, autoescape=True),
-                func.gramgpt_casefold(TelegramChat.username).contains(term, autoescape=True),
-                cast(TelegramChat.telegram_chat_id, String).contains(term, autoescape=True),
-            ))
+        stmt = catalog_filter(stmt, q)
         ids = await db.scalars(stmt.order_by(TelegramChat.title, TelegramChat.telegram_chat_id).limit(limit).offset(offset))
         return await get_chat_catalog(db, list(ids))
 
@@ -419,18 +444,8 @@ def mailing_router(get_db):
         db: DB, state: Literal["delivered", "failed"], q: Annotated[str, Query(max_length=120)] = "",
         limit: Limit = 50, offset: Offset = 0,
     ):
-        states = ("published",) if state == "delivered" else ("failed", "review")
-        has_history = select(PublicationPlan.id).join(MailingSlot).where(
-            PublicationPlan.chat_id == TelegramChat.telegram_chat_id,
-            PublicationPlan.status.in_(states), PublicationPlan.dry_run.is_(False),
-        ).exists()
-        stmt = select(TelegramChat).where(TelegramChat.chat_type.in_(GROUPS), has_history)
-        if term := q.strip().casefold().removeprefix("@"):
-            stmt = stmt.where(or_(
-                func.gramgpt_casefold(TelegramChat.title).contains(term, autoescape=True),
-                func.gramgpt_casefold(TelegramChat.username).contains(term, autoescape=True),
-                cast(TelegramChat.telegram_chat_id, String).contains(term, autoescape=True),
-            ))
+        stmt = catalog_group_scope(select(TelegramChat).where(TelegramChat.chat_type.in_(GROUPS)), state)
+        stmt = catalog_filter(stmt, q)
         rows = await db.scalars(stmt.order_by(TelegramChat.title, TelegramChat.telegram_chat_id).limit(limit).offset(offset))
         return [{"telegram_chat_id": row.telegram_chat_id, "title": row.title,
                  "username": row.username, "chat_type": row.chat_type} for row in rows]
@@ -439,6 +454,29 @@ def mailing_router(get_db):
     async def membership_catalog(data: MembershipCatalogQuery, db: DB):
         return await source_page(db, scope="memberships", q=data.q, limit=data.limit, offset=data.offset,
                                  chat_ids=None, account_ids=data.account_ids)
+
+    @router.post("/sources/selection")
+    async def group_selection(data: GroupSelectionQuery, db: DB):
+        selected = set(data.selected)
+        capacity = max(0, CAMPAIGN_LIMIT - data.extra_materials - len(selected))
+        stmt = select(TelegramChat.telegram_chat_id).where(
+            TelegramChat.chat_type.in_(GROUPS), TelegramChat.telegram_chat_id < 0,
+            TelegramChat.telegram_chat_id.not_in(selected),
+        )
+        if data.mode == "filtered":
+            if data.scope == "selected":
+                return {"chat_ids": [], "overflow": 0}
+            stmt = catalog_filter(catalog_group_scope(stmt, data.scope, data.account_ids), data.q)
+        ordered = stmt.order_by(TelegramChat.title, TelegramChat.telegram_chat_id)
+        if data.mode == "approved":
+            candidates = list(await db.scalars(ordered.join(
+                MailingSourceApproval, MailingSourceApproval.chat_id == TelegramChat.telegram_chat_id,
+            ).where(MailingSourceApproval.enabled.is_(True))))
+            reasons = await source_reasons(db, candidates)
+            approved = [chat_id for chat_id in candidates if reasons[chat_id] is None]
+            return {"chat_ids": approved[:capacity], "overflow": max(0, len(approved) - capacity)}
+        total = await db.scalar(select(func.count()).select_from(stmt.subquery()))
+        return {"chat_ids": list(await db.scalars(ordered.limit(capacity))), "overflow": max(0, total - capacity)}
 
     @router.get("/sources/unpublished")
     async def unpublished_groups(
