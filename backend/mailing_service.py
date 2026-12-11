@@ -303,7 +303,12 @@ async def prepare_material(db, profile, coordinator, chat_ids):
     library = [item for item in options.library_materials if item.enabled]
     if options.material_selection == "single":
         library = [item for item in library if item.id == options.selected_material_id]
-    campaign_positions = {chat_id: index for index, chat_id in enumerate(options.chat_ids)}
+    campaign_chats = options.chat_ids
+    if options.material_selection == "ab":
+        campaign_chats = sorted(campaign_chats, key=lambda chat_id: hashlib.sha256(
+            f"{profile.revision}:{chat_id}".encode(),
+        ).digest())
+    campaign_positions = {chat_id: index for index, chat_id in enumerate(campaign_chats)}
     shared_media, _ = await resolve_media(options.media_id)
     settings = await asyncio.to_thread(coordinator.get_settings)
     material_errors = []
@@ -351,11 +356,7 @@ async def prepare_material(db, profile, coordinator, chat_ids):
             if not library or (options.material_selection == "ab" and len(library) < 2):
                 errors.append("library_material_unavailable")
             else:
-                position = campaign_positions[chat_id]
-                if options.material_selection == "ab":
-                    digest = hashlib.sha256(f"{profile.revision}:{chat_id}".encode()).digest()
-                    position = int.from_bytes(digest, "big")
-                chosen = library[position % len(library)]
+                chosen = library[campaign_positions[chat_id] % len(library)]
                 selected_text = chosen.text if chosen.text.strip() else ""
                 media_id, text_format = chosen.media_id, "plain"
                 displayed, entities = format_mailing_text(selected_text, text_format)

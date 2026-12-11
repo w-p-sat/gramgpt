@@ -285,7 +285,7 @@ class MailingAPITests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(first_view["approval_token"], second_view["approval_token"])
                 self.assertTrue(first_view["eligible"])
                 assigned = [target["library_material"]["id"] for target in first_view["sources"]]
-                self.assertTrue(set(assigned).issubset({item["id"] for item in materials}))
+                self.assertCountEqual(assigned, [item["id"] for item in materials])
                 if mode == "ordered":
                     self.assertEqual(assigned, [item["id"] for item in materials])
             self.sender.assert_not_awaited()
