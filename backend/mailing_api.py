@@ -79,6 +79,13 @@ class CopyRequest(BaseModel):
     name: str = Field(min_length=1, max_length=120)
 
 
+class MembershipCatalogQuery(BaseModel):
+    account_ids: list[PositiveID] = Field(max_length=5000)
+    q: str = Field("", max_length=120)
+    limit: int = Field(50, ge=1, le=200)
+    offset: int = Field(0, ge=0, le=2**31 - 1)
+
+
 class DialoguePresetInput(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
 
@@ -428,6 +435,11 @@ def mailing_router(get_db):
         return [{"telegram_chat_id": row.telegram_chat_id, "title": row.title,
                  "username": row.username, "chat_type": row.chat_type} for row in rows]
 
+    @router.post("/sources/memberships")
+    async def membership_catalog(data: MembershipCatalogQuery, db: DB):
+        return await source_page(db, scope="memberships", q=data.q, limit=data.limit, offset=data.offset,
+                                 chat_ids=None, account_ids=data.account_ids)
+
     @router.get("/sources/unpublished")
     async def unpublished_groups(
         db: DB, vacancy_id: Annotated[int, Query(gt=0, lt=2**63)],
@@ -570,6 +582,14 @@ def mailing_router(get_db):
     @router.post("/profiles", status_code=201)
     async def create_profile(data: MailingOptions, db: DB):
         await write_transaction(db)
+        if data.draft_key:
+            existing = await db.scalar(select(MailingProfile).where(
+                MailingProfile.options["draft_key"].as_string() == data.draft_key,
+            ))
+            if existing is not None:
+                if existing.archived_at is not None:
+                    raise HTTPException(409, "Цю чернетку вже архівовано")
+                return profile_data(existing)
         return await save_profile(db, MailingProfile(), data)
 
     @router.get("/profiles/{profile_id}")
@@ -577,9 +597,13 @@ def mailing_router(get_db):
         return profile_data(await required(db, MailingProfile, profile_id))
 
     @router.put("/profiles/{profile_id}")
-    async def edit_profile(profile_id: int, data: MailingOptions, db: DB):
+    async def edit_profile(profile_id: int, data: MailingOptions, db: DB,
+                           revision: Annotated[str | None, Query(pattern=r"^[0-9a-f]{32}$")] = None):
         await write_transaction(db)
         row = await required(db, MailingProfile, profile_id)
+        if revision is not None and revision != row.revision:
+            raise HTTPException(409, "Кампанію змінено в іншій вкладці або під час іншої операції. Відкрийте актуальну версію перед збереженням.")
+        data.draft_key = row.options.get("draft_key")
         if not data.enabled or data.dry_run:
             active = select(MailingRun.id).where(MailingRun.profile_id == profile_id, MailingRun.status.in_(ACTIVE))
             if data.enabled:
@@ -599,6 +623,7 @@ def mailing_router(get_db):
                                    .where(MailingImportReference.profile_id == profile_id))).all()
         options = MailingOptions.model_validate({**original.options, "name": data.name,
                                                  "library_materials": materials, "selected_material_id": selected,
+                                                 "draft_key": None,
                                                  "enabled": False, "dry_run": True})
         return await save_profile(db, MailingProfile(), options, copy_imports=imports)
 
@@ -683,8 +708,8 @@ def mailing_router(get_db):
         ).limit(limit).offset(offset))]
 
     @router.post("/media", status_code=201)
-    async def upload(request: Request, db: DB):
-        return media_data(await upload_media(db, request))
+    async def upload(request: Request, db: DB, library_photo: bool = False):
+        return media_data(await upload_media(db, request, library_photo=library_photo))
 
     @router.get("/media/{media_id}/metadata")
     async def read_media_metadata(media_id: str, db: DB):

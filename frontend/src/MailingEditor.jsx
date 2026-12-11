@@ -1,5 +1,5 @@
 import ActionButton, { ActionForm } from './ActionButton'
-import { useRef, useState } from 'react'
+import { useCallback, useRef, useState } from 'react'
 import { button, primary, grid, input, root, route, json, useData, mediaNames } from './mailingData'
 import { CatalogPicker, Field, Check, Feedback, Hours, PanePages } from './MailingControls'
 
@@ -95,10 +95,15 @@ export function Sources({ chats, accountIds, selected, setSelected, request, per
   }) : null, revision)
   const unpublishedParams = new URLSearchParams([['vacancy_id', vacancyId], ...selected.map(id => ['chat_ids', id])])
   const unpublished = useData(request, vacancyId && selected.length ? root + '/sources/unpublished?' + unpublishedParams : null, revision)
-  const catalog = useData(request, historical || (scope === 'selected' && !selected.length) ? null : route(root + '/sources/page', {
+  const membershipRequest = useCallback((path, options) => request(path, {
+    ...options, ...json('POST', { account_ids: accountIds, q: query, limit: size, offset: page * size }),
+  }), [accountIds, page, query, request])
+  const catalog = useData(scope === 'memberships' ? membershipRequest : request,
+    historical || (scope === 'selected' && !selected.length) ? null : scope === 'memberships'
+      ? root + '/sources/memberships' : route(root + '/sources/page', {
     scope: !scope || scope === 'selected' ? 'all' : scope,
     q: query, limit: size, offset: page * size,
-    chat_ids: scope === 'selected' ? selected : undefined, account_ids: scope === 'memberships' ? accountIds : undefined,
+    chat_ids: scope === 'selected' ? selected : undefined,
   }), revision)
   const current = (historical ? history.data : catalog.data) ?? []
   const detail = useData(request, focus ? route(root + '/sources/page', { chat_ids: [focus] }) : null, revision)

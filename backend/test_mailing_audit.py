@@ -237,6 +237,16 @@ class MailingAuditTests(unittest.IsolatedAsyncioTestCase):
             summary = await self.stats(client, "summary", run_id=run["id"])
             # 4 унікальні групи: 2 закріплені (CHAT має два матеріали) і 2 у резерві.
             self.assertEqual((summary["groups"], summary["states"]["reserve"]), (4, 2))
+            blocked_chat = preview["reserve"][0]["chat_id"]
+            narrowed = await self.stats(client, "summary", run_id=run["id"], chat_id=blocked_chat)
+            self.assertEqual((narrowed["groups"], narrowed["states"]["reserve"]), (1, 1))
+            no_reserve = await self.stats(client, "publications", run_id=run["id"], account_id=2, state="reserve")
+            self.assertEqual(no_reserve["total"], 0)
+            exported = await client.get(ROOT + "/stats/export", params={
+                "kind": "all", "format": "csv", "state": "reserve", "chat_id": blocked_chat,
+            })
+            records = list(csv.DictReader(io.StringIO(exported.text.lstrip("﻿"))))
+            self.assertEqual([(row["chat_id"], row["state"]) for row in records], [(str(blocked_chat), "reserve")])
             await self.request(client, "POST", "/coordinator/start", base="/api")
             async with asyncio.timeout(15):
                 while (await self.stats(client, "summary", run_id=run["id"]))["attempted"] < 2:

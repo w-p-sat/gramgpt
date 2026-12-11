@@ -215,6 +215,45 @@ def publication_row(row):
     }
 
 
+def reserve_query(filters):
+    statement = (select(MailingAssignment.run_id, MailingAssignment.chat_id, MailingAssignment.reserve_reason,
+                        MailingAssignment.created_at, TelegramChat.title, TelegramChat.username,
+                        MailingProfile.name.label("campaign"), group_category().label("category"))
+                 .join(MailingRun, MailingRun.id == MailingAssignment.run_id)
+                 .join(MailingProfile, MailingProfile.id == MailingRun.profile_id)
+                 .outerjoin(TelegramChat, TelegramChat.telegram_chat_id == MailingAssignment.chat_id)
+                 .outerjoin(MailingGroupCategory, MailingGroupCategory.chat_id == MailingAssignment.chat_id)
+                 .outerjoin(MailingExcludedGroup, MailingExcludedGroup.chat_id == MailingAssignment.chat_id)
+                 .where(MailingAssignment.account_id.is_(None)))
+    if filters.account_id or filters.material_id or filters.material_format:
+        return statement.where(False)
+    for column, value in ((MailingAssignment.run_id, filters.run_id), (MailingRun.profile_id, filters.profile_id),
+                          (MailingAssignment.chat_id, filters.chat_id), (group_category(), filters.category)):
+        if value is not None:
+            statement = statement.where(column == value)
+    if filters.date_from:
+        statement = statement.where(MailingAssignment.created_at >= utc(filters.date_from))
+    if filters.date_until:
+        statement = statement.where(MailingAssignment.created_at < utc(filters.date_until))
+    if filters.q and (needle := filters.q.casefold().removeprefix("@")):
+        statement = statement.where(or_(
+            func.gramgpt_casefold(TelegramChat.title).contains(needle, autoescape=True),
+            func.gramgpt_casefold(TelegramChat.username).contains(needle, autoescape=True),
+            cast(MailingAssignment.chat_id, String).contains(needle, autoescape=True),
+            func.gramgpt_casefold(MailingProfile.name).contains(needle, autoescape=True),
+        ))
+    return statement
+
+
+def reserve_row(row):
+    return {
+        **dict.fromkeys(PUBLICATION_FIELDS),
+        "run_id": row.run_id, "campaign": row.campaign, "chat_id": row.chat_id,
+        "title": row.title, "username": row.username, "link": link(row.username),
+        "state": "reserve", "reason": row.reserve_reason, "category": row.category,
+    }
+
+
 def sort_columns(filters, now):
     columns = {
         "date": func.coalesce(PublicationPlan.started_at, PublicationPlan.scheduled_at),
@@ -338,27 +377,12 @@ def add_stats_routes(router, DB):
         now = utc_now()
         base = publication_query(now).where(*filters.scope(with_state=False)).subquery()
         counts = dict((await db.execute(select(base.c.state, func.count()).group_by(base.c.state))).all())
-        chats = select(base.c.chat_id)
-        if filters.account_id is None and not (filters.q or filters.category or filters.date_from or filters.date_until):
-            # Резервні групи не мають публікацій, але входять до охоплення кампанії.
-            reserved = select(MailingAssignment.chat_id).join(MailingRun, MailingRun.id == MailingAssignment.run_id).where(
-                MailingAssignment.account_id.is_(None))
-            if filters.run_id:
-                reserved = reserved.where(MailingAssignment.run_id == filters.run_id)
-            if filters.profile_id:
-                reserved = reserved.where(MailingRun.profile_id == filters.profile_id)
-            chats = chats.union(reserved)
+        reserve = reserve_query(filters).subquery()
+        chats = select(base.c.chat_id).union(select(reserve.c.chat_id))
         groups = await db.scalar(select(func.count()).select_from(chats.subquery()))
         unchecked_scope = await db.scalar(select(func.count(func.distinct(base.c.chat_id)))
                                           .where(base.c.category == "unchecked"))
-        reserve = select(func.count()).select_from(MailingAssignment).join(
-            MailingRun, MailingRun.id == MailingAssignment.run_id,
-        ).where(MailingAssignment.account_id.is_(None))
-        if filters.run_id:
-            reserve = reserve.where(MailingAssignment.run_id == filters.run_id)
-        if filters.profile_id:
-            reserve = reserve.where(MailingRun.profile_id == filters.profile_id)
-        counts["reserve"] = await db.scalar(reserve) or 0
+        counts["reserve"] = await db.scalar(select(func.count()).select_from(reserve)) or 0
         category_rows = await db.execute(select(group_category(), func.count()).select_from(TelegramChat)
                                          .outerjoin(MailingGroupCategory, MailingGroupCategory.chat_id == TelegramChat.telegram_chat_id)
                                          .outerjoin(MailingExcludedGroup, MailingExcludedGroup.chat_id == TelegramChat.telegram_chat_id)
@@ -370,7 +394,7 @@ def add_stats_routes(router, DB):
         return {
             "groups": groups or 0, "states": {key: counts.get(key, 0) for key in STATES},
             "successful": successful, "attempted": attempted,
-            "failed": counts.get("failed", 0) + counts.get("expired", 0),
+            "failed": sum(counts.get(state, 0) for state in ("failed", "expired", "forbidden")),
             "success_rate": round(successful * 100 / attempted, 1) if attempted else None,
             "unchecked_groups": unchecked_scope or 0, "categories": categories,
             "accounts": {"active": sum(item["state"] == "active" for item in accounts),
@@ -382,31 +406,14 @@ def add_stats_routes(router, DB):
     async def stats_publications(filters: Annotated[PagedStats, Query()], db: DB):
         now = utc_now()
         if filters.state == "reserve":
-            if filters.material_id or filters.material_format:
-                return {"total": 0, "rows": []}
-            statement = (select(MailingAssignment.run_id, MailingAssignment.chat_id, MailingAssignment.reserve_reason,
-                                MailingAssignment.created_at, TelegramChat.title, TelegramChat.username,
-                                MailingProfile.name.label("campaign"))
-                         .join(MailingRun, MailingRun.id == MailingAssignment.run_id)
-                         .join(MailingProfile, MailingProfile.id == MailingRun.profile_id)
-                         .outerjoin(TelegramChat, TelegramChat.telegram_chat_id == MailingAssignment.chat_id)
-                         .where(MailingAssignment.account_id.is_(None)))
-            if filters.run_id:
-                statement = statement.where(MailingAssignment.run_id == filters.run_id)
-            if filters.profile_id:
-                statement = statement.where(MailingRun.profile_id == filters.profile_id)
-            if filters.chat_id:
-                statement = statement.where(MailingAssignment.chat_id == filters.chat_id)
+            statement = reserve_query(filters)
             total = await db.scalar(select(func.count()).select_from(statement.subquery()))
-            rows = await db.execute(statement.order_by(MailingAssignment.run_id.desc(), MailingAssignment.chat_id)
+            sort = {"date": MailingAssignment.created_at, "title": TelegramChat.title,
+                    "campaign": MailingProfile.name, "category": group_category()}.get(filters.sort)
+            order = [] if sort is None else [sort.asc() if filters.order == "asc" else sort.desc()]
+            rows = await db.execute(statement.order_by(*order, MailingAssignment.run_id.desc(), MailingAssignment.chat_id)
                                     .limit(filters.limit).offset(filters.offset))
-            return {"total": total, "rows": [{
-                "plan_id": None, "run_id": row.run_id, "campaign": row.campaign, "chat_id": row.chat_id,
-                "title": row.title, "username": row.username, "link": link(row.username), "account_id": None,
-                "account": None, "published_at": None, "scheduled_at": None, "started_at": None, "state": "reserve",
-                "reason": row.reserve_reason, "telegram_message_id": None, "category": None, "checked_at": None,
-                "dry_run": None,
-            } for row in rows]}
+            return {"total": total, "rows": [reserve_row(row) for row in rows]}
         statement = publication_query(now).where(*filters.scope())
         total = await db.scalar(select(func.count()).select_from(statement.subquery()))
         rows = await db.execute(statement.order_by(*sort_columns(filters, now)).limit(filters.limit).offset(filters.offset))
@@ -539,7 +546,15 @@ def add_stats_routes(router, DB):
     @router.get("/stats/export")
     async def stats_export(filters: Annotated[ExportFilters, Query()], db: DB):
         now = utc_now()
-        if filters.kind == "all":
+        if filters.kind == "all" and filters.state == "reserve":
+            fields = PUBLICATION_FIELDS
+            statement = reserve_query(filters).order_by(MailingAssignment.run_id.desc(), MailingAssignment.chat_id)
+
+            async def rows():
+                result = await db.stream(statement)
+                async for row in result:
+                    yield reserve_row(row)
+        elif filters.kind == "all":
             fields = PUBLICATION_FIELDS
             statement = publication_query(now).where(*filters.scope()).order_by(*sort_columns(filters, now))
 

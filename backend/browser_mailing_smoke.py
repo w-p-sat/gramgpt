@@ -56,6 +56,8 @@ class ChromePage:
         self.sequence = 0
         self.pending = {}
         self.dialogs = 0
+        self.api_statuses = {}
+        self.exceptions = []
         self.reader = asyncio.create_task(self.read())
 
     async def read(self):
@@ -68,6 +70,13 @@ class ChromePage:
             elif message.get("method") == "Page.javascriptDialogOpening":
                 self.dialogs += 1
                 asyncio.create_task(self.call("Page.handleJavaScriptDialog", accept=True))
+            elif message.get("method") == "Runtime.exceptionThrown":
+                self.exceptions.append(message["params"]["exceptionDetails"]["text"])
+            elif message.get("method") == "Network.responseReceived":
+                response = message["params"]["response"]
+                if "/api/chat-mailings/" in response["url"]:
+                    status = int(response["status"])
+                    self.api_statuses[status] = self.api_statuses.get(status, 0) + 1
 
     async def call(self, method, **params):
         self.sequence += 1
@@ -1284,27 +1293,109 @@ async def exercise_mailing_stats(page, base, fixture, client):
 
 async def exercise_mailing_draft(page, base, fixture):
     await page.call("Page.enable")
+    await page.call("Network.enable")
+    await page.call("Runtime.enable")
     await page.call("Page.navigate", url=base + "/index.html")
     await page.click("Розсилки в чати")
     await page.click("Заготовки запуску")
     await page.fill("Назва кампанії", "Чернетка для синхронізації")
+    await page.contains("Чернетку збережено автоматично.")
+    created = (await page.request("chat-mailings/profiles"))[0]
+    assert not created["account_ids"] and not created["chat_ids"]
     await page.click("Вибрати акаунти")
     await page.pick_account(2)
     await page.click("Зберегти акаунти")
-    await page.click("Зберегти профіль")
-    await page.contains("Профіль кампанії збережено.")
+    await page.click("Позначити всі")
+    await page.fill("Режим для позначених акаунтів", "existing")
+    await page.click("Застосувати до позначених")
+    await page.contains("Чернетку збережено автоматично.")
+    await page.call("Page.reload", ignoreCache=True)
+    await page.click("Розсилки в чати")
+    await page.wait("document.querySelector('.mailing-profile-state')?.textContent === 'Чернетка для синхронізації'")
     await page.click("Підготовка груп і членство акаунтів")
     await page.click("Синхронізувати членство акаунтів")
     await page.contains("Членство синхронізовано для акаунтів: 1")
     await page.fill("За чатами вибраних акаунтів", True)
     await page.fill(f"Fixture {CHAT}", True)
-    await page.click("Зберегти профіль")
-    await page.contains("Профіль кампанії збережено.")
+    await page.contains("Чернетку збережено автоматично.")
     profiles = await page.request("chat-mailings/profiles")
     draft = next(row for row in profiles if row["name"] == "Чернетка для синхронізації")
+    assert draft["id"] == created["id"] and len(profiles) == 1
+    assert draft["account_ids"] == [2] and draft["account_group_sources"] == {"2": "existing"}
     assert draft["chat_ids"] == [CHAT], draft["chat_ids"]
     assert draft["scheduled_at"] is None and not draft["library_materials"]
+    await page.click("Бібліотека матеріалів (0)")
+    await page.fill("Список текстів, один матеріал у рядку", "\n".join(f"Погоджений текст {i}" for i in range(105)))
+    await page.click("Додати тексти")
+    one = fixture.db_path.parent / "one.png"
+    two = fixture.db_path.parent / "two.png"
+    one.write_bytes(png_fixture())
+    two.write_bytes(png_fixture(b"\xff\x00\xff"))
+    upload = await page.call("Runtime.evaluate", expression="document.querySelector('#mailing-editor input[multiple][type=file]')")
+    await page.call("DOM.setFileInputFiles", objectId=upload["result"]["objectId"], files=[str(one), str(two)])
+    await page.contains("Бібліотека матеріалів (107)")
+    await page.click("one.png · Зображення")
+    await page.fill("Текст або підпис", "Підпис до тестового фото")
+    await page.fill("Увімкнено", False)
+    await page.click("one.png · Зображення з підписом")
+    await page.fill("Вибір матеріалу", "ab")
+    await page.contains("Чернетку збережено автоматично.")
+    await page.click("Темп і режим роботи")
+    await page.fill("Мінімальний інтервал в одній групі, хв", "18")
+    await page.fill("Максимум груп на один акаунт", "3")
+    await page.fill("Публікацій на один акаунт за добу", "2")
+    await page.fill("Погоджена дата й час (UTC)", await page.evaluate("new Date(Date.now()+3600000).toISOString().slice(0,16)"))
+    await page.fill("Власні робочі години", True)
+    await page.click("Додати проміжок")
+    await page.contains("Чернетку збережено автоматично.")
+    await page.fill("Мінімальний інтервал одного акаунта між різними групами, хв (0 — вимкнено)", "4")
+    await page.click("Акаунти")
+    await page.click("Розсилки в чати")
+    await page.wait(f"""fetch('/api/chat-mailings/profiles/{draft['id']}').then(r=>r.json()).then(
+        row => row.account_min_interval_minutes === 4)""")
+    await page.click("Статистика")
+    await page.click("Ефективність матеріалів")
+    await page.contains("Погоджений текст")
+    await page.call("Page.navigate", url=base + "/index.html")
+    await page.click("Розсилки в чати")
+    await page.wait("document.querySelector('.mailing-profile-state')?.textContent === 'Чернетка для синхронізації'")
+    stored = await page.request(f"chat-mailings/profiles/{draft['id']}")
+    assert len(stored["library_materials"]) == 107 and stored["material_selection"] == "ab"
+    edited = next(item for item in stored["library_materials"] if item["name"] == "one.png")
+    assert edited["text"] == "Підпис до тестового фото" and not edited["enabled"]
+    assert (stored["min_interval_minutes"], stored["account_min_interval_minutes"],
+            stored["max_groups_per_account"], stored["daily_posts_per_account"]) == (18, 4, 3, 2)
+    assert stored["scheduled_at"] and stored["hours"]["windows"] and not stored["enabled"]
+    assert 201 in page.api_statuses and 200 in page.api_statuses, page.api_statuses
+    assert not page.exceptions, page.exceptions
+    print("Draft Chrome Network:", page.api_statuses, flush=True)
     fixture.sender.assert_not_awaited()
+    return stored
+
+
+async def launch_chrome(profile, client):
+    debugger = profile / "DevToolsActivePort"
+    debugger.unlink(missing_ok=True)
+    executable = Path(os.environ["ProgramFiles"]) / "Google/Chrome/Application/chrome.exe"
+    chrome = subprocess.Popen([
+        str(executable), "--headless=new", "--remote-debugging-port=0", f"--user-data-dir={profile}",
+        "--disable-background-networking", "--disable-renderer-backgrounding", "--no-first-run", "about:blank",
+    ], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        async with asyncio.timeout(15):
+            while True:
+                try:
+                    port = debugger.read_text().splitlines()[0]
+                    break
+                except (OSError, IndexError):
+                    await asyncio.sleep(.15)
+        pages = (await client.get(f"http://127.0.0.1:{port}/json/list")).json()
+        return chrome, next(page["webSocketDebuggerUrl"] for page in pages if page["type"] == "page")
+    except BaseException:
+        if chrome.poll() is None:
+            chrome.terminate()
+            await asyncio.to_thread(chrome.wait)
+        raise
 
 
 async def run(dist, fixture):
@@ -1408,17 +1499,8 @@ async def run(dist, fixture):
                 profile = fixture.db_path.parent / "chrome"
                 downloads = fixture.db_path.parent / "downloads"
                 downloads.mkdir()
-                executable = Path(os.environ["ProgramFiles"]) / "Google/Chrome/Application/chrome.exe"
-                chrome = subprocess.Popen([
-                    str(executable), "--headless=new", "--remote-debugging-port=0", f"--user-data-dir={profile}",
-                    "--disable-background-networking", "--disable-renderer-backgrounding", "--no-first-run", "about:blank",
-                ], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                async with asyncio.timeout(15):
-                    while not (profile / "DevToolsActivePort").is_file():
-                        await asyncio.sleep(0.15)
-                port = (profile / "DevToolsActivePort").read_text().splitlines()[0]
-                pages = (await client.get(f"http://127.0.0.1:{port}/json/list")).json()
-                endpoint = next(page["webSocketDebuggerUrl"] for page in pages if page["type"] == "page")
+                chrome, endpoint = await launch_chrome(profile, client)
+                stored_draft = None
                 async with websockets.connect(endpoint, ping_interval=None, close_timeout=2, proxy=None) as socket:
                     page = ChromePage(socket)
                     try:
@@ -1426,7 +1508,8 @@ async def run(dist, fixture):
                         if parser_copy:
                             await exercise_parser_start_copy(page, base, fixture, web, catalog)
                         elif "--mailing-draft" in sys.argv:
-                            await exercise_mailing_draft(page, base, fixture)
+                            stored_draft = await exercise_mailing_draft(page, base, fixture)
+                            await socket.send(json.dumps({"id": 1000000, "method": "Browser.close"}))
                         elif "--mailing-stats" in sys.argv:
                             await exercise_mailing_stats(page, base, fixture, client)
                         elif "--account-dashboard" in sys.argv:
@@ -1481,6 +1564,40 @@ async def run(dist, fixture):
                     finally:
                         page.reader.cancel()
                         await asyncio.gather(page.reader, return_exceptions=True)
+                if stored_draft is not None:
+                    await asyncio.to_thread(chrome.wait, 15)
+                    server.should_exit = True
+                    await task
+                    await fixture.engine.dispose()
+                    server = uvicorn.Server(uvicorn.Config(main.app, host="127.0.0.1", port=18783, log_level="warning"))
+                    task = asyncio.create_task(server.serve())
+                    while not server.started and not task.done():
+                        await asyncio.sleep(.1)
+                    if not server.started:
+                        await task
+                        raise RuntimeError("Isolated API unavailable after restart")
+                    chrome, endpoint = await launch_chrome(profile, client)
+                    async with websockets.connect(endpoint, proxy=None) as socket:
+                        page = ChromePage(socket)
+                        try:
+                            await page.call("Page.navigate", url=base + "/index.html")
+                            await page.click("Розсилки в чати")
+                            await page.wait("document.querySelector('.mailing-profile-state')?.textContent === 'Чернетка для синхронізації'")
+                            stored = await page.request(f"chat-mailings/profiles/{stored_draft['id']}")
+                            assert stored == stored_draft
+                            memberships = await client.post(f"{base}/api/chat-mailings/sources/memberships",
+                                                           json={"account_ids": stored["account_ids"]})
+                            assert memberships.status_code == 200 and any(
+                                group["telegram_chat_id"] == CHAT for group in memberships.json()
+                            )
+                            for material in stored["library_materials"]:
+                                if material["media_id"]:
+                                    photo = await client.get(f"{base}/api/chat-mailings/media/{material['media_id']}")
+                                    assert photo.status_code == 200 and photo.content in (png_fixture(), png_fixture(b"\xff\x00\xff"))
+                            print("Draft, images and selection survived Chrome and local server restart.", flush=True)
+                        finally:
+                            page.reader.cancel()
+                            await asyncio.gather(page.reader, return_exceptions=True)
         finally:
             release_search.set()
             if chrome is not None and chrome.poll() is None:

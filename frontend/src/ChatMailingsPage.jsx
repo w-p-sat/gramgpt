@@ -27,6 +27,8 @@ const defaultProfile = {
   dialogue: { mode: 'off', text: '', preset: 'recruiter', custom_preset_id: null, instruction: '' },
 }
 const empty = []
+const newDraftKey = () => Array.from(crypto.getRandomValues(new Uint8Array(16)),
+  byte => byte.toString(16).padStart(2, '0')).join('')
 function Section({ title, Icon, children }) {
   return <section className="mailing-card">
     <header className="mailing-card-header"><h2 className="mailing-heading">{Icon && <Icon aria-hidden="true" />}{title}</h2></header>
@@ -55,6 +57,7 @@ const optionalNumber = value => value === '' || value == null ? null : Number(va
 function profilePayload(form) {
   if (!form.name.trim()) return null
   if (form.extra_materials.some(item => !item.chat_id || !item.template_id || !item.vacancy_id || !item.scheduled_at)) return null
+  if (form.library_materials.some(item => !item.name.trim() || (!item.text.trim() && !item.media_id))) return null
   if ([...(form.scheduled_at ? [form.scheduled_at] : []), ...Object.values(form.group_schedule), ...form.extra_materials.map(item => item.scheduled_at)]
     .some(value => !Number.isFinite(Date.parse(value)))) return null
   return {
@@ -69,6 +72,16 @@ function profilePayload(form) {
     max_groups_per_account: optionalNumber(form.max_groups_per_account),
     daily_posts_per_account: optionalNumber(form.daily_posts_per_account),
     extra_materials: form.extra_materials.map(item => ({ ...item, scheduled_at: new Date(item.scheduled_at).toISOString() })),
+  }
+}
+
+function profileForm(row) {
+  if (!row) return defaultProfile
+  return {
+    ...Object.fromEntries(Object.keys(defaultProfile).map(key => [key, row[key] ?? defaultProfile[key]])),
+    scheduled_at: localTime(row.scheduled_at),
+    group_schedule: Object.fromEntries(Object.entries(row.group_schedule ?? {}).map(([id, value]) => [id, localTime(value)])),
+    extra_materials: (row.extra_materials ?? []).map(item => ({ ...item, scheduled_at: localTime(item.scheduled_at) })),
   }
 }
 
@@ -121,7 +134,7 @@ function AccountGroupSources({ ids, accounts, modes, onChange }) {
   </div>
 }
 
-function Profiles({ Section, request, revision, profile, onSelect, perform, dirty }) {
+function Profiles({ Section, request, revision, profile, onSelect, perform, dirty, busy }) {
   const [search, setSearch] = useState('')
   const [state, setState] = useState('')
   const [page, setPage] = useState(0)
@@ -140,7 +153,7 @@ function Profiles({ Section, request, revision, profile, onSelect, perform, dirt
     </div>
     <Feedback result={list} />
     <div className="my-3 grid gap-2 sm:grid-cols-2">
-      {list.data?.map(row => <ActionButton type="button" key={row.id} onClick={() => choose(row)}
+      {list.data?.map(row => <ActionButton type="button" key={row.id} disabled={busy} onClick={() => choose(row)}
         className={(profile?.id === row.id ? primary : button) + ' text-left'}>
         <strong className="block">{row.name}</strong>
         <small className="text-gray-300">{row.enabled ? 'Увімкнено' : 'Вимкнено'} · {row.dry_run ? 'Тестовий режим' : 'Реальний режим'}
@@ -153,10 +166,10 @@ function Profiles({ Section, request, revision, profile, onSelect, perform, dirt
     {!list.data?.length && <p className="text-sm text-gray-400">Кампаній за цими умовами немає.</p>}
     <PanePages page={page} size={size} length={list.data?.length ?? 0} onPage={setPage} />
     <div className="mt-3 flex flex-wrap items-end gap-2">
-      <ActionButton type="button" className={primary} onClick={() => choose(null)}>Новий профіль</ActionButton>
+      <ActionButton type="button" className={primary} disabled={busy} onClick={() => choose(null)}>Новий профіль</ActionButton>
       {profile && <>
         <Field label="Назва копії"><input className={input} value={copyName} maxLength={120} onChange={e => setCopyName(e.target.value)} /></Field>
-        <ActionButton type="button" className={button} disabled={!copyName.trim()} onClick={() => {
+        <ActionButton type="button" className={button} disabled={busy || !copyName.trim()} onClick={() => {
           if (dirty && !window.confirm('Відкинути незбережені зміни й скопіювати збережений профіль?')) return
           return perform(async () => {
             onSelect(await request(`${root}/profiles/${profile.id}/copy`, json('POST', { name: copyName.trim() })))
@@ -164,7 +177,7 @@ function Profiles({ Section, request, revision, profile, onSelect, perform, dirt
             return 'Вимкнену тестову копію створено.'
           })
         }}>Копіювати профіль</ActionButton>
-        <ActionButton type="button" className={button} onClick={() => {
+        <ActionButton type="button" className={button} disabled={busy} onClick={() => {
           if (!window.confirm('Архівувати профіль зі збереженням історії?')) return
           return perform(async () => {
             await request(`${root}/profiles/${profile.id}`, { method: 'DELETE' })
@@ -664,12 +677,19 @@ export default function ChatMailingsPage({ SourceImportPanel, apiUrl, openCandid
   const [revision, setRevision] = useState(0)
   const [result, setResult] = useState(null)
   const [busy, setBusy] = useState(false)
+  const [restoring, setRestoring] = useState(true)
+  const [draftKey, setDraftKey] = useState(newDraftKey)
+  const operationLock = useRef(false)
+  const editVersion = useRef(0)
+  const failedDraft = useRef(null)
+  const pendingWrite = useRef(null)
+  const storageKey = `gramgpt:chat-mailings:${apiUrl}`
   const request = useCallback(async (path, options) => {
     const response = await fetch(`${apiUrl}/api/${path}`, options)
     const data = response.status === 204 ? null : await response.json().catch(() => null)
     if (!response.ok) {
       const detail = data?.detail
-      if (Array.isArray(detail) && detail.length && /^chat-mailings\/profiles(?:\/\d+)?$/.test(path)) {
+      if (Array.isArray(detail) && detail.length && /^chat-mailings\/profiles(?:\/\d+)?(?:\?|$)/.test(path)) {
         throw new Error(profileValidationError(detail))
       }
       const reasons = detail?.sources?.flatMap(source => source.errors.map(key => `${source.title ?? source.chat_id} — ${errors[key] ?? 'Помилка перевірки джерела'}`))
@@ -690,17 +710,75 @@ export default function ChatMailingsPage({ SourceImportPanel, apiUrl, openCandid
   const recruiters = accounts.data ?? empty
   const catalog = [...new Map([...(chats.data ?? []), ...(selectedChats.data ?? [])]
     .map(chat => [chat.telegram_chat_id, chat])).values()]
-  function select(row) {
+  const select = useCallback(row => {
+    editVersion.current += 1
+    failedDraft.current = null
+    pendingWrite.current = null
     setProfile(row)
-    setForm(row ? { ...Object.fromEntries(Object.keys(defaultProfile).map(key => [key, row[key] ?? defaultProfile[key]])),
-      scheduled_at: localTime(row.scheduled_at),
-      group_schedule: Object.fromEntries(Object.entries(row.group_schedule ?? {})
-        .map(([id, value]) => [id, localTime(value)])),
-      extra_materials: (row.extra_materials ?? []).map(item => ({ ...item, scheduled_at: localTime(item.scheduled_at) })),
-    } : defaultProfile)
+    setForm(profileForm(row))
+    setDraftKey(row?.draft_key ?? newDraftKey())
     setDirty(false)
-  }
+  }, [])
+
+  useEffect(() => {
+    const controller = new AbortController()
+    const { signal } = controller
+    let saved
+    try { saved = JSON.parse(localStorage.getItem(storageKey)) } catch { saved = null }
+    async function restore() {
+      try {
+        const row = saved?.profile?.id
+          ? await request(`${root}/profiles/${saved.profile.id}`, { signal })
+          : saved ? null : (await request(`${root}/profiles?limit=1`, { signal }))[0]
+        if (signal.aborted) return
+        const remotePayload = row ? JSON.stringify(profilePayload(profileForm(row))) : null
+        if (saved?.form && remotePayload !== JSON.stringify(profilePayload(saved.form))) {
+          pendingWrite.current = saved.pending ?? null
+          const revision = saved.pending === remotePayload ? row?.revision : saved.profile?.revision
+          setProfile(row ? { ...row, revision } : saved.profile)
+          setForm({ ...defaultProfile, ...saved.form })
+          setDraftKey(saved.draftKey ?? newDraftKey())
+          setDirty(true)
+        } else {
+          select(row)
+        }
+      } catch (error) {
+        if (signal.aborted) return
+        if (saved?.form) {
+          pendingWrite.current = saved.pending ?? null
+          setProfile(saved.profile)
+          setForm({ ...defaultProfile, ...saved.form })
+          setDraftKey(saved.draftKey ?? newDraftKey())
+          setDirty(true)
+        }
+        setResult({ error: uiError(error.message) })
+      } finally {
+        if (!signal.aborted) setRestoring(false)
+      }
+    }
+    void restore()
+    return () => controller.abort()
+  }, [request, select, storageKey])
+
+  const keepDraft = useCallback((profile, draftKey, form) => {
+    try {
+      localStorage.setItem(storageKey, JSON.stringify({
+        profile: profile && {
+          id: profile.id, revision: profile.revision, name: profile.name,
+          account_ids: profile.account_ids, enabled: profile.enabled, dry_run: profile.dry_run,
+        },
+        draftKey, form, pending: pendingWrite.current,
+      }))
+    } catch { /* SQLite autosave remains available when browser storage is full or disabled. */ }
+  }, [storageKey])
+
+  useEffect(() => {
+    if (restoring) return
+    keepDraft(profile, draftKey, dirty ? form : null)
+  }, [restoring, keepDraft, profile, draftKey, dirty, form])
+
   function edit(key, value) {
+    editVersion.current += 1
     setForm(current => ({
       ...current, [key]: value,
       ...(key === 'account_ids' && { account_group_sources: Object.fromEntries(Object.entries(current.account_group_sources)
@@ -712,8 +790,9 @@ export default function ChatMailingsPage({ SourceImportPanel, apiUrl, openCandid
     }))
     setDirty(true)
   }
-  async function perform(operation) {
-    if (busy) return cancelledAction
+  const perform = useCallback(async operation => {
+    if (operationLock.current) return cancelledAction
+    operationLock.current = true
     setBusy(true)
     setResult(null)
     try {
@@ -723,18 +802,43 @@ export default function ChatMailingsPage({ SourceImportPanel, apiUrl, openCandid
       setResult({ error: uiError(error.message) })
       return failedAction(error)
     } finally {
+      operationLock.current = false
       setBusy(false)
       setRevision(current => current + 1)
     }
-  }
-  async function save() {
+  }, [])
+  const save = useCallback(async (automatic = false) => {
     return perform(async () => {
       const payload = profilePayload(form)
-      if (!payload) throw new Error('Вкажіть назву й перевірте заповненість додаткових повідомлень і введений час.')
-      select(await request(profile ? `${root}/profiles/${profile.id}` : root + '/profiles', json(profile ? 'PUT' : 'POST', payload)))
-      return 'Профіль кампанії збережено.'
+      if (!payload) throw new Error('Перевірте назву кампанії, незаповнені матеріали, додаткові повідомлення та введений час. Незавершені зміни зберігаються в цьому браузері.')
+      const version = editVersion.current
+      failedDraft.current = form
+      const previousWrite = pendingWrite.current
+      const submitted = JSON.stringify(payload)
+      pendingWrite.current = submitted
+      keepDraft(profile, draftKey, form)
+      const row = await request(profile
+        ? route(`${root}/profiles/${profile.id}`, { revision: profile.revision })
+        : root + '/profiles', json(profile ? 'PUT' : 'POST', { ...payload, draft_key: draftKey }))
+      const stored = JSON.stringify(profilePayload(profileForm(row)))
+      if (!profile && stored !== submitted && stored !== previousWrite) {
+        throw new Error('Цю чернетку вже збережено з іншими даними. Відкрийте її актуальну версію зі списку кампаній.')
+      }
+      if (version === editVersion.current && (profile || stored === submitted)) {
+        select(row)
+      } else {
+        pendingWrite.current = null
+        setProfile(row)
+        failedDraft.current = null
+      }
+      return automatic ? 'Чернетку збережено автоматично.' : 'Профіль кампанії збережено.'
     })
-  }
+  }, [draftKey, form, keepDraft, perform, profile, request, select])
+  useEffect(() => {
+    if (restoring || !dirty || busy || failedDraft.current === form || !profilePayload(form)) return
+    const timer = setTimeout(() => { void save(true) }, 1000)
+    return () => clearTimeout(timer)
+  }, [busy, dirty, form, restoring, save])
   function dispatch(path, message, confirm) {
     if (confirm && !window.confirm(confirm)) return
     return perform(async () => { await request(`coordinator/${path}`, { method: 'POST' }); return message })
@@ -760,7 +864,7 @@ export default function ChatMailingsPage({ SourceImportPanel, apiUrl, openCandid
   const historyProps = { Section, apiUrl, request, revision, chats: catalog, accounts: recruiters, perform }
   function importGroups(ids) {
     setTab('campaign')
-    setProfile(null)
+    select(null)
     setForm({ ...defaultProfile, name: 'Перевірені групи', chat_ids: ids })
     setDirty(true)
   }
@@ -769,6 +873,7 @@ export default function ChatMailingsPage({ SourceImportPanel, apiUrl, openCandid
       <button key={key} type="button" role="tab" aria-selected={tab === key} aria-pressed={tab === key}
         className={button} onClick={() => setTab(key)}><Icon aria-hidden="true" className="mailing-inline-icon" />{label}</button>)}
   </div>
+  if (restoring) return <p className="mailing-state" role="status">Відновлюємо кампанію…</p>
   if (tab === 'stats') return <div className="mailing-workspace">
     {tabs}
     <Feedback result={result} />
@@ -783,7 +888,7 @@ export default function ChatMailingsPage({ SourceImportPanel, apiUrl, openCandid
       </div>
       <div className="mailing-profile-strip">
         <Fold id="mailing-profiles" title="Заготовки запуску" Icon={CalendarClock}>
-          <Profiles Section={Section} request={request} revision={revision} profile={profile} onSelect={select} perform={perform} dirty={dirty} />
+          <Profiles Section={Section} request={request} revision={revision} profile={profile} onSelect={select} perform={perform} dirty={dirty} busy={busy} />
           <Section title="Налаштування профілю">
             <Field label="Назва кампанії"><input className={input} maxLength={120} value={form.name} onChange={e => edit('name', e.target.value)} /></Field>
             <Check label="Кампанію увімкнено" checked={form.enabled} onChange={value => edit('enabled', value)} />
@@ -792,7 +897,7 @@ export default function ChatMailingsPage({ SourceImportPanel, apiUrl, openCandid
             }} />
           </Section>
         </Fold>
-        <ActionButton type="button" className={primary} onClick={save} disabled={busy || !dirty}>Зберегти профіль</ActionButton>
+        <ActionButton type="button" className={primary} onClick={() => save()} disabled={busy || !dirty}>Зберегти профіль</ActionButton>
       </div>
       {(profile || dirty) && <p className="mailing-profile-state">{profile?.name ?? 'Нова заготовка'}{dirty ? ' · Незбережені зміни' : ''}</p>}
     </div>

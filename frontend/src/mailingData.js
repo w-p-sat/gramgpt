@@ -14,6 +14,7 @@ export const json = (method, value = {}) => ({
 
 const profileFields = {
   name: 'Назва кампанії',
+  draft_key: 'Ідентифікатор чернетки',
   account_ids: 'Акаунти',
   account_group_sources: 'Джерела груп акаунтів',
   chat_ids: 'Групи',
@@ -33,7 +34,7 @@ const profileFields = {
 }
 
 const draftFields = new Set([
-  'account_group_sources', 'group_schedule', 'library_materials', 'material_selection',
+  'draft_key', 'account_group_sources', 'group_schedule', 'library_materials', 'material_selection',
   'selected_material_id', 'account_min_interval_minutes',
 ])
 
@@ -155,9 +156,9 @@ export function useData(request, path, revision = 0, poll = 0) {
       const current = ++generation.current
       try {
         const data = await request(path, { signal: controller.signal })
-        if (!controller.signal.aborted && current === generation.current) setResult({ path, data })
+        if (!controller.signal.aborted && current === generation.current) setResult({ path, request, data })
       } catch (error) {
-        if (!controller.signal.aborted && current === generation.current) setResult({ path, error: uiError(error.message) })
+        if (!controller.signal.aborted && current === generation.current) setResult({ path, request, error: uiError(error.message) })
         if (refreshing) throw error
       }
       if (!refreshing && poll && !controller.signal.aborted) setTimeout(load, poll)
@@ -166,7 +167,7 @@ export function useData(request, path, revision = 0, poll = 0) {
     load()
     return () => { controller.abort(); manual.current = null; document.removeEventListener('visibilitychange', visible) }
   }, [path, poll, request, revision])
-  return { ...(path && result.path === path ? result : {}), refresh: () => manual.current?.() }
+  return { ...(path && result.path === path && result.request === request ? result : {}), refresh: () => manual.current?.() }
 }
 
 export const dateLabel = value => value ? new Date(value).toLocaleString('uk-UA') : '—'

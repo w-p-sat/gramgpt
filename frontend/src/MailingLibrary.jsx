@@ -1,7 +1,7 @@
 import { useState } from 'react'
 import ActionButton from './ActionButton'
 import { Field, PanePages } from './MailingControls'
-import { button, grid, input, materialFormats, root } from './mailingData'
+import { button, grid, input, materialFormats, root, route } from './mailingData'
 
 export function MaterialImage({ apiUrl, id, alt }) {
   return id ? <img className="max-h-24 max-w-32 rounded object-contain" loading="lazy"
@@ -36,12 +36,15 @@ export default function MailingLibrary({ apiUrl, form, edit, request, perform, b
   function upload(files, materialId) {
     return perform(async () => {
       const uploaded = []
+      const failures = []
+      const photos = new Set(materials.filter(item => !item.text.trim()).map(item => item.media_id))
       for (const file of files) {
         try {
-          const media = await request(root + '/media', { method: 'POST', body: file })
-          if (media.kind === 'photo') uploaded.push(createMaterial(file.name, '', media.id))
-        } catch {
-          continue
+          const media = await request(route(root + '/media', { library_photo: true }), { method: 'POST', body: file })
+          if (materialId || !photos.has(media.id)) uploaded.push(createMaterial(file.name, '', media.id))
+          photos.add(media.id)
+        } catch (error) {
+          failures.push(`${file.name} — ${error.message}`)
         }
       }
       if (materialId && uploaded.length) {
@@ -50,8 +53,10 @@ export default function MailingLibrary({ apiUrl, form, edit, request, perform, b
       } else {
         append(uploaded)
       }
-      if (uploaded.length < files.length) throw new Error(`Завантажено ${uploaded.length} із ${files.length} зображень.`)
-      return `Завантажено зображень: ${uploaded.length}`
+      if (failures.length) {
+        throw new Error(`Додано ${uploaded.length}, помилок ${failures.length}. ${failures.slice(0, 3).join(' · ')}`)
+      }
+      return uploaded.length ? `Додано зображень — ${uploaded.length}` : 'Ці зображення вже є в бібліотеці.'
     })
   }
 

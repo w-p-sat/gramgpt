@@ -137,7 +137,7 @@ export default function MailingPreparation({ profile, dirty, request, perform, b
       <ActionButton type="button" className={button} disabled={busy} onClick={importLinks}>Додати до кампанії</ActionButton>
     </div>
     <div className="mailing-prep-actions">
-      <ActionButton type="button" className={button + ' mailing-icon-button'} disabled={busy || !profile.account_ids.length} onClick={sync}>
+      <ActionButton type="button" className={button + ' mailing-icon-button'} disabled={busy || !profile.account_ids?.length} onClick={sync}>
         <RefreshCw aria-hidden="true" className="mailing-inline-icon" />Синхронізувати членство акаунтів</ActionButton>
       {pending.length > 0 && <ActionButton type="button" className={button + ' mailing-icon-button'} disabled={busy} onClick={resolve}>
         <Search aria-hidden="true" className="mailing-inline-icon" />Знайти нові групи в Telegram ({pending.length})</ActionButton>}

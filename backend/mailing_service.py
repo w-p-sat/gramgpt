@@ -119,6 +119,7 @@ class MailingOptions(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
 
     name: str = Field(min_length=1, max_length=120)
+    draft_key: str | None = Field(None, pattern=r"^[0-9a-f]{32}$")
     account_ids: list[PositiveID] = Field(default_factory=list, max_length=5000)
     account_group_sources: dict[int, GroupSourceMode] = Field(default_factory=dict, max_length=5000)
     library_materials: list[LibraryMaterial] = Field(default_factory=list)

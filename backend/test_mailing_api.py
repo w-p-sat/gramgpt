@@ -34,11 +34,11 @@ ROOT = "/api/chat-mailings"
 CHAT = -10021
 
 
-def png_fixture():
+def png_fixture(pixel=b"\xff\xff\xff"):
     def chunk(tag, data):
         return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data))
     return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0))
-            + chunk(b"IDAT", zlib.compress(b"\x00\xff\xff\xff")) + chunk(b"IEND", b""))
+            + chunk(b"IDAT", zlib.compress(b"\x00" + pixel)) + chunk(b"IEND", b""))
 
 
 def mp4_fixture():
@@ -48,6 +48,30 @@ def mp4_fixture():
 
 
 class MailingAPITests(unittest.IsolatedAsyncioTestCase):
+    async def test_draft_retries_and_concurrent_revision_are_safe(self):
+        async with self.backend() as (client, _):
+            payload = {"name": "Чернетка", "draft_key": "b" * 32}
+            first = await self.request(client, "POST", "/profiles", 201, json=payload)
+            path = f"/profiles/{first['id']}"
+            second = await self.request(client, "PUT", path, params={"revision": first["revision"]},
+                                        json={"name": "Оновлена чернетка"})
+            retry = await self.request(client, "POST", "/profiles", 201, json=payload)
+            self.assertEqual((retry["id"], retry["name"], retry["revision"]),
+                             (first["id"], second["name"], second["revision"]))
+            await self.request(client, "PUT", path, 409, params={"revision": first["revision"]}, json=payload)
+            self.assertEqual(len(await self.request(client, "GET", "/profiles")), 1)
+
+    async def test_library_photo_reuses_file_without_using_storage_twice(self):
+        async with self.backend() as (client, _):
+            image = png_fixture()
+            await self.request(client, "PUT", "/storage", json={"max_bytes": len(image)})
+            params = {"library_photo": True}
+            first = await self.request(client, "POST", "/media", 201, params=params, content=image)
+            again = await self.request(client, "POST", "/media", 201, params=params, content=image)
+            self.assertEqual(first["id"], again["id"])
+            await self.request(client, "POST", "/media", 422, params=params, content=mp4_fixture())
+            self.assertEqual((await self.request(client, "GET", "/storage"))["used_bytes"], len(image))
+
     async def test_roleless_account_can_be_saved_and_simulated_for_approved_source(self):
         async with self.backend() as (client, _):
             await self.seed(client)

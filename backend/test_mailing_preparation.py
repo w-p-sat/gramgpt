@@ -168,6 +168,10 @@ class MailingPreparationTests(unittest.IsolatedAsyncioTestCase):
                 "scope": "memberships", "account_ids": 2,
             })
             self.assertEqual([group["telegram_chat_id"] for group in catalog], [A])
+            large_catalog = await self.request(client, "POST", "/sources/memberships", json={
+                "account_ids": list(range(2, 502)),
+            })
+            self.assertEqual([group["telegram_chat_id"] for group in large_catalog], [A])
             completed = await self.request(client, "PUT", path, json=self.profile_body(
                 **draft_fields, chat_ids=[A],
             ))

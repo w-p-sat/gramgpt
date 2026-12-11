@@ -326,10 +326,10 @@ def pair_state(member, prep):
     return state, posting, checking
 
 
-async def preparation_view(db, chat_accounts, now, campaigns=None):
+async def preparation_view(db, chat_accounts, now, campaigns=None, *, selected_accounts=()):
     """chat_accounts: {chat_id: [account_id, ...]} у потрібному порядку. Повертає список станів груп."""
     chat_ids = list(chat_accounts)
-    account_ids = sorted({account for accounts in chat_accounts.values() for account in accounts})
+    account_ids = sorted(set(selected_accounts).union(account for accounts in chat_accounts.values() for account in accounts))
     chats = {}
     for part in chunks(chat_ids):
         chats.update({row.telegram_chat_id: row for row in await db.scalars(
@@ -779,7 +779,7 @@ def add_preparation_routes(router, DB, *, required, save_profile, profile_data):
                       or (sources[account] != "existing" and chat_id in imported)}
             for chat_id, accounts in chat_accounts.items()
         }
-        groups, context = await preparation_view(db, chat_accounts, now)
+        groups, context = await preparation_view(db, chat_accounts, now, selected_accounts=options.account_ids)
         plan_joins(groups, list(options.account_ids), context["issues"], context["join_blocks"],
                    options.max_groups_per_account, join_sources=join_sources)
         references = [{"reference": item.reference, "status": item.status, "reason": item.reason,

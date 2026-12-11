@@ -133,7 +133,7 @@ async def media_usage(db) -> tuple[int, int]:
     return used, row.max_bytes if row else DEFAULT_STORAGE
 
 
-async def upload_media(db, request) -> MailingMedia:
+async def upload_media(db, request, *, library_photo=False) -> MailingMedia:
     if _upload_lock.locked():
         raise HTTPException(409, "Інше вкладення вже завантажується")
     async with _upload_lock:
@@ -156,11 +156,21 @@ async def upload_media(db, request) -> MailingMedia:
                 kind, suffix = await asyncio.to_thread(validate_media, partial)
             except ValueError:
                 raise HTTPException(422, "Підтримуються PNG, JPEG, MP4, PDF і статичні WebP-стікери") from None
+            if library_photo and kind != "photo":
+                raise HTTPException(422, "Бібліотека підтримує зображення PNG і JPEG")
+            checksum = digest.hexdigest()
             await write_transaction(db)
+            if library_photo:
+                matches = await db.scalars(select(MailingMedia).where(
+                    MailingMedia.kind == "photo", MailingMedia.sha256 == checksum,
+                ).order_by(MailingMedia.uploaded_at, MailingMedia.id))
+                for existing in matches:
+                    if await asyncio.to_thread(available_media, existing):
+                        return existing
             used, maximum = await media_usage(db)
             if used + size > maximum:
                 raise HTTPException(409, "Вичерпано ліміт локального медіасховища")
-            row = MailingMedia(id=identity, kind=kind, suffix=suffix, sha256=digest.hexdigest(),
+            row = MailingMedia(id=identity, kind=kind, suffix=suffix, sha256=checksum,
                                size=size, uploaded_at=utc_now())
             destination = media_path(row)
             partial.replace(destination)
