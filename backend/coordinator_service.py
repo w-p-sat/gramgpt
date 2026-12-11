@@ -27,7 +27,7 @@ from models import (
 )
 from publication_rules import current_publication
 from mailing_rules import (
-    MailingMaterialError, finish_mailing_runs, mailing_account_allowed, mailing_dispatch_allowed,
+    MailingMaterialError, finish_mailing_runs, mailing_account_allowed, mailing_account_pace, mailing_dispatch_allowed,
     mailing_plan_current, mailing_task_capacity,
 )
 from mailing_models import MailingRun, MailingSlot
@@ -349,6 +349,7 @@ class AccountCoordinator:
                 ),
                 or_(CoordinatorTask.task_type != "parser_read", eligible_for_parser_task(CoordinatorTask, TelegramAccount)),
                 or_(CoordinatorTask.task_type != "publication", mailing_account_allowed(now)),
+                or_(CoordinatorTask.task_type != "publication", mailing_account_pace(now)),
             )
             .correlate(CoordinatorTask)
             .order_by(account_task_load(TelegramAccount.id, ("pending", "running")),

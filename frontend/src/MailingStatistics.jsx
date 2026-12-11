@@ -1,9 +1,10 @@
 import ActionButton from './ActionButton'
 import { useState } from 'react'
 import { Download, RotateCcw, Upload } from 'lucide-react'
-import { button, input, root, route, json, useData, errors, dateLabel, preparationStates, membershipStates } from './mailingData'
+import { button, input, root, route, json, useData, errors, dateLabel, preparationStates, membershipStates, materialFormats } from './mailingData'
 import { Field, Feedback, PanePages } from './MailingControls'
 import { MembershipList, PreparationMetrics } from './MailingPreparation'
+import { MaterialImage } from './MailingLibrary'
 
 const size = 25
 const publicationStates = {
@@ -95,7 +96,7 @@ function Selector({ checked, onChange, label }) {
 
 const checkable = ['published', 'sent', 'unverifiable', 'moderation', 'absent']
 
-function Publications({ result, selected, toggle, filters, setSort, request, perform, busy }) {
+function Publications({ apiUrl, result, selected, toggle, filters, setSort, request, perform, busy }) {
   function verify(row) {
     if (!window.confirm('Перевірити в Telegram наявність цього повідомлення? Якщо його немає, видалення буде підтверджено.')) return
     return perform(async () => {
@@ -113,7 +114,7 @@ function Publications({ result, selected, toggle, filters, setSort, request, per
           onChange={value => toggle(rows.map(row => row.chat_id), value)} /></th>
         <th>{header('Група', 'title')}</th><th>{header('Кампанія', 'campaign')}</th><th>{header('Акаунт', 'account')}</th>
         <th>{header('Дата й час', 'date')}</th><th>{header('Статус', 'state')}</th><th>Причина</th><th>ID повідомлення</th>
-        <th>{header('Категорія', 'category')}</th>
+        <th>{header('Категорія', 'category')}</th><th>Матеріал</th><th>Перегляди / реакції / відповіді</th>
       </tr></thead>
       <tbody>{rows.map(row => <tr key={row.plan_id ?? `${row.run_id}:${row.chat_id}`}>
         <td><Selector label={`Вибрати ${row.title ?? row.chat_id}`} checked={selected.includes(row.chat_id)} onChange={value => toggle([row.chat_id], value)} /></td>
@@ -126,15 +127,61 @@ function Publications({ result, selected, toggle, filters, setSort, request, per
           {row.checked_at && <small className="block text-gray-400">Перевірено {dateLabel(row.checked_at)}</small>}</td>
         <td className={`mailing-state-${row.state}`}>{publicationStates[row.state] ?? row.state}</td>
         <td>{reason(row.reason)}</td>
-        <td>{row.telegram_message_id ?? '—'}
+        <td>{row.message_link ? <a className="mailing-link" href={row.message_link} target="_blank" rel="noreferrer">
+          {row.telegram_message_id}</a> : row.telegram_message_id ?? '—'}
           {checkable.includes(row.state) && !row.dry_run && row.telegram_message_id &&
             <ActionButton type="button" className={button + ' mailing-icon-button'} disabled={busy} onClick={() => verify(row)}>
               Підтвердити видалення</ActionButton>}</td>
         <td>{groupCategories[row.category] ?? '—'}</td>
+        <td>{row.material_id ? <>
+          <MaterialImage apiUrl={apiUrl} id={row.media_id} alt="Зображення матеріалу" />
+          <small>{row.material_id}</small><div>{materialFormats[row.material_format]}</div>
+        </> : '—'}</td>
+        <td>{[row.views, row.reactions, row.replies].map(value => value ?? 'Недоступно').join(' / ')}</td>
       </tr>)}</tbody>
     </table>
     {result.data && !rows.length && <p className="py-3 text-sm text-gray-400">Публікацій за цими умовами немає.</p>}
   </div>
+}
+
+const materialMetrics = {
+  planned: 'Заплановано', successful: 'Успішні', failed: 'Невдалі', deleted: 'Видалення',
+  views: 'Перегляди', reactions: 'Реакції', replies: 'Відповіді', clicks: 'Переходи', leads: 'Ліди',
+}
+
+function MaterialPerformance({ apiUrl, request, revision, campaigns }) {
+  const [sort, setSort] = useState('successful')
+  const [profile, setProfile] = useState('')
+  const [page, setPage] = useState(0)
+  const result = useData(request, route(`${root}/stats/materials`,
+    { sort, profile_id: profile, limit: size, offset: page * size }), revision)
+  return <>
+    <div className="mailing-stats-filters">
+      <Field label="Кампанія"><select className={input} value={profile}
+        onChange={event => { setProfile(event.target.value); setPage(0) }}>
+        <option value="">Усі кампанії</option>
+        {campaigns?.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}
+      </select></Field>
+      <Field label="Сортувати за"><select className={input} value={sort}
+        onChange={event => { setSort(event.target.value); setPage(0) }}>
+        {Object.entries(materialMetrics).slice(0, 7).map(([key, title]) => <option key={key} value={key}>{title}</option>)}
+      </select></Field>
+    </div>
+    <Feedback result={result} />
+    <div className="overflow-x-auto"><table className="mailing-stats-table">
+      <thead><tr><th>Матеріал</th><th>Групи</th><th>Акаунти</th>
+        {Object.values(materialMetrics).map(title => <th key={title}>{title}</th>)}</tr></thead>
+      <tbody>{result.data?.map(item => <tr key={item.material_id}>
+        <td><strong>{item.name}</strong><small className="block">{item.material_id}</small>
+          <MaterialImage apiUrl={apiUrl} id={item.media_id} alt={item.name} />
+          <div className="max-w-72 whitespace-pre-wrap break-words">{item.body}</div></td>
+        <td>{item.groups.join(', ') || '—'}</td><td>{item.accounts.join(', ') || '—'}</td>
+        {Object.keys(materialMetrics).map(metric => <td key={metric}>{item[metric] ?? 'Недоступно'}</td>)}
+      </tr>)}</tbody>
+    </table></div>
+    {result.data?.length === 0 && <p className="py-3 text-sm text-gray-400">Історія використання матеріалів порожня.</p>}
+    <PanePages page={page} size={size} length={result.data?.length ?? 0} onPage={setPage} />
+  </>
 }
 
 function Preparation({ apiUrl, request, revision, accounts, profiles, format }) {
@@ -274,12 +321,16 @@ function Groups({ request, revision, perform, busy, selected, toggle }) {
 
 export default function MailingStatistics({ apiUrl, request, revision, perform, busy, onImport }) {
   const [view, setView] = useState('publications')
-  const [filters, setFilters] = useState({ q: '', state: '', category: '', account_id: '', profile_id: '', date_from: '', date_until: '', sort: 'date', order: 'desc' })
+  const [filters, setFilters] = useState({ q: '', state: '', category: '', account_id: '', profile_id: '', chat_id: '',
+    material_id: '', material_format: '', date_from: '', date_until: '', sort: 'date', order: 'desc' })
   const [page, setPage] = useState(0)
   const [selected, setSelected] = useState([])
   const [format, setFormat] = useState('csv')
   const iso = value => value ? new Date(value).toISOString() : ''
   const scope = { q: filters.q, category: filters.category, account_id: filters.account_id, profile_id: filters.profile_id,
+    chat_id: /^-[1-9]\d*$/.test(filters.chat_id) ? filters.chat_id : '',
+    material_id: filters.material_id.length === 32 ? filters.material_id : '',
+    material_format: filters.material_format,
     date_from: iso(filters.date_from), date_until: iso(filters.date_until) }
   const summary = useData(request, route(root + '/stats/summary', scope), revision, 5000)
   const publications = useData(request, route(root + '/stats/publications', {
@@ -319,7 +370,7 @@ export default function MailingStatistics({ apiUrl, request, revision, perform, 
     <section className="mailing-card">
       <div className="mailing-card-body">
         <div className="mailing-segments" role="tablist" aria-label="Розділ статистики">
-          {[['publications', 'Публікації'], ['groups', 'Категорії груп'], ['preparation', 'Підготовка груп']].map(([key, label]) => <button key={key} type="button" role="tab"
+          {[['publications', 'Публікації'], ['materials', 'Ефективність матеріалів'], ['groups', 'Категорії груп'], ['preparation', 'Підготовка груп']].map(([key, label]) => <button key={key} type="button" role="tab"
             className={button} aria-selected={view === key} aria-pressed={view === key} onClick={() => setView(key)}>{label}</button>)}
         </div>
         {view === 'publications' ? <>
@@ -344,13 +395,23 @@ export default function MailingStatistics({ apiUrl, request, revision, perform, 
             </select></Field>
             <Field label="Від"><input className={input} type="datetime-local" value={filters.date_from} onChange={e => filter('date_from', e.target.value)} /></Field>
             <Field label="До"><input className={input} type="datetime-local" value={filters.date_until} onChange={e => filter('date_until', e.target.value)} /></Field>
+            <Field label="ID матеріалу"><input className={input} maxLength={32} value={filters.material_id}
+              onChange={e => filter('material_id', e.target.value.toLowerCase().replace(/[^0-9a-f]/g, ''))} /></Field>
+            <Field label="Формат матеріалу"><select className={input} value={filters.material_format}
+              onChange={e => filter('material_format', e.target.value)}>
+              <option value="">Усі формати</option>
+              {Object.entries(materialFormats).map(([id, title]) => <option key={id} value={id}>{title}</option>)}
+            </select></Field>
+            <Field label="ID групи"><input className={input} value={filters.chat_id}
+              onChange={e => filter('chat_id', e.target.value)} /></Field>
           </div>
           <Feedback result={publications} />
-          <Publications result={publications} selected={selected} toggle={toggle} filters={filters} setSort={setSort}
+          <Publications apiUrl={apiUrl} result={publications} selected={selected} toggle={toggle} filters={filters} setSort={setSort}
             request={request} perform={perform} busy={busy} />
           <PanePages page={page} size={size} length={publications.data?.rows.length ?? 0} onPage={setPage} />
           {publications.data && <p className="mailing-state">Записів {publications.data.total}</p>}
-        </> : view === 'groups' ? <Groups request={request} revision={revision} perform={perform} busy={busy} selected={selected} toggle={toggle} />
+        </> : view === 'materials' ? <MaterialPerformance apiUrl={apiUrl} request={request} revision={revision} campaigns={profiles.data} />
+          : view === 'groups' ? <Groups request={request} revision={revision} perform={perform} busy={busy} selected={selected} toggle={toggle} />
           : <Preparation apiUrl={apiUrl} request={request} revision={revision} accounts={accounts.data} profiles={profiles.data} format={format} />}
       </div>
     </section>

@@ -459,7 +459,7 @@ async def publish_recruiting_announcement(phone: str, chat_id: int, text: str, c
 
 
 @guarded_telegram_read
-async def recruiting_publication_is_missing(phone: str, chat_id: int, message_id: int) -> bool:
+async def recruiting_publication_is_missing(phone: str, chat_id: int, message_id: int, *, metrics=None) -> bool:
     client = TelegramClient(
         str(get_session_path(phone)), TELEGRAM_API_ID, TELEGRAM_API_HASH,
         receive_updates=False, flood_sleep_threshold=0, request_retries=0,
@@ -475,7 +475,15 @@ async def recruiting_publication_is_missing(phone: str, chat_id: int, message_id
         message = await client.get_messages(entity, ids=message_id)
         if message is not None and message.id != message_id:
             raise DialogSyncError("unavailable")
-        return message is None or isinstance(message, MessageEmpty)
+        missing = message is None or isinstance(message, MessageEmpty)
+        if metrics is not None and not missing:
+            reactions = getattr(getattr(message, "reactions", None), "results", None)
+            metrics.update(
+                views=getattr(message, "views", None),
+                reactions=sum(item.count for item in reactions) if reactions is not None else None,
+                replies=getattr(getattr(message, "replies", None), "replies", None),
+            )
+        return missing
     finally:
         await client.disconnect()
 

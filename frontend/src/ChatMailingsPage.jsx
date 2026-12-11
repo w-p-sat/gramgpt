@@ -10,16 +10,18 @@ import { Media, Sources } from './MailingEditor'
 import { Counts, History, RunJournal, TaskTable } from './MailingHistory'
 import MailingExclusions from './MailingExclusions'
 import MailingStatistics from './MailingStatistics'
+import MailingLibrary from './MailingLibrary'
 import MailingPreparation from './MailingPreparation'
 import './chatMailings.css'
 
 const size = 20
 const active = ['running', 'paused']
 const defaultProfile = {
-  name: '', account_ids: [], chat_ids: [], vacancy_id: '', template_id: '', chat_templates: [], media_id: null,
+  name: '', account_ids: [], account_group_sources: {}, chat_ids: [], vacancy_id: '', template_id: '', chat_templates: [], media_id: null,
   extra_materials: [], text_format: 'plain',
-  scheduled_at: '', hours: null, grace_minutes: 30, enabled: false, dry_run: true,
-  min_interval_minutes: 1, max_publications: 100, task_concurrency: 8,
+  scheduled_at: '', group_schedule: {}, hours: null, grace_minutes: 30, enabled: false, dry_run: true,
+  library_materials: [], material_selection: 'legacy', selected_material_id: null,
+  min_interval_minutes: 1, account_min_interval_minutes: 0, max_publications: 100, task_concurrency: 8,
   max_groups_per_account: '', daily_posts_per_account: '',
   skip_noncritical_errors: false,
   dialogue: { mode: 'off', text: '', preset: 'recruiter', custom_preset_id: null, instruction: '' },
@@ -53,16 +55,68 @@ const optionalNumber = value => value === '' || value == null ? null : Number(va
 function profilePayload(form) {
   if (!form.name.trim() || !form.account_ids.length || !form.chat_ids.length || !form.vacancy_id || !form.template_id || !form.scheduled_at) return null
   if (form.extra_materials.some(item => !item.chat_id || !item.template_id || !item.vacancy_id || !item.scheduled_at)) return null
-  if ([form.scheduled_at, ...form.extra_materials.map(item => item.scheduled_at)]
+  if ([form.scheduled_at, ...Object.values(form.group_schedule), ...form.extra_materials.map(item => item.scheduled_at)]
     .some(value => !Number.isFinite(Date.parse(value)))) return null
   return {
     ...form, scheduled_at: new Date(form.scheduled_at).toISOString(), grace_minutes: Number(form.grace_minutes),
     min_interval_minutes: Number(form.min_interval_minutes), max_publications: Number(form.max_publications),
+    account_min_interval_minutes: Number(form.account_min_interval_minutes),
+    group_schedule: Object.fromEntries(Object.entries(form.group_schedule)
+      .map(([id, value]) => [id, new Date(value).toISOString()])),
     task_concurrency: Number(form.task_concurrency),
     max_groups_per_account: optionalNumber(form.max_groups_per_account),
     daily_posts_per_account: optionalNumber(form.daily_posts_per_account),
     extra_materials: form.extra_materials.map(item => ({ ...item, scheduled_at: new Date(item.scheduled_at).toISOString() })),
   }
+}
+
+const groupSourceModes = {
+  existing: 'Наявні групи акаунта',
+  imported: 'Імпорт списку груп',
+  combined: 'Комбінований режим',
+}
+
+function AccountGroupSources({ ids, accounts, modes, onChange }) {
+  const [checked, setChecked] = useState([])
+  const [mode, setMode] = useState('existing')
+  const [page, setPage] = useState(0)
+  const marked = new Set(checked)
+  const names = new Map(accounts.map(account => [account.id, account.name]))
+  const selected = ids.filter(id => marked.has(id))
+  const pageSize = 25
+  const pageIndex = Math.min(page, Math.max(0, Math.ceil(ids.length / pageSize) - 1))
+  const visible = ids.slice(pageIndex * pageSize, (pageIndex + 1) * pageSize)
+  return <div className="space-y-2">
+    <p className="text-sm text-gray-400">Виберіть групи кампанії нижче. Синхронізація в «Підготовці груп» оновлює членство. Дозвіл на публікації погоджується окремо.</p>
+    <div className="flex flex-wrap items-end gap-2">
+      <Field label="Режим для позначених акаунтів"><select className={input} value={mode} onChange={event => setMode(event.target.value)}>
+        {Object.entries(groupSourceModes).map(([key, label]) => <option key={key} value={key}>{label}</option>)}
+      </select></Field>
+      <ActionButton type="button" className={button} disabled={!selected.length}
+        onClick={() => onChange({ ...modes, ...Object.fromEntries(selected.map(id => [id, mode])) })}>Застосувати до позначених</ActionButton>
+      <ActionButton type="button" className={button} disabled={!ids.length}
+        onClick={() => setChecked(selected.length === ids.length ? [] : ids)}>
+        {selected.length === ids.length ? 'Зняти всі позначки' : 'Позначити всі'}
+      </ActionButton>
+    </div>
+    <div className="max-h-64 space-y-2 overflow-auto">
+      {visible.map(id => <div key={id} className={grid}>
+        <Check label={names.get(id) ?? `Акаунт ${id}`}
+          checked={marked.has(id)} onChange={value => setChecked(current => value ? [...current, id] : current.filter(item => item !== id))} />
+        <select className={input} aria-label={`Джерело груп акаунта ${id}`} value={modes[id] ?? ''}
+          onChange={event => {
+            const next = { ...modes }
+            if (event.target.value) next[id] = event.target.value
+            else delete next[id]
+            onChange(next)
+          }}>
+          <option value="">Поточний список кампанії</option>
+          {Object.entries(groupSourceModes).map(([key, label]) => <option key={key} value={key}>{label}</option>)}
+        </select>
+      </div>)}
+    </div>
+    <PanePages page={pageIndex} size={pageSize} length={visible.length} onPage={setPage} />
+  </div>
 }
 
 function Profiles({ Section, request, revision, profile, onSelect, perform, dirty }) {
@@ -232,6 +286,7 @@ function Preview({ value, accounts, apiUrl }) {
     <ul className="max-h-64 space-y-2 overflow-auto">
       {value.sources?.map(source => <li key={source.material_token ?? `${source.chat_id}:${source.vacancy_id}`} className="border-t border-white/10 pt-2 text-sm">
         <strong>{source.title ?? source.chat_id}</strong>
+        {source.library_material && <small className="ml-2 text-gray-400">{source.library_material.name} · {source.library_material.id}</small>}
         {source.scheduled_at && <small className="ml-2 text-gray-400">{dateLabel(source.scheduled_at)}</small>}
         {value.sources.length > 1 && <FormattedText source={source} />}
         {value.sources.length > 1 && <AttachmentPreview media={source.media} apiUrl={apiUrl} />}
@@ -472,7 +527,7 @@ function EditorPreview({ profile, form, chats, request, dirty, accounts, apiUrl,
   const [refresh, setRefresh] = useState(0)
   const chosen = form.chat_ids.includes(Number(chat)) ? chat : ''
   const payload = dirty || !profile ? JSON.stringify(profilePayload(form)) : null
-  const endpoint = chosen && (payload && payload !== 'null' ? route(root + '/preview', { chat_id: chosen })
+  const endpoint = chosen && (payload && payload !== 'null' ? route(root + '/preview', { chat_id: chosen, profile_id: profile?.id })
     : (!dirty && profile ? route(`${root}/profiles/${profile.id}/preview`, { chat_id: chosen }) : null))
   const key = `${endpoint}:${payload}:${refresh}:${revision}`
   useEffect(() => {
@@ -633,6 +688,8 @@ export default function ChatMailingsPage({ SourceImportPanel, apiUrl, openCandid
     setProfile(row)
     setForm(row ? { ...Object.fromEntries(Object.keys(defaultProfile).map(key => [key, row[key] ?? defaultProfile[key]])),
       scheduled_at: localTime(row.scheduled_at),
+      group_schedule: Object.fromEntries(Object.entries(row.group_schedule ?? {})
+        .map(([id, value]) => [id, localTime(value)])),
       extra_materials: (row.extra_materials ?? []).map(item => ({ ...item, scheduled_at: localTime(item.scheduled_at) })),
     } : defaultProfile)
     setDirty(false)
@@ -640,7 +697,11 @@ export default function ChatMailingsPage({ SourceImportPanel, apiUrl, openCandid
   function edit(key, value) {
     setForm(current => ({
       ...current, [key]: value,
+      ...(key === 'account_ids' && { account_group_sources: Object.fromEntries(Object.entries(current.account_group_sources)
+        .filter(([id]) => value.includes(Number(id)))) }),
       ...(key === 'chat_ids' && { chat_templates: current.chat_templates.filter(item => value.includes(item.chat_id)) }),
+      ...(key === 'chat_ids' && { group_schedule: Object.fromEntries(Object.entries(current.group_schedule)
+        .filter(([id]) => value.includes(Number(id)))) }),
       ...(key === 'chat_ids' && { extra_materials: current.extra_materials.filter(item => !item.chat_id || value.includes(item.chat_id)) }),
     }))
     setDirty(true)
@@ -753,7 +814,10 @@ export default function ChatMailingsPage({ SourceImportPanel, apiUrl, openCandid
     </Fold>
     <div className="mailing-columns">
       <div className="mailing-stack">
-    <Fold id="mailing-sources" title={<>Групи <span className="mailing-count">{form.chat_ids.length}</span></>} Icon={Hash} defaultOpen><Feedback result={chats} /><Feedback result={selectedChats} /><Sources
+    <Fold id="mailing-sources" title={<>Джерела груп <span className="mailing-count">{form.chat_ids.length}</span></>} Icon={Hash} defaultOpen>
+      <AccountGroupSources ids={form.account_ids} accounts={recruiters} modes={form.account_group_sources}
+        onChange={modes => edit('account_group_sources', modes)} />
+      <Feedback result={chats} /><Feedback result={selectedChats} /><Sources
       chats={catalog} accountIds={form.account_ids} selected={form.chat_ids}
       setSelected={ids => edit('chat_ids', ids)} request={request} perform={perform} revision={revision} SourceImportPanel={SourceImportPanel}
       mediaKind={media.data?.kind} vacancyId={form.vacancy_id} /></Fold>
@@ -780,6 +844,7 @@ export default function ChatMailingsPage({ SourceImportPanel, apiUrl, openCandid
       </div>
       <div className="mailing-stack">
     <Fold id="mailing-editor" title="Повідомлення" Icon={SlidersHorizontal} defaultOpen>
+      <MailingLibrary apiUrl={apiUrl} form={form} edit={edit} request={request} perform={perform} busy={busy} />
       <h3 className="mailing-subheading">Перше повідомлення</h3>
       <Templates request={request} perform={perform} revision={revision} selected={form.template_id}
         onSelect={id => edit('template_id', id)} vacancyId={form.vacancy_id} busy={busy}
@@ -809,8 +874,12 @@ export default function ChatMailingsPage({ SourceImportPanel, apiUrl, openCandid
       <div className="mailing-columns">
       <Section title="Темп і ліміти">
         <p className="text-sm text-gray-300">У черзі {status?.tasks?.pending ?? '—'} · У роботі {status?.tasks?.running ?? '—'}</p>
-        <Field label="Мінімальний інтервал профілю у хвилинах"><input className={input} type="number" min="1" max="10080"
+        <Field label="Мінімальний інтервал в одній групі, хв"><input className={input} type="number" min="1" max="10080"
           value={form.min_interval_minutes} onChange={e => edit('min_interval_minutes', e.target.value)} /></Field>
+        <Field label="Мінімальний інтервал одного акаунта між різними групами, хв (0 — вимкнено)">
+          <input className={input} type="number" min="0" max="10080"
+            value={form.account_min_interval_minutes} onChange={e => edit('account_min_interval_minutes', e.target.value)} />
+        </Field>
         <Field label="Максимум погоджених публікацій"><input className={input} type="number" min="1" max="100"
           value={form.max_publications} onChange={e => edit('max_publications', e.target.value)} /></Field>
         <Field label="Максимум одночасних завдань профілю"><input className={input} type="number" min="1" max="8"
@@ -827,6 +896,19 @@ export default function ChatMailingsPage({ SourceImportPanel, apiUrl, openCandid
           <Field label="Допустиме запізнення у хвилинах"><input className={input} type="number" min="1" max="120" value={form.grace_minutes} onChange={e => edit('grace_minutes', e.target.value)} /></Field>
         </div>
         <Hours title="Робочий графік кампанії" value={form.hours} onChange={value => edit('hours', value)} />
+        {!!form.chat_ids.length && <details className="mailing-subpanel">
+          <summary>Окремий час публікації для груп</summary>
+          <p className="text-sm text-gray-400">Порожнє поле використовує погоджений час кампанії.</p>
+          <div className={grid}>{form.chat_ids.map(id => <Field key={id}
+            label={catalog.find(chat => chat.telegram_chat_id === id)?.title ?? String(id)}>
+            <input className={input} type="datetime-local" value={form.group_schedule[id] ?? ''} onChange={event => {
+              const schedule = { ...form.group_schedule }
+              if (event.target.value) schedule[id] = event.target.value
+              else delete schedule[id]
+              edit('group_schedule', schedule)
+            }} />
+          </Field>)}</div>
+        </details>}
       </Section>
       </div>
       <details className="mailing-subpanel">

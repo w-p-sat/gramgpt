@@ -244,6 +244,127 @@ class MailingAPITests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(result["template_id"], self.template)
             self.sender.assert_not_awaited()
 
+    async def test_account_interval_uses_group_times_for_assigned_account(self):
+        async with self.backend() as (client, _):
+            await self.seed(client)
+            other_chat = -1234567
+            now = self.aware_now()
+            async with self.sessions() as db:
+                db.add(TelegramChat(telegram_chat_id=other_chat, title="Second group",
+                                    chat_type="supergroup", observed_at=now.replace(tzinfo=None)))
+                await db.flush()
+                db.add(TelegramAccountChat(account_id=2, telegram_chat_id=other_chat, active=True,
+                                           rights={"can_read": True, "can_send_text": True},
+                                           last_seen_at=now.replace(tzinfo=None)))
+                await db.commit()
+            policy = await self.request(client, "PUT", f"/publication-sources/{other_chat}",
+                                        base="/api", json=self.policy_data)
+            await self.request(client, "PUT", f"/sources/{other_chat}/approval", json={
+                "enabled": True, "rules_reviewed_at": policy["updated_at"],
+            })
+            first = now + timedelta(minutes=10)
+            options = {"chat_ids": [CHAT, other_chat], "account_min_interval_minutes": 5,
+                       "scheduled_at": first.isoformat()}
+            for gap, eligible in ((4, False), (5, True)):
+                with self.subTest(gap=gap):
+                    second = first + timedelta(minutes=gap)
+                    profile = await self.profile(client, **options, group_schedule={str(other_chat): second.isoformat()})
+                    preview = await self.request(client, "POST", f"/profiles/{profile['id']}/simulate")
+                    self.assertEqual(preview["eligible"], eligible, preview)
+                    target = next(item for item in preview["sources"] if item["chat_id"] == other_chat)
+                    self.assertEqual(target["assigned_account_id"], 2)
+                    self.assertEqual("account_minimum_interval" in target["errors"], not eligible)
+            for mode, numbers in (("ordered", (1, 2)), ("ab", (3, 4))):
+                materials = [{"id": f"{number:032x}", "name": f"Варіант {number}", "text": f"Текст {number}"}
+                             for number in numbers]
+                profile = await self.profile(client, chat_ids=[CHAT, other_chat], library_materials=materials,
+                                             material_selection=mode)
+                path = f"/profiles/{profile['id']}/simulate"
+                first_view = await self.request(client, "POST", path)
+                second_view = await self.request(client, "POST", path)
+                self.assertEqual(first_view["approval_token"], second_view["approval_token"])
+                self.assertTrue(first_view["eligible"])
+                assigned = [target["library_material"]["id"] for target in first_view["sources"]]
+                self.assertTrue(set(assigned).issubset({item["id"] for item in materials}))
+                if mode == "ordered":
+                    self.assertEqual(assigned, [item["id"] for item in materials])
+            self.sender.assert_not_awaited()
+            self.sender.side_effect = None
+            self.sender.return_value = 42
+            runs = []
+            for chat_id, when in ((CHAT, first), (other_chat, first + timedelta(minutes=6))):
+                profile = await self.profile(client, chat_ids=[chat_id], account_min_interval_minutes=5,
+                                             enabled=True, dry_run=False, scheduled_at=when.isoformat())
+                preview = await self.request(client, "POST", f"/profiles/{profile['id']}/simulate")
+                runs.append(await self.start(client, profile, confirm_publish=True, confirm_recruiters=True,
+                                             approval_token=preview["approval_token"]))
+            await self.make_due(runs[0]["id"])
+            await self.request(client, "POST", "/coordinator/start", base="/api")
+            await self.await_state(client, runs[0], "published")
+            await self.make_due(runs[1]["id"])
+            await asyncio.sleep(0.35)
+            waiting = await self.request(client, "GET", f"/runs/{runs[1]['id']}")
+            self.assertEqual(waiting["counts"], {"planned": 1})
+            self.sender.assert_awaited_once()
+            async with self.sessions() as db:
+                await db.execute(update(PublicationPlan).where(PublicationPlan.chat_id == CHAT).values(
+                    finished_at=self.aware_now().replace(tzinfo=None) - timedelta(minutes=6),
+                ))
+                await db.commit()
+            await self.await_state(client, runs[1], "published")
+            self.assertEqual(self.sender.await_count, 2)
+
+    async def test_library_photo_stays_linked_to_publication_and_exports(self):
+        image = png_fixture()
+        material_id = "1" * 32
+        async with self.backend() as (client, _):
+            await self.seed(client)
+            uploaded = await self.request(client, "POST", "/media", 201, content=image)
+            materials = [{"id": material_id, "name": "Фото", "media_id": uploaded["id"]}]
+            materials.extend({"id": f"{number:032x}", "name": f"Текст {number}", "text": "Матеріал"}
+                             for number in range(105))
+
+            async def send(phone, chat_id, text, can_send, *, attachment, media_kind):
+                self.assertEqual((chat_id, text, media_kind), (CHAT, "", "photo"))
+                self.assertEqual(attachment.read_bytes(), image)
+                self.assertTrue(await can_send())
+                return 42
+
+            self.sender.side_effect = send
+            profile, run = await self.live(client, library_materials=materials,
+                                           material_selection="single", selected_material_id=material_id)
+            reopened = await self.request(client, "GET", f"/profiles/{profile['id']}")
+            self.assertEqual(len(reopened["library_materials"]), 106)
+            planned = await self.request(client, "GET", "/stats/publications", params={
+                "material_id": material_id, "account_id": 2, "state": "planned",
+            })
+            self.assertEqual(planned["total"], 1)
+            await self.request(client, "POST", "/coordinator/start", base="/api")
+            await self.await_state(client, run, "published")
+            rows = await self.request(client, "GET", "/stats/publications", params={"material_id": material_id})
+            self.assertEqual(rows["total"], 1)
+            row = rows["rows"][0]
+            self.assertEqual((row["material_format"], row["media_id"]), ("photo", uploaded["id"]))
+            self.assertTrue(row["message_link"].endswith("/42"))
+            self.assertIsNone(row["views"])
+            stats = await self.request(client, "GET", "/stats/materials", params={"sort": "views"})
+            self.assertEqual((stats[0]["material_id"], stats[0]["successful"], stats[0]["groups"]),
+                             (material_id, 1, [CHAT]))
+            for kind in ("csv", "xlsx"):
+                response = await client.get(ROOT + "/stats/export", params={
+                    "kind": "all", "format": kind, "material_format": "photo",
+                })
+                self.assertEqual(response.status_code, 200, response.text)
+                self.assertIn(material_id.encode() if kind == "csv" else b"PK", response.content)
+            self.sender.assert_awaited_once()
+        await self.engine.dispose()
+        async with self.backend() as (client, _):
+            restored = await self.request(client, "GET", f"/profiles/{profile['id']}")
+            self.assertEqual(restored["selected_material_id"], material_id)
+            self.assertEqual((await client.get(ROOT + f"/media/{uploaded['id']}")).content, image)
+            stats = await self.request(client, "GET", "/stats/materials", params={"sort": "successful"})
+            self.assertEqual((stats[0]["material_id"], stats[0]["successful"]), (material_id, 1))
+
     async def test_ordered_materials_keep_separate_schedule_and_approval(self):
         async with self.backend() as (client, _):
             await self.seed(client)

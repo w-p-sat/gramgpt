@@ -7,7 +7,10 @@ from sqlalchemy.orm import aliased
 
 from mailing_formats import MEDIA_APPROVALS, MEDIA_RIGHTS
 from mailing_groups import account_daily_allowed, assigned_account_allowed, group_rejected, membership_hold
-from mailing_models import MailingExcludedGroup, MailingMedia, MailingRun, MailingRunAccount, MailingSlot, MailingSourceApproval
+from mailing_models import (
+    MailingAssignment, MailingExcludedGroup, MailingMedia, MailingRun, MailingRunAccount, MailingSlot,
+    MailingSourceApproval,
+)
 from models import (
     CoordinatorTask, PublicationDraft, PublicationPlan, PublicationTemplate,
     TelegramAccount, TelegramAccountChat, TelegramChat,
@@ -112,6 +115,19 @@ def mailing_account_allowed(now=None):
     return or_(~scoped, eligible)
 
 
+def mailing_account_pace(now):
+    interval = select(MailingRun.snapshot["account_min_interval_minutes"].as_integer()).join(
+        MailingSlot, MailingSlot.run_id == MailingRun.id,
+    ).where(MailingSlot.plan_id == CoordinatorTask.publication_id).correlate(CoordinatorTask).scalar_subquery()
+    recent = select(PublicationPlan.id).where(
+        PublicationPlan.account_id == TelegramAccount.id, PublicationPlan.chat_id != CoordinatorTask.chat_id,
+        PublicationPlan.status.in_(("processing", "published", "review")), PublicationPlan.dry_run.is_(False),
+        func.julianday(now) - func.julianday(func.coalesce(PublicationPlan.finished_at, PublicationPlan.started_at))
+        < interval / 1440.0,
+    ).correlate(CoordinatorTask, TelegramAccount).exists()
+    return or_(func.coalesce(interval, 0) == 0, ~recent)
+
+
 async def finish_mailing_runs(db, now, *, plan_id=None):
     has_work = select(MailingSlot.plan_id).join(PublicationPlan).where(
         MailingSlot.run_id == MailingRun.id, PublicationPlan.status.in_(OPEN_PLANS),
@@ -140,3 +156,30 @@ async def respects_interval(db, chat_id, at, minutes, *, plan_id=None):
     if plan_id is not None:
         stmt = stmt.where(PublicationPlan.id != plan_id)
     return not await db.scalar(stmt.limit(1))
+
+
+async def respects_account_interval(db, account_id, chat_id, at, minutes, *, plan_id=None):
+    gap = timedelta(minutes=minutes)
+    if plan_id is not None:
+        effective = func.coalesce(PublicationPlan.finished_at, PublicationPlan.started_at)
+        query = select(PublicationPlan.id).where(
+            PublicationPlan.id != plan_id, PublicationPlan.account_id == account_id,
+            PublicationPlan.status.in_(("processing", "published", "review")),
+        )
+    else:
+        effective = func.coalesce(PublicationPlan.finished_at, PublicationPlan.started_at, PublicationPlan.scheduled_at)
+        assigned = select(MailingAssignment.chat_id).join(
+            MailingSlot, MailingSlot.run_id == MailingAssignment.run_id,
+        ).where(
+            MailingSlot.plan_id == PublicationPlan.id, MailingAssignment.chat_id == PublicationPlan.chat_id,
+            MailingAssignment.account_id == account_id,
+        ).correlate(PublicationPlan).exists()
+        query = select(PublicationPlan.id).where(or_(
+            (PublicationPlan.status == "planned") & assigned,
+            PublicationPlan.status.in_(("processing", "published", "review")) &
+            (PublicationPlan.account_id == account_id),
+        ))
+    return not await db.scalar(query.where(
+        PublicationPlan.chat_id != chat_id, PublicationPlan.dry_run.is_(False),
+        effective > at - gap, effective < at + gap,
+    ).limit(1))

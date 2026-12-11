@@ -1,6 +1,7 @@
 """Статистика, категорії груп і експорт для модуля «Чат-розсилки»."""
 
 from datetime import timedelta, timezone
+import json
 from typing import Annotated, Literal
 
 from fastapi import HTTPException, Query
@@ -10,7 +11,8 @@ from starlette.responses import StreamingResponse
 
 from mailing_groups import ACCOUNT_BLOCKS, CATEGORIES, GROUP_FORBIDDEN, MANUAL_RECOVERY, set_category
 from mailing_models import (
-    MailingAssignment, MailingExcludedGroup, MailingGroupCategory, MailingProfile, MailingRun, MailingSlot,
+    MailingAssignment, MailingExcludedGroup, MailingGroupCategory, MailingProfile, MailingPublicationMaterial,
+    MailingRun, MailingSlot,
 )
 from mailing_rules import exclude_mailing_sources
 from models import (
@@ -27,7 +29,9 @@ STATES = ("published", "sent", "unverifiable", "moderation", "absent", "deleted"
 SUCCESS = ("published", "sent", "unverifiable")
 ATTEMPTED = (*SUCCESS, "moderation", "absent", "deleted", "forbidden", "failed", "review")
 PUBLICATION_FIELDS = ("plan_id", "run_id", "campaign", "chat_id", "title", "username", "link", "account_id",
-                      "account", "published_at", "scheduled_at", "state", "reason", "telegram_message_id", "category")
+                      "account", "published_at", "scheduled_at", "state", "reason", "telegram_message_id", "category",
+                      "material_id", "material_format", "media_id", "message_link", "views", "reactions", "replies",
+                      "clicks", "leads")
 GROUP_FIELDS = ("chat_id", "title", "username", "link", "category", "reason", "manual", "last_state",
                 "last_published_at", "account", "telegram_message_id", "published", "failed")
 ChatID = Annotated[int, Field(ge=-(2**63), lt=0)]
@@ -84,6 +88,9 @@ class StatsFilters(BaseModel):
     account_id: Identity | None = None
     profile_id: Identity | None = None
     run_id: Identity | None = None
+    chat_id: ChatID | None = None
+    material_id: str | None = Field(None, pattern=r"^[0-9a-f]{32}$")
+    material_format: Literal["text", "photo", "captioned_photo"] | None = None
     date_from: AwareDatetime | None = None
     date_until: AwareDatetime | None = None
     sort: Literal["date", "title", "account", "state", "category", "campaign"] = "date"
@@ -91,8 +98,11 @@ class StatsFilters(BaseModel):
 
     def scope(self, *, with_state=True):
         conditions = []
-        for column, value in ((PublicationPlan.account_id, self.account_id), (MailingRun.profile_id, self.profile_id),
-                              (MailingSlot.run_id, self.run_id)):
+        for column, value in ((func.coalesce(PublicationPlan.account_id, MailingAssignment.account_id), self.account_id),
+                              (MailingRun.profile_id, self.profile_id),
+                              (MailingSlot.run_id, self.run_id), (PublicationPlan.chat_id, self.chat_id),
+                              (MailingPublicationMaterial.material_id, self.material_id),
+                              (MailingPublicationMaterial.format, self.material_format)):
             if value is not None:
                 conditions.append(column == value)
         moment = func.coalesce(PublicationPlan.started_at, PublicationPlan.scheduled_at)
@@ -156,21 +166,29 @@ def utc(value):
 
 def publication_query(now):
     state = publication_state(now).label("state")
+    account_id = func.coalesce(PublicationPlan.account_id, MailingAssignment.account_id)
     return (
         select(
             PublicationPlan.id.label("plan_id"), MailingSlot.run_id, MailingProfile.name.label("campaign"),
-            PublicationPlan.chat_id, TelegramChat.title, TelegramChat.username, PublicationPlan.account_id,
+            PublicationPlan.chat_id, TelegramChat.title, TelegramChat.username, account_id.label("account_id"),
             TelegramAccount.name.label("account"), PublicationPlan.started_at, PublicationPlan.finished_at,
             PublicationPlan.scheduled_at, PublicationPlan.status, state, failure_reason().label("reason"),
             PublicationPlan.telegram_message_id, group_category().label("category"),
             MailingSlot.check_state, MailingSlot.checked_at, PublicationPlan.dry_run,
+            MailingPublicationMaterial.material_id, MailingPublicationMaterial.format.label("material_format"),
+            MailingPublicationMaterial.media_id, MailingPublicationMaterial.views, MailingPublicationMaterial.reactions,
+            MailingPublicationMaterial.replies,
         )
         .select_from(PublicationPlan)
         .join(MailingSlot, MailingSlot.plan_id == PublicationPlan.id)
         .join(MailingRun, MailingRun.id == MailingSlot.run_id)
         .join(MailingProfile, MailingProfile.id == MailingRun.profile_id)
+        .outerjoin(MailingPublicationMaterial, MailingPublicationMaterial.plan_id == PublicationPlan.id)
+        .outerjoin(MailingAssignment, and_(
+            MailingAssignment.run_id == MailingSlot.run_id, MailingAssignment.chat_id == PublicationPlan.chat_id,
+        ))
         .outerjoin(TelegramChat, TelegramChat.telegram_chat_id == PublicationPlan.chat_id)
-        .outerjoin(TelegramAccount, TelegramAccount.id == PublicationPlan.account_id)
+        .outerjoin(TelegramAccount, TelegramAccount.id == account_id)
         .outerjoin(MailingGroupCategory, MailingGroupCategory.chat_id == PublicationPlan.chat_id)
         .outerjoin(MailingExcludedGroup, MailingExcludedGroup.chat_id == PublicationPlan.chat_id)
     )
@@ -178,6 +196,12 @@ def publication_query(now):
 
 def publication_row(row):
     published = row.finished_at if row.status == "published" else None
+    message_link = None
+    if row.telegram_message_id:
+        if row.username:
+            message_link = f"https://t.me/{row.username}/{row.telegram_message_id}"
+        elif row.chat_id < -1000000000000:
+            message_link = f"https://t.me/c/{-row.chat_id - 1000000000000}/{row.telegram_message_id}"
     return {
         "plan_id": row.plan_id, "run_id": row.run_id, "campaign": row.campaign, "chat_id": row.chat_id,
         "title": row.title, "username": row.username, "link": link(row.username), "account_id": row.account_id,
@@ -185,6 +209,9 @@ def publication_row(row):
         "started_at": stamp(row.started_at), "state": row.state, "reason": row.reason,
         "telegram_message_id": row.telegram_message_id, "category": row.category,
         "checked_at": stamp(row.checked_at), "dry_run": row.dry_run,
+        "material_id": row.material_id, "material_format": row.material_format, "media_id": row.media_id,
+        "message_link": message_link, "views": row.views, "reactions": row.reactions, "replies": row.replies,
+        "clicks": None, "leads": None,
     }
 
 
@@ -355,6 +382,8 @@ def add_stats_routes(router, DB):
     async def stats_publications(filters: Annotated[PagedStats, Query()], db: DB):
         now = utc_now()
         if filters.state == "reserve":
+            if filters.material_id or filters.material_format:
+                return {"total": 0, "rows": []}
             statement = (select(MailingAssignment.run_id, MailingAssignment.chat_id, MailingAssignment.reserve_reason,
                                 MailingAssignment.created_at, TelegramChat.title, TelegramChat.username,
                                 MailingProfile.name.label("campaign"))
@@ -366,6 +395,8 @@ def add_stats_routes(router, DB):
                 statement = statement.where(MailingAssignment.run_id == filters.run_id)
             if filters.profile_id:
                 statement = statement.where(MailingRun.profile_id == filters.profile_id)
+            if filters.chat_id:
+                statement = statement.where(MailingAssignment.chat_id == filters.chat_id)
             total = await db.scalar(select(func.count()).select_from(statement.subquery()))
             rows = await db.execute(statement.order_by(MailingAssignment.run_id.desc(), MailingAssignment.chat_id)
                                     .limit(filters.limit).offset(filters.offset))
@@ -380,6 +411,65 @@ def add_stats_routes(router, DB):
         total = await db.scalar(select(func.count()).select_from(statement.subquery()))
         rows = await db.execute(statement.order_by(*sort_columns(filters, now)).limit(filters.limit).offset(filters.offset))
         return {"total": total, "rows": [publication_row(row) for row in rows]}
+
+    @router.get("/stats/materials")
+    async def stats_materials(
+        db: DB,
+        sort: Literal["planned", "successful", "failed", "deleted", "views", "reactions", "replies"] = "successful",
+        profile_id: Identity | None = None,
+        limit: Annotated[int, Query(ge=1, le=200)] = 25,
+        offset: Annotated[int, Query(ge=0)] = 0,
+    ):
+        base = publication_query(utc_now()).where(MailingPublicationMaterial.material_id.is_not(None))
+        if profile_id is not None:
+            base = base.where(MailingRun.profile_id == profile_id)
+        base = base.subquery()
+        totals = select(
+            base.c.material_id, func.max(base.c.plan_id).label("latest"),
+            func.count().label("planned"),
+            func.count().filter(base.c.status == "published").label("successful"),
+            func.count().filter(base.c.status == "failed").label("failed"),
+            func.count().filter(base.c.state == "deleted").label("deleted"),
+            func.sum(base.c.views).label("views"), func.sum(base.c.reactions).label("reactions"),
+            func.sum(base.c.replies).label("replies"),
+            func.json_group_array(func.distinct(base.c.chat_id)).filter(base.c.status == "published").label("groups"),
+            func.json_group_array(func.distinct(base.c.account_id)).filter(
+                base.c.status == "published", base.c.account_id.is_not(None),
+            ).label("accounts"),
+        ).group_by(base.c.material_id).subquery()
+        material = func.json_each(MailingProfile.options, "$.library_materials").table_valued("value", joins_implicitly=True)
+        material_id = func.json_extract(material.c.value, "$.id")
+        body = func.json_extract(material.c.value, "$.text")
+        media_id = func.json_extract(material.c.value, "$.media_id")
+        catalog = select(
+            material_id.label("material_id"), func.json_extract(material.c.value, "$.name").label("name"),
+            body.label("body"), media_id.label("media_id"),
+            case((media_id.is_(None), "text"), (func.trim(body) == "", "photo"),
+                 else_="captioned_photo").label("format"),
+        ).select_from(MailingProfile, material).where(MailingProfile.archived_at.is_(None))
+        if profile_id is not None:
+            catalog = catalog.where(MailingProfile.id == profile_id)
+        catalog = catalog.subquery()
+        history = select(
+            totals.c.material_id, MailingPublicationMaterial.name, MailingPublicationMaterial.body,
+            MailingPublicationMaterial.media_id, MailingPublicationMaterial.format,
+        ).join(MailingPublicationMaterial, MailingPublicationMaterial.plan_id == totals.c.latest).where(
+            ~select(catalog.c.material_id).where(catalog.c.material_id == totals.c.material_id).exists(),
+        )
+        entries = select(catalog).union_all(history).subquery()
+        query = select(
+            entries, *(func.coalesce(totals.c[key], 0).label(key) for key in ("planned", "successful", "failed", "deleted")),
+            totals.c.views, totals.c.reactions, totals.c.replies, totals.c.groups, totals.c.accounts,
+        ).outerjoin(totals, totals.c.material_id == entries.c.material_id)
+        rows = (await db.execute(query.order_by(query.selected_columns[sort].desc().nulls_last(),
+                                               query.selected_columns.successful.desc(),
+                                               entries.c.material_id)
+                                 .limit(limit).offset(offset))).mappings()
+        return [
+            {**row, "groups": json.loads(row["groups"] or "[]"), "accounts": json.loads(row["accounts"] or "[]"),
+             "clicks": None, "leads": None}
+            for row in rows
+        ]
 
     @router.get("/stats/accounts")
     async def stats_accounts(db: DB):

@@ -113,6 +113,20 @@ class MailingSlot(Base):
     check_attempts: Mapped[int] = mapped_column(server_default=text("0"), default=0)
 
 
+class MailingPublicationMaterial(Base):
+    __tablename__ = "mailing_publication_materials"
+
+    plan_id: Mapped[int] = mapped_column(ForeignKey("mailing_slots.plan_id", ondelete="CASCADE"), primary_key=True)
+    material_id: Mapped[str] = mapped_column(String(32), index=True)
+    name: Mapped[str]
+    body: Mapped[str]
+    format: Mapped[str]
+    media_id: Mapped[str | None] = mapped_column(ForeignKey("mailing_media.id"), index=True)
+    views: Mapped[int | None]
+    reactions: Mapped[int | None]
+    replies: Mapped[int | None]
+
+
 class MailingAssignment(Base):
     """Закріплення групи за одним акаунтом у межах запуску; account_id NULL — резерв."""
 

@@ -7,6 +7,7 @@ export const primary = button + ' bg-[#a3ff12]/15 border-[#a3ff12]/40'
 export const grid = 'grid gap-3 sm:grid-cols-2'
 export const root = 'chat-mailings'
 export const mediaNames = { photo: 'Фото', video: 'Відео', document: 'Документ PDF', sticker: 'Стікер WebP' }
+export const materialFormats = { text: 'Текст', photo: 'Зображення', captioned_photo: 'Зображення з підписом' }
 export const json = (method, value = {}) => ({
   method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(value),
 })
@@ -23,6 +24,9 @@ export const statuses = {
   cancelled: 'Скасовано', failed: 'Помилка', review: 'Потребує звірки',
 }
 export const errors = {
+  account_group_source: 'Режим джерел акаунта не дозволяє вступ для цієї групи',
+  library_material_unavailable: 'Виберіть доступний матеріал. Для A/B-тестування увімкніть щонайменше два матеріали',
+  account_minimum_interval: 'Час публікацій у різних групах порушує мінімальний інтервал акаунта',
   vacancy_stale: 'Вакансія втратила чинність', content_invalid: 'Текст порожній або задовгий',
   media_unavailable: 'Файл відсутній або пошкоджений', schedule_past: 'Запланований час минув',
   outside_campaign_hours: 'Поза робочими годинами кампанії', source_not_approved: 'Немає чинного погодження',

@@ -129,6 +129,20 @@ class MailingPreparationTests(unittest.IsolatedAsyncioTestCase):
             self.join.assert_not_awaited()
 
     # Наявне членство, синхронізація та резерв без блокування кампанії.
+    async def test_account_source_modes_use_membership_and_confirmed_import(self):
+        async with self.backend() as (client, _):
+            await self.seed(client)
+            profile = await self.profile(client, account_ids=[1, 2],
+                                         account_group_sources={"1": "existing", "2": "imported"})
+            before = await self.request(client, "POST", f"/profiles/{profile['id']}/simulate")
+            self.assertEqual(before["sources"][0]["eligible_account_ids"], [1])
+            result = await self.request(client, "POST", f"/profiles/{profile['id']}/preparation/import",
+                                        json={"entries": ["https://t.me/fixture_group"]})
+            self.assertEqual((result["added"], result["already"]), (0, 1))
+            after = await self.request(client, "POST", f"/profiles/{profile['id']}/simulate")
+            self.assertEqual(after["sources"][0]["eligible_account_ids"], [1, 2])
+            self.join.assert_not_awaited()
+
     async def test_existing_membership_reserve_and_sync_without_rejoin(self):
         async with self.backend() as (client, _):
             await self.seed(client)

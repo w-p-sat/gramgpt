@@ -32,7 +32,7 @@ from mailing_models import (
     MailingExcludedGroup, MailingGroupCategory, MailingImportReference, MailingMembership, MailingProfile, MailingRun,
     MailingSourceApproval,
 )
-from mailing_service import MailingOptions, get_options
+from mailing_service import MailingOptions, get_options, imported_group_ids
 from models import (
     CoordinatorRestriction, RecruitingSourcePolicy, TelegramAccount, TelegramAccountAvailability, TelegramAccountChat,
     TelegramChat, TelegramSourcePermission,
@@ -421,7 +421,7 @@ RESTRICTION_REASONS = ("spam_block", "account_banned", "account_unauthorized", "
                        "flood_wait", "channels_too_much")
 
 
-def plan_joins(groups, account_ids, issues, join_blocks, max_groups):
+def plan_joins(groups, account_ids, issues, join_blocks, max_groups, *, join_sources=None):
     """Пропонує акаунт для вступу з урахуванням наявного членства й ліміту груп на акаунт."""
     load = {account: 0 for account in account_ids}
     for group in groups:
@@ -438,9 +438,13 @@ def plan_joins(groups, account_ids, issues, join_blocks, max_groups):
             group["join_reason"] = "private_group"
             continue
         candidates = [account for account in account_ids if account not in issues and account not in join_blocks
+                      and (join_sources is None or account in join_sources[group["chat_id"]])
                       and (max_groups is None or load.get(account, 0) < max_groups)]
         if not candidates:
-            group["join_reason"] = "account_group_limit" if max_groups is not None else "no_available_account"
+            if join_sources is not None and not join_sources[group["chat_id"]]:
+                group["join_reason"] = "account_group_source"
+            else:
+                group["join_reason"] = "account_group_limit" if max_groups is not None else "no_available_account"
             continue
         account = min(candidates, key=lambda item: (load.get(item, 0), item))
         load[account] = load.get(account, 0) + 1
@@ -561,6 +565,13 @@ async def run_join(sessions, now):
             await db.rollback()
             return True
         reason = (await source_reasons(db, [row.chat_id]))[row.chat_id]
+        profile = await db.get(MailingProfile, row.profile_id) if row.profile_id is not None else None
+        if profile is not None:
+            options = get_options(profile)
+            mode = options.account_group_sources.get(row.account_id)
+            if (row.account_id not in options.account_ids or row.chat_id not in options.chat_ids or mode == "existing"
+                    or (mode is not None and row.chat_id not in await imported_group_ids(db, profile.id))):
+                reason = "account_group_source"
         member = await db.get(TelegramAccountChat, (row.account_id, row.chat_id))
         if member is not None and member.active:
             await db.delete(row)
@@ -756,9 +767,21 @@ def add_preparation_routes(router, DB, *, required, save_profile, profile_data):
 
     async def profile_view(db, row, now):
         options = get_options(row)
-        groups, context = await preparation_view(db, {chat_id: list(options.account_ids) for chat_id in options.chat_ids}, now)
+        imported = await imported_group_ids(db, row.id)
+        sources = options.account_group_sources
+        chat_accounts = {
+            chat_id: [account for account in options.account_ids
+                      if sources.get(account) != "imported" or chat_id in imported]
+            for chat_id in options.chat_ids
+        }
+        join_sources = {
+            chat_id: {account for account in accounts if account not in sources
+                      or (sources[account] != "existing" and chat_id in imported)}
+            for chat_id, accounts in chat_accounts.items()
+        }
+        groups, context = await preparation_view(db, chat_accounts, now)
         plan_joins(groups, list(options.account_ids), context["issues"], context["join_blocks"],
-                   options.max_groups_per_account)
+                   options.max_groups_per_account, join_sources=join_sources)
         references = [{"reference": item.reference, "status": item.status, "reason": item.reason,
                        "chat_id": item.chat_id, "updated_at": stamp(item.updated_at)}
                       for item in await db.scalars(select(MailingImportReference).where(
@@ -818,6 +841,14 @@ def add_preparation_routes(router, DB, *, required, save_profile, profile_data):
             if chat is not None:
                 if chat.chat_type in GROUPS:
                     matched.append(chat.telegram_chat_id)
+                    statement = insert(MailingImportReference).values(
+                        profile_id=profile_id, reference=reference, status="resolved", reason=None,
+                        chat_id=chat.telegram_chat_id, created_at=now, updated_at=now,
+                    )
+                    await db.execute(statement.on_conflict_do_update(
+                        index_elements=[MailingImportReference.profile_id, MailingImportReference.reference],
+                        set_={"status": "resolved", "reason": None, "chat_id": chat.telegram_chat_id, "updated_at": now},
+                    ))
                 else:
                     invalid.append({"entry": entry, "reason": "not_group"})
             elif reference.startswith("@"):

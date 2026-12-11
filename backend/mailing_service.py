@@ -6,7 +6,7 @@ from typing import Annotated, Literal
 
 from fastapi import HTTPException
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, StrictBool, model_validator
-from sqlalchemy import func, or_, select
+from sqlalchemy import and_, func, or_, select
 from sqlalchemy.dialects.sqlite import insert
 
 from mailing_formats import MEDIA_APPROVALS, MEDIA_RIGHTS, format_mailing_text
@@ -14,10 +14,11 @@ from automation_control import account_restricted
 from mailing_groups import assign_groups, membership_hold, previous_assignment, rules_forbid_ads
 from mailing_media import available_media
 from mailing_models import (
-    MailingAssignment, MailingDialoguePreset, MailingExcludedGroup, MailingGroupCategory, MailingMedia, MailingRun,
+    MailingAssignment, MailingDialoguePreset, MailingExcludedGroup, MailingGroupCategory, MailingImportReference,
+    MailingMedia, MailingPublicationMaterial, MailingRun,
     MailingRunAccount, MailingSlot, MailingSourceApproval,
 )
-from mailing_rules import fits_hours, respects_interval
+from mailing_rules import fits_hours, respects_account_interval, respects_interval
 from models import (
     CoordinatorRoleWorkHours, PublicationDraft, PublicationPlan, PublicationTemplate,
     RecruitingSourcePolicy, TelegramAccount, TelegramAccountAvailability, TelegramAccountChat,
@@ -35,6 +36,30 @@ GROUP_RESERVE = ("source_not_approved", "no_account", "media_not_allowed", "sour
                  "ads_forbidden")
 PositiveID = Annotated[int, Field(strict=True, gt=0, le=2**63 - 1)]
 ChatID = Annotated[int, Field(strict=True, ge=-(2**63), lt=0)]
+GroupSourceMode = Literal["existing", "imported", "combined"]
+MaterialID = Annotated[str, Field(pattern=r"^[0-9a-f]{32}$")]
+
+
+class LibraryMaterial(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    id: MaterialID
+    name: str = Field(min_length=1, max_length=160, pattern=r"\S")
+    text: str = Field("", max_length=4096)
+    media_id: MaterialID | None = None
+    enabled: StrictBool = True
+
+    @model_validator(mode="after")
+    def content_required(self):
+        if not self.text.strip() and not self.media_id:
+            raise ValueError("Додайте текст або зображення")
+        return self
+
+    @property
+    def format(self):
+        if self.media_id:
+            return "captioned_photo" if self.text.strip() else "photo"
+        return "text"
 
 
 class ChatTemplate(BaseModel):
@@ -95,6 +120,10 @@ class MailingOptions(BaseModel):
 
     name: str = Field(min_length=1, max_length=120)
     account_ids: list[PositiveID] = Field(min_length=1, max_length=5000)
+    account_group_sources: dict[int, GroupSourceMode] = Field(default_factory=dict, max_length=5000)
+    library_materials: list[LibraryMaterial] = Field(default_factory=list)
+    material_selection: Literal["legacy", "single", "ordered", "ab"] = "legacy"
+    selected_material_id: MaterialID | None = None
     chat_ids: list[ChatID] = Field(min_length=1, max_length=100)
     vacancy_id: PositiveID
     template_id: PositiveID
@@ -104,8 +133,10 @@ class MailingOptions(BaseModel):
     media_id: str | None = Field(None, pattern=r"^[0-9a-f]{32}$")
     scheduled_at: AwareDatetime
     hours: WorkHours | None = None
+    group_schedule: dict[int, AwareDatetime] = Field(default_factory=dict, max_length=100)
     grace_minutes: int = Field(30, ge=1, le=120, strict=True)
     min_interval_minutes: int = Field(1, ge=1, le=10080, strict=True)
+    account_min_interval_minutes: int = Field(0, ge=0, le=10080, strict=True)
     max_publications: int = Field(100, ge=1, le=100, strict=True)
     task_concurrency: int = Field(8, ge=1, le=8, strict=True)
     max_groups_per_account: int | None = Field(None, ge=1, le=100, strict=True)
@@ -119,6 +150,12 @@ class MailingOptions(BaseModel):
     def unique_scope(self):
         if len(set(self.account_ids)) != len(self.account_ids) or len(set(self.chat_ids)) != len(self.chat_ids):
             raise ValueError("Акаунти та групи мають бути унікальними")
+        if not set(self.account_group_sources).issubset(self.account_ids):
+            raise ValueError("Джерела груп мають відповідати акаунтам профілю")
+        if not set(self.group_schedule).issubset(self.chat_ids):
+            raise ValueError("Індивідуальний час має відповідати групі профілю")
+        if len({item.id for item in self.library_materials}) != len(self.library_materials):
+            raise ValueError("Ідентифікатори матеріалів мають бути унікальними")
         overrides = {item.chat_id for item in self.chat_templates}
         if len(overrides) != len(self.chat_templates) or not overrides.issubset(self.chat_ids):
             raise ValueError("Індивідуальний шаблон має відповідати унікальній групі профілю")
@@ -183,6 +220,14 @@ async def validate_references(db, options):
     media_ids = {identity for identity in [options.media_id, *(item.media_id for item in variants)] if identity}
     if media_ids and set(await db.scalars(select(MailingMedia.id).where(MailingMedia.id.in_(media_ids)))) != media_ids:
         raise HTTPException(422, "Вкладення не знайдено")
+    library_media_ids = sorted({item.media_id for item in options.library_materials if item.media_id})
+    for batch_start in range(0, len(library_media_ids), 500):
+        batch = library_media_ids[batch_start:batch_start + 500]
+        found = set(await db.scalars(select(MailingMedia.id).where(
+            MailingMedia.id.in_(batch), MailingMedia.kind == "photo",
+        )))
+        if found != set(batch):
+            raise HTTPException(422, "Зображення матеріалу не знайдено")
 
 
 async def account_choices(db, chat_id, ids, instant, media_kind):
@@ -216,6 +261,13 @@ def get_options(profile):
     return MailingOptions.model_validate({"name": profile.name, **profile.options})
 
 
+async def imported_group_ids(db, profile_id):
+    return set(await db.scalars(select(MailingImportReference.chat_id).where(
+        MailingImportReference.profile_id == profile_id, MailingImportReference.status == "resolved",
+        MailingImportReference.chat_id.is_not(None),
+    ))) if profile_id is not None else set()
+
+
 async def prepare_material(db, profile, coordinator, chat_ids):
     options = get_options(profile)
     vacancy = await db.get(Vacancy, options.vacancy_id)
@@ -240,9 +292,18 @@ async def prepare_material(db, profile, coordinator, chat_ids):
 
     text = render(template, vacancy)
     overrides = {item.chat_id: item for item in options.chat_templates}
-    targets = [(chat_id, at, overrides.get(chat_id)) for chat_id in chat_ids]
+    imported_groups = await imported_group_ids(db, profile.id) if options.account_group_sources else set()
+    targets = [
+        (chat_id, utc_naive(options.group_schedule[chat_id]) if chat_id in options.group_schedule else at,
+         overrides.get(chat_id))
+        for chat_id in chat_ids
+    ]
     targets.extend((item.chat_id, utc_naive(item.scheduled_at), item)
                    for item in options.extra_materials if item.chat_id in chat_ids)
+    library = [item for item in options.library_materials if item.enabled]
+    if options.material_selection == "single":
+        library = [item for item in library if item.id == options.selected_material_id]
+    campaign_positions = {chat_id: index for index, chat_id in enumerate(options.chat_ids)}
     shared_media, _ = await resolve_media(options.media_id)
     settings = await asyncio.to_thread(coordinator.get_settings)
     material_errors = []
@@ -254,11 +315,22 @@ async def prepare_material(db, profile, coordinator, chat_ids):
     previews = []
     revisions = []
     choice_map = {}
+    source_rows = await db.execute(select(
+        TelegramChat, RecruitingSourcePolicy, MailingSourceApproval, TelegramSourcePermission,
+        MailingExcludedGroup, MailingGroupCategory,
+    ).select_from(TelegramChat)
+        .outerjoin(RecruitingSourcePolicy, RecruitingSourcePolicy.telegram_chat_id == TelegramChat.telegram_chat_id)
+        .outerjoin(MailingSourceApproval, MailingSourceApproval.chat_id == TelegramChat.telegram_chat_id)
+        .outerjoin(TelegramSourcePermission, and_(
+            TelegramSourcePermission.telegram_chat_id == TelegramChat.telegram_chat_id,
+            TelegramSourcePermission.operation == "recruiting_publication",
+        ))
+        .outerjoin(MailingExcludedGroup, MailingExcludedGroup.chat_id == TelegramChat.telegram_chat_id)
+        .outerjoin(MailingGroupCategory, MailingGroupCategory.chat_id == TelegramChat.telegram_chat_id)
+        .where(TelegramChat.telegram_chat_id.in_(chat_ids)))
+    sources = {row[0].telegram_chat_id: row for row in source_rows}
     for index, (chat_id, scheduled, override) in enumerate(targets):
-        policy = await db.get(RecruitingSourcePolicy, chat_id)
-        approval = await db.get(MailingSourceApproval, chat_id)
-        chat = await db.get(TelegramChat, chat_id)
-        permission = await db.get(TelegramSourcePermission, (chat_id, "recruiting_publication"))
+        chat, policy, approval, permission, excluded, category = sources.get(chat_id, (None,) * 6)
         errors = list(material_errors)
         if scheduled <= utc_now():
             errors.append("schedule_past")
@@ -274,14 +346,27 @@ async def prepare_material(db, profile, coordinator, chat_ids):
         displayed, entities = format_mailing_text(selected_text, text_format)
         use_shared_media = override is None or isinstance(override, ChatTemplate) and override.use_shared_media
         media_id = options.media_id if use_shared_media else override.media_id
+        chosen = None
+        if override is None and options.material_selection != "legacy":
+            if not library or (options.material_selection == "ab" and len(library) < 2):
+                errors.append("library_material_unavailable")
+            else:
+                position = campaign_positions[chat_id]
+                if options.material_selection == "ab":
+                    digest = hashlib.sha256(f"{profile.revision}:{chat_id}".encode()).digest()
+                    position = int.from_bytes(digest, "big")
+                chosen = library[position % len(library)]
+                selected_text = chosen.text if chosen.text.strip() else ""
+                media_id, text_format = chosen.media_id, "plain"
+                displayed, entities = format_mailing_text(selected_text, text_format)
         media, media_verified = await resolve_media(media_id)
         if not media_verified:
             errors.append("media_unavailable")
-        if not displayed.strip() or len(displayed.encode("utf-16-le")) // 2 > (1024 if media_id else 4096):
+        if ((not displayed.strip() and not (media and media.kind == "photo" and chosen))
+                or len(displayed.encode("utf-16-le")) // 2 > (1024 if media_id else 4096)):
             errors.append("content_invalid")
-        if await db.get(MailingExcludedGroup, chat_id):
+        if excluded:
             errors.append("source_excluded")
-        category = await db.get(MailingGroupCategory, chat_id)
         if category and category.category == "rejected":
             errors.append("source_rejected")
         elif policy and rules_forbid_ads(policy.rules) and not (category and category.manual and category.category == "verified"):
@@ -298,7 +383,9 @@ async def prepare_material(db, profile, coordinator, chat_ids):
                 errors.append("media_not_allowed")
             if not fits_hours(approval.hours, scheduled):
                 errors.append("outside_source_hours")
-            choices = await account_choices(db, chat_id, options.account_ids, scheduled, media.kind if media else None)
+            source_accounts = [account for account in options.account_ids
+                               if options.account_group_sources.get(account) != "imported" or chat_id in imported_groups]
+            choices = await account_choices(db, chat_id, source_accounts, scheduled, media.kind if media else None)
             if not choices:
                 errors.append("no_account")
             start, end = publication_day_bounds(scheduled, policy.timezone)
@@ -325,12 +412,13 @@ async def prepare_material(db, profile, coordinator, chat_ids):
                          "vacancy_id": vacancy_id,
                          "scheduled_at": scheduled.replace(tzinfo=timezone.utc).isoformat(),
                          "media": media_details(media),
+                         "library_material": {"id": chosen.id, "name": chosen.name, "format": chosen.format} if chosen else None,
                          "rules": policy.rules if policy else None, "eligible_account_ids": choices,
                          "errors": errors})
         revisions.append((chat_id, scheduled.isoformat(), approval.revision if approval else None, selected_text, text_format,
                           (vacancy_id, str(selected_vacancy.updated_at) if selected_vacancy else None),
                           None if selected_template is None else (selected_template.id, str(selected_template.updated_at)),
-                          media_details(media)))
+                          media_details(media), chosen.id if chosen else None))
     previous = await previous_assignment(db, profile.id) if profile.id else {}
     restricted = set(await db.scalars(select(TelegramAccount.id).where(
         TelegramAccount.id.in_(options.account_ids), account_restricted(TelegramAccount.id, utc_now()),
@@ -363,6 +451,21 @@ async def prepare_material(db, profile, coordinator, chat_ids):
         item["assigned_account_id"] = assignment.get(item["chat_id"])
         item["reserve"] = reserve.get(item["chat_id"])
     active = [item for item in previews if not item["reserve"]]
+    if options.account_min_interval_minutes:
+        gap = timedelta(minutes=options.account_min_interval_minutes)
+        by_account = {}
+        for item in sorted(active, key=lambda source: source["scheduled_at"]):
+            account_id = item["assigned_account_id"]
+            if account_id is None:
+                continue
+            scheduled = utc_naive(datetime.fromisoformat(item["scheduled_at"]))
+            recent = by_account.setdefault(account_id, {})
+            if (any(scheduled - at < gap for chat, at in recent.items() if chat != item["chat_id"])
+                    or not await respects_account_interval(
+                        db, account_id, item["chat_id"], scheduled, options.account_min_interval_minutes,
+                    )):
+                item["errors"].append("account_minimum_interval")
+            recent[item["chat_id"]] = scheduled
     proof = {"profile": profile.revision, "vacancy": str(vacancy.updated_at) if vacancy else None,
              "template": str(template.updated_at) if template else None, "text": text,
              "sources": revisions, "media": media_details(shared_media),
@@ -372,7 +475,7 @@ async def prepare_material(db, profile, coordinator, chat_ids):
         source["material_token"] = hashlib.sha256(json.dumps([profile.revision, revision]).encode()).hexdigest()
     return {
         "text": previews[0]["text"] if len(previews) == 1 else text,
-        "scheduled_at": at.replace(tzinfo=timezone.utc).isoformat(),
+        "scheduled_at": previews[0]["scheduled_at"] if len(previews) == 1 else at.replace(tzinfo=timezone.utc).isoformat(),
         "media": previews[0]["media"] if len(previews) == 1 else media_details(shared_media),
         "sources": previews, "approval_token": token,
         "eligible": bool(active) and all(not item["errors"] for item in active),
@@ -383,7 +486,8 @@ async def prepare_material(db, profile, coordinator, chat_ids):
 async def create_mailing_run(db, profile, preview, confirm_recruiters):
     options = get_options(profile)
     now = utc_now()
-    snapshot = {**options.model_dump(mode="json"), "confirmed_recruiters": confirm_recruiters}
+    snapshot = {**options.model_dump(mode="json", exclude={"library_materials"}),
+                "confirmed_recruiters": confirm_recruiters}
     run = MailingRun(profile_id=profile.id, revision=profile.revision, snapshot=snapshot,
                      status="running", dry_run=options.dry_run, created_at=now)
     db.add(run)
@@ -402,7 +506,7 @@ async def create_mailing_run(db, profile, preview, confirm_recruiters):
         at = utc_naive(datetime.fromisoformat(material["scheduled_at"]))
         vacancy = await db.get(Vacancy, material["vacancy_id"])
         template = await db.get(PublicationTemplate, material["template_id"])
-        draft_key = (vacancy.id, template.id)
+        draft_key = (vacancy.id, template.id, material["text"])
         if draft_key not in drafts:
             draft = PublicationDraft(vacancy_id=vacancy.id, vacancy_updated_at=vacancy.updated_at,
                                      template_id=template.id, text=material["text"], created_at=now)
@@ -423,5 +527,12 @@ async def create_mailing_run(db, profile, preview, confirm_recruiters):
                            media_sha256=attachment["sha256"] if attachment else None,
                            text_format=material["text_format"],
                            expires_at=at + timedelta(minutes=options.grace_minutes)))
+        library_material = material["library_material"]
+        if library_material:
+            await db.flush()
+            db.add(MailingPublicationMaterial(
+                plan_id=plan_id, material_id=library_material["id"], name=library_material["name"],
+                body=material["text"], format=library_material["format"], media_id=attachment["id"] if attachment else None,
+            ))
     await db.commit()
     return run

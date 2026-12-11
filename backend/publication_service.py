@@ -17,7 +17,7 @@ from mailing_models import (
 )
 from mailing_rules import (
     MailingMaterialError, finish_mailing_runs, fits_hours, mailing_dispatch_allowed,
-    mailing_plan_current, respects_interval,
+    mailing_plan_current, respects_account_interval, respects_interval,
 )
 from models import (
     CoordinatorRoleWorkHours, CoordinatorTask, PublicationDraft, PublicationPlan, RecruitingSourcePolicy,
@@ -142,6 +142,11 @@ async def run_publication_task(db: AsyncSession, task: CoordinatorTask) -> None:
         interval = max(approval.min_interval_minutes, run.snapshot.get("min_interval_minutes", 1))
         if not await respects_interval(db, task.chat_id, now, interval, plan_id=plan_id):
             return False
+        account_interval = run.snapshot.get("account_min_interval_minutes", 0)
+        if account_interval and not await respects_account_interval(
+            db, task.account_id, task.chat_id, now, account_interval, plan_id=plan_id,
+        ):
+            return False
         if media_id:
             current_media = await db.get(MailingMedia, media_id, populate_existing=True)
             membership = await db.get(TelegramAccountChat, (task.account_id, task.chat_id), populate_existing=True)
@@ -155,7 +160,8 @@ async def run_publication_task(db: AsyncSession, task: CoordinatorTask) -> None:
     if plan.status != "planned":
         raise ValueError("Publication content is unavailable")
     displayed, _ = format_mailing_text(text, text_format)
-    if not displayed.strip() or len(displayed.encode("utf-16-le")) // 2 > (1024 if media_id else 4096):
+    photo_only = media is not None and media.kind == "photo" and text == ""
+    if (not displayed.strip() and not photo_only) or len(displayed.encode("utf-16-le")) // 2 > (1024 if media_id else 4096):
         await update_publication_outcome(db, plan_id, "planned", "failed", pause_for_local_error=run_id,
                                          reason="content_invalid")
         if run_id is not None:

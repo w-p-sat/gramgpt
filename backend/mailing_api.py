@@ -15,7 +15,8 @@ from chat_sync_service import SourceImportRequest, get_chat_catalog, import_sour
 from coordinator_service import account_coordinator
 from mailing_media import available_media, media_path, media_usage, upload_media
 from mailing_models import (
-    MailingDialoguePreset, MailingExcludedGroup, MailingMedia, MailingProfile,
+    MailingDialoguePreset, MailingExcludedGroup, MailingImportReference, MailingMedia, MailingProfile,
+    MailingPublicationMaterial,
     MailingRun, MailingSlot, MailingSourceApproval, MailingStorage,
 )
 from mailing_rules import exclude_mailing_sources, finish_mailing_runs
@@ -196,8 +197,21 @@ def approval_data(chat_id, row, policy, permission):
     }
 
 
-async def save_profile(db, row, options):
+async def save_profile(db, row, options, *, copy_imports=()):
     await validate_references(db, options)
+    if options.library_materials:
+        catalog = func.json_each(MailingProfile.options, "$.library_materials").table_valued("value", joins_implicitly=True)
+        material_ids = [item.id for item in options.library_materials]
+        for start in range(0, len(material_ids), 500):
+            batch = material_ids[start:start + 500]
+            duplicate = select(MailingProfile.id).select_from(MailingProfile, catalog).where(
+                MailingProfile.id != row.id, func.json_extract(catalog.c.value, "$.id").in_(batch),
+            )
+            historic = select(MailingRun.profile_id).join(MailingSlot, MailingSlot.run_id == MailingRun.id).join(
+                MailingPublicationMaterial, MailingPublicationMaterial.plan_id == MailingSlot.plan_id,
+            ).where(MailingRun.profile_id != row.id, MailingPublicationMaterial.material_id.in_(batch))
+            if await db.scalar(duplicate.union_all(historic).limit(1)) is not None:
+                raise HTTPException(409, "Ідентифікатор матеріалу належить іншій кампанії")
     row.name = options.name
     row.options = options.model_dump(mode="json", exclude={"name"})
     row.revision = uuid4().hex
@@ -205,6 +219,12 @@ async def save_profile(db, row, options):
     if row.id is None:
         row.created_at = row.updated_at
     db.add(row)
+    if copy_imports:
+        await db.flush()
+        db.add_all(MailingImportReference(
+            profile_id=row.id, reference=item.reference, status=item.status, reason=item.reason,
+            chat_id=item.chat_id, created_at=row.created_at, updated_at=row.updated_at,
+        ) for item in copy_imports)
     await db.commit()
     return profile_data(row)
 
@@ -572,9 +592,15 @@ def mailing_router(get_db):
     async def copy_profile(profile_id: int, data: CopyRequest, db: DB):
         await write_transaction(db)
         original = await required(db, MailingProfile, profile_id)
+        materials = [{**item, "id": uuid4().hex} for item in original.options.get("library_materials", [])]
+        selected = next((item["id"] for before, item in zip(original.options.get("library_materials", []), materials)
+                         if before["id"] == original.options.get("selected_material_id")), None)
+        imports = (await db.scalars(select(MailingImportReference)
+                                   .where(MailingImportReference.profile_id == profile_id))).all()
         options = MailingOptions.model_validate({**original.options, "name": data.name,
+                                                 "library_materials": materials, "selected_material_id": selected,
                                                  "enabled": False, "dry_run": True})
-        return await save_profile(db, MailingProfile(), options)
+        return await save_profile(db, MailingProfile(), options, copy_imports=imports)
 
     @router.delete("/profiles/{profile_id}", status_code=204)
     async def archive_profile(profile_id: int, db: DB):
@@ -603,11 +629,13 @@ def mailing_router(get_db):
                 "scheduled_at": source["scheduled_at"], "eligible": not source["errors"]}
 
     @router.post("/preview")
-    async def preview_unsaved(data: MailingOptions, chat_id: int, db: DB):
+    async def preview_unsaved(data: MailingOptions, chat_id: int, db: DB, profile_id: int | None = None):
         if chat_id not in data.chat_ids:
             raise HTTPException(404, "Група поза профілем")
         await validate_references(db, data)
-        draft = MailingProfile(name=data.name, revision=uuid4().hex, options=data.model_dump(mode="json", exclude={"name"}))
+        existing = await required(db, MailingProfile, profile_id) if profile_id is not None else None
+        draft = MailingProfile(id=profile_id, name=data.name, revision=existing.revision if existing else "preview",
+                               options=data.model_dump(mode="json", exclude={"name"}))
         result = await prepare_material(db, draft, account_coordinator, [chat_id])
         result.pop("approval_token")
         for source in result["sources"]:
@@ -674,7 +702,7 @@ def mailing_router(get_db):
         await write_transaction(db)
         row = await required(db, MailingMedia, media_id)
         references = []
-        for field in ("chat_templates", "extra_materials"):
+        for field in ("chat_templates", "extra_materials", "library_materials"):
             materials = func.json_each(MailingProfile.options, "$." + field).table_valued("value", joins_implicitly=True)
             references.append(select(materials.c.value).where(
                 func.json_extract(materials.c.value, "$.media_id") == media_id,
@@ -686,6 +714,10 @@ def mailing_router(get_db):
             MailingSlot.media_id == media_id,
         ).join(PublicationPlan).where(PublicationPlan.status.in_(("planned", "processing"))).limit(1)):
             raise HTTPException(409, "Вкладення використовується")
+        if await db.scalar(select(MailingPublicationMaterial.plan_id).where(
+            MailingPublicationMaterial.media_id == media_id,
+        ).limit(1)):
+            raise HTTPException(409, "Зображення збережено в історії матеріалів")
         await db.execute(update(MailingSlot).where(MailingSlot.media_id == media_id).values(media_id=None))
         path = media_path(row)
         await asyncio.to_thread(path.unlink, missing_ok=True)

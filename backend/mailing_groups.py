@@ -10,6 +10,7 @@ from sqlalchemy import and_, case, func, or_, select, update
 from sqlalchemy.dialects.sqlite import insert
 
 from mailing_models import (
+    MailingPublicationMaterial,
     MailingAssignment, MailingExcludedGroup, MailingGroupCategory, MailingMembership, MailingRun, MailingSlot,
 )
 from models import CoordinatorRestriction, PublicationPlan, TelegramAccount
@@ -266,6 +267,7 @@ async def check_publication(sessions, *, instant=None):
             return False
         slot, chat_id, message_id, published_at, phone = row
         plan_id, state, attempts = slot.plan_id, slot.check_state, slot.check_attempts
+        metric_options = {"metrics": {}} if await db.get(MailingPublicationMaterial, plan_id) else {}
     wait = telegram_read_retry_after(phone)
     if wait:
         async with sessions() as db:
@@ -277,7 +279,7 @@ async def check_publication(sessions, *, instant=None):
     retry = None
     try:
         async with asyncio.timeout(20):
-            result = await recruiting_publication_is_missing(phone, chat_id, message_id)
+            result = await recruiting_publication_is_missing(phone, chat_id, message_id, **metric_options)
     except DialogSyncError as error:
         if error.category == "rate_limit":
             retry = timedelta(seconds=max(60, error.retry_after or 60))
@@ -313,6 +315,11 @@ async def check_publication(sessions, *, instant=None):
         category = ("verified", None)
     async with sessions() as db:
         await db.execute(update(MailingSlot).where(MailingSlot.plan_id == plan_id).values(**values))
+        observed = {key: value for key, value in metric_options.get("metrics", {}).items() if value is not None}
+        if observed:
+            await db.execute(update(MailingPublicationMaterial).where(
+                MailingPublicationMaterial.plan_id == plan_id,
+            ).values(**observed))
         if category:
             await set_category(db, chat_id, *category, now=checked)
         await db.commit()

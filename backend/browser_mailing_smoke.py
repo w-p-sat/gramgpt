@@ -215,7 +215,8 @@ async def exercise(page, fixture, base_url, downloads, video):
     await page.contains("Шаблон збережено.")
     image = downloads.parent / "fixture.png"
     image.write_bytes(png_fixture())
-    file_input = await page.call("Runtime.evaluate", expression="document.querySelector('input[type=file]')")
+    file_input = await page.call("Runtime.evaluate",
+                                 expression="document.querySelector('#mailing-editor input[type=file][accept*=\"video/mp4\"]')")
     await page.call("DOM.setFileInputFiles", objectId=file_input["result"]["objectId"], files=[str(image)])
     await page.click("Завантажити вкладення")
     await page.contains("Розмір вкладення")
@@ -1252,8 +1253,22 @@ async def exercise_mailing_stats(page, base, fixture, client):
     await page.click("Імпортовані посилання поза каталогом (1)")
     await page.contains("Очікує пошуку в Telegram")
     await page.capture("campaign-preparation")
+    await page.click("Позначити всі")
+    await page.fill("Режим для позначених акаунтів", "combined")
+    await page.click("Застосувати до позначених")
+    await page.click("Бібліотека матеріалів (0)")
+    await page.fill("Список текстів, один матеріал у рядку", "Погоджений текст A\nПогоджений текст B")
+    await page.click("Додати тексти")
+    await page.fill("Вибір матеріалу", "ab")
+    await page.click("Зберегти профіль")
+    await page.wait("""fetch('/api/chat-mailings/profiles').then(r => r.json()).then(rows =>
+        rows.some(row => row.name === 'Fixture' && row.material_selection === 'ab' &&
+          row.library_materials.length === 2 && Object.values(row.account_group_sources).every(mode => mode === 'combined')))""")
     await page.click("Статистика")
     await page.contains("Статистика розсилки")
+    await page.click("Ефективність матеріалів")
+    await page.contains("Погоджений текст A")
+    await page.contains("Погоджений текст B")
     await page.click("Публікації")
     await page.click("Імпортувати перевірені групи в нову кампанію")
     await page.contains("Збережіть профіль.")
@@ -1379,7 +1394,7 @@ async def run(dist, fixture):
                 port = (profile / "DevToolsActivePort").read_text().splitlines()[0]
                 pages = (await client.get(f"http://127.0.0.1:{port}/json/list")).json()
                 endpoint = next(page["webSocketDebuggerUrl"] for page in pages if page["type"] == "page")
-                async with websockets.connect(endpoint, ping_interval=None, close_timeout=2) as socket:
+                async with websockets.connect(endpoint, ping_interval=None, close_timeout=2, proxy=None) as socket:
                     page = ChromePage(socket)
                     try:
                         await page.call("Emulation.setTimezoneOverride", timezoneId="UTC")
