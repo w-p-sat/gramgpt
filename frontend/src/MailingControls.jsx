@@ -48,17 +48,38 @@ export function PanePages({ page, size, length, onPage }) {
   </div>
 }
 const days = ['Понеділок', 'Вівторок', 'Середа', 'Четвер', 'П’ятниця', 'Субота', 'Неділя']
-export function Hours({ title, value, onChange }) {
+const shortDays = ['Пн', 'Вт', 'Ср', 'Чт', 'Пт', 'Сб', 'Нд']
+
+function WeekQuick({ value, onChange }) {
+  const [days, setDays] = useState([0, 1, 2, 3, 4])
+  const [start, setStart] = useState('09:00')
+  const [end, setEnd] = useState('18:00')
+  return <div className="mailing-week">
+    <div className="flex flex-wrap gap-2" role="group" aria-label="Робочі дні тижня">
+      {shortDays.map((day, weekday) => <Check key={day} label={day} checked={days.includes(weekday)}
+        onChange={on => setDays(current => on ? [...current, weekday].sort() : current.filter(item => item !== weekday))} />)}
+    </div>
+    <div className="flex flex-wrap items-end gap-2">
+      <Field label="Початок дня"><input type="time" className={input} value={start} onChange={event => setStart(event.target.value)} /></Field>
+      <Field label="Кінець дня"><input type="time" className={input} value={end} onChange={event => setEnd(event.target.value)} /></Field>
+      <ActionButton type="button" className={button} disabled={!days.length || !start || !end || start === end}
+        onClick={() => onChange({ ...value, windows: days.map(weekday => ({ weekday, start, end })) })}>Застосувати дні й години</ActionButton>
+    </div>
+  </div>
+}
+
+export function Hours({ title, value, onChange, quick = false, label = 'Власні робочі години' }) {
   function edit(index, field, next) {
     onChange({ ...value, windows: value.windows.map((entry, i) => i === index ? { ...entry, [field]: next } : entry) })
   }
   return <fieldset className="space-y-2">
     <legend className="text-sm text-gray-300">{title}</legend>
-    <Check label="Власні робочі години" checked={Boolean(value)}
+    <Check label={label} checked={Boolean(value)}
       onChange={checked => onChange(checked ? { timezone: 'Europe/Kyiv', windows: [] } : null)} />
     {value && <>
       <Field label="Часовий пояс графіка"><input className={input} required value={value.timezone}
         onChange={event => onChange({ ...value, timezone: event.target.value })} /></Field>
+      {quick && <WeekQuick value={value} onChange={onChange} />}
       {!value.windows.length && <p className="text-xs text-amber-300">Порожній графік блокує публікації.</p>}
       {value.windows.map((entry, index) => <div className="flex flex-wrap gap-2" key={index}>
         <select aria-label="День тижня" className={input} value={entry.weekday} onChange={event => edit(index, 'weekday', Number(event.target.value))}>

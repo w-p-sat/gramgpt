@@ -33,6 +33,9 @@ const profileFields = {
   selected_material_id: 'Вибраний матеріал',
   account_min_interval_minutes: 'Інтервал між різними групами',
   min_interval_minutes: 'Інтервал в одній групі',
+  min_interval_seconds: 'Інтервал в одній групі',
+  account_min_interval_seconds: 'Інтервал між різними групами',
+  account_pace: 'Індивідуальний темп акаунтів',
   max_groups_per_account: 'Ліміт груп на акаунт',
   daily_posts_per_account: 'Добовий ліміт публікацій',
   extra_materials: 'Додаткові повідомлення',
@@ -42,6 +45,7 @@ const profileFields = {
 const draftFields = new Set([
   'draft_key', 'account_group_sources', 'group_schedule', 'library_materials', 'material_selection',
   'selected_material_id', 'account_min_interval_minutes', 'auto_publication_language', 'mixed_group_language',
+  'min_interval_seconds', 'account_min_interval_seconds', 'account_pace',
 ])
 
 export function profileValidationError(detail) {
@@ -97,6 +101,7 @@ export const errors = {
   outside_campaign_hours: 'Поза робочими годинами кампанії', source_not_approved: 'Немає чинного погодження',
   media_not_allowed: 'Правила групи забороняють цей тип вкладення', outside_source_hours: 'Поза робочими годинами групи',
   no_account: 'Жоден вибраний рекрутер не має доступу, потрібних прав або робочих годин',
+  account_hours: 'Акаунт із доступом до групи працює за власним графіком, який не охоплює час публікації',
   daily_quota: 'Вичерпано денну квоту', minimum_interval: 'Конфлікт мінімального інтервалу', duplicate: 'Вакансія вже запланована або опублікована в цій групі',
   campaign_publication_limit: 'Кількість груп перевищує ліміт публікацій профілю',
   publication_invalid: 'Слот прострочено або його умови більше не виконуються',

@@ -13,6 +13,8 @@ import MailingExclusions from './MailingExclusions'
 import MailingStatistics from './MailingStatistics'
 import MailingLibrary from './MailingLibrary'
 import MailingPreparation from './MailingPreparation'
+import MailingPace, { Duration } from './MailingPace'
+import { formatDuration, intervalSeconds, paceForPayload } from './mailingPaceUtils'
 import './chatMailings.css'
 
 const size = 20
@@ -24,6 +26,7 @@ const defaultProfile = {
   library_materials: [], material_selection: 'legacy', selected_material_id: null,
   auto_publication_language: false, mixed_group_language: 'uk',
   min_interval_minutes: 1, account_min_interval_minutes: 0, max_publications: 100, task_concurrency: 8,
+  min_interval_seconds: null, account_min_interval_seconds: null, account_pace: {},
   max_groups_per_account: '', daily_posts_per_account: '',
   skip_noncritical_errors: false,
   dialogue: { mode: 'off', text: '', preset: 'recruiter', custom_preset_id: null, instruction: '' },
@@ -67,8 +70,12 @@ function profilePayload(form) {
     vacancy_id: form.vacancy_id || null, template_id: form.template_id || null,
     library_materials: form.library_materials.map(item => ({ ...item, language: item.language ?? 'auto' })),
     grace_minutes: Number(form.grace_minutes),
-    min_interval_minutes: Number(form.min_interval_minutes), max_publications: Number(form.max_publications),
-    account_min_interval_minutes: Number(form.account_min_interval_minutes),
+    // Backend зберігає секунди; хвилини дублюються для сумісності з попередніми версіями API.
+    min_interval_minutes: Math.ceil(intervalSeconds(form, 'min_interval') / 60), max_publications: Number(form.max_publications),
+    account_min_interval_minutes: Math.ceil(intervalSeconds(form, 'account_min_interval') / 60),
+    min_interval_seconds: intervalSeconds(form, 'min_interval'),
+    account_min_interval_seconds: intervalSeconds(form, 'account_min_interval'),
+    account_pace: paceForPayload(form.account_pace, form.account_ids),
     group_schedule: Object.fromEntries(Object.entries(form.group_schedule)
       .map(([id, value]) => [id, new Date(value).toISOString()])),
     task_concurrency: Number(form.task_concurrency),
@@ -789,6 +796,8 @@ export default function ChatMailingsPage({ SourceImportPanel, apiUrl, openCandid
       ...current, [key]: value,
       ...(key === 'account_ids' && { account_group_sources: Object.fromEntries(Object.entries(current.account_group_sources)
         .filter(([id]) => value.includes(Number(id)))) }),
+      ...(key === 'account_ids' && { account_pace: Object.fromEntries(Object.entries(current.account_pace ?? {})
+        .filter(([id]) => value.includes(Number(id)))) }),
       ...(key === 'chat_ids' && { chat_templates: current.chat_templates.filter(item => value.includes(item.chat_id)) }),
       ...(key === 'chat_ids' && { group_schedule: Object.fromEntries(Object.entries(current.group_schedule)
         .filter(([id]) => value.includes(Number(id)))) }),
@@ -800,8 +809,9 @@ export default function ChatMailingsPage({ SourceImportPanel, apiUrl, openCandid
     // Дія користувача чекає завершення фонового автозбереження, а не губиться.
     while (!quiet && operationLock.current?.quiet) await operationLock.current.done
     if (operationLock.current) return cancelledAction
-    let release
-    operationLock.current = { quiet, done: new Promise(resolve => { release = resolve }) }
+    const lock = { quiet }
+    lock.done = new Promise(resolve => { lock.release = resolve })
+    operationLock.current = lock
     setBusy(true)
     if (!quiet) setResult(null)
     try {
@@ -813,7 +823,7 @@ export default function ChatMailingsPage({ SourceImportPanel, apiUrl, openCandid
       return failedAction(error)
     } finally {
       operationLock.current = null
-      release()
+      lock.release()
       setBusy(false)
       setRevision(current => current + 1)
     }
@@ -993,31 +1003,33 @@ export default function ChatMailingsPage({ SourceImportPanel, apiUrl, openCandid
       </div>
     </div>
     <Fold id="mailing-calendar" title="Темп і режим роботи" Icon={SlidersHorizontal}>
-      <div className="mailing-columns">
+      <div className="mailing-stack">
       <Section title="Темп і ліміти">
         <p className="text-sm text-gray-300">У черзі {status?.tasks?.pending ?? '—'} · У роботі {status?.tasks?.running ?? '—'}</p>
-        <Field label="Мінімальний інтервал в одній групі, хв"><input className={input} type="number" min="1" max="10080"
-          value={form.min_interval_minutes} onChange={e => edit('min_interval_minutes', e.target.value)} /></Field>
-        <Field label="Мінімальний інтервал одного акаунта між різними групами, хв (0 — вимкнено)">
-          <input className={input} type="number" min="0" max="10080"
-            value={form.account_min_interval_minutes} onChange={e => edit('account_min_interval_minutes', e.target.value)} />
-        </Field>
-        <Field label="Максимум погоджених публікацій"><input className={input} type="number" min="1" max="100"
-          value={form.max_publications} onChange={e => edit('max_publications', e.target.value)} /></Field>
-        <Field label="Максимум одночасних завдань профілю"><input className={input} type="number" min="1" max="8"
-          value={form.task_concurrency} onChange={e => edit('task_concurrency', e.target.value)} /></Field>
-        <Field label="Максимум груп на один акаунт"><input className={input} type="number" min="1" max="100" required
-          value={form.max_groups_per_account ?? ''} onChange={e => edit('max_groups_per_account', e.target.value)} /></Field>
-        <Field label="Публікацій на один акаунт за добу"><input className={input} type="number" min="1" max="100" required
-          value={form.daily_posts_per_account ?? ''} onChange={e => edit('daily_posts_per_account', e.target.value)} /></Field>
-        <p className="text-sm text-gray-400">Обидва ліміти обов’язкові для запуску. Кожна група закріплюється за одним акаунтом. Групи понад ліміти потрапляють у резерв і не публікуються.</p>
+        <MailingPace form={form} edit={edit} accounts={recruiters} campaignFields={<div className="space-y-3">
+          <Duration label="Мінімальний інтервал в одній групі" min={60} value={intervalSeconds(form, 'min_interval')}
+            onChange={value => edit('min_interval_seconds', value)} />
+          <Duration label="Інтервал одного акаунта між різними групами (0 — вимкнено)"
+            value={intervalSeconds(form, 'account_min_interval')} onChange={value => edit('account_min_interval_seconds', value)} />
+          <div className={grid}>
+            <Field label="Максимум погоджених публікацій"><input className={input} type="number" min="1" max="100"
+              value={form.max_publications} onChange={e => edit('max_publications', e.target.value)} /></Field>
+            <Field label="Максимум одночасних завдань профілю"><input className={input} type="number" min="1" max="8"
+              value={form.task_concurrency} onChange={e => edit('task_concurrency', e.target.value)} /></Field>
+            <Field label="Максимум груп на один акаунт"><input className={input} type="number" min="1" max="100" required
+              value={form.max_groups_per_account ?? ''} onChange={e => edit('max_groups_per_account', e.target.value)} /></Field>
+            <Field label="Публікацій на один акаунт за добу"><input className={input} type="number" min="1" max="100" required
+              value={form.daily_posts_per_account ?? ''} onChange={e => edit('daily_posts_per_account', e.target.value)} /></Field>
+          </div>
+          <p className="text-sm text-gray-400">Обидва ліміти обов’язкові для запуску. Кожна група закріплюється за одним акаунтом. Групи понад ліміти потрапляють у резерв і не публікуються. Робочий графік кампанії налаштовується в розділі «Розклад і вікна».</p>
+        </div>} />
       </Section>
       <Section title="Розклад і вікна">
         <div className={grid}>
           <Field label={`Погоджена дата й час (${Intl.DateTimeFormat().resolvedOptions().timeZone})`}><input className={input} type="datetime-local" value={form.scheduled_at} onChange={e => edit('scheduled_at', e.target.value)} /></Field>
           <Field label="Допустиме запізнення у хвилинах"><input className={input} type="number" min="1" max="120" value={form.grace_minutes} onChange={e => edit('grace_minutes', e.target.value)} /></Field>
         </div>
-        <Hours title="Робочий графік кампанії" value={form.hours} onChange={value => edit('hours', value)} />
+        <Hours title="Робочий графік кампанії" value={form.hours} onChange={value => edit('hours', value)} quick />
         {!!form.chat_ids.length && <details className="mailing-subpanel">
           <summary>Окремий час публікації для груп</summary>
           <p className="text-sm text-gray-400">Порожнє поле використовує погоджений час кампанії.</p>
@@ -1042,7 +1054,7 @@ export default function ChatMailingsPage({ SourceImportPanel, apiUrl, openCandid
     <Fold id="mailing-control" title="Запуск і журнали" Icon={Play} defaultOpen>
       <dl className="mailing-metrics">
         {[['Акаунти', form.account_ids.length], ['Групи', form.chat_ids.length],
-          ['Мін. інтервал', `${form.min_interval_minutes || '—'} хв`], ['Макс. публікацій', form.max_publications || '—']]
+          ['Мін. інтервал', formatDuration(intervalSeconds(form, 'min_interval'))], ['Макс. публікацій', form.max_publications || '—']]
           .map(([label, value]) => <div key={label}><dt>{label}</dt><dd>{value}</dd></div>)}
       </dl>
       {Boolean(missing.length) && <div className="mailing-preflight"><strong>Перед запуском</strong>

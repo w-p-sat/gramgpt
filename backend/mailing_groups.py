@@ -142,13 +142,18 @@ async def record_failure(db, plan_id, chat_id, reason, scope, now=None):
         await set_category(db, chat_id, "manual_review", reason, now=now)
 
 
-def assign_groups(sources, choices, *, max_groups=None, daily_posts=None, previous=None):
+def assign_groups(sources, choices, *, max_groups=None, daily_posts=None, previous=None, limits=None):
     """Закріплює кожну групу за одним акаунтом.
 
     sources — список (chat_id, день публікації) у порядку профілю; choices — придатні акаунти для групи.
+    limits — account_id -> (max_groups, daily_posts) для акаунтів із власними лімітами.
     Повертає (assignment, reserve): chat_id -> account_id і chat_id -> причина резерву.
     """
     previous = previous or {}
+    limits = limits or {}
+
+    def group_limit(account):
+        return limits.get(account, (max_groups, daily_posts))[0]
     groups, daily = {}, {}
     assignment, reserve = {}, {}
     posts = {}
@@ -160,18 +165,20 @@ def assign_groups(sources, choices, *, max_groups=None, daily_posts=None, previo
             continue
 
         def fits(account):
-            if max_groups is not None and groups.get(account, 0) >= max_groups:
+            account_groups, account_daily = limits.get(account, (max_groups, daily_posts))
+            if account_groups is not None and groups.get(account, 0) >= account_groups:
                 return False
-            if daily_posts is not None and any(
-                daily.get((account, day), 0) + days.count(day) > daily_posts for day in set(days)
+            if account_daily is not None and any(
+                daily.get((account, day), 0) + days.count(day) > account_daily for day in set(days)
             ):
                 return False
             return True
 
         candidates = [account for account in eligible if fits(account)]
         if not candidates:
-            reserve[chat_id] = "account_group_limit" if max_groups is not None and all(
-                groups.get(account, 0) >= max_groups for account in eligible) else "account_daily_limit"
+            reserve[chat_id] = "account_group_limit" if all(
+                group_limit(account) is not None and groups.get(account, 0) >= group_limit(account)
+                for account in eligible) else "account_daily_limit"
             continue
         sticky = previous.get(chat_id)
         account = sticky if sticky in candidates else min(candidates, key=lambda item: (groups.get(item, 0), item))
@@ -214,14 +221,20 @@ def assigned_account_allowed(run_id, chat_id, account_id):
     return or_(pinned.is_(None), pinned == account_id)
 
 
+def snapshot_account_value(field, account_id):
+    """SQL: власне значення акаунта зі знімка запуску (account_pace) або NULL."""
+    return func.json_extract(MailingRun.snapshot, func.printf('$.account_pace."%d".' + field, account_id))
+
+
 def account_daily_allowed(run_id, account_id, now, exclude_plan=None):
     """SQL-умова: акаунт не перевищив добовий ліміт публікацій запуску (UTC-доба).
 
     exclude_plan не враховує поточну публікацію, яка вже зарезервована (status=processing).
     """
-    limit = select(MailingRun.snapshot["daily_posts_per_account"].as_integer()).where(
-        MailingRun.id == run_id,
-    ).correlate_except(MailingRun).scalar_subquery()
+    limit = select(func.coalesce(
+        snapshot_account_value("daily_posts", account_id),
+        MailingRun.snapshot["daily_posts_per_account"].as_integer(),
+    )).where(MailingRun.id == run_id).correlate_except(MailingRun).scalar_subquery()
     start = now.replace(hour=0, minute=0, second=0, microsecond=0)
     usage = PublicationPlan.__table__.alias("account_daily_usage")
     used = select(func.count()).select_from(usage).where(

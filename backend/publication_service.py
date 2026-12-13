@@ -17,7 +17,7 @@ from mailing_models import (
 )
 from mailing_rules import (
     MailingMaterialError, finish_mailing_runs, fits_hours, mailing_dispatch_allowed,
-    mailing_plan_current, respects_account_interval, respects_interval,
+    mailing_plan_current, respects_account_interval, respects_interval, snapshot_pace,
 )
 from models import (
     CoordinatorRoleWorkHours, CoordinatorTask, PublicationDraft, PublicationPlan, RecruitingSourcePolicy,
@@ -124,7 +124,8 @@ async def run_publication_task(db: AsyncSession, task: CoordinatorTask) -> None:
         approval = await db.get(MailingSourceApproval, task.chat_id, populate_existing=True)
         if not run or run.status != "running" or not approval:
             return False
-        if not fits_hours(run.snapshot["hours"], now) or not fits_hours(approval.hours, now):
+        pace = snapshot_pace(run.snapshot, task.account_id)
+        if not fits_hours(pace["hours"], now) or not fits_hours(approval.hours, now):
             return False
         if not await db.get(MailingRunAccount, (run.id, task.account_id)):
             return False
@@ -139,10 +140,10 @@ async def run_publication_task(db: AsyncSession, task: CoordinatorTask) -> None:
                  or await db.get(CoordinatorRoleWorkHours, "recruiting", populate_existing=True))
         if hours and not fits_hours({"timezone": hours.timezone, "windows": hours.windows}, now):
             return False
-        interval = max(approval.min_interval_minutes, run.snapshot.get("min_interval_minutes", 1))
+        interval = max(approval.min_interval_minutes * 60, pace["group_interval_seconds"])
         if not await respects_interval(db, task.chat_id, now, interval, plan_id=plan_id):
             return False
-        account_interval = run.snapshot.get("account_min_interval_minutes", 0)
+        account_interval = pace["interval_seconds"]
         if account_interval and not await respects_account_interval(
             db, task.account_id, task.chat_id, now, account_interval, plan_id=plan_id,
         ):

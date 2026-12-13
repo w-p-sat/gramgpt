@@ -1,11 +1,12 @@
 import asyncio
 import hashlib
 import json
+import math
 from datetime import datetime, timedelta, timezone
 from typing import Annotated, Literal
 
 from fastapi import HTTPException
-from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, StrictBool, model_validator
+from pydantic import AwareDatetime, BaseModel, BeforeValidator, ConfigDict, Field, StrictBool, model_validator
 from sqlalchemy import and_, func, or_, select
 from sqlalchemy.dialects.sqlite import insert
 
@@ -34,7 +35,7 @@ GROUPS = ("group", "supergroup")
 # Причини, через які окрема група йде в резерв, а не блокує всю кампанію:
 # немає членства, погодження чи потрібних дозволів.
 GROUP_RESERVE = ("source_not_approved", "no_account", "media_not_allowed", "source_excluded", "source_rejected",
-                 "ads_forbidden", "group_language_unknown", "material_language_unavailable")
+                 "ads_forbidden", "group_language_unknown", "material_language_unavailable", "account_hours")
 PositiveID = Annotated[int, Field(strict=True, gt=0, le=2**63 - 1)]
 ChatID = Annotated[int, Field(strict=True, ge=-(2**63), lt=0)]
 GroupSourceMode = Literal["existing", "imported", "combined"]
@@ -103,6 +104,40 @@ DIALOGUE_PRESETS = {
 }
 
 
+# Межа інтервалів у секундах — 7 діб, як і в попередньому полі у хвилинах (10080).
+MAX_INTERVAL_SECONDS = 10080 * 60
+
+
+def duration_seconds(value):
+    """Приймає секунди або {"hours", "minutes", "seconds"} і перераховує тривалість у секунди."""
+    if not isinstance(value, dict):
+        return value
+    units = {"hours": 3600, "minutes": 60, "seconds": 1}
+    if not value or not set(value).issubset(units):
+        raise ValueError("Тривалість задається полями hours, minutes і seconds")
+    if any(type(part) is not int or part < 0 for part in value.values()):
+        raise ValueError("Години, хвилини й секунди мають бути невід’ємними цілими числами")
+    return sum(units[key] * part for key, part in value.items())
+
+
+IntervalSeconds = Annotated[int, BeforeValidator(duration_seconds), Field(strict=True, ge=0, le=MAX_INTERVAL_SECONDS)]
+GroupIntervalSeconds = Annotated[int, BeforeValidator(duration_seconds),
+                                 Field(strict=True, ge=60, le=MAX_INTERVAL_SECONDS)]
+
+
+class AccountPace(BaseModel):
+    """Власні налаштування темпу акаунта. None — використовується значення кампанії."""
+    model_config = ConfigDict(extra="forbid")
+
+    interval_seconds: IntervalSeconds | None = None
+    hours: WorkHours | None = None
+    max_groups: int | None = Field(None, ge=1, le=100, strict=True)
+    daily_posts: int | None = Field(None, ge=1, le=100, strict=True)
+
+    def empty(self):
+        return all(getattr(self, field) is None for field in type(self).model_fields)
+
+
 class MailingDialogueOptions(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
 
@@ -142,8 +177,12 @@ class MailingOptions(BaseModel):
     hours: WorkHours | None = None
     group_schedule: dict[int, AwareDatetime] = Field(default_factory=dict, max_length=100)
     grace_minutes: int = Field(30, ge=1, le=120, strict=True)
+    # Інтервали зберігаються в секундах; поля у хвилинах лишаються для сумісності з попередніми версіями.
     min_interval_minutes: int = Field(1, ge=1, le=10080, strict=True)
     account_min_interval_minutes: int = Field(0, ge=0, le=10080, strict=True)
+    min_interval_seconds: GroupIntervalSeconds | None = None
+    account_min_interval_seconds: IntervalSeconds | None = None
+    account_pace: dict[int, AccountPace] = Field(default_factory=dict, max_length=5000)
     max_publications: int = Field(100, ge=1, le=100, strict=True)
     task_concurrency: int = Field(8, ge=1, le=8, strict=True)
     max_groups_per_account: int | None = Field(None, ge=1, le=100, strict=True)
@@ -159,6 +198,18 @@ class MailingOptions(BaseModel):
             raise ValueError("Акаунти та групи мають бути унікальними")
         if not set(self.account_group_sources).issubset(self.account_ids):
             raise ValueError("Джерела груп мають відповідати акаунтам профілю")
+        if not set(self.account_pace).issubset(self.account_ids):
+            raise ValueError("Індивідуальний темп має відповідати акаунтам профілю")
+        self.account_pace = {account: pace for account, pace in self.account_pace.items() if not pace.empty()}
+        # Секунди мають пріоритет; без них діють збережені раніше хвилини.
+        if self.min_interval_seconds is None:
+            self.min_interval_seconds = self.min_interval_minutes * 60
+        else:
+            self.min_interval_minutes = math.ceil(self.min_interval_seconds / 60)
+        if self.account_min_interval_seconds is None:
+            self.account_min_interval_seconds = self.account_min_interval_minutes * 60
+        else:
+            self.account_min_interval_minutes = math.ceil(self.account_min_interval_seconds / 60)
         if not set(self.group_schedule).issubset(self.chat_ids):
             raise ValueError("Індивідуальний час має відповідати групі профілю")
         if len({item.id for item in self.library_materials}) != len(self.library_materials):
@@ -267,6 +318,23 @@ async def account_choices(db, chat_id, ids, instant, media_kind):
     return result
 
 
+def account_pace(options, account_id):
+    """Чинний темп акаунта: власні значення або значення кампанії."""
+    pace = options.account_pace.get(account_id)
+
+    def pick(field, default):
+        value = getattr(pace, field) if pace else None
+        return default if value is None else value
+    hours = pick("hours", options.hours)
+    return {
+        "interval_seconds": pick("interval_seconds", options.account_min_interval_seconds),
+        "hours": hours.model_dump() if hours is not None else None,
+        "max_groups": pick("max_groups", options.max_groups_per_account),
+        "daily_posts": pick("daily_posts", options.daily_posts_per_account),
+        "custom": pace is not None,
+    }
+
+
 def get_options(profile):
     return MailingOptions.model_validate({"name": profile.name, **profile.options})
 
@@ -366,12 +434,15 @@ async def prepare_material(db, profile, coordinator, chat_ids):
         .outerjoin(MailingGroupCategory, MailingGroupCategory.chat_id == TelegramChat.telegram_chat_id)
         .where(TelegramChat.telegram_chat_id.in_(chat_ids)))
     sources = {row[0].telegram_chat_id: row for row in source_rows}
+    paces = {account: account_pace(options, account) for account in options.account_ids}
     for index, (chat_id, scheduled, override) in enumerate(targets):
         chat, policy, approval, permission, excluded, category = sources.get(chat_id, (None,) * 6)
         errors = list(material_errors)
         if scheduled <= utc_now():
             errors.append("schedule_past")
-        if not fits_hours(options.hours.model_dump() if options.hours else None, scheduled):
+        # Робочий графік кампанії або власний графік акаунта; без власних графіків — як раніше для всієї кампанії.
+        in_hours = {account for account, pace in paces.items() if fits_hours(pace["hours"], scheduled)}
+        if not in_hours:
             errors.append("outside_campaign_hours")
         selected_template = await db.get(PublicationTemplate, override.template_id) if override else template
         if selected_template is None:
@@ -433,11 +504,15 @@ async def prepare_material(db, profile, coordinator, chat_ids):
                 errors.append("media_not_allowed")
             if not fits_hours(approval.hours, scheduled):
                 errors.append("outside_source_hours")
-            source_accounts = [account for account in options.account_ids
-                               if options.account_group_sources.get(account) != "imported" or chat_id in imported_groups]
+            source_accounts = [account for account in options.account_ids if account in in_hours and (
+                options.account_group_sources.get(account) != "imported" or chat_id in imported_groups)]
             choices = await account_choices(db, chat_id, source_accounts, scheduled, media.kind if media else None)
             if not choices:
-                errors.append("no_account")
+                outside = [account for account in options.account_ids if account not in in_hours and (
+                    options.account_group_sources.get(account) != "imported" or chat_id in imported_groups)]
+                # Група має акаунт, але лише поза його власним робочим графіком — резерв із точною причиною.
+                errors.append("account_hours" if in_hours and outside and await account_choices(
+                    db, chat_id, outside, scheduled, media.kind if media else None) else "no_account")
             start, end = publication_day_bounds(scheduled, policy.timezone)
             count = await db.scalar(select(func.count()).select_from(PublicationPlan).where(
                 PublicationPlan.chat_id == chat_id, PublicationPlan.status.in_(RESERVED_PLAN_STATES),
@@ -446,8 +521,8 @@ async def prepare_material(db, profile, coordinator, chat_ids):
             peers = [time for offset, (target_id, time, _) in enumerate(targets) if target_id == chat_id and offset != index]
             if count + sum(start <= time < end for time in peers) >= min(policy.max_posts_per_day, settings["maxPostsPerGroupPerDay"]):
                 errors.append("daily_quota")
-            interval = max(approval.min_interval_minutes, options.min_interval_minutes)
-            if (any(abs(time - scheduled) < timedelta(minutes=interval) for time in peers)
+            interval = max(approval.min_interval_minutes * 60, options.min_interval_seconds)
+            if (any(abs(time - scheduled) < timedelta(seconds=interval) for time in peers)
                     or not await respects_interval(db, chat_id, scheduled, interval)):
                 errors.append("minimum_interval")
         if await db.scalar(select(PublicationPlan.id).where(
@@ -495,28 +570,26 @@ async def prepare_material(db, profile, coordinator, chat_ids):
     assignment, reserve = assign_groups(
         [(item["chat_id"], item["scheduled_at"][:10]) for item in previews if item["chat_id"] not in blocked],
         usable, max_groups=options.max_groups_per_account, daily_posts=options.daily_posts_per_account,
-        previous=previous,
+        previous=previous, limits={account: (pace["max_groups"], pace["daily_posts"]) for account, pace in paces.items()},
     )
     reserve.update(blocked)
     for item in previews:
         item["assigned_account_id"] = assignment.get(item["chat_id"])
         item["reserve"] = reserve.get(item["chat_id"])
     active = [item for item in previews if not item["reserve"]]
-    if options.account_min_interval_minutes:
-        gap = timedelta(minutes=options.account_min_interval_minutes)
-        by_account = {}
-        for item in sorted(active, key=lambda source: source["scheduled_at"]):
-            account_id = item["assigned_account_id"]
-            if account_id is None:
-                continue
-            scheduled = utc_naive(datetime.fromisoformat(item["scheduled_at"]))
-            recent = by_account.setdefault(account_id, {})
-            if (any(scheduled - at < gap for chat, at in recent.items() if chat != item["chat_id"])
-                    or not await respects_account_interval(
-                        db, account_id, item["chat_id"], scheduled, options.account_min_interval_minutes,
-                    )):
-                item["errors"].append("account_minimum_interval")
-            recent[item["chat_id"]] = scheduled
+    by_account = {}
+    for item in sorted(active, key=lambda source: source["scheduled_at"]):
+        account_id = item["assigned_account_id"]
+        seconds = paces[account_id]["interval_seconds"] if account_id in paces else 0
+        if not seconds:
+            continue
+        gap = timedelta(seconds=seconds)
+        scheduled = utc_naive(datetime.fromisoformat(item["scheduled_at"]))
+        recent = by_account.setdefault(account_id, {})
+        if (any(scheduled - at < gap for chat, at in recent.items() if chat != item["chat_id"])
+                or not await respects_account_interval(db, account_id, item["chat_id"], scheduled, seconds)):
+            item["errors"].append("account_minimum_interval")
+        recent[item["chat_id"]] = scheduled
     proof = {"profile": profile.revision, "vacancy": str(vacancy.updated_at) if vacancy else None,
              "template": str(template.updated_at) if template else None, "text": text,
              "sources": revisions, "media": media_details(shared_media),

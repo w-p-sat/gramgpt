@@ -156,3 +156,14 @@
   .mailing-metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .mailing-segments > button { padding-inline: .35rem; font-size: .76rem; }
 }
+.mailing-duration { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: .4rem; border: 0; padding: 0; margin: 0; }
+.mailing-duration > legend { grid-column: 1 / -1; margin-bottom: .25rem; }
+.mailing-duration-part { display: grid; gap: .2rem; font-size: .74rem; color: var(--mailing-muted); }
+.mailing-duration-note { grid-column: 1 / -1; }
+.mailing-week { display: grid; gap: .5rem; border: 1px dashed var(--mailing-line); border-radius: .45rem; padding: .5rem; }
+.mailing-pace-table tr[aria-selected="true"] td { background: var(--mailing-inset); }
+.mailing-pace-own { color: var(--mailing-accent); font-weight: 600; }
+.mailing-pace-table { min-width: 56rem; }
+.mailing-pace-table td { overflow-wrap: normal; }
+.mailing-pace-table td:last-child, .mailing-pace-table td:last-child button { white-space: nowrap; }
+.mailing-pace-scroll { overflow-x: auto; contain: inline-size; }

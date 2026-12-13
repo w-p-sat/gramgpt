@@ -32,7 +32,7 @@ from mailing_models import (
     MailingExcludedGroup, MailingGroupCategory, MailingImportReference, MailingMembership, MailingProfile, MailingRun,
     MailingSourceApproval,
 )
-from mailing_service import MailingOptions, get_options, imported_group_ids
+from mailing_service import MailingOptions, account_pace, get_options, imported_group_ids
 from models import (
     CoordinatorRestriction, RecruitingSourcePolicy, TelegramAccount, TelegramAccountAvailability, TelegramAccountChat,
     TelegramChat, TelegramSourcePermission,
@@ -421,8 +421,15 @@ RESTRICTION_REASONS = ("spam_block", "account_banned", "account_unauthorized", "
                        "flood_wait", "channels_too_much")
 
 
-def plan_joins(groups, account_ids, issues, join_blocks, max_groups, *, join_sources=None):
-    """Пропонує акаунт для вступу з урахуванням наявного членства й ліміту груп на акаунт."""
+def plan_joins(groups, account_ids, issues, join_blocks, max_groups, *, join_sources=None, group_limits=None):
+    """Пропонує акаунт для вступу з урахуванням наявного членства й ліміту груп на акаунт.
+
+    group_limits — account_id -> власний ліміт груп; інакше діє max_groups кампанії.
+    """
+    group_limits = group_limits or {}
+
+    def limit(account):
+        return group_limits.get(account, max_groups)
     load = {account: 0 for account in account_ids}
     for group in groups:
         for row in group["accounts"]:
@@ -439,12 +446,13 @@ def plan_joins(groups, account_ids, issues, join_blocks, max_groups, *, join_sou
             continue
         candidates = [account for account in account_ids if account not in issues and account not in join_blocks
                       and (join_sources is None or account in join_sources[group["chat_id"]])
-                      and (max_groups is None or load.get(account, 0) < max_groups)]
+                      and (limit(account) is None or load.get(account, 0) < limit(account))]
         if not candidates:
             if join_sources is not None and not join_sources[group["chat_id"]]:
                 group["join_reason"] = "account_group_source"
             else:
-                group["join_reason"] = "account_group_limit" if max_groups is not None else "no_available_account"
+                group["join_reason"] = "account_group_limit" if any(
+                    limit(account) is not None for account in account_ids) else "no_available_account"
             continue
         account = min(candidates, key=lambda item: (load.get(item, 0), item))
         load[account] = load.get(account, 0) + 1
@@ -781,7 +789,9 @@ def add_preparation_routes(router, DB, *, required, save_profile, profile_data):
         }
         groups, context = await preparation_view(db, chat_accounts, now, selected_accounts=options.account_ids)
         plan_joins(groups, list(options.account_ids), context["issues"], context["join_blocks"],
-                   options.max_groups_per_account, join_sources=join_sources)
+                   options.max_groups_per_account, join_sources=join_sources,
+                   group_limits={account: account_pace(options, account)["max_groups"]
+                                 for account in options.account_ids})
         references = [{"reference": item.reference, "status": item.status, "reason": item.reason,
                        "chat_id": item.chat_id, "updated_at": stamp(item.updated_at)}
                       for item in await db.scalars(select(MailingImportReference).where(

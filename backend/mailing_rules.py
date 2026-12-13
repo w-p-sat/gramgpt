@@ -6,7 +6,9 @@ from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.orm import aliased
 
 from mailing_formats import MEDIA_APPROVALS, MEDIA_RIGHTS
-from mailing_groups import account_daily_allowed, assigned_account_allowed, group_rejected, membership_hold
+from mailing_groups import (
+    account_daily_allowed, assigned_account_allowed, group_rejected, membership_hold, snapshot_account_value,
+)
 from mailing_models import (
     MailingAssignment, MailingExcludedGroup, MailingMedia, MailingRun, MailingRunAccount, MailingSlot,
     MailingSourceApproval,
@@ -115,15 +117,33 @@ def mailing_account_allowed(now=None):
     return or_(~scoped, eligible)
 
 
+def snapshot_pace(snapshot, account_id):
+    """Чинний темп акаунта зі знімка запуску; старі знімки містять лише значення у хвилинах."""
+    pace = (snapshot.get("account_pace") or {}).get(str(account_id)) or {}
+    interval = pace.get("interval_seconds")
+    if interval is None:
+        interval = snapshot.get("account_min_interval_seconds")
+    if interval is None:
+        interval = snapshot.get("account_min_interval_minutes", 0) * 60
+    group_interval = snapshot.get("min_interval_seconds") or snapshot.get("min_interval_minutes", 1) * 60
+    hours = pace.get("hours") if pace.get("hours") is not None else snapshot.get("hours")
+    return {"interval_seconds": interval, "group_interval_seconds": group_interval, "hours": hours}
+
+
 def mailing_account_pace(now):
-    interval = select(MailingRun.snapshot["account_min_interval_minutes"].as_integer()).join(
+    interval = select(func.coalesce(
+        snapshot_account_value("interval_seconds", TelegramAccount.id),
+        MailingRun.snapshot["account_min_interval_seconds"].as_integer(),
+        MailingRun.snapshot["account_min_interval_minutes"].as_integer() * 60,
+    )).join(
         MailingSlot, MailingSlot.run_id == MailingRun.id,
-    ).where(MailingSlot.plan_id == CoordinatorTask.publication_id).correlate(CoordinatorTask).scalar_subquery()
+    ).where(MailingSlot.plan_id == CoordinatorTask.publication_id).correlate(
+        CoordinatorTask, TelegramAccount).scalar_subquery()
     recent = select(PublicationPlan.id).where(
         PublicationPlan.account_id == TelegramAccount.id, PublicationPlan.chat_id != CoordinatorTask.chat_id,
         PublicationPlan.status.in_(("processing", "published", "review")), PublicationPlan.dry_run.is_(False),
         func.julianday(now) - func.julianday(func.coalesce(PublicationPlan.finished_at, PublicationPlan.started_at))
-        < interval / 1440.0,
+        < interval / 86400.0,
     ).correlate(CoordinatorTask, TelegramAccount).exists()
     return or_(func.coalesce(interval, 0) == 0, ~recent)
 
@@ -143,8 +163,8 @@ def fits_hours(hours, instant):
     return hours is None or work_hours_allow(hours["timezone"], hours["windows"], instant.replace(tzinfo=timezone.utc))
 
 
-async def respects_interval(db, chat_id, at, minutes, *, plan_id=None):
-    gap = timedelta(minutes=minutes)
+async def respects_interval(db, chat_id, at, seconds, *, plan_id=None):
+    gap = timedelta(seconds=seconds)
     effective = func.coalesce(PublicationPlan.started_at, PublicationPlan.scheduled_at)
     statuses = ("processing", "published", "review") if plan_id is not None else (
         "planned", "processing", "published", "review",
@@ -158,8 +178,8 @@ async def respects_interval(db, chat_id, at, minutes, *, plan_id=None):
     return not await db.scalar(stmt.limit(1))
 
 
-async def respects_account_interval(db, account_id, chat_id, at, minutes, *, plan_id=None):
-    gap = timedelta(minutes=minutes)
+async def respects_account_interval(db, account_id, chat_id, at, seconds, *, plan_id=None):
+    gap = timedelta(seconds=seconds)
     if plan_id is not None:
         effective = func.coalesce(PublicationPlan.finished_at, PublicationPlan.started_at)
         query = select(PublicationPlan.id).where(

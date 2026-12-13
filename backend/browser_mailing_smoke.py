@@ -141,6 +141,21 @@ class ChromePage:
           }}
         }})()""")
 
+    async def fill_named(self, name, value):
+        """Заповнює поле за доступною назвою (aria-label), коли видимий підпис повторюється."""
+        selector = (f"[...(document.querySelector('dialog[open]') ?? document).querySelectorAll('input,select,textarea')]"
+                    f".find(e => {self.visible} && e.getAttribute('aria-label') === {json.dumps(name)})")
+        await self.wait(f"Boolean({selector})")
+        await self.evaluate(f"""(() => {{
+          const element = {selector};
+          if (element.type === 'checkbox') {{
+            if (element.checked !== {json.dumps(value)}) setTimeout(() => element.click(), 0);
+          }} else {{
+            Object.getOwnPropertyDescriptor(Object.getPrototypeOf(element), 'value').set.call(element, {json.dumps(value)});
+            element.dispatchEvent(new Event(element.tagName === 'SELECT' ? 'change' : 'input', {{ bubbles: true }}));
+          }}
+        }})()""")
+
     async def pick_account(self, account_id, checked=True):
         await self.fill("Назва, номер, ID або username", str(account_id))
         token = json.dumps(f"#{account_id}")
@@ -1346,7 +1361,7 @@ async def exercise_mailing_draft(page, base, fixture):
     await page.wait("(state => state && !state.textContent.includes('Незбережені зміни'))"
                     "(document.querySelector('.mailing-profile-state'))")
     await page.click("Темп і режим роботи")
-    await page.fill("Мінімальний інтервал в одній групі, хв", "18")
+    await page.fill_named("Мінімальний інтервал в одній групі: хвилини", "18")
     await page.fill("Максимум груп на один акаунт", "3")
     await page.fill("Публікацій на один акаунт за добу", "2")
     await page.fill("Погоджена дата й час (UTC)", await page.evaluate("new Date(Date.now()+3600000).toISOString().slice(0,16)"))
@@ -1354,7 +1369,10 @@ async def exercise_mailing_draft(page, base, fixture):
     await page.click("Додати проміжок")
     await page.wait("(state => state && !state.textContent.includes('Незбережені зміни'))"
                     "(document.querySelector('.mailing-profile-state'))")
-    await page.fill("Мінімальний інтервал одного акаунта між різними групами, хв (0 — вимкнено)", "4")
+    await page.fill_named("Інтервал одного акаунта між різними групами (0 — вимкнено): хвилини", "4")
+    await page.wait("(state => state && !state.textContent.includes('Незбережені зміни'))"
+                    "(document.querySelector('.mailing-profile-state'))")
+    expected_pace = await exercise_account_pace(page)
     await page.click("Акаунти")
     await page.click("Розсилки в чати")
     await page.wait(f"""fetch('/api/chat-mailings/profiles/{draft['id']}').then(r=>r.json()).then(
@@ -1365,18 +1383,85 @@ async def exercise_mailing_draft(page, base, fixture):
     await page.call("Page.navigate", url=base + "/index.html")
     await page.click("Розсилки в чати")
     await page.wait("document.querySelector('.mailing-profile-state')?.textContent === 'Чернетка для синхронізації'")
+    # Після повторного відкриття темп відновлюється з SQLite разом із вибраним режимом налаштування.
+    await page.click("Темп і режим роботи")
+    await page.contains("Індивідуальні налаштування мають 2 з 3 акаунтів")
+    await page.contains("Пн, Вт, Ср, Чт, Пт, Сб 09:00–17:30")
     stored = await page.request(f"chat-mailings/profiles/{draft['id']}")
     assert len(stored["library_materials"]) == 107 and stored["material_selection"] == "ab"
     edited = next(item for item in stored["library_materials"] if item["name"] == "one.png")
     assert edited["text"] == "Підпис до тестового фото" and not edited["enabled"]
     assert (stored["min_interval_minutes"], stored["account_min_interval_minutes"],
             stored["max_groups_per_account"], stored["daily_posts_per_account"]) == (18, 4, 3, 2)
+    assert (stored["min_interval_seconds"], stored["account_min_interval_seconds"]) == (1080, 240)
+    assert stored["account_pace"] == expected_pace, stored["account_pace"]
     assert stored["scheduled_at"] and stored["hours"]["windows"] and not stored["enabled"]
     assert 201 in page.api_statuses and 200 in page.api_statuses, page.api_statuses
     assert not page.exceptions, page.exceptions
     print("Draft Chrome Network:", page.api_statuses, flush=True)
     fixture.sender.assert_not_awaited()
     return stored
+
+
+async def exercise_account_pace(page):
+    """Темп акаунтів: вибрані та індивідуальні налаштування, копіювання й повернення до загальних."""
+    saved = ("(state => state && !state.textContent.includes('Незбережені зміни'))"
+             "(document.querySelector('.mailing-profile-state'))")
+    await page.click("Вибрати акаунти")
+    await page.pick_account(3)
+    await page.pick_account(4)
+    await page.click("Зберегти акаунти")
+    await page.click("Для вибраних акаунтів")
+    await page.contains("Індивідуальні налаштування мають 0 з 3 акаунтів")
+    await page.fill("Пошук акаунта", "Recruiter 3")
+    await page.click("Вибрати всі акаунти")
+    await page.contains("Вибрано акаунтів 1")
+    await page.fill("Пошук акаунта", "")
+    await page.click("Вибрати всі акаунти")
+    await page.contains("Вибрано акаунтів 3")
+    await page.click("Зняти вибір акаунтів")
+    await page.contains("Вибрано акаунтів 0")
+    await page.fill_named("Вибрати Recruiter 3", True)
+    await page.fill_named("Вибрати Recruiter 4", True)
+    await page.contains("Вибрано акаунтів 2")
+    await page.fill("Власний інтервал між групами", True)
+    await page.fill_named("Власний інтервал акаунта: години", "1")
+    await page.fill_named("Власний інтервал акаунта: хвилини", "30")
+    await page.fill_named("Власний інтервал акаунта: секунди", "15")
+    await page.fill("Власний максимум груп", "5")
+    await page.fill("Власний добовий ліміт публікацій", "7")
+    await page.click("Застосувати до вибраних (2)")
+    await page.contains("Індивідуальні налаштування мають 2 з 3 акаунтів")
+    await page.contains("1 год 30 хв 15 с")
+    await page.call("Emulation.setDeviceMetricsOverride", width=1536, height=1000, deviceScaleFactor=1, mobile=False)
+    await page.evaluate("document.querySelector('.mailing-pace-table').scrollIntoView({block: 'start'})")
+    await page.capture("12-account-pace-selected")
+    await page.call("Emulation.clearDeviceMetricsOverride")
+    await page.fill_named("Вибрати Recruiter 3", False)
+    await page.fill_named("Вибрати Recruiter 4", False)
+    await page.fill_named("Вибрати Recruiter 2", True)
+    await page.fill("Скопіювати налаштування акаунта", "3")
+    await page.click("Копіювати до вибраних")
+    await page.contains("Індивідуальні налаштування мають 3 з 3 акаунтів")
+    await page.click("Редагувати темп Recruiter 4")
+    await page.contains("Recruiter 4 · індивідуальні налаштування")
+    await page.fill("Власний робочий графік", True)
+    await page.fill("Сб", True)
+    await page.fill("Кінець дня", "17:30")
+    await page.click("Застосувати дні й години")
+    await page.contains("Пн, Вт, Ср, Чт, Пт, Сб 09:00–17:30")
+    await page.click("Повернути Recruiter 3 до загальних налаштувань")
+    await page.contains("Індивідуальні налаштування мають 2 з 3 акаунтів")
+    await page.wait(saved)
+    await page.evaluate("document.querySelector('.mailing-pace-table').scrollIntoView({block: 'start'})")
+    await page.capture("13-account-pace-single-narrow")
+    await page.call("Emulation.setDeviceMetricsOverride", width=1536, height=1000, deviceScaleFactor=1, mobile=False)
+    await page.evaluate("document.querySelector('.mailing-pace-table').scrollIntoView({block: 'start'})")
+    await page.capture("14-account-pace-single")
+    await page.call("Emulation.clearDeviceMetricsOverride")
+    shared = {"interval_seconds": 5415, "hours": None, "max_groups": 5, "daily_posts": 7}
+    return {"2": shared, "4": {**shared, "hours": {"timezone": "Europe/Kyiv", "windows": [
+        {"weekday": day, "start": "09:00", "end": "17:30"} for day in range(6)]}}}
 
 
 async def exercise_mailing_bulk(page, base, fixture, client):
