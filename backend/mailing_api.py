@@ -22,6 +22,7 @@ from mailing_models import (
 )
 from mailing_rules import exclude_mailing_sources, finish_mailing_runs
 from mailing_groups import set_category
+from mailing_library import review_verifications, sync_library_vacancies
 from mailing_preparation import CAMPAIGN_LIMIT, add_preparation_routes, source_reasons
 from mailing_stats import add_stats_routes
 from mailing_service import (
@@ -262,6 +263,9 @@ async def save_profile(db, row, options, *, copy_imports=()):
             ).where(MailingRun.profile_id != row.id, MailingPublicationMaterial.material_id.in_(batch))
             if await db.scalar(duplicate.union_all(historic).limit(1)) is not None:
                 raise HTTPException(409, "Ідентифікатор матеріалу належить іншій кампанії")
+    now = utc_now()
+    review_verifications((row.options or {}).get("library_materials"), options.library_materials, now)
+    await sync_library_vacancies(db, options.library_materials, now)
     row.name = options.name
     row.options = options.model_dump(mode="json", exclude={"name"})
     row.revision = uuid4().hex
@@ -796,7 +800,9 @@ def mailing_router(get_db):
         material = await prepare_material(db, row, account_coordinator, options.chat_ids)
         if not material["eligible"]:
             if material.get("missing_fields"):
-                raise HTTPException(409, "Заповніть акаунти, групи, вакансію, шаблон і час публікації перед запуском")
+                raise HTTPException(409, "Заповніть акаунти, групи, матеріали і час публікації перед запуском"
+                                    if options.material_selection != "legacy" else
+                                    "Заповніть акаунти, групи, вакансію, шаблон і час публікації перед запуском")
             failing = [source for source in material["sources"] if source["errors"] and not source.get("reserve")]
             raise HTTPException(409, {"sources": failing or material["sources"]})
         if not options.dry_run and (

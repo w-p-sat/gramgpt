@@ -6,6 +6,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from models import CandidateInquiry, CandidateInquiryAnalysis, Vacancy
 from vacancy_api import utc_now
+from mailing_library import library_vacancy
 
 
 def words(value: str) -> tuple[str, ...]:
@@ -33,6 +34,7 @@ async def matching_vacancies(db: AsyncSession, occupation: str | None, country: 
     rows = await db.stream_scalars(
         select(Vacancy).where(
             Vacancy.status == "verified", Vacancy.verified_at.is_not(None), Vacancy.valid_until >= utc_now().date(),
+            ~library_vacancy(),
         ).order_by(Vacancy.verified_at.desc(), Vacancy.id.desc()).execution_options(yield_per=100)
     )
     matches = []

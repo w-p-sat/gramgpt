@@ -4,7 +4,7 @@ import { useEffect, useRef, useState } from 'react'
 import { undoableDelete } from './undo'
 import ActionButton from './ActionButton'
 import { Check, Field, PanePages } from './MailingControls'
-import { button, grid, input, materialFormats, materialLanguages, groupLanguages, json, root, route } from './mailingData'
+import { button, grid, input, materialCurrency, materialCurrent, materialFormats, materialLanguages, groupLanguages, json, root, route, today } from './mailingData'
 
 export function MaterialImage({ apiUrl, id, alt }) {
   return id ? <img className="max-h-24 max-w-32 rounded object-contain" loading="lazy"
@@ -15,6 +15,11 @@ const createMaterial = (name, text = '', media_id = null) => ({
   id: crypto.randomUUID().replaceAll('-', ''), name: name.slice(0, 160), text, media_id, enabled: true,
 })
 const pageSize = 25
+// Зміна змісту скасовує підтвердження актуальності, як редагування вакансії в каталозі.
+const contentFields = ['name', 'text', 'media_id', 'valid_until']
+const confirmReason = (item, busy) => why([[busy, 'Недоступно: виконується інша операція, зачекайте.'],
+  [!item.valid_until, 'Вкажіть дату «Актуально до».'], [item.valid_until && item.valid_until < today(), 'Дата «Актуально до» вже минула.'],
+  [materialCurrent(item), 'Актуальність уже підтверджено.']])
 
 export default function MailingLibrary({ apiUrl, form, edit, request, perform, busy }) {
   const [lines, setLines] = useState('')
@@ -24,6 +29,7 @@ export default function MailingLibrary({ apiUrl, form, edit, request, perform, b
   const [bulkLanguage, setBulkLanguage] = useState('auto')
   const [detected, setDetected] = useState({})
   const [detectionError, setDetectionError] = useState('')
+  const [bulkUntil, setBulkUntil] = useState('')
   const materials = form.library_materials
   const latest = useRef(materials)
   const latestSelected = useRef(form.selected_material_id)
@@ -133,16 +139,50 @@ export default function MailingLibrary({ apiUrl, form, edit, request, perform, b
     })
   }
 
-  const update = (id, changes) => edit('library_materials',
-    materials.map(item => item.id === id ? { ...item, ...changes } : item))
+  const update = (id, changes) => edit('library_materials', materials.map(item => item.id !== id ? item : {
+    ...item, ...changes,
+    ...(contentFields.some(field => field in changes && changes[field] !== item[field]) && !('verified_at' in changes) && { verified_at: null }),
+  }))
+  const enabledMaterials = materials.filter(item => item.enabled)
+  const currentCount = enabledMaterials.filter(item => materialCurrent(item)).length
+  const bulkError = !bulkUntil ? 'Вкажіть дату «Актуально до».' : bulkUntil < today() ? 'Дата «Актуально до» вже минула.' : ''
+  function confirmAll() {
+    // Одна дія підтверджує всі ввімкнені матеріали: сервер зафіксує час перевірки.
+    const stamp = new Date().toISOString()
+    edit('library_materials', materials.map(item => item.enabled
+      ? { ...item, valid_until: bulkUntil, verified_at: stamp } : item))
+    notify({ type: 'success', title: 'Актуальність підтверджено', message: `Матеріалів: ${enabledMaterials.length}. Зміни збережуться автоматично.` })
+  }
 
-  return <details className="mailing-subpanel">
+  return <details className="mailing-subpanel" open>
     <summary>Бібліотека матеріалів ({materials.length})</summary>
+    <div className="mailing-currency" role="group" aria-label="Актуальність вакансій у матеріалах">
+      <p className={currentCount === enabledMaterials.length && enabledMaterials.length ? 'text-sm text-[#a3ff12]' : 'text-sm text-amber-300'}>
+        Актуальні матеріали: {currentCount} із {enabledMaterials.length} увімкнених
+      </p>
+      <p className="text-sm text-gray-400">Актуальність вакансії перевіряється тут, без окремого запису в каталозі вакансій. Зміна тексту, зображення чи дати потребує нового підтвердження.</p>
+      <div className={grid}>
+        <Field label="Актуально до (для всіх увімкнених)"><input className={input} type="date" min={today()} value={bulkUntil}
+          onChange={event => setBulkUntil(event.target.value)} /></Field>
+        <div className="self-end">
+          <ActionButton type="button" className={button} disabled={busy || !enabledMaterials.length || Boolean(bulkError)}
+            disabledReason={why([[busy, 'Недоступно: виконується інша операція, зачекайте.'],
+              [!enabledMaterials.length, 'У бібліотеці немає увімкнених матеріалів.'], [bulkError, bulkError]])}
+            onClick={confirmAll}>Підтвердити актуальність усіх</ActionButton>
+        </div>
+      </div>
+    </div>
     <div className={grid}>
       <Check label="Автоматичний вибір мови публікації" checked={form.auto_publication_language}
         onChange={value => edit('auto_publication_language', value)} />
       {form.auto_publication_language && <Field label="Мова публікації для змішаних груп">
         <select className={input} value={form.mixed_group_language} onChange={event => edit('mixed_group_language', event.target.value)}>
+          {['uk', 'ru', 'pl', 'other'].map(id => <option key={id} value={id}>{groupLanguages[id]}</option>)}
+        </select>
+      </Field>}
+      {form.auto_publication_language && <Field label="Мова для груп із невизначеною мовою">
+        <select className={input} value={form.unknown_group_language ?? 'reserve'} onChange={event => edit('unknown_group_language', event.target.value)}>
+          <option value="reserve">Не публікувати — залишити в резерві</option>
           {['uk', 'ru', 'pl', 'other'].map(id => <option key={id} value={id}>{groupLanguages[id]}</option>)}
         </select>
       </Field>}
@@ -153,7 +193,7 @@ export default function MailingLibrary({ apiUrl, form, edit, request, perform, b
       </select></Field>
       <Field label="Вибір матеріалу"><select className={input} value={form.material_selection}
         onChange={event => edit('material_selection', event.target.value)}>
-        <option value="legacy">Шаблон кампанії</option><option value="single">Один матеріал</option>
+        <option value="single">Один матеріал</option>
         <option value="ordered">Послідовно за списком</option><option value="ab">A/B-тестування</option>
       </select></Field>
       {form.material_selection === 'single' && <Field label="Матеріал">
@@ -196,9 +236,17 @@ export default function MailingLibrary({ apiUrl, form, edit, request, perform, b
           ? { ...item, language: bulkLanguage } : item))}>Призначити мову вибраним</ActionButton>
     </div>}
     {shown.map(item => <details className="mailing-subpanel" key={item.id} data-material-id={item.id}>
-      <summary>{item.name} · {materialFormats[item.media_id ? (item.text.trim() ? 'captioned_photo' : 'photo') : 'text']}</summary>
+      <summary>{item.name} · {materialFormats[item.media_id ? (item.text.trim() ? 'captioned_photo' : 'photo') : 'text']}
+        {' · '}<span className={materialCurrent(item) ? 'text-[#a3ff12]' : 'text-amber-300'}>{materialCurrency(item)}</span></summary>
       <p className="text-sm text-gray-400">Мова матеріалу — {materialLanguages[languageOf(item)]}</p>
       <div className={grid}>
+        <Field label="Актуально до"><input className={input} type="date" value={item.valid_until ?? ''} disabled={busy}
+          onChange={event => update(item.id, { valid_until: event.target.value || null })} /></Field>
+        <div className="self-end">
+          <ActionButton type="button" className={button} disabled={Boolean(confirmReason(item, busy))}
+            disabledReason={confirmReason(item, busy)}
+            onClick={() => update(item.id, { verified_at: new Date().toISOString() })}>Підтвердити актуальність</ActionButton>
+        </div>
         <Field label="Назва"><input className={input} value={item.name} maxLength={160} disabled={busy}
           onChange={event => update(item.id, { name: event.target.value })} /></Field>
         <Field label="Текст або підпис"><textarea className={input} value={item.text} maxLength={item.media_id ? 1024 : 4096} disabled={busy}

@@ -12,6 +12,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from models import Vacancy
+from mailing_library import library_vacancy
 
 
 VacancyStatus = Literal["draft", "verified", "archived"]
@@ -111,7 +112,8 @@ def vacancy_router(get_db) -> APIRouter:
         db: DB, status: VacancyStatus | None = None, limit: int = Query(default=50, ge=1, le=200),
         offset: int = Query(default=0, ge=0),
     ) -> list[VacancyView]:
-        statement = select(Vacancy).order_by(Vacancy.id.desc()).limit(limit).offset(offset)
+        # Службові вакансії матеріалів бібліотеки чат-розсилок керуються з самої бібліотеки.
+        statement = select(Vacancy).where(~library_vacancy()).order_by(Vacancy.id.desc()).limit(limit).offset(offset)
         if status is not None:
             statement = statement.where(Vacancy.status == status)
         return [VacancyView.from_record(row) for row in await db.scalars(statement)]

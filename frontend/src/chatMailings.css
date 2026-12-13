@@ -199,3 +199,28 @@
 .mailing-pace-table td { overflow-wrap: normal; }
 .mailing-pace-table td:last-child, .mailing-pace-table td:last-child button { white-space: nowrap; }
 .mailing-pace-scroll { overflow-x: auto; contain: inline-size; }
+
+/* Етапи підготовки кампанії: акаунти → групи → матеріали → графік → перевірка → запуск. */
+.mailing-steps { display: flex; flex-wrap: wrap; gap: .35rem; margin: 0; padding: 0; list-style: none; }
+.mailing-steps li { min-width: 0; }
+.mailing-step-link {
+  display: inline-flex; align-items: center; gap: .4rem; max-width: 100%;
+  border: 1px solid var(--mailing-line); border-radius: 999px; background: var(--mailing-inset);
+  padding: .3rem .7rem .3rem .35rem; color: var(--mailing-muted); font-size: .8rem; white-space: nowrap;
+}
+.mailing-step-link span {
+  display: inline-grid; place-items: center; width: 1.35rem; height: 1.35rem; border-radius: 50%;
+  background: #2a3a50; color: #f1f5fa; font-size: .72rem;
+}
+.mailing-steps li.done .mailing-step-link { border-color: #4d7a2a; color: #d9f7b8; }
+.mailing-steps li.done .mailing-step-link span { background: #3f6b1a; }
+.mailing-steps li.pending .mailing-step-link span { background: #7a5a1c; }
+.mailing-step-link:hover { border-color: var(--mailing-accent); color: #f1f5fa; }
+.mailing-mode { display: flex; flex-wrap: wrap; gap: .4rem 1.2rem; border: 0; margin: 0 0 .6rem; padding: 0; }
+.mailing-mode legend { width: 100%; margin-bottom: .3rem; color: var(--mailing-muted); font-size: .8rem; }
+.mailing-mode label { display: inline-flex; align-items: center; gap: .4rem; font-size: .88rem; }
+.mailing-currency { display: grid; gap: .4rem; border: 1px solid var(--mailing-line); border-radius: .4rem;
+  background: var(--mailing-inset); padding: .55rem .65rem; margin: .5rem 0; }
+.mailing-advanced { border: 1px dashed var(--mailing-line); border-radius: .5rem; padding: .45rem .6rem; }
+.mailing-advanced > summary { cursor: pointer; color: var(--mailing-accent); font-weight: 600; font-size: .9rem; }
+.mailing-advanced[open] > .mailing-stack { margin-top: .5rem; }

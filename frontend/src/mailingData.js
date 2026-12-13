@@ -12,6 +12,15 @@ export const groupLanguages = {
   uk: 'Українська', ru: 'Російська', pl: 'Польська', mixed: 'Змішана', other: 'Інша', unknown: 'Не визначено',
 }
 export const materialLanguages = { ...groupLanguages, universal: 'Універсальний' }
+export const today = () => {
+  const now = new Date()
+  return new Date(now.getTime() - now.getTimezoneOffset() * 60_000).toISOString().slice(0, 10)
+}
+// Матеріал можна публікувати в день `day` (YYYY-MM-DD): актуальність підтверджено й строк не минув.
+export const materialCurrent = (item, day = today()) => Boolean(item.verified_at && item.valid_until && item.valid_until >= day)
+export const materialCurrency = item => !item.verified_at ? 'Актуальність не підтверджено'
+  : !item.valid_until || item.valid_until < today() ? 'Строк актуальності минув'
+    : `Актуально до ${new Date(item.valid_until + 'T00:00:00').toLocaleDateString('uk-UA')}`
 export const json = (method, value = {}) => ({
   method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(value),
 })
@@ -96,7 +105,9 @@ export const errors = {
   account_group_source: 'Режим джерел акаунта не дозволяє вступ для цієї групи',
   library_material_unavailable: 'Виберіть доступний матеріал. Для A/B-тестування увімкніть щонайменше два матеріали',
   account_minimum_interval: 'Час публікацій у різних групах порушує мінімальний інтервал акаунта',
-  vacancy_stale: 'Вакансія втратила чинність', content_invalid: 'Текст порожній або задовгий',
+  vacancy_stale: 'Вакансія втратила чинність',
+  material_stale: 'Немає актуального матеріалу: підтвердіть актуальність у бібліотеці або продовжте дату «Актуально до»',
+  content_invalid: 'Текст порожній або задовгий',
   media_unavailable: 'Файл відсутній або пошкоджений', schedule_past: 'Запланований час минув',
   outside_campaign_hours: 'Поза робочими годинами кампанії', source_not_approved: 'Немає чинного погодження',
   media_not_allowed: 'Правила групи забороняють цей тип вкладення', outside_source_hours: 'Поза робочими годинами групи',

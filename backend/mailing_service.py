@@ -2,7 +2,7 @@ import asyncio
 import hashlib
 import json
 import math
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from typing import Annotated, Literal
 
 from fastapi import HTTPException
@@ -15,6 +15,9 @@ from automation_control import account_restricted
 from mailing_groups import assign_groups, membership_hold, previous_assignment, rules_forbid_ads
 from mailing_media import available_media
 from mailing_languages import MaterialLanguage, MixedLanguage, detect_language, group_language_expression, material_language
+from mailing_library import (
+    library_template, library_template_condition, library_vacancy_ids, material_current, sync_library_vacancies,
+)
 from mailing_models import (
     MailingAssignment, MailingDialoguePreset, MailingExcludedGroup, MailingGroupCategory, MailingGroupLanguage,
     MailingImportReference, MailingMedia, MailingPublicationLanguage, MailingPublicationMaterial, MailingRun,
@@ -51,11 +54,16 @@ class LibraryMaterial(BaseModel):
     media_id: MaterialID | None = None
     enabled: StrictBool = True
     language: MaterialLanguage = "auto"
+    # Актуальність вакансії, яку описує матеріал, підтверджується прямо в бібліотеці.
+    valid_until: date | None = None
+    verified_at: AwareDatetime | None = None
 
     @model_validator(mode="after")
     def content_required(self):
         if not self.text.strip() and not self.media_id:
             raise ValueError("Додайте текст або зображення")
+        if self.verified_at is not None and self.valid_until is None:
+            raise ValueError("Для підтвердження актуальності вкажіть дату «Актуально до»")
         if self.language == "universal" and (not self.media_id or self.text.strip()):
             raise ValueError("Універсальну мову можна вибрати лише для фото без тексту")
         return self
@@ -165,6 +173,8 @@ class MailingOptions(BaseModel):
     material_selection: Literal["legacy", "single", "ordered", "ab"] = "legacy"
     auto_publication_language: StrictBool = False
     mixed_group_language: MixedLanguage = "uk"
+    # Група, мову якої не визначено: за замовчуванням лишається в резерві; оператор може явно вибрати мову.
+    unknown_group_language: Literal["reserve", "uk", "ru", "pl", "other"] = "reserve"
     selected_material_id: MaterialID | None = None
     chat_ids: list[ChatID] = Field(default_factory=list, max_length=100)
     vacancy_id: PositiveID | None = None
@@ -348,16 +358,22 @@ async def imported_group_ids(db, profile_id):
 
 async def prepare_material(db, profile, coordinator, chat_ids):
     options = get_options(profile)
-    missing = [field for field in ("account_ids", "chat_ids", "vacancy_id", "template_id", "scheduled_at")
-               if not getattr(options, field)]
+    # Готові матеріали бібліотеки не потребують вакансії й шаблону з каталогу: актуальність
+    # підтверджується в самому матеріалі.
+    library_mode = options.material_selection != "legacy"
+    required = ("account_ids", "chat_ids", "scheduled_at") if library_mode else (
+        "account_ids", "chat_ids", "vacancy_id", "template_id", "scheduled_at")
+    missing = [field for field in required if not getattr(options, field)]
+    if library_mode and not any(item.enabled for item in options.library_materials):
+        missing.append("library_materials")
     if missing:
         return {
             "text": "", "scheduled_at": options.scheduled_at.isoformat() if options.scheduled_at else None,
             "media": None, "sources": [], "approval_token": None, "eligible": False, "reserve": [],
             "missing_fields": missing,
         }
-    vacancy = await db.get(Vacancy, options.vacancy_id)
-    template = await db.get(PublicationTemplate, options.template_id)
+    vacancy = await db.get(Vacancy, options.vacancy_id) if options.vacancy_id else None
+    template = await db.get(PublicationTemplate, options.template_id) if options.template_id else None
     media_cache = {None: (None, True)}
 
     async def resolve_media(identity):
@@ -389,6 +405,9 @@ async def prepare_material(db, profile, coordinator, chat_ids):
     library = [item for item in options.library_materials if item.enabled]
     if options.material_selection == "single":
         library = [item for item in library if item.id == options.selected_material_id]
+    library_vacancies = await library_vacancy_ids(db, [item.id for item in library]) if library_mode else {}
+    shared_library_template = await db.scalar(select(PublicationTemplate).where(
+        library_template_condition())) if library_mode else None
     campaign_chats = options.chat_ids
     if options.material_selection == "ab":
         campaign_chats = sorted(campaign_chats, key=lambda chat_id: hashlib.sha256(
@@ -405,6 +424,8 @@ async def prepare_material(db, profile, coordinator, chat_ids):
         for chat_id in campaign_chats:
             language = group_languages.get(chat_id, "unknown")
             target_language = options.mixed_group_language if language == "mixed" else language
+            if language == "unknown" and options.unknown_group_language != "reserve":
+                target_language = options.unknown_group_language
             language_positions[chat_id] = (target_language, language_counts.get(target_language, 0))
             language_counts[target_language] = language_positions[chat_id][1] + 1
         for item in library:
@@ -444,12 +465,19 @@ async def prepare_material(db, profile, coordinator, chat_ids):
         in_hours = {account for account, pace in paces.items() if fits_hours(pace["hours"], scheduled)}
         if not in_hours:
             errors.append("outside_campaign_hours")
+        library_target = override is None and library_mode
         selected_template = await db.get(PublicationTemplate, override.template_id) if override else template
-        if selected_template is None:
+        if selected_template is None and not library_target:
             errors.append("template_unavailable")
         vacancy_id = override.vacancy_id if override and override.vacancy_id else options.vacancy_id
-        selected_vacancy = await db.get(Vacancy, vacancy_id) if vacancy_id != options.vacancy_id else vacancy
-        if selected_vacancy is None or not is_current_vacancy(selected_vacancy) or selected_vacancy.valid_until < scheduled.date():
+        selected_vacancy = await db.get(Vacancy, vacancy_id) if vacancy_id and vacancy_id != options.vacancy_id else vacancy
+        # Матеріал без власного підтвердження, як і раніше, спирається на вакансію й шаблон кампанії.
+        campaign_current = bool(selected_vacancy and selected_template and is_current_vacancy(selected_vacancy)
+                                and selected_vacancy.valid_until >= scheduled.date())
+        if library_target:
+            # Актуальність перевіряється за матеріалом, вибраним нижче.
+            vacancy_id, selected_vacancy = None, None
+        elif selected_vacancy is None or not is_current_vacancy(selected_vacancy) or selected_vacancy.valid_until < scheduled.date():
             errors.append("vacancy_stale")
         selected_text = render(selected_template, selected_vacancy) if override else text
         text_format = (override.text_format if override else None) or options.text_format
@@ -467,10 +495,19 @@ async def prepare_material(db, profile, coordinator, chat_ids):
                 candidates = [] if target_language == "unknown" else (
                     by_language.get(target_language) or by_language.get("universal", [])
                 )
-            if not candidates or (options.material_selection == "ab" and len(candidates) < 2):
+            current = [item for item in candidates if material_current(item, scheduled.date())
+                       or (item.verified_at is None and campaign_current)]
+            if candidates and not current:
+                errors.append("material_stale")
+            elif not current or (options.material_selection == "ab" and len(current) < 2):
                 errors.append("material_language_unavailable" if target_language else "library_material_unavailable")
             else:
-                chosen = candidates[position % len(candidates)]
+                chosen = current[position % len(current)]
+                if chosen.verified_at is not None:
+                    vacancy_id = library_vacancies.get(chosen.id)
+                    selected_template = shared_library_template
+                else:
+                    vacancy_id, selected_vacancy = options.vacancy_id, vacancy
                 selected_text = chosen.text if chosen.text.strip() else ""
                 media_id, text_format = chosen.media_id, "plain"
                 displayed, entities = format_mailing_text(selected_text, text_format)
@@ -525,7 +562,7 @@ async def prepare_material(db, profile, coordinator, chat_ids):
             if (any(abs(time - scheduled) < timedelta(seconds=interval) for time in peers)
                     or not await respects_interval(db, chat_id, scheduled, interval)):
                 errors.append("minimum_interval")
-        if await db.scalar(select(PublicationPlan.id).where(
+        if vacancy_id is not None and await db.scalar(select(PublicationPlan.id).where(
             PublicationPlan.chat_id == chat_id, PublicationPlan.vacancy_id == vacancy_id,
             PublicationPlan.status.in_(("planned", "processing", "published", "review")),
         ).limit(1)):
@@ -537,12 +574,14 @@ async def prepare_material(db, profile, coordinator, chat_ids):
                          "vacancy_id": vacancy_id,
                          "scheduled_at": scheduled.replace(tzinfo=timezone.utc).isoformat(),
                          "media": media_details(media),
-                         "library_material": {"id": chosen.id, "name": chosen.name, "format": chosen.format} if chosen else None,
+                         "library_material": {"id": chosen.id, "name": chosen.name, "format": chosen.format,
+                                              "verified": chosen.verified_at is not None} if chosen else None,
                          "group_language": group_language, "material_language": publication_language,
                          "rules": policy.rules if policy else None, "eligible_account_ids": choices,
                          "errors": errors})
         revisions.append((chat_id, scheduled.isoformat(), approval.revision if approval else None, selected_text, text_format,
-                          (vacancy_id, str(selected_vacancy.updated_at) if selected_vacancy else None),
+                          (vacancy_id, str(selected_vacancy.updated_at) if selected_vacancy
+                           else (str(chosen.valid_until), str(chosen.verified_at)) if chosen else None),
                           None if selected_template is None else (selected_template.id, str(selected_template.updated_at)),
                           media_details(media), chosen.id if chosen else None, group_language, publication_language))
     previous = await previous_assignment(db, profile.id) if profile.id else {}
@@ -617,6 +656,13 @@ async def create_mailing_run(db, profile, preview, confirm_recruiters):
     db.add(run)
     await db.flush()
     db.add_all(MailingRunAccount(run_id=run.id, account_id=account) for account in options.account_ids)
+    used = {source["library_material"]["id"] for source in preview["sources"]
+            if source.get("library_material") and source["library_material"]["verified"] and not source.get("reserve")}
+    backing, shared_template = {}, None
+    if used:
+        # Службові вакансії й шаблон гарантують ті самі перевірки диспетчера, що й для каталогу.
+        backing = await sync_library_vacancies(db, [item for item in options.library_materials if item.id in used], now)
+        shared_template = await library_template(db, now)
     drafts = {}
     pinned = {}
     for material in preview["sources"]:
@@ -628,8 +674,13 @@ async def create_mailing_run(db, profile, preview, confirm_recruiters):
         if material.get("reserve"):
             continue
         at = utc_naive(datetime.fromisoformat(material["scheduled_at"]))
-        vacancy = await db.get(Vacancy, material["vacancy_id"])
-        template = await db.get(PublicationTemplate, material["template_id"])
+        if material.get("library_material") and material["library_material"]["verified"]:
+            vacancy, template = backing[material["library_material"]["id"]], shared_template
+            if vacancy.status != "verified" or vacancy.valid_until < at.date():
+                raise HTTPException(409, "Актуальність матеріалу змінилася. Повторіть симуляцію")
+        else:
+            vacancy = await db.get(Vacancy, material["vacancy_id"])
+            template = await db.get(PublicationTemplate, material["template_id"])
         draft_key = (vacancy.id, template.id, material["text"])
         if draft_key not in drafts:
             draft = PublicationDraft(vacancy_id=vacancy.id, vacancy_updated_at=vacancy.updated_at,

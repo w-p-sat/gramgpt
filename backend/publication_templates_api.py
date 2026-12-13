@@ -11,6 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from models import PublicationTemplate, Vacancy
 from vacancy_api import VacancyInput, require_vacancy, utc_now
+from mailing_library import library_template_condition
 
 
 def referenced_fields(body: str) -> set[str]:
@@ -76,7 +77,7 @@ def publication_templates_router(get_db) -> APIRouter:
     async def list_templates(
         db: DB, limit: int = Query(default=100, ge=1, le=200), offset: int = Query(default=0, ge=0),
     ) -> list[TemplateView]:
-        rows = await db.scalars(select(PublicationTemplate).order_by(
+        rows = await db.scalars(select(PublicationTemplate).where(~library_template_condition()).order_by(
             PublicationTemplate.name_key, PublicationTemplate.id,
         ).limit(limit).offset(offset))
         return [TemplateView.from_record(row) for row in rows]
