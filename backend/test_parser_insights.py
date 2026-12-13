@@ -204,5 +204,24 @@ class GeographyTests(unittest.TestCase):
             self.assertFalse(mentioned_countries(text), text)
 
 
+class InsightsRouteTests(InsightsDatabase):
+    async def test_first_request_after_start_reads_preset_after_ledger_sync(self):
+        """Перший запит після запуску синхронізує журнал (rollback + commit) і не падає з MissingGreenlet."""
+        from fastapi import FastAPI
+        from test_classification_queue_api import ASGITransport, AsyncClient
+
+        async def get_db():
+            async with self.sessions() as db:
+                yield db
+
+        app = FastAPI()
+        app.include_router(parser_insights.insights_router(get_db))
+        self.items = [self.item(1, NOW - timedelta(minutes=5))]
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            response = await client.get("/api/group-search/presets/4/insights")
+            self.assertEqual(response.status_code, 200, response.text)
+            self.assertIn(4, parser_insights._state["synced"])
+            self.assertEqual((await client.get("/api/group-search/presets/4/insights")).status_code, 200)
+
 if __name__ == "__main__":
     unittest.main()

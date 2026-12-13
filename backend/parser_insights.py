@@ -348,6 +348,9 @@ def insights_router(get_db, web_path=None, coordinator=None):
         instant = utc_now()
         if preset_id not in _state["synced"]:
             await sync_ledger(db, preset_id, instant)
+            # sync_ledger виконує rollback і commit: вони позначають пресет застарілим, а ліниве дочитування
+            # атрибута в async-коді дає MissingGreenlet. Перечитуємо пресет явно й асинхронно.
+            preset = await db.get(GroupSearchPreset, preset_id, populate_existing=True)
         start = stamp(since) if since else instant - timedelta(hours=24)
         end = stamp(until) if until else None
         mode = mode_for(preset.options)
