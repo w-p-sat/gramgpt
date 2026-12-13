@@ -1,6 +1,9 @@
 import { why } from './uiState'
 import ActionButton, { ActionForm } from './ActionButton'
 import { failedAction } from './buttonActions'
+import { FieldError, SaveState } from './StatusBadge'
+import { useUnsavedWarning } from './uiHooks'
+import { fieldProps, isPositiveInteger } from './validation'
 import { useState } from 'react'
 import { dateLabel, json, route, useData } from './mailingData'
 
@@ -52,6 +55,11 @@ export default function ParserSources({ request, accounts, onVerify, canVerify }
     }
   }
   const update = (key, value) => setEdit(current => ({ ...(current ?? config), [key]: value }))
+  useUnsavedWarning(Boolean(edit))
+  const sourceErrors = form ? {
+    ...((form.query ?? '').trim().length < 2 && { query: 'Запит має містити щонайменше 2 символи.' }),
+    ...(!isPositiveInteger(form.minutes, { min: 60, max: 43200 }) && { minutes: 'Інтервал — ціле число від 60 до 43200 хвилин.' }),
+  } : {}
   const field = (label, child) => <label className="group-search-field">{label}{child}</label>
   function pager(page, change, total) {
     return <div className="group-search-row">
@@ -91,17 +99,20 @@ export default function ParserSources({ request, accounts, onVerify, canVerify }
     </ActionForm>
     {(message || settings.error || registry.error || events.error || stats.error) && <p role="alert">
       {message || settings.error || registry.error || events.error || stats.error}</p>}
-    {form && config && <ActionForm onSubmit={event => {
+    {form && config && <ActionForm noValidate onSubmit={event => {
       event.preventDefault()
+      if (Object.keys(sourceErrors).length) return failedAction(Object.values(sourceErrors).join(' '))
       const { query, providers, minutes, verification_account, auto_licensed } = form
       return send('/settings', 'PUT', { query, providers, minutes: Number(minutes),
         verification_account: Number(verification_account) || null, auto_licensed: Boolean(auto_licensed) }, () => setEdit(null))
     }}>
       <div className="group-search-filters">
-        {field('Запит пошуку наборів', <input minLength={2} maxLength={160} required value={form.query}
-          onChange={event => update('query', event.target.value)} />)}
-        {field('Інтервал сканування у хвилинах', <input type="number" min={60} max={43200} required value={form.minutes}
-          onChange={event => update('minutes', event.target.value)} />)}
+        {field('Запит пошуку наборів', <><input minLength={2} maxLength={160} required value={form.query}
+          {...fieldProps(sourceErrors, 'query', 'sources')} onChange={event => update('query', event.target.value)} />
+          <FieldError errors={sourceErrors} field="query" prefix="sources" /></>)}
+        {field('Інтервал сканування у хвилинах', <><input type="number" min={60} max={43200} required value={form.minutes}
+          {...fieldProps(sourceErrors, 'minutes', 'sources')} onChange={event => update('minutes', event.target.value)} />
+          <FieldError errors={sourceErrors} field="minutes" prefix="sources" /></>)}
         {field('Акаунт для планової перевірки прав', <select value={form.verification_account ?? ''}
           onChange={event => update('verification_account', event.target.value)}>
           <option value="">Перевірка вимкнена</option>
@@ -114,13 +125,16 @@ export default function ParserSources({ request, accounts, onVerify, canVerify }
           event.target.checked ? [...form.providers, name] : form.providers.filter(value => value !== name))} /> {titles[name]}
       </label>)}<label><input type="checkbox" checked={Boolean(form.auto_licensed)}
         onChange={event => update('auto_licensed', event.target.checked)} /> Автоматично підключати каталоги Zenodo з підтвердженою ліцензією</label>
-      <ActionButton disabled={busy || !edit}>Зберегти налаштування</ActionButton></div>
+      <ActionButton disabled={busy || !edit} disabledReason={why([[busy, 'Недоступно: виконується інша операція, зачекайте.'], [!edit, 'Змін немає: налаштування вже збережено.']])}>Зберегти налаштування</ActionButton></div>
+      <SaveState state={edit ? 'manual' : null} error="налаштування каталогів впливають на автоматичне сканування, тому зберігаються кнопкою." />
     </ActionForm>}
     {config && <div className="group-search-row">
       <strong>{labels[config.state]}</strong>
       {Object.entries({ start: 'Запустити', pause: 'Пауза', stop: 'Зупинити' }).map(([action, label]) =>
         <ActionButton type="button" key={action} disabled={busy || (action === 'pause' ? config.state !== 'running'
           : config.state === { start: 'running', stop: 'stopped' }[action])}
+          disabledReason={why([[busy, 'Недоступно: виконується інша операція, зачекайте.'], [true, { start: 'Сканування каталогів уже виконується.',
+            pause: 'Сканування каталогів зараз не виконується.', stop: 'Сканування каталогів уже зупинено.' }[action]]])}
           onClick={() => send('/control/' + action, 'POST', {})}>{label}</ActionButton>)}
       {config.platforms.filter(platform => config.providers.includes(platform.id)).map(platform => <span key={platform.id}>
         <a href={config.terms[platform.id]} target="_blank" rel="noreferrer">{titles[platform.id]}</a>

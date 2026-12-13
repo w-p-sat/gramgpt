@@ -4,6 +4,9 @@ import { failedAction, isFailedAction } from './buttonActions'
 import { useEffect, useState } from 'react'
 import { vacancyFormInput as inputClass } from './VacancyWorkflows'
 import AccountPicker from './AccountPicker'
+import { FieldError } from './StatusBadge'
+import { undoableDelete } from './undo'
+import { fieldProps, focusFirstInvalid, hasErrors, isPositiveInteger, summary, validate } from './validation'
 
 const statuses = {
   new: 'Нове звернення', in_review: 'На розгляді', human_review: 'Передано людині',
@@ -40,8 +43,20 @@ function CandidateIntake({ Section, accounts, sources, request, execute, busy })
   const [consent, setConsent] = useState(false)
   const selected = sources.find(item => String(item.telegram_user_id) === sourceId)
 
+  const [touched, setTouched] = useState(false)
+  const errors = validate([
+    ['sourceId', !sourceId, 'Виберіть приватний чат кандидата.'],
+    ['messageId', !isPositiveInteger(messageId, { max: 2147483647 }), 'Вкажіть ID вхідного повідомлення: ціле число від 1.'],
+  ])
+  const shown = touched ? errors : {}
+
   async function register(event) {
     event.preventDefault()
+    setTouched(true)
+    if (hasErrors(errors)) {
+      focusFirstInvalid(event.currentTarget)
+      return failedAction(summary(errors))
+    }
     const result = await execute(() => request('candidate-inquiries', sendJson('POST', {
       account_id: Number(accountId), telegram_user_id: Number(sourceId),
       telegram_message_id: Number(messageId), consent_confirmed: consent,
@@ -50,11 +65,12 @@ function CandidateIntake({ Section, accounts, sources, request, execute, busy })
     if (result) {
       setConsent(false)
       setMessageId('')
+      setTouched(false)
     }
   }
 
   return <Section title="Вхідне звернення">
-    <ActionForm className="grid gap-3 text-sm text-gray-300 sm:grid-cols-2" onSubmit={register}>
+    <ActionForm className="grid gap-3 text-sm text-gray-300 sm:grid-cols-2" onSubmit={register} noValidate>
       <div className="grid gap-1">Акаунт звернення
         <ActionButton type="button" className={buttonClass} disabled={busy} onClick={() => setPicker(true)}>
           {accounts.find(item => String(item.id) === accountId)?.name ?? 'Вибрати акаунт'}
@@ -67,11 +83,12 @@ function CandidateIntake({ Section, accounts, sources, request, execute, busy })
           }} />}
       </div>
       <label className="grid gap-1">Приватний чат кандидата
-        <select className={inputClass} value={sourceId} required disabled={busy}
+        <select className={inputClass} value={sourceId} required disabled={busy} {...fieldProps(shown, 'sourceId', 'intake')}
           onChange={event => { setSourceId(event.target.value); setConsent(false) }}>
           <option value="">Виберіть чат</option>
           {sources.map(item => <option key={item.telegram_user_id} value={item.telegram_user_id}>{item.title}</option>)}
         </select>
+        <FieldError errors={shown} field="sourceId" prefix="intake" />
       </label>
       {selected && <div className="flex flex-wrap gap-4 sm:col-span-2">
         <label className="flex items-center gap-2">
@@ -89,14 +106,15 @@ function CandidateIntake({ Section, accounts, sources, request, execute, busy })
       </div>}
       <label className="grid gap-1">ID вхідного повідомлення
         <input className={inputClass} type="number" min="1" max="2147483647" value={messageId} required disabled={busy}
-          onChange={event => setMessageId(event.target.value)} />
+          {...fieldProps(shown, 'messageId', 'intake')} onChange={event => setMessageId(event.target.value)} />
+        <FieldError errors={shown} field="messageId" prefix="intake" />
       </label>
       <label className="flex items-center gap-2">
         <input type="checkbox" checked={consent} disabled={busy} className="accent-[#a3ff12]"
           onChange={event => setConsent(event.target.checked)} />
         Підтверджую добровільне звернення
       </label>
-      <ActionButton className={primaryClass + ' w-fit'} type="submit" disabled={busy || !accountId || !consent || !selected?.allowed} disabledReason={why([[busy, 'Недоступно: виконується інша операція, зачекайте.'], [!accountId, 'Недоступно: виберіть акаунт.'], [!selected?.allowed, 'Недоступно: виберіть дозволене джерело звернення.'], [!consent, 'Недоступно: підтвердьте згоду кандидата.']])}>
+      <ActionButton className={primaryClass + ' w-fit'} type="submit" disabled={busy || !accountId || !consent || !selected?.allowed} disabledReason={why([[busy, 'Недоступно: виконується інша операція, зачекайте.'], [!accountId, 'Виберіть акаунт, який отримав звернення.'], [!selected, 'Виберіть приватний чат кандидата.'], [!selected?.allowed, 'Для цього чату вимкнено дозвіл реєстрації звернень.'], [!consent, 'Підтвердьте, що звернення добровільне.']])}>
         Зареєструвати звернення
       </ActionButton>
     </ActionForm>
@@ -229,6 +247,7 @@ export default function CandidatesPage({ Section, request, formatDate, mailingDi
   const [revision, setRevision] = useState(0)
   const [reveal, setReveal] = useState(false)
   const [data, setData] = useState({ candidates: [], accounts: [], sources: [] })
+  const [hidden, setHidden] = useState([])
   const [detail, setDetail] = useState(null)
   const [busy, setBusy] = useState(false)
   const [feedback, setFeedback] = useState(null)
@@ -289,16 +308,24 @@ export default function CandidatesPage({ Section, request, formatDate, mailingDi
     setDetailError(false)
   }
 
-  async function remove(id) {
-    const removed = await execute(async () => {
-      await request(`candidates/${id}`, { method: 'DELETE' })
-      return true
-    }, 'Дані кандидата видалено.')
-    if (isFailedAction(removed)) return removed
-    if (removed) chooseCandidate('')
+  function remove(id) {
+    undoableDelete({
+      title: `Дані кандидата #${id} видалено`,
+      apply: () => {
+        setHidden(current => [...current, String(id)])
+        chooseCandidate('')
+      },
+      restore: () => setHidden(current => current.filter(item => item !== String(id))),
+      commit: () => request(`candidates/${id}`, { method: 'DELETE' }),
+      done: () => {
+        setHidden(current => current.filter(item => item !== String(id)))
+        setRevision(value => value + 1)
+      },
+    })
   }
 
-  const candidate = data.candidates.find(item => String(item.id) === selectedId)
+  const visible = data.candidates.filter(item => !hidden.includes(String(item.id)))
+  const candidate = visible.find(item => String(item.id) === selectedId)
   return <div className="space-y-4">
     <CandidateIntake Section={Section} accounts={data.accounts} sources={data.sources}
       request={request} execute={execute} busy={busy} />
@@ -315,7 +342,7 @@ export default function CandidatesPage({ Section, request, formatDate, mailingDi
         <label className="grid gap-1">Картка
           <select className={inputClass} value={selectedId} onChange={event => chooseCandidate(event.target.value)}>
             <option value="">Виберіть кандидата</option>
-            {data.candidates.map(item => <option key={item.id} value={item.id}>#{item.id} · {statuses[item.status]} · звернень {item.inquiry_count}</option>)}
+            {visible.map(item => <option key={item.id} value={item.id}>#{item.id} · {statuses[item.status]} · звернень {item.inquiry_count}</option>)}
           </select>
         </label>
       </div>

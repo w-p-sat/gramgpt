@@ -13,6 +13,8 @@ export const notificationTypes = {
 }
 
 const listeners = new Set()
+// Дії спливних повідомлень (наприклад, «Скасувати») живуть лише в пам’яті сторінки й не потрапляють в історію.
+const actions = new Map()
 let state = { history: load(), toasts: [], unread: 0 }
 state.unread = state.history.filter(item => !item.read).length
 
@@ -26,7 +28,7 @@ function load() {
 }
 
 function persist() {
-  try { localStorage.setItem(storageKey, JSON.stringify(state.history)) } catch { /* Історія лише для зручності. */ }
+  try { localStorage.setItem(storageKey, JSON.stringify(state.history.map(({ duration: _duration, ...item }) => item))) } catch { /* Історія лише для зручності. */ }
 }
 
 function emit(next) {
@@ -45,9 +47,17 @@ export const notificationState = () => state
 /**
  * Додає сповіщення. type: success | info | warning | error.
  * title — операція або місце, message — що сталося та як виправити. toast: false — лише історія.
+ * action: { label, run } — кнопка у спливному повідомленні; duration перевизначає час показу.
  */
-export function notify({ type = 'info', title = '', message = '', toast = true }) {
+export function notify({ type = 'info', title = '', message = '', toast = true, action = null, duration = null }) {
   if (!notificationTypes[type] || !(title || message)) return
+  if (action) {
+    const entry = { id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`, type, title, message, at: Date.now(),
+      count: 1, read: false, duration }
+    actions.set(entry.id, action)
+    emit({ history: [entry, ...state.history].slice(0, limit), toasts: [entry, ...state.toasts].slice(0, 4) })
+    return entry.id
+  }
   const now = Date.now()
   const same = state.history.find(item => item.type === type && item.title === title && item.message === message &&
     now - item.at < repeatWindow)
@@ -63,7 +73,10 @@ export function notify({ type = 'info', title = '', message = '', toast = true }
   emit({ history: [entry, ...state.history].slice(0, limit), toasts: toast ? [entry, ...state.toasts].slice(0, 4) : state.toasts })
 }
 
+export const toastAction = id => actions.get(id) ?? null
+
 export function dismissToast(id) {
+  actions.delete(id)
   emit({ ...state, toasts: state.toasts.filter(item => item.id !== id) })
 }
 

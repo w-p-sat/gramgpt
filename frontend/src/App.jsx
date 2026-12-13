@@ -1,4 +1,4 @@
-import { why } from './uiState'
+import { revealCreated, why } from './uiState'
 import ActionButton, { ActionForm } from './ActionButton'
 import { actionFetch as fetch, cancelledAction, failedAction } from './buttonActions'
 import AccountPicker from './AccountPicker'
@@ -12,7 +12,10 @@ import NeuroControls from './NeuroControls'
 import { uiError } from './uk'
 import { notify } from './notifications'
 import { NotificationBell } from './NotificationCenter'
-import { StatusBadge } from './StatusBadge'
+import { FieldError, SaveState, StatusBadge } from './StatusBadge'
+import { readDraft, useAutosave, useDraftSnapshot, useDraftState } from './uiHooks'
+import { undoableDelete } from './undo'
+import { fieldProps, focusFirstInvalid, hasErrors, isPhone, isPositiveInteger, isTelegramName, summary, validate } from './validation'
 
 import {
   LayoutDashboard, Send, Users, Radio, Search,
@@ -356,11 +359,14 @@ function ChatRights({ rights }) {
 
 function AccountSyncSchedule({ accountId, canSync }) {
   const [form, setForm] = useState(null)
+  const [stored, setStored] = useState(null)
   const [nextRun, setNextRun] = useState(null)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
-  const [saved, setSaved] = useState(false)
   const route = `${API_URL}/api/accounts/${accountId}/sync-schedule`
+  const intervalError = form && !isPositiveInteger(form.interval, { max: 10080 })
+    ? 'Інтервал має бути цілим числом від 1 до 10080 хвилин.' : ''
+  const errors = intervalError ? { interval: intervalError } : {}
 
   useEffect(() => {
     const controller = new AbortController()
@@ -370,7 +376,9 @@ function AccountSyncSchedule({ accountId, canSync }) {
         if (!response.ok) throw new Error()
         const schedule = await response.json()
         if (controller.signal.aborted) return
-        setForm({ enabled: schedule?.enabled ?? false, interval: schedule ? schedule.interval_seconds / 60 : 60 })
+        const loaded = { enabled: schedule?.enabled ?? false, interval: schedule ? schedule.interval_seconds / 60 : 60 }
+        setForm(loaded)
+        setStored(loaded)
         setNextRun(schedule?.next_run_at ?? null)
       } catch {
         if (!controller.signal.aborted) setError('Не вдалося завантажити розклад.')
@@ -380,21 +388,37 @@ function AccountSyncSchedule({ accountId, canSync }) {
     return () => controller.abort()
   }, [route])
 
+  async function persist(value) {
+    const response = await fetch(route, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ enabled: value.enabled, interval_minutes: Number(value.interval) }),
+    })
+    if (!response.ok) throw new Error('Не вдалося зберегти розклад.')
+    const schedule = await response.json()
+    setNextRun(schedule.next_run_at)
+    setStored(value)
+    return schedule
+  }
+
+  // Зміна інтервалу зберігається автоматично; увімкнення планової синхронізації — лише кнопкою.
+  const autosave = useAutosave(form, persist, {
+    enabled: Boolean(form && stored),
+    blocked: intervalError || (form?.enabled && !stored?.enabled
+      ? 'увімкнення розкладу запускає автоматичну синхронізацію, підтвердіть його кнопкою «Зберегти розклад».' : ''),
+  })
+
   async function save(event) {
     event.preventDefault()
+    if (intervalError) {
+      focusFirstInvalid(event.currentTarget)
+      return failedAction(intervalError)
+    }
     setBusy(true)
     setError('')
-    setSaved(false)
     try {
-      const response = await fetch(route, {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ enabled: form.enabled, interval_minutes: Number(form.interval) }),
-      })
-      if (!response.ok) throw new Error()
-      const schedule = await response.json()
-      setNextRun(schedule.next_run_at)
-      setSaved(true)
+      await persist(form)
+      autosave.markSaved(form)
     } catch {
       setError('Не вдалося зберегти розклад.')
       return failedAction('Не вдалося зберегти розклад.')
@@ -405,31 +429,33 @@ function AccountSyncSchedule({ accountId, canSync }) {
 
   return (
     <div className="space-y-2 border-t border-white/10 pt-4">
-      <h3 className="text-sm font-medium text-white">Планова синхронізація</h3>
-      {form && <ActionForm onSubmit={save} className="flex flex-wrap items-end gap-3 text-sm text-gray-300">
+      <h3 className="flex flex-wrap items-center gap-2 text-sm font-medium text-white">Планова синхронізація
+        <SaveState state={autosave.state} savedAt={autosave.savedAt} error={autosave.error} /></h3>
+      {form && <ActionForm onSubmit={save} noValidate className="flex flex-wrap items-end gap-3 text-sm text-gray-300">
         <label className="flex items-center gap-2 py-2">
           <input type="checkbox" checked={form.enabled} disabled={busy || (!canSync && !form.enabled)}
-            onChange={event => {
-              setForm({ ...form, enabled: event.target.checked })
-              setSaved(false)
-            }} className="accent-[#a3ff12]" />
+            title={!canSync && !form.enabled ? 'Акаунт не підключено, вимкнено або він очікує повтору після обмеження Telegram.' : undefined}
+            onChange={event => setForm({ ...form, enabled: event.target.checked })} className="accent-[#a3ff12]" />
           Увімкнути розклад
         </label>
         <label className="grid gap-1">
           Інтервал у хвилинах
           <input type="number" min="1" max="10080" step="1" required value={form.interval} disabled={busy}
-            onChange={event => {
-              setForm({ ...form, interval: event.target.value })
-              setSaved(false)
-            }} className="w-40 rounded-lg border border-white/10 bg-black/20 px-3 py-2 text-white" />
+            {...fieldProps(errors, 'interval', `sync-${accountId}`)}
+            onChange={event => setForm({ ...form, interval: event.target.value })}
+            className="w-40 rounded-lg border border-white/10 bg-black/20 px-3 py-2 text-white" />
+          <FieldError errors={errors} field="interval" prefix={`sync-${accountId}`} />
         </label>
         <ActionButton type="submit" disabled={busy || (form.enabled && !canSync)}
+          disabledReason={why([
+            [busy, 'Розклад зберігається.'],
+            [form.enabled && !canSync, 'Акаунт не підключено, вимкнено або він очікує повтору після обмеження Telegram.'],
+          ])}
           className="rounded-lg bg-[#a3ff12] px-3 py-2 font-semibold text-black disabled:opacity-40">
           Зберегти розклад
         </ActionButton>
       </ActionForm>}
       {form?.enabled && nextRun && <p className="text-xs text-gray-400">Наступний запуск {localDate(nextRun)}</p>}
-      {saved && <p role="status" className="text-sm text-gray-300">Розклад збережено.</p>}
       {error && <p role="alert" className="text-sm text-red-300">{error}</p>}
     </div>
   )
@@ -516,8 +542,20 @@ function AccountChatsPanel({ account, onClose }) {
   )
 }
 
+function sourceLineErrors(input) {
+  return input.replace(/\r/g, '').split('\n').map((line, index) => [line.trim(), index + 1])
+    .filter(([line]) => line && (/\s/.test(line) || line.length > 200 || !/[A-Za-z0-9]/.test(line)))
+    .map(([, number]) => number)
+}
+
 function SourceImportPanel({ chats, importPath = '/api/chat-sources/import', paginated = false, compact = false }) {
-  const [input, setInput] = useState('')
+  const [input, setInput, inputDraft] = useDraftState(`sources.import.${importPath}`, '')
+  const invalidLines = sourceLineErrors(input)
+  const lineCount = input.replace(/\r/g, '').split('\n').filter(line => line.trim()).length
+  const importErrors = validate([
+    ['entries', lineCount > 500, `Зменште список до 500 рядків (зараз ${lineCount}).`],
+    ['entries', invalidLines.length > 0, `Рядки ${invalidLines.slice(0, 10).join(', ')}${invalidLines.length > 10 ? '…' : ''} не схожі на @username, посилання t.me або Telegram ID.`],
+  ])
   const [references, setReferences] = useState(null)
   const [result, setResult] = useState(null)
   const [error, setError] = useState('')
@@ -550,9 +588,9 @@ function SourceImportPanel({ chats, importPath = '/api/chat-sources/import', pag
     if (saving) return cancelledAction
     const entries = input.replace(/\r/g, '').split('\n')
     setResult(null)
-    if (entries.length > 500) {
-      setError('Зменште список до 500 рядків.')
-      return failedAction('Зменште список до 500 рядків.')
+    if (hasErrors(importErrors)) {
+      focusFirstInvalid(event.currentTarget)
+      return failedAction(summary(importErrors))
     }
     setError('')
     setSaving(true)
@@ -564,6 +602,7 @@ function SourceImportPanel({ chats, importPath = '/api/chat-sources/import', pag
       })
       if (!response.ok) throw new Error('Не вдалося імпортувати джерела.')
       setResult(await response.json())
+      inputDraft.clear('')
       if (paginated && page > 0) {
         setPage(0)
         return
@@ -585,9 +624,12 @@ function SourceImportPanel({ chats, importPath = '/api/chat-sources/import', pag
           Ім’я користувача, публічне посилання t.me або Telegram ID. По одному джерелу на рядок.
         </label>
         <textarea id="source-import" value={input} onChange={event => setInput(event.target.value)}
+          {...fieldProps(importErrors, 'entries', 'source-import')}
           rows={compact ? 2 : 4} placeholder={compact ? '@username, t.me/посилання або ID · по одному на рядок' : undefined}
           className="w-full rounded-xl border border-white/10 bg-black/20 p-3 text-sm text-white" />
-        <ActionButton type="submit" disabled={saving || (!references && !error) || !input.trim()} disabledReason={why([[saving, 'Недоступно: виконується інша операція, зачекайте.'], [!input.trim(), 'Недоступно: вставте посилання, username або ID.'], [!references && !error, 'Недоступно: виправте список джерел.']])}
+        <FieldError errors={importErrors} field="entries" prefix="source-import" />
+        {!compact && <SaveState state={inputDraft.state} savedAt={inputDraft.savedAt} error={inputDraft.error} />}
+        <ActionButton type="submit" disabled={saving || (!references && !error) || !input.trim()} disabledReason={why([[saving, 'Імпорт уже виконується.'], [!input.trim(), 'Вставте хоча б один @username, посилання t.me або Telegram ID.'], [!references && !error, 'Зачекайте: завантажується список уже імпортованих джерел.']])}
           className="rounded-xl bg-[#a3ff12] px-3 py-2 text-sm font-semibold text-black disabled:opacity-40">
           {saving ? 'Імпорт…' : compact ? 'Додати' : 'Імпортувати'}
         </ActionButton>
@@ -740,8 +782,11 @@ function AccountsPage() {
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
   const [modalOpen, setModalOpen] = useState(false)
-  const [name, setName] = useState('')
-  const [phone, setPhone] = useState('')
+  const [newAccount, setNewAccount, accountDraft] = useDraftState('accounts.new', { name: '', phone: '' })
+  const { name, phone } = newAccount
+  const setName = value => setNewAccount(current => ({ ...current, name: value }))
+  const setPhone = value => setNewAccount(current => ({ ...current, phone: value }))
+  const [accountErrors, setAccountErrors] = useState({})
   const [saving, setSaving] = useState(false)
   const [selectedIds, setSelectedIds] = useState([])
   const [roleFilter, setRoleFilter] = useState('all')
@@ -843,6 +888,17 @@ function AccountsPage() {
 
   async function addAccount(event) {
     event.preventDefault()
+    const errors = validate([
+      ['name', !name.trim(), 'Вкажіть назву акаунта.'],
+      ['name', name.trim().length > 100, 'Назва має містити не більше 100 символів.'],
+      ['phone', !phone.trim(), 'Вкажіть номер телефону.'],
+      ['phone', phone.trim() && !isPhone(phone), 'Номер має містити від 8 до 20 цифр, наприклад +48123456789.'],
+    ])
+    setAccountErrors(errors)
+    if (hasErrors(errors)) {
+      focusFirstInvalid(event.currentTarget)
+      return failedAction(summary(errors))
+    }
     setSaving(true)
     setError('')
 
@@ -862,10 +918,10 @@ function AccountsPage() {
         throw new Error(uiError(data.detail, 'Не вдалося додати акаунт'))
       }
 
-      setName('')
-      setPhone('')
+      accountDraft.clear({ name: '', phone: '' })
       setModalOpen(false)
       await loadAccounts()
+      revealCreated(`[data-account-id="${data.id}"]`)
     } catch (err) {
       setError(uiError(err.message, 'Сталася помилка'))
       return failedAction(err)
@@ -874,25 +930,21 @@ function AccountsPage() {
     }
   }
 
-  async function deleteAccount(id) {
-    if (!window.confirm('Видалити цей акаунт із GramGPT?')) return cancelledAction
-
-    try {
-      const response = await fetch(`${API_URL}/api/accounts/${id}`, {
-        method: 'DELETE'
-      })
-
-      const data = await response.json()
-
-      if (!response.ok) {
-        throw new Error(uiError(data.detail, 'Не вдалося видалити акаунт'))
-      }
-
-      await loadAccounts()
-    } catch (err) {
-      setError(uiError(err.message, 'Не вдалося видалити'))
-      return failedAction(err)
-    }
+  function deleteAccount(id) {
+    const account = accounts.find(item => item.id === id)
+    if (!window.confirm('Видалити цей акаунт із GramGPT? Протягом 7 секунд видалення можна скасувати.')) return cancelledAction
+    setError('')
+    undoableDelete({
+      title: `Акаунт «${account?.name ?? id}» видалено`,
+      apply: () => setAccounts(current => current.filter(item => item.id !== id)),
+      restore: () => loadAccounts(),
+      commit: async () => {
+        const response = await fetch(`${API_URL}/api/accounts/${id}`, { method: 'DELETE' })
+        const data = await response.json().catch(() => ({}))
+        if (!response.ok) throw new Error(uiError(data.detail, 'Не вдалося видалити акаунт'))
+      },
+      done: () => loadAccounts(),
+    })
   }
 
   // Request a Telegram login code
@@ -1174,7 +1226,7 @@ function AccountsPage() {
               ) : (
                 visibleAccounts.map(account => (
                   <tr
-                    key={account.id}
+                    key={account.id} data-account-id={account.id}
                     className="border-b border-white/[0.04] last:border-0 hover:bg-white/[0.02]"
                   >
                     <td className="px-3 py-4">
@@ -1322,18 +1374,20 @@ function AccountsPage() {
               </ActionButton>
             </div>
 
-            <ActionForm onSubmit={addAccount} className="mt-6 space-y-4">
+            <ActionForm onSubmit={addAccount} noValidate className="mt-6 space-y-4">
+              <SaveState state={accountDraft.state} savedAt={accountDraft.savedAt} error={accountDraft.error} />
               <div>
                 <label htmlFor="accounts-name" className="mb-2 block text-xs text-gray-400">
                   Назва акаунта
                 </label>
                 <input
-                  required
+                  required maxLength={100} {...fieldProps(accountErrors, 'name', 'accounts')}
                   id="accounts-name" value={name}
-                  onChange={event => setName(event.target.value)}
+                  onChange={event => { setName(event.target.value); setAccountErrors(({ name: _name, ...rest }) => rest) }}
                   placeholder="Наприклад, основний акаунт"
                   className="w-full rounded-xl border border-white/10 bg-[#090b0a] px-4 py-3 text-sm text-white outline-none placeholder:text-gray-600 focus:border-[#a3ff12]/50"
                 />
+                <FieldError errors={accountErrors} field="name" prefix="accounts" />
               </div>
 
               <div>
@@ -1341,13 +1395,14 @@ function AccountsPage() {
                   Номер телефону
                 </label>
                 <input
-                  required
-                  type="tel"
+                  required {...fieldProps(accountErrors, 'phone', 'accounts')}
+                  type="tel" inputMode="tel" autoComplete="off"
                   id="accounts-phone" value={phone}
-                  onChange={event => setPhone(event.target.value)}
+                  onChange={event => { setPhone(event.target.value); setAccountErrors(({ phone: _phone, ...rest }) => rest) }}
                   placeholder="+48123456789"
                   className="w-full rounded-xl border border-white/10 bg-[#090b0a] px-4 py-3 text-sm text-white outline-none placeholder:text-gray-600 focus:border-[#a3ff12]/50"
                 />
+                <FieldError errors={accountErrors} field="phone" prefix="accounts" />
               </div>
 
               <p className="text-[11px] leading-relaxed text-gray-500">
@@ -1687,6 +1742,8 @@ function AIAnalysisPanel({ focusedSource, clearFocus }) {
   const selectedIds = auto?.allowed_chat_ids ?? []
   const missingIds = selectedIds.filter(id => !channels.some(channel => channel.telegram_chat_id === id))
   const disabled = busy || pollError || !queue
+  const queueReason = [[busy, 'Недоступно: виконується інша операція, зачекайте.'], [pollError, 'Стан AI-черги не оновлюється: перевірте з’єднання з backend.'],
+    [!queue, 'Зачекайте: завантажується стан AI-черги.']]
   const values = settings ?? status?.settings
   const neuroValues = neuroForm ?? neuro
   const button = 'rounded-xl border border-white/15 px-3 py-2 text-sm text-white hover:bg-white/10 disabled:opacity-40'
@@ -1737,10 +1794,13 @@ function AIAnalysisPanel({ focusedSource, clearFocus }) {
       </fieldset>
       <div className="flex flex-wrap gap-2">
         <ActionButton type="button" className={button} disabled={disabled || status.running}
+          disabledReason={why([...queueReason, [status?.running, 'AI-черга вже працює.']])}
           onClick={() => change('start')}>Запустити чергу</ActionButton>
         <ActionButton type="button" className={button} disabled={disabled || !status.running}
+          disabledReason={why([...queueReason, [!status?.running, 'AI-черга зараз не працює.']])}
           onClick={() => change('stop')}>Зупинити чергу</ActionButton>
         <ActionButton type="button" className={button} disabled={disabled || !status.paused}
+          disabledReason={why([...queueReason, [!status?.paused, 'Обробку не призупинено: відновлювати нічого.']])}
           onClick={() => change('resume')}>Відновити обробку</ActionButton>
       </div>
       <dl className="grid grid-cols-2 gap-2 sm:grid-cols-4">
@@ -1769,7 +1829,8 @@ function AIAnalysisPanel({ focusedSource, clearFocus }) {
                 onChange={event => setSettings({ ...values, [key]: event.target.value })} />
             </label>
           ))}
-          <ActionButton type="submit" className={button} disabled={disabled || !settings}>Зберегти налаштування AI</ActionButton>
+          <ActionButton type="submit" className={button} disabled={disabled || !settings}
+            disabledReason={why([...queueReason, [!settings, 'Змін немає: налаштування AI вже збережено.']])}>Зберегти налаштування AI</ActionButton>
         </ActionForm>
       )}
       {neuroValues && <ActionForm className="space-y-3" onSubmit={event => {
@@ -1792,7 +1853,9 @@ function AIAnalysisPanel({ focusedSource, clearFocus }) {
             <textarea className="rounded-xl border border-white/10 bg-black/20 p-2" required maxLength={1000}
               value={neuroValues.draft_text} onChange={event => setNeuroForm({ ...neuroValues, draft_text: event.target.value })} />
           </label>
-          <ActionButton type="submit" className={button} disabled={!neuroForm}>Зберегти промпт і чернетки</ActionButton>
+          <ActionButton type="submit" className={button} disabled={!neuroForm}
+            disabledReason="Змін немає: промпт і чернетки вже збережено.">Зберегти промпт і чернетки</ActionButton>
+          {neuroForm && <SaveState state="manual" error="промпт і чернетки впливають на автоматичну AI-обробку, тому зберігаються кнопкою." />}
         </fieldset>
       </ActionForm>}
       {queue && !neuro && <p role="status" className="text-sm text-gray-400">
@@ -1856,6 +1919,7 @@ const [publisherAccountId, setPublisherAccountId] = useState(
 )
 
 const [newCoordinatorGroup, setNewCoordinatorGroup] = useState('')
+const [coordinatorGroupErrors, setCoordinatorGroupErrors] = useState({})
 const [coordinatorGroups, setCoordinatorGroups] = useState([])
 
 const [coordinatorActivity, setCoordinatorActivity] = useState([])
@@ -2039,8 +2103,14 @@ async function assignCoordinatorGroup(groupId, accountId) {
 async function addCoordinatorGroup() {
   const username = newCoordinatorGroup.trim()
 
-  if (!username) {
-    return failedAction('Введіть @username або посилання на Telegram-групу.')
+  const errors = validate([
+    ['group', !username, 'Введіть @username або посилання на Telegram-групу.'],
+    ['group', username && !isTelegramName(username), 'Вкажіть @username (5–32 символи: латиниця, цифри, _) або посилання https://t.me/назва.'],
+  ])
+  setCoordinatorGroupErrors(errors)
+  if (hasErrors(errors)) {
+    focusFirstInvalid()
+    return failedAction(summary(errors))
   }
 
   setAddingCoordinatorGroup(true)
@@ -2122,7 +2192,10 @@ useEffect(() => {
     recruiterAccountId
   )
 }, [recruiterAccountId])
-  const [channelsText, setChannelsText] = useState('')
+  // Незбережені налаштування форми коментування відновлюються з локальної чернетки браузера.
+  const [neuroDraft] = useState(() => readDraft('neuro.form')?.value ?? {})
+  const neuroDraftValue = (name, fallback) => Object.hasOwn(neuroDraft, name) ? neuroDraft[name] : fallback
+  const [channelsText, setChannelsText] = useState(() => neuroDraftValue('channelsText', ''))
   const [channelValidation, setChannelValidation] = useState('')
   const [validatedChannels, setValidatedChannels] = useState([]) 
   const [databaseChannels, setDatabaseChannels] = useState([])
@@ -2130,40 +2203,42 @@ useEffect(() => {
   const [channelPosts, setChannelPosts] = useState([])
   const [postsLoading, setPostsLoading] = useState(false)
   const [selectedChannelId, setSelectedChannelId] = useState(null)
-  const [keywordsText, setKeywordsText] = useState('')
-  const [channelSource, setChannelSource] = useState('manual')
-  const [commentMode, setCommentMode] = useState('random')
-  const [probability, setProbability] = useState(30)
-  const [workMode, setWorkMode] = useState('quantity')
-  const [maxComments, setMaxComments] = useState(100)
-  const [maxPerAccount, setMaxPerAccount] = useState(0)
-  const [maxPerChannel, setMaxPerChannel] = useState(0)
-  const [minWords, setMinWords] = useState(0)
-  const [postMode, setPostMode] = useState('new')
-  const [promptMode, setPromptMode] = useState('ai')
-  const [promptType, setPromptType] = useState('positive')
-  const [commentLength, setCommentLength] = useState('short')
-  const [customPrompt, setCustomPrompt] = useState('')
+  const [keywordsText, setKeywordsText] = useState(() => neuroDraftValue('keywordsText', ''))
+  const [channelSource, setChannelSource] = useState(() => neuroDraftValue('channelSource', 'manual'))
+  const [commentMode, setCommentMode] = useState(() => neuroDraftValue('commentMode', 'random'))
+  const [probability, setProbability] = useState(() => neuroDraftValue('probability', 30))
+  const [workMode, setWorkMode] = useState(() => neuroDraftValue('workMode', 'quantity'))
+  const [maxComments, setMaxComments] = useState(() => neuroDraftValue('maxComments', 100))
+  const [maxPerAccount, setMaxPerAccount] = useState(() => neuroDraftValue('maxPerAccount', 0))
+  const [maxPerChannel, setMaxPerChannel] = useState(() => neuroDraftValue('maxPerChannel', 0))
+  const [minWords, setMinWords] = useState(() => neuroDraftValue('minWords', 0))
+  const [postMode, setPostMode] = useState(() => neuroDraftValue('postMode', 'new'))
+  const [promptMode, setPromptMode] = useState(() => neuroDraftValue('promptMode', 'ai'))
+  const [promptType, setPromptType] = useState(() => neuroDraftValue('promptType', 'positive'))
+  const [commentLength, setCommentLength] = useState(() => neuroDraftValue('commentLength', 'short'))
+  const [customPrompt, setCustomPrompt] = useState(() => neuroDraftValue('customPrompt', ''))
   const [myPrompts, setMyPrompts] = useState([])
-  const [languageMode, setLanguageMode] = useState('manual')
-  const [manualLanguage, setManualLanguage] = useState('ru')
-  const [workingHours, setWorkingHours] = useState('always')
-  const [autoResponder, setAutoResponder] = useState(false)
-  const [autoResponderText, setAutoResponderText] = useState('')
-  const [neuroDialogues, setNeuroDialogues] = useState(false)
-  const [minDelay, setMinDelay] = useState(30)
-  const [recommendedDelay, setRecommendedDelay] = useState(120)
-  const [maxDelay, setMaxDelay] = useState(156)
-  const [floodWait, setFloodWait] = useState(120)
-  const [floodCount, setFloodCount] = useState(3)
-  const [stickers, setStickers] = useState(false)
-  const [imageComment, setImageComment] = useState(false)
-  const [writeAsChannel, setWriteAsChannel] = useState(false)
-  const [deleteControl, setDeleteControl] = useState(false)
-  const [specialSettings, setSpecialSettings] = useState(false)
-  const [presetName, setPresetName] = useState('')
-  const [editingPresetId, setEditingPresetId] = useState(null)
+  const [languageMode, setLanguageMode] = useState(() => neuroDraftValue('languageMode', 'manual'))
+  const [manualLanguage, setManualLanguage] = useState(() => neuroDraftValue('manualLanguage', 'ru'))
+  const [workingHours, setWorkingHours] = useState(() => neuroDraftValue('workingHours', 'always'))
+  const [autoResponder, setAutoResponder] = useState(() => neuroDraftValue('autoResponder', false))
+  const [autoResponderText, setAutoResponderText] = useState(() => neuroDraftValue('autoResponderText', ''))
+  const [neuroDialogues, setNeuroDialogues] = useState(() => neuroDraftValue('neuroDialogues', false))
+  const [minDelay, setMinDelay] = useState(() => neuroDraftValue('minDelay', 30))
+  const [recommendedDelay, setRecommendedDelay] = useState(() => neuroDraftValue('recommendedDelay', 120))
+  const [maxDelay, setMaxDelay] = useState(() => neuroDraftValue('maxDelay', 156))
+  const [floodWait, setFloodWait] = useState(() => neuroDraftValue('floodWait', 120))
+  const [floodCount, setFloodCount] = useState(() => neuroDraftValue('floodCount', 3))
+  const [stickers, setStickers] = useState(() => neuroDraftValue('stickers', false))
+  const [imageComment, setImageComment] = useState(() => neuroDraftValue('imageComment', false))
+  const [writeAsChannel, setWriteAsChannel] = useState(() => neuroDraftValue('writeAsChannel', false))
+  const [deleteControl, setDeleteControl] = useState(() => neuroDraftValue('deleteControl', false))
+  const [specialSettings, setSpecialSettings] = useState(() => neuroDraftValue('specialSettings', false))
+  const [presetName, setPresetName] = useState(() => neuroDraftValue('presetName', ''))
+  const [editingPresetId, setEditingPresetId] = useState(() => neuroDraftValue('editingPresetId', null))
   const [presets, setPresets] = useState([])
+  const [presetErrors, setPresetErrors] = useState({})
+  const neuroForm = useDraftSnapshot('neuro.form', { channelsText, keywordsText, channelSource, commentMode, probability, workMode, maxComments, maxPerAccount, maxPerChannel, minWords, postMode, promptMode, promptType, commentLength, customPrompt, languageMode, manualLanguage, workingHours, autoResponder, autoResponderText, neuroDialogues, minDelay, recommendedDelay, maxDelay, floodWait, floodCount, stickers, imageComment, writeAsChannel, deleteControl, specialSettings, presetName, editingPresetId })
   const [selectedPresetIds, setSelectedPresetIds] = useState([])
   const [presetSearch, setPresetSearch] = useState('')
   const [presetSort, setPresetSort] = useState('newest')
@@ -2323,9 +2398,15 @@ async function savePreset(nameOverride, forceCreate = false) {
       ? nameOverride.trim()
       : presetName.trim()
 
-  if (!nameToSave) {
-    setError('Введіть назву пресету.')
-    return failedAction('Введіть назву пресету.')
+  const errors = validate([
+    ['presetName', !nameToSave, 'Введіть назву набору налаштувань.'],
+    ['presetName', nameToSave.length > 100, 'Назва має містити не більше 100 символів.'],
+    ['minDelay', Number(minDelay) > Number(maxDelay), 'Мінімальна затримка не може перевищувати максимальну.'],
+  ])
+  setPresetErrors(errors)
+  if (hasErrors(errors)) {
+    focusFirstInvalid()
+    return failedAction(summary(errors))
   }
 
   const settings = {
@@ -2400,6 +2481,8 @@ async function savePreset(nameOverride, forceCreate = false) {
     setPresetName('')
     setEditingPresetId(null)
     setError('')
+    neuroForm.clear()
+    revealCreated(`[data-preset-id="${savedPreset.id}"]`)
     setImportMessage(
       isEditing
         ? 'Пресет успішно оновлено'
@@ -2635,27 +2718,17 @@ async function loadChannelPosts(channel) {
   }
 }
 
-async function deleteDatabaseChannel(channel) {
-  const confirmed = window.confirm(
-    `Видалити канал @${channel.username} з бази даних?`
-  )
-
-  if (!confirmed) return cancelledAction
-
-  try {
-    const response = await fetch(
-      `${API_URL}/api/channels/${channel.id}`,
-      { method: 'DELETE' }
-    )
-
-    if (!response.ok) {
-      throw new Error('Не вдалося видалити канал')
-    }
-
-    await loadDatabaseChannels()
-  } catch (error) {
-    return failedAction(error)
-  }
+function deleteDatabaseChannel(channel) {
+  undoableDelete({
+    title: `Канал @${channel.username} видалено з бази`,
+    apply: () => setDatabaseChannels(current => current.filter(item => item.id !== channel.id)),
+    restore: () => loadDatabaseChannels(true),
+    commit: async () => {
+      const response = await fetch(`${API_URL}/api/channels/${channel.id}`, { method: 'DELETE' })
+      if (!response.ok) throw new Error('Не вдалося видалити канал.')
+    },
+    done: () => loadDatabaseChannels(true),
+  })
 }
 
 async function loadDatabaseChannels(quiet = false) {
@@ -2805,64 +2878,39 @@ function applyPreset(preset) {
   setApplySuccessMessage(`Налаштування пресету «${preset.name}» успішно застосовано`)
 }
 
-async function deletePreset(id) {
-  const confirmed = window.confirm(
-    'Видалити цей пресет? Пресет буде видалено без можливості відновлення.'
-  )
-
-  if (!confirmed) return cancelledAction
-
-  try {
-    const response = await fetch(`${API_URL}/api/neuro-presets/${id}`, {
-      method: 'DELETE'
-    })
-
-    if (!response.ok) {
-      throw new Error('Не вдалося видалити пресет')
-    }
-
-    setPresets(prev => prev.filter(preset => preset.id !== id))
-    setError('')
-    setImportMessage('Пресет успішно видалено')
-  } catch (err) {
-    setError(uiError(err.message))
-    return failedAction(err)
-  }
+function deletePresetsWithUndo(ids, title) {
+  const removed = presets.filter(preset => ids.includes(preset.id))
+  setError('')
+  undoableDelete({
+    title,
+    apply: () => {
+      setPresets(prev => prev.filter(preset => !ids.includes(preset.id)))
+      setSelectedPresetIds(prev => prev.filter(id => !ids.includes(id)))
+    },
+    restore: () => setPresets(prev => [...prev.filter(preset => !ids.includes(preset.id)), ...removed]),
+    commit: async () => {
+      for (const id of ids) {
+        const response = await fetch(`${API_URL}/api/neuro-presets/${id}`, { method: 'DELETE' })
+        if (!response.ok && response.status !== 404) throw new Error(`Не вдалося видалити пресет ID ${id}.`)
+      }
+    },
+  })
 }
-async function deleteSelectedPresets() {
+
+function deletePreset(id) {
+  const preset = presets.find(item => item.id === id)
+  deletePresetsWithUndo([id], `Пресет «${preset?.name ?? id}» видалено`)
+}
+
+function deleteSelectedPresets() {
   if (selectedPresetIds.length === 0) {
-    setError('Спочатку виберіть пресети для видалення.')
     return failedAction('Спочатку виберіть пресети для видалення.')
   }
-
   const confirmed = window.confirm(
-    `Видалити вибрані пресети (${selectedPresetIds.length})? Пресети буде видалено без можливості відновлення.`
+    `Видалити вибрані пресети (${selectedPresetIds.length})? Протягом 7 секунд видалення можна скасувати.`
   )
-
   if (!confirmed) return cancelledAction
-
-  try {
-    for (const id of selectedPresetIds) {
-      const response = await fetch(`${API_URL}/api/neuro-presets/${id}`, {
-        method: 'DELETE'
-      })
-
-      if (!response.ok) {
-        throw new Error(`Не вдалося видалити пресет ID ${id}`)
-      }
-    }
-
-    setPresets(prev =>
-      prev.filter(preset => !selectedPresetIds.includes(preset.id))
-    )
-
-    setSelectedPresetIds([])
-    setImportMessage('Вибрані пресети успішно видалено')
-    setError('')
-  } catch (err) {
-    setError(uiError(err.message))
-    return failedAction(err)
-  }
+  deletePresetsWithUndo([...selectedPresetIds], `Видалено пресетів: ${selectedPresetIds.length}`)
 }
   function addPrompt() {
     if (!customPrompt.trim()) return
@@ -3520,11 +3568,13 @@ setGeneratedComments(previous => ({
   <div className="flex flex-col gap-3 sm:flex-row">
     <input
       type="text"
-      value={newCoordinatorGroup}
-      onChange={event => setNewCoordinatorGroup(event.target.value)}
+      value={newCoordinatorGroup} aria-label="Група для координатора"
+      {...fieldProps(coordinatorGroupErrors, 'group', 'coordinator')}
+      onChange={event => { setNewCoordinatorGroup(event.target.value); setCoordinatorGroupErrors({}) }}
       placeholder="@group або https://t.me/group"
       className="min-w-0 flex-1 rounded-xl border border-white/10 bg-[#111827] p-3 text-white outline-none focus:border-[#a3ff12]"
     />
+    <FieldError errors={coordinatorGroupErrors} field="group" prefix="coordinator" />
 
     <ActionButton
       type="button"
@@ -4478,12 +4528,18 @@ setGeneratedComments(previous => ({
 
       <Section title="Пресети налаштувань">
         <div className="flex flex-wrap gap-3">
-          <input
-            value={presetName}
-            onChange={event => setPresetName(event.target.value)}
-            placeholder="Назва шаблону"
-            className={`${inputClass} flex-1`}
-          />
+          <div className="grid flex-1 gap-1">
+            <input
+              value={presetName} maxLength={100} aria-label="Назва набору налаштувань"
+              {...fieldProps(presetErrors, 'presetName', 'neuro')}
+              onChange={event => { setPresetName(event.target.value); setPresetErrors({}) }}
+              placeholder="Назва шаблону"
+              className={inputClass}
+            />
+            <FieldError errors={presetErrors} field="presetName" prefix="neuro" />
+            <FieldError errors={presetErrors} field="minDelay" prefix="neuro" />
+            <SaveState state={neuroForm.state} savedAt={neuroForm.savedAt} error={neuroForm.error} />
+          </div>
           <div className="flex flex-wrap gap-2">
             <ActionButton onClick={savePreset} className={greenButton}>
               {editingPresetId !== null ? 'Оновити набір налаштувань' : 'Зберегти набір налаштувань'}
@@ -4583,7 +4639,7 @@ setGeneratedComments(previous => ({
               })
               .map(preset => (
               <div
-                key={preset.id}
+                key={preset.id} data-preset-id={preset.id}
                 className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-white/[0.06] p-3"
               >
                 <span className="text-xs font-medium text-white">
@@ -5171,13 +5227,31 @@ async function vacancyRequest(path, options) {
 
 const templateFields = ['title', 'country', 'city', 'salary', 'terms', 'description', 'source', 'valid_until']
 
+function templateErrors(form) {
+  const plain = form.body.replaceAll('{{', '').replaceAll('}}', '')
+  const tokens = [...plain.matchAll(/\{([^{}]*)\}/g)].map(match => match[1])
+  const unknown = tokens.filter(token => !templateFields.includes(token))
+  const stray = /[{}]/.test(plain.replace(/\{[^{}]*\}/g, ''))
+  return validate([
+    ['name', !form.name.trim(), 'Вкажіть назву шаблону.'],
+    ['name', form.name.length > 120, 'Назва має містити не більше 120 символів.'],
+    ['body', !form.body.trim(), 'Додайте текст шаблону.'],
+    ['body', form.body.length > 6000, 'Текст має містити не більше 6000 символів.'],
+    ['body', stray, 'Фігурні дужки мають бути парними: {поле}. Для самої дужки використайте {{ або }}.'],
+    ['body', unknown.length > 0, `Невідомі поля: ${unknown.map(token => `{${token}}`).join(', ')}. Доступні поля наведено нижче.`],
+  ])
+}
+
 function TemplateEditor({ vacancies, onSaved }) {
   const [templates, setTemplates] = useState([])
-  const [form, setForm] = useState({ id: null, name: '', body: '' })
+  const [form, setForm, formDraft] = useDraftState('vacancy.template', { id: null, name: '', body: '' })
   const [vacancyId, setVacancyId] = useState('')
   const [preview, setPreview] = useState('')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
+  const [touched, setTouched] = useState(false)
+  const errors = templateErrors(form)
+  const shownErrors = touched ? errors : {}
 
   useEffect(() => {
     const controller = new AbortController()
@@ -5189,27 +5263,49 @@ function TemplateEditor({ vacancies, onSaved }) {
     return () => controller.abort()
   }, [])
 
+  async function persist(value) {
+    const saved = await vacancyRequest(value.id ? `publication-templates/${value.id}` : 'publication-templates', {
+      method: value.id ? 'PUT' : 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: value.name, body: value.body }),
+    })
+    setTemplates(current => [...current.filter(item => item.id !== saved.id), saved].sort((a, b) => a.name.localeCompare(b.name, 'uk')))
+    if (value.id) formDraft.clear()
+    onSaved()
+    return saved
+  }
+
+  // Наявний шаблон зберігається автоматично; новий спочатку створюється кнопкою, до того — чернетка в браузері.
+  const editable = form.id ? { id: form.id, name: form.name, body: form.body } : null
+  const autosave = useAutosave(editable, persist, {
+    enabled: Boolean(editable), blocked: hasErrors(errors) ? Object.values(errors)[0] : '',
+  })
+
   function selectTemplate(id) {
     const selected = templates.find(item => String(item.id) === id)
-    setForm(selected ?? { id: null, name: '', body: '' })
+    const next = selected ? { id: selected.id, name: selected.name, body: selected.body } : { id: null, name: '', body: '' }
+    autosave.reset(selected ? next : undefined)
+    formDraft.clear(next)
+    setTouched(false)
     setPreview('')
     setError('')
   }
 
   async function save(event) {
     event.preventDefault()
+    setTouched(true)
+    if (hasErrors(errors)) {
+      focusFirstInvalid(event.currentTarget)
+      return failedAction(summary(errors))
+    }
     setBusy(true)
     setError('')
     try {
-      const saved = await vacancyRequest(form.id ? `publication-templates/${form.id}` : 'publication-templates', {
-        method: form.id ? 'PUT' : 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ name: form.name, body: form.body }),
-      })
-      setTemplates(current => [...current.filter(item => item.id !== saved.id), saved].sort((a, b) => a.name.localeCompare(b.name, 'uk')))
-      setForm(saved)
+      const saved = await persist(form)
+      const next = { id: saved.id, name: saved.name, body: saved.body }
+      autosave.markSaved(next)
+      formDraft.clear(next)
       setPreview('')
-      onSaved()
     } catch (error) {
       setError(uiError(error.message))
       return failedAction(error)
@@ -5238,6 +5334,7 @@ function TemplateEditor({ vacancies, onSaved }) {
 
   const stored = templates.find(item => item.id === form.id)
   const current = stored?.name === form.name && stored?.body === form.body
+  const saveState = form.id && autosave.state ? autosave : formDraft
   return (
     <Section title="Шаблони публікацій">
       <label className="grid max-w-sm gap-1 text-sm text-gray-300">
@@ -5247,24 +5344,31 @@ function TemplateEditor({ vacancies, onSaved }) {
           {templates.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}
         </select>
       </label>
-      <ActionForm className="grid gap-3 text-sm text-gray-300" onSubmit={save}>
+      <SaveState state={saveState.state} savedAt={saveState.savedAt} error={saveState.error} />
+      <ActionForm className="grid gap-3 text-sm text-gray-300" onSubmit={save} noValidate>
         <label className="grid max-w-sm gap-1">
           Назва шаблону
           <input required maxLength={120} className={vacancyFormInput} value={form.name} disabled={busy}
-            onChange={event => setForm({ ...form, name: event.target.value })} />
+            {...fieldProps(shownErrors, 'name', 'template')}
+            onChange={event => { setTouched(true); setForm({ ...form, name: event.target.value }) }} />
+          <FieldError errors={shownErrors} field="name" prefix="template" />
         </label>
         <label className="grid gap-1">
           Текст шаблону
           <textarea required maxLength={6000} rows={5} className={vacancyFormInput} value={form.body} disabled={busy}
+            {...fieldProps(shownErrors, 'body', 'template')}
             onChange={event => {
+              setTouched(true)
               setForm({ ...form, body: event.target.value })
               setPreview('')
             }} />
+          <FieldError errors={shownErrors} field="body" prefix="template" />
         </label>
         <p className="break-words text-xs text-gray-400">Поля вакансії {templateFields.map(field => `{${field}}`).join(', ')}</p>
         <ActionButton type="submit" disabled={busy || current}
+          disabledReason={why([[busy, 'Шаблон зберігається.'], [current, 'Змін немає: шаблон уже збережено.']])}
           className="w-fit rounded-lg bg-[#a3ff12] px-3 py-2 font-semibold text-black disabled:opacity-40">
-          Зберегти шаблон
+          {form.id ? 'Зберегти шаблон' : 'Створити шаблон'}
         </ActionButton>
       </ActionForm>
       {form.id && <div className="flex flex-wrap items-end gap-3 text-sm text-gray-300">
@@ -5279,6 +5383,8 @@ function TemplateEditor({ vacancies, onSaved }) {
           </select>
         </label>
         <ActionButton type="button" disabled={busy || !vacancyId || !current} onClick={showPreview}
+          disabledReason={why([[busy, 'Шаблон зберігається.'], [!vacancyId, 'Виберіть вакансію для перегляду.'],
+            [!current, 'Дочекайтеся автозбереження змін шаблону.']])}
           className="rounded-lg border border-white/10 px-3 py-2 disabled:opacity-40">Переглянути</ActionButton>
       </div>}
       {preview && <pre className="whitespace-pre-wrap rounded-lg bg-black/20 p-3 text-sm">{preview}</pre>}

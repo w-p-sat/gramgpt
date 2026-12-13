@@ -21,6 +21,7 @@ from ai_service import (
     generate_comment,
 )
 from fastapi.middleware.cors import CORSMiddleware
+from idempotency import IdempotencyMiddleware
 from pydantic import BaseModel, Field, StrictBool, model_validator
 from sqlalchemy import String, and_, case, cast, delete, func, literal, select, update
 from sqlalchemy.exc import IntegrityError
@@ -226,6 +227,8 @@ app = FastAPI(
 app.include_router(classification_queue_router)
 
 
+# Додається до CORS, щоб повторені відповіді теж отримували CORS-заголовки.
+app.add_middleware(IdempotencyMiddleware)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],

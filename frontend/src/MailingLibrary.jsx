@@ -1,6 +1,7 @@
 import { notify } from './notifications'
 import { revealCreated, why } from './uiState'
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
+import { undoableDelete } from './undo'
 import ActionButton from './ActionButton'
 import { Check, Field, PanePages } from './MailingControls'
 import { button, grid, input, materialFormats, materialLanguages, groupLanguages, json, root, route } from './mailingData'
@@ -24,6 +25,12 @@ export default function MailingLibrary({ apiUrl, form, edit, request, perform, b
   const [detected, setDetected] = useState({})
   const [detectionError, setDetectionError] = useState('')
   const materials = form.library_materials
+  const latest = useRef(materials)
+  const latestSelected = useRef(form.selected_material_id)
+  useEffect(() => {
+    latest.current = materials
+    latestSelected.current = form.selected_material_id
+  })
   const languageOf = item => item.language && item.language !== 'auto' ? item.language
     : item.media_id && !item.text.trim() ? 'universal' : detected[item.id]?.text === item.text ? detected[item.id].language : 'unknown'
   const filtered = languageFilter ? materials.filter(item => languageOf(item) === languageFilter) : materials
@@ -102,11 +109,28 @@ export default function MailingLibrary({ apiUrl, form, edit, request, perform, b
     })
   }
 
+  // Видалення з бібліотеки змінює чернетку кампанії (її зберігає автозбереження), тому його можна скасувати.
   function remove(ids) {
-    if (!window.confirm(`Видалити матеріали з бібліотеки (${ids.length})?`)) return
-    edit('library_materials', materials.filter(item => !ids.includes(item.id)))
-    if (ids.includes(form.selected_material_id)) edit('selected_material_id', null)
-    setChecked(current => current.filter(id => !ids.includes(id)))
+    const removed = materials.map((item, index) => [item, index]).filter(([item]) => ids.includes(item.id))
+    const selected = ids.includes(form.selected_material_id) ? form.selected_material_id : null
+    undoableDelete({
+      title: removed.length === 1 ? 'Матеріал видалено з бібліотеки' : `Видалено матеріалів: ${removed.length}`,
+      message: removed.length === 1 ? `«${removed[0][0].name || 'Без назви'}».` : '',
+      apply: () => {
+        edit('library_materials', materials.filter(item => !ids.includes(item.id)))
+        if (selected) edit('selected_material_id', null)
+        setChecked(current => current.filter(id => !ids.includes(id)))
+      },
+      restore: () => {
+        const next = [...latest.current]
+        for (const [item, index] of removed) {
+          if (!next.some(current => current.id === item.id)) next.splice(Math.min(index, next.length), 0, item)
+        }
+        edit('library_materials', next)
+        if (selected && !latestSelected.current) edit('selected_material_id', selected)
+      },
+      commit: async () => {},
+    })
   }
 
   const update = (id, changes) => edit('library_materials',

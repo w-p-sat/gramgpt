@@ -20,6 +20,9 @@ export const saveStates = {
   saving: 'Збереження…',
   saved: 'Усі зміни збережено ✓',
   error: 'Помилка збереження',
+  draft: 'Чернетку збережено в браузері',
+  restored: 'Відновлено незбережену чернетку',
+  manual: 'Є зміни, які потрібно підтвердити кнопкою',
 }
 
 export const timeLabel = value => value ? new Date(value).toLocaleTimeString('uk-UA', { hour: '2-digit', minute: '2-digit' }) : ''

@@ -11,6 +11,7 @@ import { CatalogPicker, Field, Check, Feedback, Hours, PanePages } from './Maili
 import { Media, Sources } from './MailingEditor'
 import { Counts, History, RunJournal, TaskTable } from './MailingHistory'
 import MailingExclusions from './MailingExclusions'
+import { undoableDelete } from './undo'
 import MailingStatistics from './MailingStatistics'
 import MailingLibrary from './MailingLibrary'
 import MailingPreparation from './MailingPreparation'
@@ -120,7 +121,7 @@ function AccountGroupSources({ ids, accounts, modes, onChange }) {
       <Field label="Режим для позначених акаунтів"><select className={input} value={mode} onChange={event => setMode(event.target.value)}>
         {Object.entries(groupSourceModes).map(([key, label]) => <option key={key} value={key}>{label}</option>)}
       </select></Field>
-      <ActionButton type="button" className={button} disabled={!selected.length}
+      <ActionButton type="button" className={button} disabled={!selected.length} disabledReason="Позначте акаунти в таблиці нижче."
         onClick={() => onChange({ ...modes, ...Object.fromEntries(selected.map(id => [id, mode])) })}>Застосувати до позначених</ActionButton>
       <ActionButton type="button" className={button} disabled={!ids.length}
         onClick={() => setChecked(selected.length === ids.length ? [] : ids)}>
@@ -190,12 +191,16 @@ function Profiles({ Section, request, revision, profile, onSelect, perform, dirt
             return 'Вимкнену тестову копію створено.'
           })
         }}>Копіювати профіль</ActionButton>
-        <ActionButton type="button" className={button} disabled={busy} onClick={() => {
-          if (!window.confirm('Архівувати профіль зі збереженням історії?')) return
-          return perform(async () => {
-            await request(`${root}/profiles/${profile.id}`, { method: 'DELETE' })
-            onSelect(null)
-            return 'Профіль архівовано.'
+        <ActionButton type="button" className={button} disabled={busy}
+          disabledReason={why([[busy, 'Недоступно: виконується інша операція, зачекайте.']])} onClick={() => {
+          if (dirty && !window.confirm('Профіль має незбережені зміни. Архівувати збережену версію?')) return cancelledAction
+          const archived = profile
+          undoableDelete({
+            title: 'Профіль архівовано.', message: `«${archived.name}»: історію збережено.`,
+            apply: () => onSelect(null),
+            restore: () => onSelect(archived),
+            commit: () => request(`${root}/profiles/${archived.id}`, { method: 'DELETE' }),
+            done: () => perform(async () => '', { quiet: true }),
           })
         }}>Архівувати профіль</ActionButton>
       </>}
@@ -488,6 +493,8 @@ function NeuroDialogues({ value, onChange, request, revision, profile, dirty, op
   const extras = useData(request, value.mode === 'ai' ? route(root + '/dialogue-presets/custom', { limit: 25, offset: 25 * page }) : null, revision)
   const custom = extras.data?.find(item => item.id === value.custom_preset_id)
   const edit = (field, next) => onChange({ ...value, [field]: next })
+  const latest = useRef(value)
+  useEffect(() => { latest.current = value })
   return <div className="space-y-3">
     <div className="mailing-segments" role="group" aria-label="Режим нейродіалогів">
       {[['off', 'Вимкнено'], ['text', 'Текст'], ['ai', 'AI-діалоги']].map(([mode, label]) =>
@@ -526,13 +533,16 @@ function NeuroDialogues({ value, onChange, request, revision, profile, dirty, op
       <div className="flex flex-wrap gap-2">
         <ActionButton type="button" className={button} onClick={() => setEditing('new')}>Новий власний пресет</ActionButton>
         <ActionButton type="button" className={button} disabled={!custom} onClick={() => setEditing('existing')}>Редагувати пресет</ActionButton>
-        <ActionButton type="button" className={button} disabled={!custom} onClick={() => {
-          if (!window.confirm('Архівувати цей AI-пресет? Інші профілі мають вибрати заміну.')) return
-          return perform(async () => {
-            await request(`${root}/dialogue-presets/custom/${custom.id}`, { method: 'DELETE' })
-            edit('custom_preset_id', null)
-            setEditing(false)
-            return 'AI-пресет архівовано.'
+        <ActionButton type="button" className={button} disabled={!custom}
+          disabledReason={why([[!custom, 'Виберіть власний AI-пресет зі списку.']])} onClick={() => {
+          if (!window.confirm('Архівувати цей AI-пресет? Інші профілі мають вибрати заміну. Протягом 7 секунд дію можна скасувати.')) return cancelledAction
+          const archived = custom
+          undoableDelete({
+            title: 'AI-пресет архівовано.', message: `«${archived.name}».`,
+            apply: () => { edit('custom_preset_id', null); setEditing(false) },
+            restore: () => onChange({ ...latest.current, custom_preset_id: archived.id }),
+            commit: () => request(`${root}/dialogue-presets/custom/${archived.id}`, { method: 'DELETE' }),
+            done: () => perform(async () => '', { quiet: true }),
           })
         }}>Архівувати AI-пресет</ActionButton>
       </div>
@@ -933,7 +943,8 @@ export default function ChatMailingsPage({ SourceImportPanel, apiUrl, openCandid
             }} />
           </Section>
         </Fold>
-        <ActionButton type="button" className={primary} onClick={() => save()} disabled={busy || !dirty}>Зберегти профіль</ActionButton>
+        <ActionButton type="button" className={primary} onClick={() => save()} disabled={busy || !dirty}
+          disabledReason={why([[busy, 'Недоступно: виконується інша операція, зачекайте.'], [!dirty, 'Змін немає: профіль уже збережено.']])}>Зберегти профіль</ActionButton>
       </div>
       {(profile || dirty) && <p className="mailing-profile-state">{profile?.name ?? 'Нова заготовка'}{dirty ? ' · Незбережені зміни' : ''}</p>}
       <SaveState state={saveInfo.state === 'saving' ? 'saving' : saveInfo.state === 'error' && dirty ? 'error'

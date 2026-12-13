@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { Bell } from 'lucide-react'
 import {
-  clearNotifications, dismissToast, markNotificationsRead, notificationTypes, useNotifications,
+  clearNotifications, dismissToast, markNotificationsRead, notificationTypes, toastAction, useNotifications,
 } from './notifications'
 import ActionButton from './ActionButton'
 import './ui.css'
@@ -13,16 +13,21 @@ function Toast({ item }) {
   const [paused, setPaused] = useState(false)
   useEffect(() => {
     if (paused) return
-    const timer = setTimeout(() => dismissToast(item.id), notificationTypes[item.type].duration)
+    const timer = setTimeout(() => dismissToast(item.id), item.duration ?? notificationTypes[item.type].duration)
     return () => clearTimeout(timer)
-  }, [item.id, item.at, item.type, paused])
+  }, [item.id, item.at, item.type, item.duration, paused])
   const kind = notificationTypes[item.type]
+  const action = toastAction(item.id)
   return <div className="ui-toast" data-type={item.type} role={item.type === 'error' ? 'alert' : 'status'}
     onMouseEnter={() => setPaused(true)} onMouseLeave={() => setPaused(false)}>
     <span className="ui-toast-icon" aria-hidden="true">{kind.icon}</span>
     <div className="ui-toast-body">
       <strong>{item.title || kind.label}{item.count > 1 && <span className="ui-toast-count"> ×{item.count}</span>}</strong>
       {item.message && <p>{item.message}</p>}
+      {action && <ActionButton type="button" className="ui-toast-action" onClick={() => {
+        dismissToast(item.id)
+        return action.run()
+      }}>{action.label}</ActionButton>}
     </div>
     <ActionButton type="button" className="ui-toast-close" aria-label="Закрити сповіщення" onClick={() => dismissToast(item.id)}>×</ActionButton>
   </div>

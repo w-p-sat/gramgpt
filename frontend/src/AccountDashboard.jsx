@@ -1,6 +1,9 @@
 import ActionButton from './ActionButton'
 import { actionFetch as fetch, failedAction } from './buttonActions'
 import { useCallback, useEffect, useState } from 'react'
+import { SaveState } from './StatusBadge'
+import { useAutosave, useUnsavedWarning } from './uiHooks'
+import { why } from './uiState'
 import { connectionLabel, technicalLabels, workLabels } from './accountStates'
 import { dateLabel, json, route, useData } from './mailingData'
 import { Hours } from './MailingControls'
@@ -49,6 +52,14 @@ function AccountDetail({ id, request, modules, modulePages, navigate, revision, 
     try { await operation(); setMessage('Збережено.'); refresh() }
     catch (error) { setMessage(error.message); return failedAction(error) }
   }
+  // Назва й країна — лише підписи акаунта, тому зберігаються автоматично; робочі години — кнопкою.
+  const labels = data ? { name: name ?? data.name, country: country ?? data.country ?? '' } : null
+  const labelSave = useAutosave(labels, value => request(`account-dashboard/${id}`, json('PATCH', {
+    name: value.name.trim(), ...(country !== null && { country: value.country }),
+  })).then(saved => { refresh(); return saved }), {
+    enabled: Boolean(data), blocked: labels && !labels.name.trim() ? 'вкажіть назву акаунта.' : '',
+  })
+  useUnsavedWarning(hours !== undefined)
   return <section className="account-dashboard" aria-label="Деталі акаунта">
     <div className="account-bar"><h3>{data?.name ?? `Акаунт №${id}`}</h3><ActionButton type="button" onClick={close}>Закрити деталі</ActionButton></div>
     {result.error && <p role="alert">{result.error}</p>}
@@ -59,21 +70,30 @@ function AccountDetail({ id, request, modules, modulePages, navigate, revision, 
       <div className="account-bar">
         <label>Назва<input maxLength={100} value={name ?? data.name} onChange={event => setName(event.target.value)} /></label>
         <label>Країна<input maxLength={100} value={country ?? data.country ?? ''} onChange={event => setCountry(event.target.value)} /></label>
+        <SaveState state={labelSave.state} savedAt={labelSave.savedAt} error={labelSave.error} />
         <ActionButton type="button" disabled={(name === null && country === null) || !(name ?? data.name).trim()}
+          disabledReason={why([[!(name ?? data.name).trim(), 'Вкажіть назву акаунта.'], [true, 'Змін немає: назву й країну вже збережено.']])}
           onClick={() => change(() => request(`account-dashboard/${id}`, json('PATCH', {
             name: name ?? data.name, ...(country !== null && { country }),
           })))}>Зберегти налаштування</ActionButton>
         <ActionButton type="button" onClick={() => change(() => request(`accounts/${id}/enabled`,
           json('PATCH', { enabled: !data.enabled })))}>{data.enabled ? 'Вимкнути акаунт' : 'Увімкнути акаунт'}</ActionButton>
         <ActionButton type="button" disabled={!data.enabled || Boolean(data.reason) || data.paused || Boolean(data.task_id)}
+          disabledReason={why([[!data.enabled, 'Акаунт вимкнено.'], [Boolean(data.reason), 'Діє обмеження Telegram — дочекайтеся часу повтору.'],
+            [data.paused, 'Акаунт призупинено.'], [Boolean(data.task_id), `Для акаунта вже виконується завдання №${data.task_id}.`]])}
           onClick={() => change(() => request(`accounts/${id}/check`, { method: 'POST' }))}>Перевірити авторизацію</ActionButton>
         <ActionButton type="button" onClick={() => setShowHours(!showHours)}>Робочі години</ActionButton>
       </div>
       {showHours && savedHours.error && <p role="alert">{savedHours.error}</p>}
       {showHours && savedHours.path && <>
         <Hours title="Робочі години акаунта" value={hours === undefined ? savedHours.data : hours} onChange={setHours} />
-        <div className="account-bar"><ActionButton type="button" disabled={hours === undefined} onClick={() => change(() =>
-          request(hoursPath, json(hours === null ? 'DELETE' : 'PUT', hours)))}>Зберегти години</ActionButton></div>
+        <div className="account-bar"><ActionButton type="button" disabled={hours === undefined}
+          disabledReason="Змін немає: робочі години вже збережено." onClick={async () => {
+            const result = await change(() => request(hoursPath, json(hours === null ? 'DELETE' : 'PUT', hours)))
+            if (!result) setHours(undefined)
+            return result
+          }}>Зберегти години</ActionButton>
+          <SaveState state={hours !== undefined ? 'manual' : null} error="робочі години впливають на автоматичні завдання, тому зберігаються кнопкою." /></div>
       </>}
       {message && <p role="status">{message}</p>}
       <p>Виконано сьогодні {data.today} · за 24 години {data.day} · за 7 днів {data.week} · усього {data.completed}</p>

@@ -2,6 +2,10 @@ import ActionButton, { ActionForm } from './ActionButton'
 import { failedAction } from './buttonActions'
 import { useState } from 'react'
 import { dateLabel, json, route, useData } from './mailingData'
+import { why } from './uiState'
+import { FieldError, SaveState } from './StatusBadge'
+import { useAutosave, useUnsavedWarning } from './uiHooks'
+import { fieldProps, isPositiveInteger } from './validation'
 
 const root = 'group-search/web'
 const labels = { running: 'Працює', stopped: 'Зупинено', paused: 'На паузі', ready: 'Готово',
@@ -87,6 +91,9 @@ export function CandidateVerification({ request, presetRevision, period = 'all' 
       <div className="group-search-row">
         {verificationActions.map(([action, label, state]) => <ActionButton key={action} type="button"
           disabled={busy || (state ? data.state !== state : data.state === 'stopped')}
+          disabledReason={why([[busy, 'Недоступно: виконується інша операція, зачекайте.'], [true, {
+            start: 'Перевірка вже запущена або призупинена.', pause: 'Перевірка зараз не виконується.',
+            resume: 'Перевірку не призупинено.', stop: 'Перевірку вже зупинено.' }[action]]])}
           onClick={() => control(action)}>{label}</ActionButton>)}
       </div>
       {data.retry_at ? <p>Обмеження Telegram до {dateLabel(data.retry_at)}</p>
@@ -162,11 +169,25 @@ function EngineForm({ engine, save, busy, accountRequired, progress, checkUsage 
   const [key, setKey] = useState('')
   const [freeAccount, setFreeAccount] = useState(engine.free_account ?? false)
   const [freeCredits, setFreeCredits] = useState('')
-  return <ActionForm onSubmit={event => {
+  // Ключ не входить до знімка стану: індикатор лише фіксує, що його введено.
+  const status = useAutosave({ enabled, cap, freeAccount, freeCredits, keyEntered: Boolean(key) }, null,
+    { blocked: 'параметр змінює квоти, дозволи або розклад автоматичного пошуку, тому зберігається лише кнопкою.' })
+  useUnsavedWarning(status.state === 'manual')
+  const errors = {
+    ...(!isPositiveInteger(cap, { max: engine.maximum }) && { cap: `Ліміт запитів — ціле число від 1 до ${engine.maximum}.` }),
+    ...(freeAccount && freeCredits !== '' && !isPositiveInteger(freeCredits, { min: 0, max: engine.maximum })
+      && { freeCredits: `Залишок — ціле число від 0 до ${engine.maximum}.` }),
+  }
+  return <ActionForm noValidate onSubmit={event => {
     event.preventDefault()
+    if (Object.keys(errors).length) return failedAction(Object.values(errors).join(' '))
     return save(engine.id, { enabled, cap: Number(cap), key: key.trim() || null, free_account: freeAccount,
-      free_credits: !freeAccount || freeCredits === '' ? null : Number(freeCredits) }, () => { setKey(''); setFreeCredits('') })
+      free_credits: !freeAccount || freeCredits === '' ? null : Number(freeCredits) }, () => {
+      setKey(''); setFreeCredits('')
+      status.markSaved({ enabled, cap, freeAccount, freeCredits: '', keyEntered: false })
+    })
   }}>
+    <SaveState state={status.state} savedAt={status.savedAt} error={status.error} />
     <h3><a href={engine.terms} target="_blank" rel="noreferrer">{engine.name}</a></h3>
     <p>{engine.enabled ? 'Підключено' : accountRequired && !engine.has_key ? 'Потрібен API-ключ' : 'Вимкнено'} ·
       Кандидатів в історії {engine.found_candidates ?? 0} · Перевірених імен груп {engine.verified_groups ?? 0} ·
@@ -194,7 +215,8 @@ function EngineForm({ engine, save, busy, accountRequired, progress, checkUsage 
     <div className="group-search-row">
       <label><input type="checkbox" checked={enabled} onChange={event => setEnabled(event.target.checked)} /> Увімкнути</label>
       <label className="group-search-field">Ліміт запитів<input type="number" required min={1} max={engine.maximum}
-        value={cap} onChange={event => setCap(event.target.value)} /></label>
+        value={cap} {...fieldProps(errors, 'cap', `engine-${engine.id}`)} onChange={event => setCap(event.target.value)} />
+        <FieldError errors={errors} field="cap" prefix={`engine-${engine.id}`} /></label>
       {accountRequired && <>
         <label className="group-search-field">{engine.has_key ? 'Замінити збережений ключ' : 'API-ключ'}
           <input type="password" autoComplete="new-password" maxLength={512} value={key}
@@ -203,10 +225,11 @@ function EngineForm({ engine, save, busy, accountRequired, progress, checkUsage 
           {' '}Ключ належить перевіреному безкоштовному акаунту. Автопоповнення, платне перевищення й автооновлення тарифу вимкнені або недоступні.</label>
         <label className="group-search-field">Залишок безкоштовних запитів за новою перевіркою
           <input type="number" min={0} max={engine.maximum} value={freeCredits} disabled={!freeAccount}
-            onChange={event => setFreeCredits(event.target.value)} />
+            {...fieldProps(errors, 'freeCredits', `engine-${engine.id}`)} onChange={event => setFreeCredits(event.target.value)} />
+          <FieldError errors={errors} field="freeCredits" prefix={`engine-${engine.id}`} />
         </label>
       </>}
-      <ActionButton disabled={busy}>Зберегти джерело</ActionButton>
+      <ActionButton disabled={busy} disabledReason={why([[busy, 'Недоступно: виконується інша операція, зачекайте.']])}>Зберегти джерело</ActionButton>
       {engine.id === 'tavily' && engine.has_key && <ActionButton type="button" disabled={busy} onClick={checkUsage}>
         Перевірити квоту
       </ActionButton>}
@@ -231,6 +254,9 @@ export default function ParserWebSearch({ request, accounts, presetRevision }) {
   const config = settings.data
   const form = edit ?? config?.options
   const update = (name, value) => setEdit(current => ({ ...(current ?? config.options), [name]: value }))
+  useUnsavedWarning(Boolean(edit))
+  const settingsErrors = form && !config?.options.target && !isPositiveInteger(form.minutes, { min: 15, max: 43200 })
+    ? { minutes: 'Інтервал — ціле число від 15 до 43200 хвилин.' } : {}
 
   async function send(path, method, data, after) {
     setBusy(true); setError('')
@@ -257,14 +283,19 @@ export default function ParserWebSearch({ request, accounts, presetRevision }) {
       <div className="group-search-row">
         <ActionButton type="button" disabled={busy || config.state === 'running' || !config.engines.some(engine =>
           engine.enabled && (!config.options.target || engine.id in config.options.target.providers))}
+          disabledReason={why([[busy, 'Недоступно: виконується інша операція, зачекайте.'], [config.state === 'running', 'Вебпошук уже виконується.'],
+            [true, 'Увімкніть хоча б одне джерело вебпошуку, дозволене в активному пресеті.']])}
           onClick={() => send('/control/start', 'POST', {})}>Запустити</ActionButton>
         <ActionButton type="button" disabled={busy || config.state !== 'running'}
+          disabledReason={why([[busy, 'Недоступно: виконується інша операція, зачекайте.'], [true, 'Вебпошук зараз не виконується.']])}
           onClick={() => send('/control/pause', 'POST', {})}>Пауза</ActionButton>
         <ActionButton type="button" disabled={busy || config.state === 'stopped'}
+          disabledReason={why([[busy, 'Недоступно: виконується інша операція, зачекайте.'], [true, 'Вебпошук уже зупинено.']])}
           onClick={() => send('/control/stop', 'POST', {})}>Зупинити</ActionButton>
       </div>
-      <ActionForm onSubmit={event => {
+      <ActionForm noValidate onSubmit={event => {
         event.preventDefault()
+        if (settingsErrors.minutes) return failedAction(settingsErrors.minutes)
         return send('/settings', 'PUT', { ...form, minutes: Number(form.minutes),
           verification_account: Number(form.verification_account) || null }, () => setEdit(null))
       }}>
@@ -284,7 +315,8 @@ export default function ParserWebSearch({ request, accounts, presetRevision }) {
               } catch { setError('Не вдалося прочитати файл ключових слів.') }
             }} /></label>
           <label className="group-search-field">Інтервал у хвилинах<input type="number" min={15} max={43200} required
-            value={form.minutes} onChange={event => update('minutes', event.target.value)} /></label></>}
+            value={form.minutes} {...fieldProps(settingsErrors, 'minutes', 'web')} onChange={event => update('minutes', event.target.value)} />
+            <FieldError errors={settingsErrors} field="minutes" prefix="web" /></label></>}
           {form.verification_accounts == null && <label className="group-search-field">Акаунт для підтвердження груп<select value={form.verification_account ?? ''}
             onChange={event => update('verification_account', event.target.value)}>
             <option value="">Перевірку вимкнено</option>
@@ -293,7 +325,9 @@ export default function ParserWebSearch({ request, accounts, presetRevision }) {
           </select></label>}
         </div>
         {(!config.options.target || form.verification_accounts == null) &&
-          <ActionButton disabled={busy || !edit}>{config.options.target ? 'Зберегти акаунт' : 'Зберегти розклад і запити'}</ActionButton>}
+          <ActionButton disabled={busy || !edit} disabledReason={why([[busy, 'Недоступно: виконується інша операція, зачекайте.'], [!edit, 'Змін немає: налаштування вже збережено.']])}>
+            {config.options.target ? 'Зберегти акаунт' : 'Зберегти розклад і запити'}</ActionButton>}
+        <SaveState state={edit ? 'manual' : null} error="розклад і запити вебпошуку зберігаються кнопкою." />
       </ActionForm>
       <p>Common Crawl шукає точні URL у вебархіві. Для додавання груп потрібен акаунт і дозвіл на перевірку через координатор.
         {' · '}Очікують підтвердження: {config.pending}</p>

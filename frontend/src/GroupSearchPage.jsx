@@ -1,4 +1,8 @@
 import { why } from './uiState'
+import { FieldError, SaveState } from './StatusBadge'
+import { readDraft, useDraftSnapshot } from './uiHooks'
+import { undoableDelete } from './undo'
+import { fieldProps, focusFirstInvalid, hasErrors, isPositiveInteger, summary as errorSummary, validate } from './validation'
 import ActionButton from './ActionButton'
 import { actionFetch as fetch, cancelledAction, failedAction } from './buttonActions'
 import AccountPicker from './AccountPicker'
@@ -202,8 +206,10 @@ function Rights({ rights }) {
 export default function GroupSearchPage({ apiUrl }) {
   const [legacyAccount, setLegacyAccount] = useState(() => Number(localStorage.getItem('gramgpt.groupSearch.account')) || 0)
   const [showAccounts, setShowAccounts] = useState(null)
-  const [queries, setQueries] = useState('')
-  const [filters, setFilters] = useState(defaults)
+  // Незбережені зміни редактора пресетів відновлюються з локальної чернетки.
+  const [editorDraft] = useState(() => readDraft('groupSearch.editor')?.value ?? {})
+  const [queries, setQueries] = useState(editorDraft.queries ?? '')
+  const [filters, setFilters] = useState(() => ({ ...defaults, ...editorDraft.filters }))
   const [revision, setRevision] = useState(0)
   const [message, setMessage] = useState(null)
   const [busy, setBusy] = useState(false)
@@ -215,12 +221,15 @@ export default function GroupSearchPage({ apiUrl }) {
   const [ids, setIds] = useState([])
   const [all, setAll] = useState(false)
   const [focus, setFocus] = useState(null)
-  const [preset, setPreset] = useState(0)
-  const [presetName, setPresetName] = useState('')
-  const [interval, setInterval] = useState('')
+  const [preset, setPreset] = useState(editorDraft.preset ?? 0)
+  const [presetName, setPresetName] = useState(editorDraft.presetName ?? '')
+  const [interval, setInterval] = useState(editorDraft.interval ?? '')
+  const [presetTouched, setPresetTouched] = useState(false)
+  const [hiddenPresets, setHiddenPresets] = useState([])
   const [catalogFilters, setCatalogFilters] = useState({ q: '', topic: '' })
   const [catalogOffset, setCatalogOffset] = useState(0)
-  const [targetDraft, setTargetDraft] = useState(targetDefaults)
+  const [targetDraft, setTargetDraft] = useState(() => ({ ...targetDefaults, ...editorDraft.targetDraft }))
+  const editor = useDraftSnapshot('groupSearch.editor', { preset, presetName, interval, queries, filters, targetDraft })
   const [botEnabled, setBotEnabled] = useState(false)
   const [botHistoryAllowed, setBotHistoryAllowed] = useState(false)
   const [botFeedback, setBotFeedback] = useState(null)
@@ -305,9 +314,17 @@ export default function GroupSearchPage({ apiUrl }) {
   const detail = useData(request, focus ? `${root}/groups/${focus}` : null, revision)
   const accountInfo = accounts.data?.find(item => item.id === account)
   const queryList = queries.split(/\r?\n/).map(value => value.trim()).filter(Boolean)
+  const presetErrors = validate([
+    ['presetName', !presetName.trim(), 'Введіть назву пресету.'],
+    ['interval', interval !== '' && !isPositiveInteger(interval, { min: 60, max: 43200 }),
+      'Розклад — ціле число від 60 до 43200 хвилин; залиште поле порожнім, щоб не запускати пошук за розкладом.'],
+  ])
+  const shownPresetErrors = presetTouched ? presetErrors : {}
   const serverReady = coordinator.data?.running && coordinator.data?.automation?.enabled && !coordinator.data?.paused
   const canStart = canUseAccount(accountInfo)
   const chosen = { ids, all_filtered: all, q: search, view }
+  const [hiddenGroups, setHiddenGroups] = useState([])
+  const shownGroups = hiddenGroups === 'all' ? [] : (groups.data?.items ?? []).filter(row => !hiddenGroups.includes(row.id))
   const selected = all ? groups.data?.total ?? 0 : ids.length
   const updateFilter = (key, value) => {
     setFilters(current => ({ ...current, [key]: value }))
@@ -462,7 +479,28 @@ export default function GroupSearchPage({ apiUrl }) {
   }
   function batch(action) {
     if (['clear', 'delete'].includes(action) && !window.confirm(action === 'clear'
-      ? 'Очистити всю локальну базу знайдених груп?' : 'Видалити вибрані записи з локальної бази?')) return
+      ? 'Очистити всю локальну базу знайдених груп? Протягом 7 секунд дію можна скасувати.'
+      : 'Видалити вибрані записи з локальної бази? Протягом 7 секунд дію можна скасувати.')) return cancelledAction
+    if (['clear', 'delete'].includes(action)) {
+      // Видалення з локальної бази виконується після відліку, щоб випадкову дію можна було скасувати.
+      const payload = { ...chosen, account_id: account || null, confirmed: true }
+      const previous = { ids, all }
+      undoableDelete({
+        title: action === 'clear' ? 'Локальну базу груп очищено' : `Вибрані записи видалено${all ? ' (усі за фільтром)' : `: ${ids.length}`}`,
+        apply: () => {
+          setHiddenGroups(action === 'clear' || all ? 'all' : ids)
+          resetSelection()
+        },
+        restore: () => {
+          setHiddenGroups([])
+          setIds(previous.ids)
+          setAll(previous.all)
+        },
+        commit: () => send('batch/' + action, payload),
+        done: () => { setHiddenGroups([]); setRevision(value => value + 1) },
+      })
+      return
+    }
     return perform(async () => {
       const result = await send('batch/' + action, { ...chosen, account_id: account || null, confirmed: true })
       if (action !== 'recheck') resetSelection()
@@ -517,6 +555,8 @@ export default function GroupSearchPage({ apiUrl }) {
   }
   const [exportScope, setExportScope] = useState('open')
   function selectPreset(id) {
+    editor.clear()
+    setPresetTouched(false)
     const value = presets.data?.find(item => item.id === id)
     setPreset(id); setPresetName(value?.name ?? ''); setInterval(value?.interval_minutes ?? '')
     setTargetDraft(editTarget(value?.target))
@@ -546,7 +586,12 @@ export default function GroupSearchPage({ apiUrl }) {
     finally { event.target.value = '' }
   }
   function savePreset(copy = false) {
-    if (interval && !window.confirm('Увімкнути пошук за розкладом для цього акаунта?')) return
+    setPresetTouched(true)
+    if (hasErrors(presetErrors)) {
+      focusFirstInvalid()
+      return failedAction(errorSummary(presetErrors))
+    }
+    if (interval && !window.confirm('Увімкнути пошук за розкладом для цього акаунта?')) return cancelledAction
     return perform(async () => {
       const target = targetPayload(targetDraft)
       if (!target.keywords.length && !Object.keys(target.categories).length) target.keywords = queryList
@@ -558,6 +603,8 @@ export default function GroupSearchPage({ apiUrl }) {
         target, name, interval_minutes: Number(interval) || null }
       const result = await send(preset && !copy ? `presets/${preset}` : 'presets', data, preset && !copy ? 'PUT' : 'POST')
       setPreset(result.id); setPresetName(result.name)
+      editor.clear()
+      setPresetTouched(false)
       return 'Пресет збережено.'
     })
   }
@@ -576,7 +623,7 @@ export default function GroupSearchPage({ apiUrl }) {
       </select></Field>
       {activePreset && <div className="group-search-row">
         {[['start', 'Почати пошук'], ['pause', 'Пауза'], ['resume', 'Продовжити'], ['stop', 'Зупинити']].map(([action, label]) =>
-          <ActionButton type="button" key={action} disabled={busy} onClick={() => controlSearch(action)}>{label}</ActionButton>)}
+          <ActionButton type="button" key={action} disabled={busy} disabledReason={why([[busy, 'Недоступно: виконується інша операція, зачекайте.']])} onClick={() => controlSearch(action)}>{label}</ActionButton>)}
       </div>}
       {message?.text && <p role={message.error ? 'alert' : 'status'}>{message.text}</p>}
       <dl className="group-search-metrics">
@@ -614,23 +661,38 @@ export default function GroupSearchPage({ apiUrl }) {
     <details><summary>Пошукові пресети</summary><div className="group-search-row">
       <Field label="Редагувати пресет"><select value={preset} onChange={event => selectPreset(Number(event.target.value))}>
         <option value={0}>Новий пресет</option>
-        {presets.data?.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}
+        {presets.data?.filter(item => !hiddenPresets.includes(item.id))
+          .map(item => <option key={item.id} value={item.id}>{item.name}</option>)}
       </select></Field>
-      <Field label="Назва пресету"><input value={presetName} maxLength={120} onChange={event => setPresetName(event.target.value)} /></Field>
+      <Field label="Назва пресету"><input value={presetName} maxLength={120} {...fieldProps(shownPresetErrors, 'presetName', 'preset')}
+        onChange={event => { setPresetTouched(true); setPresetName(event.target.value) }} />
+        <FieldError errors={shownPresetErrors} field="presetName" prefix="preset" /></Field>
       <Field label="Розклад пошуку Telegram у хвилинах"><input type="number" min={60} max={43200}
-        value={interval} onChange={event => setInterval(event.target.value)} /></Field>
+        {...fieldProps(shownPresetErrors, 'interval', 'preset')}
+        value={interval} onChange={event => { setPresetTouched(true); setInterval(event.target.value) }} />
+        <FieldError errors={shownPresetErrors} field="interval" prefix="preset" /></Field>
       <ActionButton type="button" disabled={busy || !presetName.trim() || !(queryList.length || targetDraft.keywords.trim() || targetDraft.categories.trim())}
+        disabledReason={why([[busy, 'Недоступно: виконується інша операція, зачекайте.'], [!presetName.trim(), 'Введіть назву пресету.'],
+          [true, 'Додайте пошукові запити, ключові слова або категорії.']])}
         onClick={() => savePreset()}>Зберегти пресет</ActionButton>
       <ActionButton type="button" disabled={busy || !preset || !presetName.trim()} disabledReason={why([[busy, 'Недоступно: виконується інша операція, зачекайте.'], [!preset, 'Недоступно: виберіть пресет.'], [!presetName.trim(), 'Недоступно: введіть нову назву.']])} onClick={() => savePreset(true)}>Копіювати під новою назвою</ActionButton>
       <ActionButton type="button" disabled={busy || !preset} disabledReason={why([[busy, 'Недоступно: виконується інша операція, зачекайте.'], [!preset, 'Недоступно: виберіть пресет.']])} onClick={() => perform(async () => {
         await send(`web/preset/${preset}`); return 'Пресет застосовано.'
       })}>Застосувати пресет</ActionButton>
-      <ActionButton type="button" disabled={busy || !preset} onClick={() => {
-        if (window.confirm('Видалити пресет?')) return perform(async () => {
-          await send(`presets/${preset}`, {}, 'DELETE'); selectPreset(0); return 'Пресет видалено.'
-        })
-      }}>Видалити пресет</ActionButton>
+      <ActionButton type="button" disabled={busy || !preset}
+        disabledReason={why([[busy, 'Недоступно: виконується інша операція, зачекайте.'], [!preset, 'Виберіть збережений пресет.']])}
+        onClick={() => {
+          const id = preset
+          undoableDelete({
+            title: 'Пресет видалено.', message: `«${presetName}».`,
+            apply: () => { setHiddenPresets(current => [...current, id]); selectPreset(0) },
+            restore: () => setHiddenPresets(current => current.filter(item => item !== id)),
+            commit: () => send(`presets/${id}`, {}, 'DELETE'),
+            done: () => setRevision(value => value + 1),
+          })
+        }}>Видалити пресет</ActionButton>
     </div>
+    <SaveState state={editor.state} savedAt={editor.savedAt} error={editor.error} />
       <div className="group-search-filters">
         <Field label="Категорії та синоніми"><textarea rows={5} value={targetDraft.categories}
           placeholder="Категорія | фраза | інша фраза" onChange={event => updateTarget('categories', event.target.value)} /></Field>
@@ -773,8 +835,12 @@ export default function GroupSearchPage({ apiUrl }) {
               .map(batch => send(`runs/${batch.id}/${action}`)))
             return 'Стан пошуку оновлено.'
           })}>{label}</ActionButton>)}
-        <ActionButton type="button" disabled={busy || active || !selected || !canStart} onClick={() => batch('recheck')}>Перевірити вибрані групи</ActionButton>
-        <ActionButton type="button" disabled={busy || active} onClick={() => batch('clear')}>Очистити базу</ActionButton>
+        <ActionButton type="button" disabled={busy || active || !selected || !canStart}
+          disabledReason={why([[busy, 'Недоступно: виконується інша операція, зачекайте.'], [active, 'Пошук виконується: зупиніть його, щоб змінювати базу.'], [!selected, 'Виберіть групи для перевірки.'],
+            [!canStart, 'Виберіть підключений і ввімкнений акаунт перевірки.']])}
+          onClick={() => batch('recheck')}>Перевірити вибрані групи</ActionButton>
+        <ActionButton type="button" disabled={busy || active} disabledReason={why([[busy, 'Недоступно: виконується інша операція, зачекайте.'], [active, 'Пошук виконується: зупиніть його, щоб змінювати базу.']])}
+          onClick={() => batch('clear')}>Очистити базу</ActionButton>
         <ActionButton type="button" disabled={busy || !coordinator.data?.automation?.enabled} disabledReason={why([[busy, 'Недоступно: виконується інша операція, зачекайте.'], [!coordinator.data?.automation?.enabled, 'Недоступно: автоматизацію вже вимкнено.']])} onClick={() => {
           if (window.confirm('Аварійно зупинити автоматизацію всього GramGPT?')) return perform(async () => {
             await request('coordinator/emergency-stop', { method: 'POST' }); return 'Спільну автоматизацію зупинено.'
@@ -856,9 +922,12 @@ export default function GroupSearchPage({ apiUrl }) {
       <Check label="Долучити @en_SearchBot до загальної команди запуску" checked={botEnabled} onChange={setBotEnabled} />
       <div className="group-search-row">
         <ActionButton type="button" disabled={busy || (botAccounts.length < 2 && bot.data?.state === 'running')}
+          disabledReason={why([[busy, 'Недоступно: виконується інша операція, зачекайте.'], [true, '@en_SearchBot уже працює з єдиним вибраним акаунтом.']])}
           onClick={() => controlBot('start')}>{bot.data?.state === 'paused' ? 'Продовжити' : 'Почати'}</ActionButton>
-        <ActionButton type="button" disabled={busy || (botAccounts.length < 2 && bot.data?.state !== 'running')} onClick={() => controlBot('pause')}>Пауза</ActionButton>
+        <ActionButton type="button" disabled={busy || (botAccounts.length < 2 && bot.data?.state !== 'running')}
+          disabledReason={why([[busy, 'Недоступно: виконується інша операція, зачекайте.'], [true, '@en_SearchBot зараз не виконує пошук.']])} onClick={() => controlBot('pause')}>Пауза</ActionButton>
         <ActionButton type="button" disabled={busy || (botAccounts.length < 2 && !['running', 'paused'].includes(bot.data?.state) && !bot.data?.repeat)}
+          disabledReason={why([[busy, 'Недоступно: виконується інша операція, зачекайте.'], [true, '@en_SearchBot уже зупинено.']])}
           onClick={() => controlBot('stop')}>Зупинити</ActionButton>
         <ActionButton type="button" onClick={() => Promise.all([
           bot.refresh(), botPoolState.refresh(), botHistory.refresh(), botSettings.refresh(),
@@ -1061,16 +1130,17 @@ export default function GroupSearchPage({ apiUrl }) {
         <ActionButton type="button" disabled={all || !groups.data?.items.length}
           disabledReason={why([[all, 'Недоступно: уже вибрано всі за фільтром.'], [true, 'Недоступно: на сторінці немає груп.']])}
           onClick={() => setIds(current => [...new Set([...current, ...groups.data.items.map(row => row.id)])].slice(0, 500))}>Вибрати поточну сторінку</ActionButton>
-        <ActionButton type="button" disabled={!selected} onClick={() => { setAll(false); setIds([]) }}>Скасувати вибір</ActionButton>
+        <ActionButton type="button" disabled={!selected} disabledReason="Нічого не вибрано." onClick={() => { setAll(false); setIds([]) }}>Скасувати вибір</ActionButton>
         <ActionButton type="button" disabled={busy || !selected} disabledReason={why([[busy, 'Недоступно: виконується інша операція, зачекайте.'], [!selected, 'Недоступно: спочатку виберіть групи.']])} onClick={() => batch('catalog')}>Додати до каталогу</ActionButton>
-        <ActionButton type="button" disabled={busy || active || !selected} onClick={() => batch('delete')}>Видалити вибрані</ActionButton>
+        <ActionButton type="button" disabled={busy || active || !selected}
+          disabledReason={why([[busy, 'Недоступно: виконується інша операція, зачекайте.'], [active, 'Пошук виконується: зупиніть його, щоб змінювати базу.'], [!selected, 'Виберіть записи для видалення.']])} onClick={() => batch('delete')}>Видалити вибрані</ActionButton>
         <span>Вибрано: {selected}</span>
       </div>
       <div className="group-search-table"><table>
         <thead><tr>{['Вибір', '№', 'Назва', 'Username', 'Посилання', 'Telegram ID', 'Учасники', 'Тип', 'Мова', 'Географія',
           'Текст', 'Фото', 'Відео', 'Прев’ю посилань', 'Slow Mode', 'Стан', 'Знайдено', 'Перевірено', 'Дії']
           .map(label => <th key={label} scope="col">{label}</th>)}</tr></thead>
-        <tbody>{groups.data?.items.map((row, index) => <tr key={row.id}>
+        <tbody>{shownGroups.map((row, index) => <tr key={row.id}>
           <td><input type="checkbox" aria-label={`Вибрати ${row.title}`} checked={all || ids.includes(row.id)} disabled={all}
             onChange={event => setIds(current => event.target.checked ? [...current, row.id].slice(0, 500) : current.filter(id => id !== row.id))} /></td>
           <td>{offset + index + 1}</td><td>{row.title}</td><td>{row.username ? '@' + row.username : '—'}</td>
@@ -1082,7 +1152,7 @@ export default function GroupSearchPage({ apiUrl }) {
           <td><ActionButton type="button" onClick={() => setFocus(row.id)}>Деталі</ActionButton>{row.link &&
             <ActionButton type="button" onClick={() => perform(async () => { await navigator.clipboard.writeText(row.link); return 'Посилання скопійовано.' })}>Копіювати</ActionButton>}</td>
         </tr>)}
-        {!groups.data?.items.length && <tr><td colSpan={19}>Записів за цим фільтром немає.</td></tr>}</tbody>
+        {!shownGroups.length && <tr><td colSpan={19}>Записів за цим фільтром немає.</td></tr>}</tbody>
       </table></div>
       <Pager offset={offset} total={groups.data?.total ?? 0} setOffset={setOffset} />
       <div className="group-search-row">

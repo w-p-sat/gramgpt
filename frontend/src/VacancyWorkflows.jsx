@@ -2,6 +2,9 @@ import { why } from './uiState'
 import ActionButton, { ActionForm } from './ActionButton'
 import { failedAction, isFailedAction } from './buttonActions'
 import { useState } from 'react'
+import { FieldError, SaveState } from './StatusBadge'
+import { useAutosave, useDraftState } from './uiHooks'
+import { fieldProps, focusFirstInvalid, hasErrors, summary, validate } from './validation'
 
 export const vacancyFormInput = 'rounded-lg border border-white/10 bg-[#090b0a] px-3 py-2 text-sm text-white'
 const primary = 'w-fit rounded-lg bg-[#a3ff12] px-3 py-2 font-semibold text-black disabled:opacity-40'
@@ -55,14 +58,23 @@ function OperationFeedback({ state }) {
 }
 
 export function VacancyCatalog({ Section, vacancies, request, refresh }) {
-  const [form, setForm] = useState(() => toVacancyForm())
+  const [form, setForm, draft] = useDraftState('vacancy.form', () => toVacancyForm())
+  const [touched, setTouched] = useState(false)
   const state = useOperation(refresh)
   const entry = vacancies.find(item => item.id === form.id)
   const archived = entry?.status === 'archived'
   const dirty = vacancyFields.some(([key]) => form[key] !== (entry?.[key] ?? ''))
+  const errors = validate(vacancyFields.filter(([, , , required]) => required)
+    .map(([key, label]) => [key, !String(form[key] ?? '').trim(), `Заповніть поле «${label}».`]))
+  const shown = touched ? errors : {}
 
   async function save(event) {
     event.preventDefault()
+    setTouched(true)
+    if (hasErrors(errors)) {
+      focusFirstInvalid(event.currentTarget)
+      return failedAction(summary(errors))
+    }
     const data = Object.fromEntries(vacancyFields.map(([key, , , required]) => [
       key, required ? form[key] : form[key] || null,
     ]))
@@ -70,7 +82,8 @@ export function VacancyCatalog({ Section, vacancies, request, refresh }) {
       form.id ? `vacancies/${form.id}` : 'vacancies', jsonOptions(form.id ? 'PUT' : 'POST', data),
     ), 'Вакансію збережено.')
     if (isFailedAction(saved)) return saved
-    if (saved) setForm(toVacancyForm(saved))
+    if (saved) draft.clear(toVacancyForm(saved))
+    setTouched(false)
   }
 
   async function changeStatus(operation) {
@@ -86,31 +99,42 @@ export function VacancyCatalog({ Section, vacancies, request, refresh }) {
     <label className="grid max-w-lg gap-1 text-sm text-gray-300">
       Вакансія
       <select className={vacancyFormInput} value={form.id ?? ''} disabled={state.busy}
-        onChange={event => setForm(toVacancyForm(vacancies.find(item => String(item.id) === event.target.value)))}>
+        onChange={event => {
+          setTouched(false)
+          draft.clear(toVacancyForm(vacancies.find(item => String(item.id) === event.target.value)))
+        }}>
         <option value="">Нова вакансія</option>
         {vacancies.map(item => <option key={item.id} value={item.id}>{item.title} · {vacancyLabels[item.status]}</option>)}
       </select>
     </label>
-    <ActionForm className="space-y-3 text-sm text-gray-300" onSubmit={save}>
+    <SaveState state={draft.state} savedAt={draft.savedAt} error={draft.error} />
+    <ActionForm className="space-y-3 text-sm text-gray-300" onSubmit={save} noValidate>
       <div className="grid gap-3 md:grid-cols-2">
         {vacancyFields.map(([key, label, max, required]) => {
           const field = {
             value: form[key], required, maxLength: max, disabled: state.busy || archived,
             className: vacancyFormInput, onChange: event => setForm({ ...form, [key]: event.target.value }),
+            ...fieldProps(shown, key, 'vacancy'),
           }
           return <label key={key} className="grid gap-1">
             {label}
             {key === 'description' || key === 'terms' ? <textarea rows={3} {...field} />
               : <input type={key === 'valid_until' ? 'date' : 'text'} {...field} />}
+            <FieldError errors={shown} field={key} prefix="vacancy" />
           </label>
         })}
       </div>
       <div className="flex flex-wrap gap-2">
-        <ActionButton className={primary} type="submit" disabled={state.busy || archived || !dirty}>Зберегти вакансію</ActionButton>
+        <ActionButton className={primary} type="submit" disabled={state.busy || archived || !dirty}
+          disabledReason={why([[state.busy, 'Вакансія зберігається.'], [archived, 'Архівну вакансію не можна змінювати.'],
+            [!dirty, entry ? 'Змін немає: вакансію вже збережено.' : 'Заповніть поля нової вакансії.']])}>Зберегти вакансію</ActionButton>
         {entry && !archived && <>
           <ActionButton className={action} type="button" disabled={state.busy || dirty || !form.valid_until}
+            disabledReason={why([[state.busy, 'Вакансія зберігається.'], [dirty, 'Спочатку збережіть зміни вакансії.'],
+              [!form.valid_until, 'Вкажіть дату «Актуальна до».']])}
             onClick={() => changeStatus('verify')}>Підтвердити актуальність</ActionButton>
-          <ActionButton className={action} type="button" disabled={state.busy} onClick={() => changeStatus('archive')}>Архівувати</ActionButton>
+          <ActionButton className={action} type="button" disabled={state.busy}
+            disabledReason={why([[state.busy, 'Вакансія зберігається.']])} onClick={() => changeStatus('archive')}>Архівувати</ActionButton>
         </>}
       </div>
     </ActionForm>
@@ -118,39 +142,53 @@ export function VacancyCatalog({ Section, vacancies, request, refresh }) {
   </Section>
 }
 
+function importError(input) {
+  if (!input.trim()) return 'Вставте JSON-масив вакансій.'
+  try {
+    const rows = JSON.parse(input)
+    if (!Array.isArray(rows)) return 'Потрібен JSON-масив: текст має починатися з [ і закінчуватися ].'
+    if (rows.length < 1 || rows.length > 500) return `Масив має містити від 1 до 500 записів (зараз ${rows.length}).`
+    return ''
+  } catch (error) {
+    return `JSON містить помилку: ${error.message}`
+  }
+}
+
 export function VacancyImport({ Section, request, refresh }) {
-  const [input, setInput] = useState('')
-  const [invalid, setInvalid] = useState(false)
+  const [input, setInput, draft] = useDraftState('vacancy.import', '')
+  const [invalid, setInvalid] = useState('')
   const [result, setResult] = useState(null)
   const state = useOperation(refresh)
 
   async function submit(event) {
     event.preventDefault()
-    setInvalid(false)
     setResult(null)
-    let rows
-    try {
-      rows = JSON.parse(input)
-      if (!Array.isArray(rows) || rows.length < 1 || rows.length > 500) throw new Error()
-    } catch {
-      setInvalid(true)
-      return failedAction('Введіть JSON-масив із 1–500 записів.')
+    const problem = importError(input)
+    setInvalid(problem)
+    if (problem) {
+      focusFirstInvalid(event.currentTarget)
+      return failedAction(problem)
     }
+    const rows = JSON.parse(input)
     const imported = await state.run(() => request('vacancies/import', jsonOptions('POST', { rows })), 'Імпорт завершено.')
     if (isFailedAction(imported)) return imported
+    draft.clear('')
     setResult(imported)
   }
 
   return <Section title="Імпорт вакансій">
-    <ActionForm onSubmit={submit} className="grid gap-2 text-sm text-gray-300">
+    <ActionForm onSubmit={submit} className="grid gap-2 text-sm text-gray-300" noValidate>
       <label className="grid gap-1">
         JSON-масив до 500 вакансій
         <textarea className={vacancyFormInput} value={input} rows={4} required disabled={state.busy}
-          onChange={event => setInput(event.target.value)} />
+          {...fieldProps(invalid ? { rows: invalid } : {}, 'rows', 'vacancy-import')}
+          onChange={event => { setInput(event.target.value); setInvalid('') }} />
+        <FieldError errors={invalid ? { rows: invalid } : {}} field="rows" prefix="vacancy-import" />
       </label>
-      <ActionButton className={primary} type="submit" disabled={state.busy}>Імпортувати вакансії</ActionButton>
+      <SaveState state={draft.state} savedAt={draft.savedAt} error={draft.error} />
+      <ActionButton className={primary} type="submit" disabled={state.busy}
+        disabledReason={why([[state.busy, 'Імпорт уже виконується.']])}>Імпортувати вакансії</ActionButton>
     </ActionForm>
-    {invalid && <p role="alert" className="text-sm text-red-300">Введіть JSON-масив із 1–500 записів.</p>}
     {result && <div className="text-sm text-gray-300">
       <p>Додано {result.added}. Дублікатів {result.duplicates}.</p>
       <ul>{result.invalid_rows.map(issue => <li key={issue.row}>Рядок {issue.row} · {issue.fields.join(', ')}</li>)}</ul>
@@ -161,26 +199,60 @@ export function VacancyImport({ Section, request, refresh }) {
 
 const initialPolicy = { rules: '', timezone: 'Europe/Kyiv', max_posts_per_day: 1, enabled: false }
 
+function validTimezone(value) {
+  try {
+    new Intl.DateTimeFormat('uk-UA', { timeZone: value })
+    return true
+  } catch {
+    return false
+  }
+}
+
 export function SourcePolicyEditor({ Section, chats, policies, request, refresh }) {
   const [sourceId, setSourceId] = useState('')
   const [form, setForm] = useState(initialPolicy)
   const state = useOperation(refresh)
+  const stored = policies.find(source => String(source.telegram_chat_id) === sourceId)
+  const errors = validate([
+    ['rules', !form.rules.trim(), 'Опишіть правила джерела: що дозволено публікувати.'],
+    ['timezone', !validTimezone(form.timezone), 'Вкажіть часовий пояс IANA, наприклад Europe/Kyiv.'],
+    ['max_posts_per_day', ![1, 2].includes(Number(form.max_posts_per_day)), 'Допустимо 1 або 2 публікації на добу.'],
+  ])
 
   function selectSource(id) {
     setSourceId(id)
     const saved = policies.find(source => String(source.telegram_chat_id) === id)
-    setForm(saved ? Object.fromEntries(Object.keys(initialPolicy).map(key => [key, saved[key]])) : initialPolicy)
+    const next = saved ? Object.fromEntries(Object.keys(initialPolicy).map(key => [key, saved[key]])) : initialPolicy
+    autosave.reset(saved ? { sourceId: id, ...next } : undefined)
+    setForm(next)
   }
+
+  function persist(value) {
+    return request(`publication-sources/${value.sourceId}`, jsonOptions('PUT', {
+      rules: value.rules, timezone: value.timezone, enabled: value.enabled, max_posts_per_day: Number(value.max_posts_per_day),
+    })).then(result => { refresh(); return result })
+  }
+
+  // Правила, пояс і ліміт зберігаються автоматично; дозвіл на публікації змінюється лише кнопкою.
+  const autosave = useAutosave(stored ? { sourceId, ...form } : null, persist, {
+    enabled: Boolean(stored),
+    blocked: hasErrors(errors) ? Object.values(errors)[0]
+      : stored && form.enabled !== stored.enabled ? 'зміну дозволу на публікації підтвердіть кнопкою «Зберегти правила».' : '',
+  })
 
   async function save(event) {
     event.preventDefault()
-    return state.run(() => request(`publication-sources/${sourceId}`, jsonOptions('PUT', {
-      ...form, max_posts_per_day: Number(form.max_posts_per_day),
-    })), 'Правила джерела збережено.')
+    if (hasErrors(errors)) {
+      focusFirstInvalid(event.currentTarget)
+      return failedAction(summary(errors))
+    }
+    const saved = await state.run(() => persist({ sourceId, ...form }), 'Правила джерела збережено.')
+    if (!isFailedAction(saved)) autosave.markSaved({ sourceId, ...form })
+    return saved
   }
 
   return <Section title="Джерела публікацій">
-    <ActionForm onSubmit={save} className="grid gap-3 text-sm text-gray-300">
+    <ActionForm onSubmit={save} className="grid gap-3 text-sm text-gray-300" noValidate>
       <label className="grid max-w-lg gap-1">Група або канал
         <select required className={vacancyFormInput} value={sourceId} disabled={state.busy}
           onChange={event => selectSource(event.target.value)}>
@@ -191,18 +263,23 @@ export function SourcePolicyEditor({ Section, chats, policies, request, refresh 
         </select>
       </label>
       {sourceId && <>
+        <SaveState state={autosave.state} savedAt={autosave.savedAt} error={autosave.error} />
         <label className="grid gap-1">Правила джерела
           <textarea className={vacancyFormInput} rows={3} required maxLength={4000} value={form.rules} disabled={state.busy}
-            onChange={event => setForm({ ...form, rules: event.target.value })} />
+            {...fieldProps(errors, 'rules', 'policy')} onChange={event => setForm({ ...form, rules: event.target.value })} />
+          <FieldError errors={errors} field="rules" prefix="policy" />
         </label>
         <div className="grid gap-3 sm:grid-cols-2">
           <label className="grid gap-1">Часовий пояс IANA
             <input className={vacancyFormInput} required maxLength={64} value={form.timezone} disabled={state.busy}
-              onChange={event => setForm({ ...form, timezone: event.target.value })} />
+              {...fieldProps(errors, 'timezone', 'policy')} onChange={event => setForm({ ...form, timezone: event.target.value })} />
+            <FieldError errors={errors} field="timezone" prefix="policy" />
           </label>
           <label className="grid gap-1">Публікацій на добу
             <input className={vacancyFormInput} type="number" min="1" max="2" step="1" required value={form.max_posts_per_day}
+              {...fieldProps(errors, 'max_posts_per_day', 'policy')}
               disabled={state.busy} onChange={event => setForm({ ...form, max_posts_per_day: event.target.value })} />
+            <FieldError errors={errors} field="max_posts_per_day" prefix="policy" />
           </label>
         </div>
         <label className="flex items-center gap-2">
@@ -210,7 +287,8 @@ export function SourcePolicyEditor({ Section, chats, policies, request, refresh 
             onChange={event => setForm({ ...form, enabled: event.target.checked })} />
           Дозволити рекрутингові публікації
         </label>
-        <ActionButton type="submit" className={primary} disabled={state.busy}>Зберегти правила</ActionButton>
+        <ActionButton type="submit" className={primary} disabled={state.busy}
+          disabledReason={why([[state.busy, 'Правила джерела зберігаються.']])}>Зберегти правила</ActionButton>
       </>}
     </ActionForm>
     <OperationFeedback state={state} />
@@ -223,6 +301,7 @@ export function DraftPlanner({ Section, vacancies, templates, drafts, policies, 
   const [draftId, setDraftId] = useState('')
   const [sourceId, setSourceId] = useState('')
   const [scheduleTime, setScheduleTime] = useState('')
+  const [schedulePast, setSchedulePast] = useState(false)
   const [reviewed, setReviewed] = useState(null)
   const [live, setLive] = useState(false)
   const state = useOperation(refresh)
@@ -245,6 +324,10 @@ export function DraftPlanner({ Section, vacancies, templates, drafts, policies, 
 
   async function plan(event) {
     event.preventDefault()
+    if (Date.parse(scheduleTime) <= Date.now()) {
+      setSchedulePast(true)
+      return failedAction('Час публікації вже минув: виберіть майбутні дату й час.')
+    }
     const created = await state.run(() => request('publication-plans', jsonOptions('POST', {
       draft_id: Number(draftId), chat_id: Number(sourceId), scheduled_at: new Date(scheduleTime).toISOString(),
       rules_reviewed_at: source.updated_at, dry_run: !live,
@@ -271,7 +354,7 @@ export function DraftPlanner({ Section, vacancies, templates, drafts, policies, 
           {templates.map(item => <option value={item.id} key={item.id}>{item.name}</option>)}
         </select>
       </label>
-      <ActionButton type="submit" className={primary} disabled={state.busy || !selectedVacancy} disabledReason={why([[state.busy, 'Недоступно: виконується інша операція, зачекайте.'], [!selectedVacancy, 'Недоступно: спочатку виберіть вакансію.']])}>Створити чернетку</ActionButton>
+      <ActionButton type="submit" className={primary} disabled={state.busy || !selectedVacancy} disabledReason={why([[state.busy, 'Зачекайте: виконується попередня операція з вакансіями.'], [!selectedVacancy, 'Виберіть перевірену актуальну вакансію.']])}>Створити чернетку</ActionButton>
     </ActionForm>
     <label className="grid max-w-lg gap-1 text-sm text-gray-300">Чернетка для публікації
       <select className={vacancyFormInput} value={draftId} disabled={state.busy} onChange={event => {
@@ -297,7 +380,11 @@ export function DraftPlanner({ Section, vacancies, templates, drafts, policies, 
       </label>
       <label className="grid gap-1">Локальні дата й час публікації
         <input type="datetime-local" className={vacancyFormInput} value={scheduleTime} disabled={state.busy} required
-          onChange={event => setScheduleTime(event.target.value)} />
+          aria-invalid={schedulePast || undefined}
+          onChange={event => {
+            setScheduleTime(event.target.value)
+            setSchedulePast(Date.parse(event.target.value) <= Date.now())
+          }} />
       </label>
       {source && <div className="space-y-2 sm:col-span-2">
         <p className="whitespace-pre-wrap rounded-lg border border-white/10 p-3">{source.rules}</p>
@@ -314,7 +401,14 @@ export function DraftPlanner({ Section, vacancies, templates, drafts, policies, 
           Дозволити фактичну публікацію
         </label>
       </div>}
-      <ActionButton type="submit" className={primary} disabled={state.busy || !source || reviewed !== revision || !scheduleTime}>
+      {schedulePast && <span className="ui-field-error sm:col-span-2" role="alert">
+        Час публікації вже минув: виберіть майбутні дату й час.</span>}
+      <ActionButton type="submit" className={primary}
+        disabled={state.busy || !source || reviewed !== revision || !scheduleTime || schedulePast}
+        disabledReason={why([[state.busy, 'Зачекайте: виконується попередня операція з вакансіями.'],
+          [!source, 'Виберіть погоджене джерело з дозволом на публікації.'], [!scheduleTime, 'Вкажіть дату й час публікації.'],
+          [schedulePast, 'Час публікації вже минув.'],
+          [reviewed !== revision, 'Підтвердіть правила джерела й текст оголошення.']])}>
         {live ? 'Запланувати публікацію' : 'Запланувати симуляцію'}
       </ActionButton>
     </ActionForm>}

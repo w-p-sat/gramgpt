@@ -66,6 +66,14 @@ function defaultDisabledReason(label) {
   return 'Недоступно: заповніть потрібні поля або дочекайтеся завершення поточної операції.'
 }
 
+// Дії, що зараз виконуються: дозволяють пояснити недоступність інших кнопок назвою конкретної дії.
+const running = []
+const busyPattern = /виконується інша операція/
+function busyReason(own) {
+  const other = [...running].reverse().find(name => name && name !== own)
+  return other ? `Зачекайте завершення дії «${other}».` : 'Зачекайте завершення попереднього запиту цього розділу.'
+}
+
 const clock = () => new Date().toLocaleTimeString('uk-UA', { hour: '2-digit', minute: '2-digit', second: '2-digit' })
 
 export default function ActionButton({ children, onClick, className = '', disabled, disabledReason, type, title, ...props }) {
@@ -87,15 +95,22 @@ export default function ActionButton({ children, onClick, className = '', disabl
     const name = label.current
     const [, progress, success] = labels.find(([pattern]) => pattern.test(name)) ?? [null, 'Виконання…', 'Виконано ✓']
     pending.current = true
+    running.push(name)
+    const release = () => {
+      const index = running.indexOf(name)
+      if (index >= 0) running.splice(index, 1)
+    }
     const result = invokeAction(handler, event)
     if (!result) {
       pending.current = false
+      release()
       return
     }
     clearTimeout(expiry.current)
     setFeedback({ state: 'pending', text: progress })
     result.then(error => {
       pending.current = false
+      release()
       if (error === cancelledAction) {
         if (mounted.current) setFeedback(null)
         return
@@ -117,7 +132,10 @@ export default function ActionButton({ children, onClick, className = '', disabl
   }, [])
 
   const blocked = disabled && feedback?.state !== 'pending'
-  const reason = blocked ? disabledReason ?? defaultDisabledReason(props['aria-label'] ?? textOf(children)) : null
+  const ownName = props['aria-label'] ?? textOf(children)
+  const explicit = blocked ? disabledReason : null
+  const reason = !blocked ? null : explicit ? (busyPattern.test(explicit) ? busyReason(ownName) : explicit)
+    : defaultDisabledReason(ownName)
   return <button {...props} type={type} className={`action-button ${className}`}
     ref={element => {
       node.current = element
@@ -125,6 +143,7 @@ export default function ActionButton({ children, onClick, className = '', disabl
     }}
     title={reason ?? title ?? (last ? `Остання дія: ${last}` : undefined)}
     data-disabled-reason={reason ?? undefined}
+    data-disabled-source={blocked ? (explicit ? 'explicit' : 'auto') : undefined}
     disabled={disabled || feedback?.state === 'pending'} aria-busy={feedback?.state === 'pending' || undefined}
     aria-label={feedback && props['aria-label'] ? feedback.text : props['aria-label']}
     data-action-state={feedback?.state}

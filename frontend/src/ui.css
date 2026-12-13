@@ -64,6 +64,12 @@ td { overflow-wrap: break-word; word-break: normal; }
 .ui-save-state[data-state="saving"] { color: var(--ui-info); }
 .ui-save-state[data-state="saved"] { color: var(--ui-ok); }
 .ui-save-state[data-state="error"] { color: var(--ui-bad); }
+.ui-save-state[data-state="draft"], .ui-save-state[data-state="restored"] { color: var(--ui-info); }
+.ui-save-state[data-state="manual"] { color: var(--ui-warn); }
+.ui-save-state[data-state="error"], .ui-save-state[data-state="manual"] { white-space: normal; }
+.ui-field-error { display: block; margin-top: .25rem; font-size: .75rem; color: var(--ui-bad); }
+[aria-invalid="true"] { border-color: var(--ui-bad) !important; outline-color: var(--ui-bad); }
+.ui-undo { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; }
 
 .ui-link { color: var(--ui-info); font-size: .8rem; }
 .ui-link:hover:not(:disabled) { text-decoration: underline; }
@@ -86,6 +92,7 @@ td { overflow-wrap: break-word; word-break: normal; }
 .ui-toast-count { color: var(--ui-muted); font-weight: 400; }
 .ui-toast-close { flex: none; color: var(--ui-muted); font-size: 1.1rem; line-height: 1; padding: 0 .2rem; }
 .ui-toast-close:hover { color: #fff; }
+.ui-toast-action { margin-top: .4rem; border: 1px solid currentColor; border-radius: .5rem; padding: .2rem .6rem; font-size: .8rem; font-weight: 600; }
 @keyframes ui-toast-in { from { opacity: 0; transform: translateY(.4rem); } }
 
 /* Історія сповіщень у шапці. */
@@ -107,4 +114,10 @@ td { overflow-wrap: break-word; word-break: normal; }
 
 @media (prefers-reduced-motion: reduce) {
   .ui-created, .ui-toast, .ui-status[data-tone="active"] .ui-status-icon { animation: none; }
+}
+
+/* Поле вибору файла не виходить за межі колонки за великого масштабу браузера. */
+input[type="file"] {
+  max-width: 100%;
+  min-width: 0;
 }

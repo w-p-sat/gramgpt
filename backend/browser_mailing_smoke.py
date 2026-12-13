@@ -1732,7 +1732,7 @@ async def exercise_mailing_preparation(page, base, fixture, client):
 UI_AUDIT_SCRIPT = r"""(() => {
   const main = document.querySelector('main') ?? document.body;
   const root = document.documentElement;
-  const issues = {letters: [], unnamed: [], unexplained: [], tables: [], overflow: [], reasons: []};
+  const issues = {letters: [], unnamed: [], unexplained: [], tables: [], overflow: [], reasons: [], auto: []};
   const label = node => (node.getAttribute('aria-label') || node.innerText || node.title || node.tagName).trim().replace(/\s+/g, ' ').slice(0, 60);
   const visible = node => node.getClientRects().length && getComputedStyle(node).visibility !== 'hidden';
   const walker = document.createTreeWalker(main, NodeFilter.SHOW_TEXT);
@@ -1754,6 +1754,8 @@ UI_AUDIT_SCRIPT = r"""(() => {
     if (!(node.getAttribute('aria-label') || node.innerText.trim() || node.title)) issues.unnamed.push(node.outerHTML.slice(0, 120));
     if (node.disabled && !node.title && !node.getAttribute('aria-describedby')) issues.unexplained.push(label(node));
     if (node.disabled && node.dataset.disabledReason) issues.reasons.push(label(node) + ' → ' + node.dataset.disabledReason);
+    // Пояснення, підібране евристикою ActionButton, а не передане місцем виклику.
+    if (node.disabled && node.dataset.disabledSource === 'auto') issues.auto.push(label(node) + ' → ' + node.dataset.disabledReason);
   }
   for (const table of main.querySelectorAll('table')) {
     if (!visible(table)) continue;
@@ -1770,7 +1772,9 @@ UI_AUDIT_SCRIPT = r"""(() => {
     if (!visible(node)) continue;
     const rect = node.getBoundingClientRect();
     if (rect.right > root.clientWidth + 2 && !node.closest('table') && !node.closest('[class*="scroll"], .overflow-x-auto')) {
-      issues.overflow.push((node.className && String(node.className).slice(0, 60)) || node.tagName);
+      issues.overflow.push(((node.className && String(node.className).slice(0, 60)) || node.tagName) + ' · ' +
+        (node.getAttribute('aria-label') || node.closest('label')?.innerText?.split('\n')[0] || node.type || '').slice(0, 60) +
+        ' · ' + Math.round(rect.right) + '/' + root.clientWidth);
       if (issues.overflow.length > 5) break;
     }
   }
@@ -1778,7 +1782,8 @@ UI_AUDIT_SCRIPT = r"""(() => {
           buttons: main.querySelectorAll('button').length, tables: main.querySelectorAll('table').length,
           details: main.querySelectorAll('details').length,
           letters: [...new Set(issues.letters)].slice(0, 15), unnamed: issues.unnamed.slice(0, 10),
-          unexplained: [...new Set(issues.unexplained)].slice(0, 40), reasons: [...new Set(issues.reasons)].slice(0, 60), wide_tables: issues.tables, overflow: issues.overflow};
+          unexplained: [...new Set(issues.unexplained)].slice(0, 40), reasons: [...new Set(issues.reasons)].slice(0, 60),
+          auto: [...new Set(issues.auto)].slice(0, 60), wide_tables: issues.tables, overflow: issues.overflow};
 })()"""
 
 
@@ -1794,8 +1799,12 @@ async def exercise_ui_audit(page, base, fixture, client):
         "AI-спілкування в чатах", "AI-діалоги", "Особисті розсилки", "Масові реакції", "Масові перегляди",
         "Вакансії", "Кандидати", "AI-помічник", "Менеджер завдань", "Моніторинг активності"]
     report = {}
-    for width in (1536, 900):
-        await page.call("Emulation.setDeviceMetricsOverride", width=width, height=1000, deviceScaleFactor=1, mobile=False)
+    # Масштаб браузера Z при вікні 1536×1000 дає CSS-вікно 1536/Z з відповідним співвідношенням пікселів.
+    zooms = [float(value) for value in os.environ.get("UI_AUDIT_ZOOMS", "").split(",") if value]
+    layouts = ([(f"{round(zoom * 100)}%", round(1536 / zoom), round(1000 / zoom), zoom) for zoom in zooms] if zooms
+               else [("1536", 1536, 1000, 1), ("900", 900, 1000, 1)])
+    for tag, width, height, scale in layouts:
+        await page.call("Emulation.setDeviceMetricsOverride", width=width, height=height, deviceScaleFactor=scale, mobile=False)
         await page.call("Page.navigate", url=base + "/index.html")
         await page.wait("Boolean(document.querySelector('aside, nav'))")
         for name in pages:
@@ -1809,8 +1818,8 @@ async def exercise_ui_audit(page, base, fixture, client):
                 await page.evaluate("document.querySelectorAll('main details:not([open])').forEach(node => { node.open = true })")
                 await asyncio.sleep(0.6)
             result = await page.evaluate(UI_AUDIT_SCRIPT)
-            report[f"{width}:{name}"] = result
-            await page.capture(f"ui-{width}-{name}")
+            report[f"{tag}:{name}"] = result
+            await page.capture(f"ui-{tag}-{name}")
             await page.evaluate("window.scrollTo(0, 0)")
     target = Path(os.environ.get("UI_AUDIT_REPORT", fixture.db_path.parent / "ui-audit.json"))
     target.write_text(json.dumps(report, ensure_ascii=False, indent=1), encoding="utf-8")
@@ -1843,7 +1852,7 @@ async def launch_chrome(profile, client):
 
 
 async def run(dist, fixture):
-    async with asyncio.timeout(900 if "--ui-audit" in sys.argv else 240):
+    async with asyncio.timeout((2700 if os.environ.get("UI_AUDIT_ZOOMS") else 900) if "--ui-audit" in sys.argv else 240):
         base = "http://127.0.0.1:18783"
         if not any(base in asset.read_text(encoding="utf-8") for asset in (dist / "assets").glob("index-*.js")):
             raise RuntimeError(f"Build frontend with VITE_API_URL={base} for the isolated browser test")

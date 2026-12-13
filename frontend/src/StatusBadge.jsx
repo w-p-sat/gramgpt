@@ -13,6 +13,14 @@ export function StatusBadge({ state, label, title }) {
 export function SaveState({ state, savedAt, error }) {
   if (!state) return null
   return <span className="ui-save-state" data-state={state} role="status" aria-live="polite" title={error ?? undefined}>
-    {saveStates[state]}{state === 'saved' && savedAt ? ` · ${timeLabel(savedAt)}` : ''}{state === 'error' && error ? `: ${error}` : ''}
+    {saveStates[state]}{['saved', 'draft', 'restored'].includes(state) && savedAt ? ` · ${timeLabel(savedAt)}` : ''}
+    {['error', 'manual'].includes(state) && error ? `: ${error}` : ''}
   </span>
+}
+
+/** Повідомлення про помилку біля конкретного поля; id зв’язується з полем через aria-describedby. */
+export function FieldError({ errors, field, prefix = 'field' }) {
+  const error = errors?.[field]
+  if (!error) return null
+  return <span id={`${prefix}-${field}-error`} className="ui-field-error" role="alert">{error}</span>
 }
