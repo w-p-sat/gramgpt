@@ -117,6 +117,52 @@ function SourceDetails({ chat, request, revision, perform, accountIds, mediaKind
   </div>
 }
 
+const blockedNames = {
+  source_excluded: 'у чорному списку', source_rejected: 'відхилені', ads_forbidden: 'правила забороняють рекламу',
+  not_group: 'не групи', unknown_group: 'не знайдені в каталозі',
+}
+
+/** Одне підтвердження оператора для всіх вибраних груп кампанії замість окремої форми для кожної групи. */
+export function BulkApproval({ selected, request, perform, revision, busy }) {
+  const [confirmed, setConfirmed] = useState(false)
+  const [photo, setPhoto] = useState(false)
+  const params = new URLSearchParams(selected.map(id => ['chat_ids', id]))
+  const state = useData(request, selected.length ? root + '/sources/approval-summary?' + params : null, revision)
+  const data = state.data
+  const blocked = Object.entries(data?.blocked ?? {})
+  const reason = why([
+    [!selected.length, 'Недоступно: спочатку виберіть групи кампанії.'],
+    [busy, 'Недоступно: виконується інша операція, зачекайте.'],
+    [!data, 'Зачекайте завантаження стану погоджень.'],
+    [data && !data.pending, 'Усі доступні вибрані групи вже погоджено.'],
+    [!confirmed, 'Позначте підтвердження, що правила вибраних груп дозволяють публікації вакансій.'],
+  ])
+  function approve() {
+    return perform(async () => {
+      const result = await request(root + '/sources/approvals', json('POST', {
+        chat_ids: selected, confirm_rules_allow_vacancies: true, allow_photo: photo,
+      }))
+      setConfirmed(false)
+      const skipped = Object.values(result.blocked).reduce((sum, count) => sum + count, 0)
+      return `Погоджено груп — ${result.newly_approved}. Усього погоджено — ${result.approved} з ${result.total}.`
+        + (skipped ? ` Не погоджено — ${skipped}: ці групи лишаються в резерві з причиною.` : '')
+    })
+  }
+  return <section className="mailing-bulk-approval rounded-lg border border-white/10 p-3 grid gap-2" aria-label="Погодження вибраних груп">
+    <h3 className="text-sm font-semibold text-gray-200">Погодження вибраних груп</h3>
+    <p className="text-sm text-gray-300" role="status">{!selected.length ? 'Групи ще не вибрано.' : !data ? 'Завантаження стану погоджень…'
+      : `Погоджено — ${data.approved} з ${data.total}. Очікують погодження — ${data.pending}.`
+        + (blocked.length ? ` Не можна погодити: ${blocked.map(([key, count]) => `${blockedNames[key] ?? key} — ${count}`).join(', ')}.` : '')}</p>
+    <p className="text-xs text-gray-400">Якщо ви вже вручну перевірили правила груп, погодьте їх однією дією. Ліміти й права акаунтів, інтервали, робочі години,
+      а також FloodWait, SpamBlock і CAPTCHA перевіряються як і раніше. Групи з чорного списку, відхилені та з правилами, що забороняють рекламу, не погоджуються.</p>
+    <Check label="Підтверджую, що правила вибраних груп дозволяють публікації вакансій" checked={confirmed} onChange={setConfirmed} />
+    <Check label="Правила також дозволяють публікації з фото" checked={photo} onChange={setPhoto} />
+    <div><ActionButton type="button" className={primary} disabled={Boolean(reason)} disabledReason={reason} onClick={approve}>
+      Погодити вибрані групи{data?.pending ? ` (${data.pending})` : ''}</ActionButton></div>
+    <Feedback result={state} />
+  </section>
+}
+
 export function Sources({ chats, accountIds, selected, setSelected, request, perform, revision, SourceImportPanel,
   mediaKind, vacancyId, busy, extraCount }) {
   const groupPicker = useRef(null)

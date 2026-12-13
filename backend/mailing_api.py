@@ -23,6 +23,7 @@ from mailing_models import (
 from mailing_rules import exclude_mailing_sources, finish_mailing_runs
 from mailing_groups import set_category
 from mailing_library import review_verifications, sync_library_vacancies
+from mailing_approvals import add_approval_routes
 from mailing_preparation import CAMPAIGN_LIMIT, add_preparation_routes, source_reasons
 from mailing_stats import add_stats_routes
 from mailing_service import (
@@ -1071,4 +1072,5 @@ def mailing_router(get_db):
                                  headers={"Content-Disposition": f"attachment; filename=chat-mailings.{format}"})
 
     add_preparation_routes(router, DB, required=required, save_profile=save_profile, profile_data=profile_data)
+    add_approval_routes(router, DB)
     return add_stats_routes(router, DB)

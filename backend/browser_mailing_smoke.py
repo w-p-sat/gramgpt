@@ -1670,18 +1670,24 @@ async def exercise_restart_copy(page, base, fixture):
     assert await page.evaluate("document.querySelector('input[name=mailing-material-mode]').checked")
     assert not await page.evaluate("document.body.innerText.includes('Перевірена вакансія')")
     assert not await page.evaluate("document.body.innerText.includes('Додайте шаблон')")
-    await page.contains("Підтвердьте актуальність матеріалів на дату публікації")
-    await page.contains("Актуальні матеріали: 0 із 6 увімкнених")
-    until = (date.today() + timedelta(days=30)).isoformat()
-    await page.fill("Актуально до (для всіх увімкнених)", until)
-    await page.click("Підтвердити актуальність усіх")
+    current = [item["valid_until"] for item in options["library_materials"]
+               if item.get("verified_at") and item.get("valid_until") and item["valid_until"] >= date.today().isoformat()]
+    if len(current) < 6:
+        await page.contains("Підтвердьте актуальність матеріалів на дату публікації")
+        await page.contains(f"Актуальні матеріали: {len(current)} із 6 увімкнених")
+        until = (date.today() + timedelta(days=30)).isoformat()
+        await page.fill("Актуально до (для всіх увімкнених)", until)
+        await page.click("Підтвердити актуальність усіх")
+    else:
+        # Оператор уже підтвердив актуальність у робочих даних: дати не змінюються.
+        until = None
     await page.contains("Актуальні матеріали: 6 із 6 увімкнених")
     when = (datetime.now(timezone.utc) + timedelta(hours=1)).replace(second=0, microsecond=0)
     await page.fill("Погоджена дата й час (UTC)", when.strftime("%Y-%m-%dT%H:%M"))
     await page.fill("Кампанію увімкнено", True)
     await page.wait(f"""fetch('/api/chat-mailings/profiles/{profile_id}').then(r => r.json()).then(row =>
         row.enabled && row.library_materials.length === 6 && row.library_materials.every(item => item.verified_at
-        && item.valid_until === {json.dumps(until)}))""")
+        && ({json.dumps(until)} === null || item.valid_until === {json.dumps(until)})))""")
     await page.wait("document.body.innerText.includes('Симулюйте кампанію')")
 
     async def simulate(stage):
@@ -1700,7 +1706,7 @@ async def exercise_restart_copy(page, base, fixture):
         await page.contains(f"Готові до публікації: {len(ready)}")
         return result, reserve
 
-    approved = []
+    approved = 0
     simulation, reserve = await simulate("робочі мови груп")
     if reserve.get("group_language_unknown"):
         await page.contains("Мову цих груп не визначено.")
@@ -1711,20 +1717,23 @@ async def exercise_restart_copy(page, base, fixture):
         await page.wait("document.body.innerText.includes('Симулюйте кампанію')")
         simulation, reserve = await simulate("невизначені групи → українська")
     if not simulation["eligible"] and reserve.get("source_not_approved"):
-        # Лише на тимчасовій копії: імітуємо погодження п'яти груп оператором через штатні маршрути.
-        approved = [item["chat_id"] for item in simulation["reserve"] if item["reason"] == "source_not_approved"][:5]
-        for chat_id in approved:
-            status = await page.evaluate(f"""(async () => {{
-              const put = (path, body) => fetch('/api/' + path, {{method: 'PUT', headers: {{'Content-Type': 'application/json'}},
-                body: JSON.stringify(body)}}).then(async r => [r.status, await r.json()]);
-              const [first, policy] = await put('publication-sources/{chat_id}', {{rules: 'Погоджено адміністрацією (синтетична копія)',
-                timezone: 'Europe/Warsaw', max_posts_per_day: 2, enabled: true}});
-              if (first !== 200) return first;
-              const [second] = await put('chat-mailings/sources/{chat_id}/approval', {{enabled: true, rules_reviewed_at: policy.updated_at}});
-              return second;
-            }})()""")
-            assert status == 200, (chat_id, status)
-        simulation, reserve = await simulate("5 груп погоджено на копії")
+        # Лише на тимчасовій копії: оператор однією дією підтверджує правила всіх вибраних груп кампанії.
+        query = "&".join(f"chat_ids={chat_id}" for chat_id in options["chat_ids"])
+        summary = await page.request(f"chat-mailings/sources/approval-summary?{query}")
+        assert summary["total"] == len(options["chat_ids"]) and summary["pending"], summary
+        await page.contains(f"Погоджено — {summary['approved']} з {summary['total']}. Очікують погодження — {summary['pending']}.")
+        label = f"Погодити вибрані групи ({summary['pending']})"
+        reason = await page.evaluate(f"""[...document.querySelectorAll('button')].find(button =>
+            button.innerText.trim() === {json.dumps(label)})?.dataset.disabledReason""")
+        assert reason and "Позначте підтвердження" in reason, reason
+        await page.fill("Підтверджую, що правила вибраних груп дозволяють публікації вакансій", True)
+        await page.click(label)
+        await page.contains(f"Погоджено груп — {summary['pending']}.")
+        after = await page.request(f"chat-mailings/sources/approval-summary?{query}")
+        assert (after["approved"], after["pending"]) == (summary["approved"] + summary["pending"], 0), after
+        approved = summary["pending"]
+        print(f"RE:START: одним підтвердженням погоджено груп {summary['pending']}, не погоджено {after['blocked']}", flush=True)
+        simulation, reserve = await simulate("групи погоджено однією дією на копії")
     if simulation["eligible"]:
         await page.click("Запланувати тестовий запуск")
         await page.contains("Запуск додано до спільного календаря.")
@@ -1742,7 +1751,7 @@ async def exercise_restart_copy(page, base, fixture):
         sources = {row[0] for row in db.execute(
             "SELECT v.source FROM publication_plans p JOIN vacancies v ON v.id = p.vacancy_id")}
     assert all(source.startswith("gramgpt-library:") for source in sources), sources
-    assert after == {**before, "mailing_source_approvals": before["mailing_source_approvals"] + len(approved)}, (before, after)
+    assert after == {**before, "mailing_source_approvals": before["mailing_source_approvals"] + approved}, (before, after)
     fixture.sender.assert_not_awaited()
 
 

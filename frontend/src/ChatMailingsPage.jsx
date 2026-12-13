@@ -8,7 +8,7 @@ import { uiError } from './uk'
 import { button, primary, grid, input, root, route, json, useData, statuses, errors, dateLabel, mediaNames,
   groupLanguages, materialLanguages, materialCurrent, profileValidationError, today } from './mailingData'
 import { CatalogPicker, Field, Check, Feedback, Hours, PanePages } from './MailingControls'
-import { Media, Sources } from './MailingEditor'
+import { BulkApproval, Media, Sources } from './MailingEditor'
 import { Counts, History, RunJournal, TaskTable } from './MailingHistory'
 import MailingExclusions from './MailingExclusions'
 import { undoableDelete } from './undo'
@@ -1030,6 +1030,7 @@ export default function ChatMailingsPage({ SourceImportPanel, apiUrl, openCandid
       <p className="text-sm text-gray-400">Групи без чинного погодження, прав акаунта чи дозволу на вкладення не блокують кампанію: вони лишаються в резерві з причиною й не отримують публікацій.</p>
       <AccountGroupSources ids={form.account_ids} accounts={recruiters} modes={form.account_group_sources}
         onChange={modes => edit('account_group_sources', modes)} />
+      <BulkApproval selected={form.chat_ids} request={request} perform={perform} revision={revision} busy={busy} />
       <Feedback result={chats} /><Feedback result={selectedChats} /><Sources
       chats={catalog} accountIds={form.account_ids} selected={form.chat_ids}
       setSelected={ids => edit('chat_ids', ids)} request={request} perform={perform} revision={revision} SourceImportPanel={SourceImportPanel}
