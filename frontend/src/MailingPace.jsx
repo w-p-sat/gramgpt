@@ -1,3 +1,4 @@
+import { why } from './uiState'
 import ActionButton from './ActionButton'
 import { useState } from 'react'
 import { button, grid, input } from './mailingData'
@@ -157,7 +158,7 @@ export default function MailingPace({ form, edit, accounts, campaignFields }) {
 
     {mode === 'all' && <>
       {campaignFields}
-      <ActionButton type="button" className={button} disabled={!custom.length} onClick={() => {
+      <ActionButton type="button" className={button} disabled={!custom.length} disabledReason={why([[!custom.length, 'Недоступно: жоден акаунт не має власних налаштувань.']])} onClick={() => {
         if (window.confirm(`Повернути всі акаунти (${custom.length}) до загальних налаштувань кампанії?`)) edit('account_pace', {})
       }}>Повернути всі акаунти до загальних</ActionButton>
     </>}

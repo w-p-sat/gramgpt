@@ -1,3 +1,4 @@
+import { why } from './uiState'
 import ActionButton, { ActionForm } from './ActionButton'
 import { useState } from 'react'
 import { button, input, json, root, route, useData, dateLabel } from './mailingData'
@@ -60,7 +61,7 @@ export default function MailingExclusions({ apiUrl, request, revision, perform, 
       <Field label="Причина нового виключення"><select className={input} value={newReason} onChange={e => setNewReason(e.target.value)}>
         {Object.entries(reasons).map(([key, label]) => <option key={key} value={key}>{label}</option>)}
       </select></Field>
-      <ActionButton className={button} disabled={busy || !entries.trim()}>До чорного списку</ActionButton>
+      <ActionButton className={button} disabled={busy || !entries.trim()} disabledReason={why([[busy, 'Недоступно: виконується інша операція, зачекайте.'], [!entries.trim(), 'Недоступно: введіть групи для чорного списку.']])}>До чорного списку</ActionButton>
     </ActionForm>
     <Feedback result={result} />
     {result.data && <div className="mailing-exclusions-table overflow-x-auto"><table className="w-full text-left text-sm">

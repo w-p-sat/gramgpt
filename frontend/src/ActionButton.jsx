@@ -1,27 +1,81 @@
 import { createContext, use, useCallback, useEffect, useRef, useState } from 'react'
 import { cancelledAction, invokeAction } from './buttonActions'
+import { notify } from './notifications'
+import { Toasts } from './NotificationCenter'
 import './actionButton.css'
 
 const submitters = new WeakMap()
 const Notification = createContext(() => {})
+// Стан дії за першим словом напису кнопки: процес → результат, підтверджений backend.
 const labels = [
-  [/^(запуст|запуск|почат|розпочат|старт|продовж|віднов)/i, 'Запуск...', 'Запущено'],
-  [/^(зупин|стоп|аварійна зупинка)/i, 'Зупинення...', 'Зупинено'],
-  [/^(зберег|збереж|застос|додат|створ|підтверд|імпорту)/i, 'Збереження...', 'Збережено'],
-  [/^(онов|синхрон|перевір)/i, 'Оновлення...', 'Оновлено'],
-  [/^(пауз|призупин)/i, 'Призупинення...', 'Призупинено'],
-  [/^(видал|вилуч|очист)/i, 'Видалення...', 'Видалено'],
-  [/^(експорт|вивантаж|завантаж|скачат)/i, 'Завантаження...', 'Завантажено'],
-  [/^копію/i, 'Копіювання...', 'Скопійовано'],
+  [/^(зберег|збереж)/i, 'Збереження…', 'Збережено ✓'],
+  [/^створ/i, 'Створення…', 'Створено ✓'],
+  [/^(додат|додай)/i, 'Додавання…', 'Додано ✓'],
+  [/^імпорт/i, 'Імпорт…', 'Імпортовано ✓'],
+  [/^експорт/i, 'Експорт…', 'Експортовано ✓'],
+  [/^синхрон/i, 'Синхронізація…', 'Синхронізовано ✓'],
+  [/^онов/i, 'Оновлення…', 'Оновлено ✓'],
+  [/^перевір/i, 'Перевірка…', 'Перевірено ✓'],
+  [/^застос/i, 'Застосування…', 'Застосовано ✓'],
+  [/^підтверд/i, 'Підтвердження…', 'Підтверджено ✓'],
+  [/^признач/i, 'Призначення…', 'Призначено ✓'],
+  [/^(запуст|запуск|почат|розпочат|старт)/i, 'Запуск…', 'Запущено ✓'],
+  [/^(продовж|віднов)/i, 'Відновлення…', 'Відновлено ✓'],
+  [/^(зупин|стоп|аварійна зупинка)/i, 'Зупинення…', 'Зупинено ✓'],
+  [/^(пауз|призупин)/i, 'Призупинення…', 'Призупинено ✓'],
+  [/^(видал|вилуч)/i, 'Видалення…', 'Видалено ✓'],
+  [/^очист/i, 'Очищення…', 'Очищено ✓'],
+  [/^скасув/i, 'Скасування…', 'Скасовано ✓'],
+  [/^(архів|архівув)/i, 'Архівування…', 'Архівовано ✓'],
+  [/^(завантаж|вивантаж|скачат)/i, 'Завантаження…', 'Завантажено ✓'],
+  [/^копію/i, 'Копіювання…', 'Скопійовано ✓'],
+  [/^(згенер|генер)/i, 'Генерація…', 'Згенеровано ✓'],
+  [/^(надісл|надіш|відправ)/i, 'Надсилання…', 'Надіслано ✓'],
+  [/^підключ/i, 'Підключення…', 'Підключено ✓'],
+  [/^(відключ|від’єдн|від'єдн)/i, 'Відключення…', 'Відключено ✓'],
+  [/^увімкн/i, 'Увімкнення…', 'Увімкнено ✓'],
+  [/^вимкн/i, 'Вимкнення…', 'Вимкнено ✓'],
+  [/^(знайт|шука|пошук)/i, 'Пошук…', 'Пошук завершено ✓'],
+  [/^вступ/i, 'Постановка в чергу…', 'У черзі ✓'],
+  [/^познач/i, 'Позначення…', 'Позначено ✓'],
+  [/^зареєстр/i, 'Реєстрація…', 'Зареєстровано ✓'],
+  [/^симул/i, 'Симуляція…', 'Симуляцію завершено ✓'],
+  [/^скин/i, 'Скидання…', 'Скинуто ✓'],
+  [/^оброб/i, 'Обробка…', 'Оброблено ✓'],
+  [/^(повтор)/i, 'Повторення…', 'Виконано ✓'],
+  [/^(верн|поверн)/i, 'Повернення…', 'Повернуто ✓'],
+  [/^(відхил)/i, 'Відхилення…', 'Відхилено ✓'],
+  [/^(погод|схвал)/i, 'Погодження…', 'Погоджено ✓'],
 ]
+const successDuration = 3000
+const errorDuration = 7000
 
-export default function ActionButton({ children, onClick, className = '', disabled, type, ...props }) {
+const textOf = node => typeof node === 'string' || typeof node === 'number' ? String(node)
+  : Array.isArray(node) ? node.map(textOf).join('') : node?.props ? textOf(node.props.children) : ''
+
+// Пояснення для недоступної кнопки, якщо місце виклику не передало власне (disabledReason).
+function defaultDisabledReason(label) {
+  const text = label.trim().toLowerCase()
+  if (/^(попередн|назад|←)/.test(text)) return 'Недоступно: це перша сторінка.'
+  if (/^(наступн|далі|→)/.test(text)) return 'Недоступно: це остання сторінка.'
+  if (/^(скасувати вибір|зняти)/.test(text)) return 'Недоступно: нічого не вибрано.'
+  if (/\(0\)|вибран|позначен/.test(text)) return 'Недоступно: спочатку виберіть елементи у списку.'
+  if (/^(зберег|збереж)/.test(text)) return 'Недоступно: немає незбережених змін або не заповнено обов’язкові поля.'
+  if (/^(зупин|пауз|призупин)/.test(text)) return 'Недоступно: процес зараз не виконується.'
+  if (/^(запуст|почат|відновит|продовж)/.test(text)) return 'Недоступно: процес уже виконується або не виконано умов запуску.'
+  return 'Недоступно: заповніть потрібні поля або дочекайтеся завершення поточної операції.'
+}
+
+const clock = () => new Date().toLocaleTimeString('uk-UA', { hour: '2-digit', minute: '2-digit', second: '2-digit' })
+
+export default function ActionButton({ children, onClick, className = '', disabled, disabledReason, type, title, ...props }) {
   const node = useRef(null)
   const label = useRef('')
   const pending = useRef(false)
   const expiry = useRef(null)
   const mounted = useRef(true)
   const [feedback, setFeedback] = useState(null)
+  const [last, setLast] = useState(null)
   const notify = use(Notification)
 
   function run(handler, event) {
@@ -30,8 +84,8 @@ export default function ActionButton({ children, onClick, className = '', disabl
       return
     }
     if (!feedback) label.current = props['aria-label'] ?? node.current?.textContent?.trim() ?? ''
-    const title = label.current
-    const [, progress, success] = labels.find(([pattern]) => pattern.test(title)) ?? [null, 'Виконання...', 'Готово']
+    const name = label.current
+    const [, progress, success] = labels.find(([pattern]) => pattern.test(name)) ?? [null, 'Виконання…', 'Виконано ✓']
     pending.current = true
     const result = invokeAction(handler, event)
     if (!result) {
@@ -46,13 +100,14 @@ export default function ActionButton({ children, onClick, className = '', disabl
         if (mounted.current) setFeedback(null)
         return
       }
-      const state = { state: error ? 'error' : 'success', text: error ? 'Помилка' : success, error }
-      if (!mounted.current || !node.current?.isConnected || node.current.closest('dialog:not([open])')) {
-        notify(state)
-        return
-      }
+      const state = { state: error ? 'error' : 'success', text: error ? 'Помилка' : success, error, title: name }
+      const hidden = !mounted.current || !node.current?.isConnected || node.current.closest('dialog:not([open])')
+      // Історія зберігає кожен результат; спливне повідомлення — лише якщо кнопку вже не видно.
+      notify({ ...state, toast: Boolean(hidden) })
+      if (hidden) return
       setFeedback(state)
-      expiry.current = setTimeout(() => setFeedback(null), 3000)
+      setLast(`${error ? `Помилка: ${error}` : success} · ${clock()}`)
+      expiry.current = setTimeout(() => setFeedback(null), error ? errorDuration : successDuration)
     })
   }
 
@@ -61,11 +116,15 @@ export default function ActionButton({ children, onClick, className = '', disabl
     return () => { mounted.current = false; clearTimeout(expiry.current) }
   }, [])
 
+  const blocked = disabled && feedback?.state !== 'pending'
+  const reason = blocked ? disabledReason ?? defaultDisabledReason(props['aria-label'] ?? textOf(children)) : null
   return <button {...props} type={type} className={`action-button ${className}`}
     ref={element => {
       node.current = element
       if (element) submitters.set(element, run)
     }}
+    title={reason ?? title ?? (last ? `Остання дія: ${last}` : undefined)}
+    data-disabled-reason={reason ?? undefined}
     disabled={disabled || feedback?.state === 'pending'} aria-busy={feedback?.state === 'pending' || undefined}
     aria-label={feedback && props['aria-label'] ? feedback.text : props['aria-label']}
     data-action-state={feedback?.state}
@@ -79,18 +138,14 @@ export default function ActionButton({ children, onClick, className = '', disabl
 }
 
 export function ActionNotifications({ children }) {
-  const [notice, setNotice] = useState(null)
-  const expiry = useRef(null)
-  useEffect(() => () => clearTimeout(expiry.current), [])
-  const notify = useCallback(state => {
-    clearTimeout(expiry.current)
-    setNotice(state)
-    expiry.current = setTimeout(() => setNotice(null), 3000)
-  }, [])
-  return <Notification value={notify}>
+  const record = useCallback(state => notify({
+    type: state.state === 'error' ? 'error' : 'success',
+    title: state.title || (state.state === 'error' ? 'Дію не виконано' : 'Дію виконано'),
+    message: state.error ?? state.text, toast: state.toast,
+  }), [])
+  return <Notification value={record}>
     {children}
-    {notice && <div className="action-button-notice" data-action-state={notice.state}
-      role={notice.error ? 'alert' : 'status'}>{notice.error ?? notice.text}</div>}
+    <Toasts />
   </Notification>
 }
 

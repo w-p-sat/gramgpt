@@ -43,7 +43,7 @@
 .mailing-profile-strip > details { border: 0; }
 .mailing-profile-strip > details > summary { padding-right: 11rem; }
 .mailing-profile-strip > button { position: absolute; top: .3rem; right: .65rem; padding-block: .35rem; }
-.mailing-profile-state { padding: .25rem .65rem .55rem; color: var(--mailing-muted); font-size: .8rem; overflow-wrap: anywhere; }
+.mailing-profile-state { padding: .25rem .65rem .55rem; color: var(--mailing-muted); font-size: .8rem; overflow-wrap: break-word; }
 
 .mailing-count {
   display: inline-block;
@@ -132,7 +132,7 @@
 .mailing-stats-exports { display: flex; flex-wrap: wrap; align-items: end; gap: .4rem; }
 .mailing-stats-table { width: 100%; border-collapse: collapse; font-size: .8rem; color: #d7e1ec; }
 .mailing-stats-table th { padding: .4rem; border-bottom: 1px solid var(--mailing-line); text-align: left; color: var(--mailing-muted); font-weight: 600; white-space: nowrap; }
-.mailing-stats-table td { padding: .4rem; border-top: 1px solid #22324a; vertical-align: top; overflow-wrap: anywhere; }
+.mailing-stats-table td { padding: .4rem; border-top: 1px solid #22324a; vertical-align: top; overflow-wrap: break-word; }
 .mailing-stats-table td select { min-width: 10rem; }
 .mailing-sort { color: inherit; font: inherit; }
 .mailing-sort:hover { color: var(--mailing-accent); }

@@ -1,3 +1,4 @@
+import { why } from './uiState'
 import ActionButton, { ActionForm } from './ActionButton'
 import { failedAction } from './buttonActions'
 import AccountPicker from './AccountPicker'
@@ -651,7 +652,7 @@ export default function ParsersPage({ Section, SourceImportPanel, request, apiUr
           <ActionButton type="button" className={button} disabled={busy || run.data?.status !== 'running'} onClick={() => control('pause')}>Призупинити запуск</ActionButton>
           <ActionButton type="button" className={button} disabled={busy || !canRun || run.data?.status !== 'paused'} onClick={() => control('resume')}>Відновити запуск</ActionButton>
           <ActionButton type="button" className={button} disabled={busy || !activeStatuses.has(run.data?.status)} onClick={() => control('stop')}>Зупинити запуск</ActionButton>
-          <ActionButton type="button" className={danger} disabled={busy || !coordinator.data || coordinator.data.automation.emergency_stopped}
+          <ActionButton type="button" className={danger} disabled={busy || !coordinator.data || coordinator.data.automation.emergency_stopped} disabledReason={why([[busy, 'Недоступно: виконується інша операція, зачекайте.'], [!coordinator.data, 'Недоступно: стан координатора ще завантажується.'], [coordinator.data?.automation.emergency_stopped, 'Недоступно: аварійну зупинку вже виконано.']])}
             onClick={emergency}>Аварійна зупинка</ActionButton>
           {inUse && latestRun.id !== selectedRun && <ActionButton type="button" className={button} onClick={() => chooseRun(latestRun.id)}>Поточний запуск</ActionButton>}
           {run.data && <ActionButton type="button" className={button} onClick={() => chooseRun(run.data.id, 'results')}>Переглянути результати</ActionButton>}

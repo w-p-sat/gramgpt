@@ -492,8 +492,8 @@ async def exercise_action_feedback(page, base, fixture):
         assert await page.evaluate("actionTest.calls === 1")
         await page.evaluate("actionTest.release()")
 
-    await expect_pending("Оновити статуси", "/api/account-dashboard", "GET", "Оновлення...", fail=False)
-    await page.wait("actionTarget.dataset.actionState === 'success' && actionTarget.innerText.trim() === 'Оновлено'")
+    await expect_pending("Оновити статуси", "/api/account-dashboard", "GET", "Оновлення…", fail=False)
+    await page.wait("actionTarget.dataset.actionState === 'success' && actionTarget.innerText.trim() === 'Оновлено ✓'")
     await page.wait("!actionTarget.dataset.actionState && actionTarget.innerText.trim() === 'Оновити статуси'")
     await page.click("Аналітика")
     csv_button = "Експортувати CSV"
@@ -506,23 +506,23 @@ async def exercise_action_feedback(page, base, fixture):
             return click.call(this);
         };
     })()""")
-    await expect_pending(csv_button, csv_path, "GET", "Завантаження...", fail=False)
-    await page.wait("actionTarget.dataset.actionState === 'success' && actionTarget.innerText.trim() === 'Завантажено' && csvDownloads === 1")
+    await expect_pending(csv_button, csv_path, "GET", "Експорт…", fail=False)
+    await page.wait("actionTarget.dataset.actionState === 'success' && actionTarget.innerText.trim() === 'Експортовано ✓' && csvDownloads === 1")
     await page.wait("!actionTarget.dataset.actionState")
-    await expect_pending(csv_button, csv_path, "GET", "Завантаження...", fail=True)
+    await expect_pending(csv_button, csv_path, "GET", "Експорт…", fail=True)
     await page.wait("actionTarget.dataset.actionState === 'error' && actionTarget.innerText.includes('Не вдалося експортувати звіт.') && csvDownloads === 1")
     await page.wait("!actionTarget.dataset.actionState")
     await page.call("Network.enable")
     try:
         await page.call("Network.emulateNetworkConditions", offline=True, latency=0,
                         downloadThroughput=0, uploadThroughput=0)
-        await expect_pending(csv_button, csv_path, "GET", "Завантаження...", fail=False)
+        await expect_pending(csv_button, csv_path, "GET", "Експорт…", fail=False)
         await page.wait("actionTarget.dataset.actionState === 'error' && actionTarget.innerText.includes('Не вдалося з’єднатися') && csvDownloads === 1")
     finally:
         await page.call("Network.emulateNetworkConditions", offline=False, latency=0,
                         downloadThroughput=-1, uploadThroughput=-1)
     await page.wait("!actionTarget.dataset.actionState && actionTarget.innerText.trim() === 'Експортувати CSV'")
-    await expect_pending(csv_button, csv_path, "GET", "Завантаження...", fail=False)
+    await expect_pending(csv_button, csv_path, "GET", "Експорт…", fail=False)
     await page.wait("actionTarget.dataset.actionState === 'success' && csvDownloads === 2")
     print("Chrome: CSV download, HTTP error, offline error, blocked repeat clicks and successful retry.", flush=True)
     await page.call("Emulation.setDeviceMetricsOverride", width=390, height=844, deviceScaleFactor=1, mobile=True)
@@ -534,9 +534,16 @@ async def exercise_action_feedback(page, base, fixture):
     await page.click("Додати акаунт")
     await page.fill("Назва акаунта", "Тест кнопки")
     await page.fill("Номер телефону", "+49000000001")
-    await expect_pending("Зберегти акаунт", "/api/accounts", "POST", "Збереження...", fail=True)
+    await expect_pending("Зберегти акаунт", "/api/accounts", "POST", "Збереження…", fail=True)
     await page.wait("actionTarget.dataset.actionState === 'error' && actionTarget.innerText.includes('Акаунт тимчасово недоступний.')")
     await page.wait("!actionTarget.dataset.actionState && actionTarget.innerText.trim() === 'Зберегти акаунт'")
+    # Повідомлення, яке зникло з кнопки, залишається в історії сповіщень.
+    await page.wait("Boolean(document.querySelector('.ui-bell-badge'))")
+    await page.evaluate("document.querySelector('.ui-bell-button').click()")
+    await page.wait("[...document.querySelectorAll('.ui-bell-panel li')].some(item => item.dataset.type === 'error' && item.innerText.includes('Акаунт тимчасово недоступний.') && item.innerText.includes('Зберегти акаунт'))")
+    await page.wait("!document.querySelector('.ui-bell-badge')")
+    await page.evaluate("document.querySelector('.ui-bell-button').click()")
+    await page.wait("!document.querySelector('.ui-bell-panel')")
     await page.click("Скасувати")
     await page.evaluate("""Object.assign(actionTest, {match:'/api/accounts/9000/connect',method:'POST',
         fail:false, release:null, reply:{status:'code_sent'}})""")
@@ -590,11 +597,11 @@ async def exercise_action_feedback(page, base, fixture):
     await page.click("Менеджер завдань")
     assert await page.evaluate("""fetch('/api/coordinator/automation', {
         method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify({enabled:true})}).then(r=>r.ok)""")
-    await expect_pending("Запустити", "/api/coordinator/start", "POST", "Запуск...", fail=False)
-    await page.wait("actionTarget.dataset.actionState === 'success' && actionTarget.innerText.trim() === 'Запущено'")
+    await expect_pending("Запустити", "/api/coordinator/start", "POST", "Запуск…", fail=False)
+    await page.wait("actionTarget.dataset.actionState === 'success' && actionTarget.innerText.trim() === 'Запущено ✓'")
     assert (await page.request("coordinator/status"))["running"]
-    await expect_pending("Зупинити", "/api/coordinator/stop", "POST", "Зупинення...", fail=False)
-    await page.wait("actionTarget.dataset.actionState === 'success' && actionTarget.innerText.trim() === 'Зупинено'")
+    await expect_pending("Зупинити", "/api/coordinator/stop", "POST", "Зупинення…", fail=False)
+    await page.wait("actionTarget.dataset.actionState === 'success' && actionTarget.innerText.trim() === 'Зупинено ✓'")
     assert not (await page.request("coordinator/status"))["running"]
     print("Chrome: physical click, pending spinner, duplicate guard, server success, localized modal error and reset.", flush=True)
 
@@ -615,7 +622,7 @@ async def check_locale(page, url):
     await page.call("Page.reload")
     await page.click("Відкрити меню")
     await page.click("AI-спілкування в чатах")
-    await page.contains("Розділ ще в розробці.")
+    await page.contains("Недоступно · ще не реалізовано")
     assert await page.evaluate("document.documentElement.scrollWidth <= innerWidth + 1")
     await page.click("Відкрити меню")
     assert await page.evaluate("""[...document.querySelectorAll('aside button')].every(e => e.scrollWidth <= e.clientWidth + 1)""")
@@ -1353,7 +1360,9 @@ async def exercise_mailing_draft(page, base, fixture):
     upload = await page.call("Runtime.evaluate", expression="document.querySelector('#mailing-editor input[multiple][type=file]')")
     await page.call("DOM.setFileInputFiles", objectId=upload["result"]["objectId"], files=[str(one), str(two)])
     await page.contains("Бібліотека матеріалів (107)")
-    await page.click("one.png · Зображення")
+    # Щойно доданий матеріал розгорнуто й підсвічено автоматично.
+    await page.wait("""[...document.querySelectorAll('details[data-material-id]')].some(panel => panel.open &&
+        panel.querySelector('summary').innerText.trim() === 'one.png · Зображення')""")
     await page.fill("Текст або підпис", "Підпис до тестового фото")
     await page.fill("Увімкнено", False)
     await page.click("one.png · Зображення з підписом")
@@ -1671,6 +1680,93 @@ async def exercise_mailing_preparation(page, base, fixture, client):
     assert not await page.request("chat-mailings/runs")
     fixture.sender.assert_not_awaited()
 
+UI_AUDIT_SCRIPT = r"""(() => {
+  const main = document.querySelector('main') ?? document.body;
+  const root = document.documentElement;
+  const issues = {letters: [], unnamed: [], unexplained: [], tables: [], overflow: [], reasons: []};
+  const label = node => (node.getAttribute('aria-label') || node.innerText || node.title || node.tagName).trim().replace(/\s+/g, ' ').slice(0, 60);
+  const visible = node => node.getClientRects().length && getComputedStyle(node).visibility !== 'hidden';
+  const walker = document.createTreeWalker(main, NodeFilter.SHOW_TEXT);
+  for (let text = walker.nextNode(); text; text = walker.nextNode()) {
+    const parent = text.parentElement;
+    if (!parent || !visible(parent)) continue;
+    for (const match of text.textContent.matchAll(/[\p{L}\p{N}_@.\-]{5,}/gu)) {
+      // Одне слово, розбите на 3+ рядки: класичне перенесення по літерах у вузькій колонці.
+      const range = document.createRange();
+      range.setStart(text, match.index);
+      range.setEnd(text, match.index + match[0].length);
+      const tops = new Set([...range.getClientRects()].filter(rect => rect.width > 0).map(rect => Math.round(rect.top)));
+      if (tops.size >= 3) { issues.letters.push(label(parent) + ' → ' + match[0].slice(0, 30)); break; }
+    }
+    if (issues.letters.length > 30) break;
+  }
+  for (const node of main.querySelectorAll('button, summary, a[href]')) {
+    if (!visible(node)) continue;
+    if (!(node.getAttribute('aria-label') || node.innerText.trim() || node.title)) issues.unnamed.push(node.outerHTML.slice(0, 120));
+    if (node.disabled && !node.title && !node.getAttribute('aria-describedby')) issues.unexplained.push(label(node));
+    if (node.disabled && node.dataset.disabledReason) issues.reasons.push(label(node) + ' → ' + node.dataset.disabledReason);
+  }
+  for (const table of main.querySelectorAll('table')) {
+    if (!visible(table)) continue;
+    let parent = table.parentElement, scroll = false;
+    while (parent && parent !== main) {
+      const style = getComputedStyle(parent);
+      if (/(auto|scroll)/.test(style.overflowX)) { scroll = true; break; }
+      parent = parent.parentElement;
+    }
+    const box = table.getBoundingClientRect(), owner = table.parentElement.getBoundingClientRect();
+    if (!scroll && box.width > owner.width + 2) issues.tables.push(label(table.querySelector('th') ?? table));
+  }
+  for (const node of main.querySelectorAll('*')) {
+    if (!visible(node)) continue;
+    const rect = node.getBoundingClientRect();
+    if (rect.right > root.clientWidth + 2 && !node.closest('table') && !node.closest('[class*="scroll"], .overflow-x-auto')) {
+      issues.overflow.push((node.className && String(node.className).slice(0, 60)) || node.tagName);
+      if (issues.overflow.length > 5) break;
+    }
+  }
+  return {page: root.scrollWidth - root.clientWidth, errors: window.smokeErrors ?? [],
+          buttons: main.querySelectorAll('button').length, tables: main.querySelectorAll('table').length,
+          details: main.querySelectorAll('details').length,
+          letters: [...new Set(issues.letters)].slice(0, 15), unnamed: issues.unnamed.slice(0, 10),
+          unexplained: [...new Set(issues.unexplained)].slice(0, 40), reasons: [...new Set(issues.reasons)].slice(0, 60), wide_tables: issues.tables, overflow: issues.overflow};
+})()"""
+
+
+async def exercise_ui_audit(page, base, fixture, client):
+    """Обхід усіх розділів: помилки, переповнення, перенесення по літерах, назви й пояснення кнопок."""
+    await page.call("Page.enable")
+    await page.call("Runtime.enable")
+    await page.call("Page.addScriptToEvaluateOnNewDocument", source="""window.smokeErrors = [];
+        window.addEventListener('error', event => window.smokeErrors.push(String(event.error?.stack ?? event.message).slice(0, 300)));
+        window.addEventListener('unhandledrejection', event => window.smokeErrors.push(String(event.reason).slice(0, 300)));""")
+    pages = os.environ.get("UI_AUDIT_PAGES", "").split("|") if os.environ.get("UI_AUDIT_PAGES") else [
+        "Головна", "Аналітика", "Акаунти", "Канали та чати", "AI-коментування", "Парсер", "Розсилки в чати",
+        "AI-спілкування в чатах", "AI-діалоги", "Особисті розсилки", "Масові реакції", "Масові перегляди",
+        "Вакансії", "Кандидати", "AI-помічник", "Менеджер завдань", "Моніторинг активності"]
+    report = {}
+    for width in (1536, 900):
+        await page.call("Emulation.setDeviceMetricsOverride", width=width, height=1000, deviceScaleFactor=1, mobile=False)
+        await page.call("Page.navigate", url=base + "/index.html")
+        await page.wait("Boolean(document.querySelector('aside, nav'))")
+        for name in pages:
+            if width < 1024:
+                await page.evaluate("void [...document.querySelectorAll('button')].find(b => b.getAttribute('aria-label') === 'Відкрити меню')?.click()")
+                await asyncio.sleep(0.3)
+            await page.wait(f"""(button => button && (button.click(), true))([...document.querySelectorAll('aside button')]
+                .find(node => node.innerText.split('\\n')[0].trim() === {json.dumps(name)}))""")
+            await asyncio.sleep(1.2)
+            for _ in range(3):
+                await page.evaluate("document.querySelectorAll('main details:not([open])').forEach(node => { node.open = true })")
+                await asyncio.sleep(0.6)
+            result = await page.evaluate(UI_AUDIT_SCRIPT)
+            report[f"{width}:{name}"] = result
+            await page.capture(f"ui-{width}-{name}")
+            await page.evaluate("window.scrollTo(0, 0)")
+    target = Path(os.environ.get("UI_AUDIT_REPORT", fixture.db_path.parent / "ui-audit.json"))
+    target.write_text(json.dumps(report, ensure_ascii=False, indent=1), encoding="utf-8")
+    print("UI audit:", target, flush=True)
+
 
 async def launch_chrome(profile, client):
     debugger = profile / "DevToolsActivePort"
@@ -1698,13 +1794,13 @@ async def launch_chrome(profile, client):
 
 
 async def run(dist, fixture):
-    async with asyncio.timeout(240):
+    async with asyncio.timeout(900 if "--ui-audit" in sys.argv else 240):
         base = "http://127.0.0.1:18783"
         if not any(base in asset.read_text(encoding="utf-8") for asset in (dist / "assets").glob("index-*.js")):
             raise RuntimeError(f"Build frontend with VITE_API_URL={base} for the isolated browser test")
         target_presets = {"--target-presets", "--target-exports"}.intersection(sys.argv)
         parser_copy = "--parser-start-copy" in sys.argv
-        action_feedback = "--action-feedback" in sys.argv
+        action_feedback = "--action-feedback" in sys.argv or "--ui-audit" in sys.argv
         group_search = "--group-search" in sys.argv
         if target_presets or parser_copy or action_feedback or group_search or {"--candidate-verification", "--bot-export"}.intersection(sys.argv):
             from parser_web_api import router as web_router
@@ -1811,6 +1907,8 @@ async def run(dist, fixture):
                             await socket.send(json.dumps({"id": 1000000, "method": "Browser.close"}))
                         elif "--mailing-bulk" in sys.argv:
                             await exercise_mailing_bulk(page, base, fixture, client)
+                        elif "--ui-audit" in sys.argv:
+                            await exercise_ui_audit(page, base, fixture, client)
                         elif "--mailing-preparation" in sys.argv:
                             await exercise_mailing_preparation(page, base, fixture, client)
                         elif "--mailing-language" in sys.argv:

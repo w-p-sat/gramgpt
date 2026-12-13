@@ -1,3 +1,4 @@
+import { why } from './uiState'
 import ActionButton, { ActionForm } from './ActionButton'
 import { useCallback, useRef, useState } from 'react'
 import { button, primary, grid, input, root, route, json, useData, mediaNames, groupLanguages, dateLabel } from './mailingData'
@@ -183,10 +184,18 @@ export function Sources({ chats, accountIds, selected, setSelected, request, per
     <div className="flex flex-wrap gap-2" role="group" aria-label="Масовий вибір груп">
       <ActionButton type="button" className={button} disabled={busy || selected.length >= capacity}
         onClick={() => bulkSelect('all')}>Вибрати всі</ActionButton>
-      <ActionButton type="button" className={button} disabled={busy || selected.length >= capacity}
+      <ActionButton type="button" className={button} disabled={busy || selected.length >= capacity} disabledReason={why([[busy, 'Недоступно: виконується інша операція, зачекайте.'], [selected.length >= capacity, 'Недоступно: досягнуто ліміту груп кампанії.']])}
         onClick={() => bulkSelect('filtered')}>Вибрати всі за фільтром</ActionButton>
       <ActionButton type="button" className={button} disabled={busy || selected.length >= capacity}
         onClick={() => bulkSelect('approved')}>Вибрати всі погоджені</ActionButton>
+      <ActionButton type="button" className={button}
+        disabled={busy || selected.length >= capacity || !current.some(chat => groupType(chat) && !selected.includes(chat.telegram_chat_id))}
+        disabledReason={why([[busy, 'Недоступно: виконується інша операція, зачекайте.'], [selected.length >= capacity, 'Недоступно: досягнуто ліміту груп кампанії.'],
+          [true, 'Недоступно: на цій сторінці немає невибраних груп.']])}
+        onClick={() => {
+          const page = current.filter(chat => groupType(chat)).map(chat => chat.telegram_chat_id).filter(id => !selected.includes(id))
+          setSelected([...selected, ...page.slice(0, capacity - selected.length)])
+        }}>Вибрати поточну сторінку</ActionButton>
       <ActionButton type="button" className={button} disabled={busy || !selected.length}
         onClick={() => {
           if (extraCount && !window.confirm(`Зняти вибір з усіх груп? Додаткові публікації, прив’язані до цих груп, буде також прибрано з чернетки.`)) return
@@ -250,7 +259,7 @@ export function Media({ apiUrl, request, perform, revision, value, onChange }) {
             onChange={e => setFile(e.target.files[0] ?? null)} />
         </span>
       </Field>
-      <ActionButton type="button" className={button} disabled={!file} onClick={upload}>Завантажити вкладення</ActionButton>
+      <ActionButton type="button" className={button} disabled={!file} disabledReason={why([[!file, 'Недоступно: спочатку виберіть файл.']])} onClick={upload}>Завантажити вкладення</ActionButton>
     </div>
     {file && <p className="text-sm text-gray-400">{file.name} · {file.size.toLocaleString('uk')} байт</p>}
     {storage.data && <p className="text-sm text-gray-400">Сховище {miB(storage.data.used_bytes)} із {miB(storage.data.max_bytes)}</p>}

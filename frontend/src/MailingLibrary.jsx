@@ -1,3 +1,5 @@
+import { notify } from './notifications'
+import { revealCreated, why } from './uiState'
 import { useEffect, useState } from 'react'
 import ActionButton from './ActionButton'
 import { Check, Field, PanePages } from './MailingControls'
@@ -53,10 +55,18 @@ export default function MailingLibrary({ apiUrl, form, edit, request, perform, b
     return () => { clearTimeout(timer); controller.abort() }
   }, [materials, request])
 
-  function append(items) {
+  function append(items, message) {
     if (!items.length) return
     edit('library_materials', [...materials, ...items])
     setPage(Math.floor(materials.length / pageSize))
+    // Новий матеріал одразу видно: розгорнуто, у фокусі поле назви, тимчасово підсвічено.
+    requestAnimationFrame(() => {
+      const panel = document.querySelector(`[data-material-id="${items[0].id}"]`)
+      if (panel) panel.open = true
+      revealCreated(`[data-material-id="${items[0].id}"]`)
+      requestAnimationFrame(() => document.querySelector(`[data-material-id="${items[0].id}"] input`)?.focus({ preventScroll: true }))
+    })
+    if (message !== '') notify({ type: 'success', title: 'Бібліотека матеріалів', message: message ?? `Додано матеріалів: ${items.length}. Зміни збережуться автоматично.` })
   }
 
   function importText(value) {
@@ -83,7 +93,7 @@ export default function MailingLibrary({ apiUrl, form, edit, request, perform, b
         edit('library_materials', materials.map(item => item.id === materialId
           ? { ...item, media_id: uploaded[0].media_id } : item))
       } else {
-        append(uploaded)
+        append(uploaded, '')
       }
       if (failures.length) {
         throw new Error(`Додано ${uploaded.length}, помилок ${failures.length}. ${failures.slice(0, 3).join(' · ')}`)
@@ -142,9 +152,9 @@ export default function MailingLibrary({ apiUrl, form, edit, request, perform, b
     <Field label="Список текстів, один матеріал у рядку"><textarea className={input} value={lines}
       onChange={event => setLines(event.target.value)} /></Field>
     <div className="my-2 flex flex-wrap gap-2">
-      <ActionButton type="button" className={button} disabled={busy || !lines.trim()} onClick={() => importText(lines)}>Додати тексти</ActionButton>
+      <ActionButton type="button" className={button} disabled={busy || !lines.trim()} disabledReason={why([[busy, 'Недоступно: виконується інша операція, зачекайте.'], [!lines.trim(), 'Недоступно: введіть хоча б один текст.']])} onClick={() => importText(lines)}>Додати тексти</ActionButton>
       <ActionButton type="button" className={button} disabled={busy}
-        onClick={() => append([createMaterial('Новий матеріал')])}>Створити матеріал</ActionButton>
+        onClick={() => append([createMaterial('Новий матеріал')], 'Створено матеріал «Новий матеріал». Заповніть текст — зміни збережуться автоматично.')}>Створити матеріал</ActionButton>
       <ActionButton type="button" className={button} disabled={busy || !checked.length}
         onClick={() => remove(checked)}>Видалити вибрані ({checked.length})</ActionButton>
     </div>
@@ -161,7 +171,7 @@ export default function MailingLibrary({ apiUrl, form, edit, request, perform, b
         onClick={() => edit('library_materials', materials.map(item => checked.includes(item.id)
           ? { ...item, language: bulkLanguage } : item))}>Призначити мову вибраним</ActionButton>
     </div>}
-    {shown.map(item => <details className="mailing-subpanel" key={item.id}>
+    {shown.map(item => <details className="mailing-subpanel" key={item.id} data-material-id={item.id}>
       <summary>{item.name} · {materialFormats[item.media_id ? (item.text.trim() ? 'captioned_photo' : 'photo') : 'text']}</summary>
       <p className="text-sm text-gray-400">Мова матеріалу — {materialLanguages[languageOf(item)]}</p>
       <div className={grid}>

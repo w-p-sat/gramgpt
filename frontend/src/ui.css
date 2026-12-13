@@ -1,0 +1,110 @@
+/* Єдиний стандарт інтерфейсу GramGPT: стани, сповіщення, статуси. Темна тема й фірмовий акцент зберігаються. */
+:root {
+  --ui-accent: #a3ff12;
+  --ui-info: #7dd3fc;
+  --ui-ok: #5eead4;
+  --ui-warn: #f8cf8a;
+  --ui-bad: #fda4af;
+  --ui-muted: #9aa8b8;
+  --ui-surface: #0f1a2b;
+  --ui-line: #324258;
+}
+
+/* Фокус клавіатурою видно на будь-якому інтерактивному елементі. */
+:where(button, a, summary, input, select, textarea, [tabindex]):focus-visible {
+  outline: 2px solid var(--ui-info);
+  outline-offset: 2px;
+}
+
+/* Недоступний стан однаковий для всіх елементів: приглушений і з курсором «заборонено». */
+:where(button, input, select, textarea, fieldset):disabled,
+.action-button:disabled:not([data-action-state]) {
+  cursor: not-allowed;
+}
+.action-button:disabled:not([data-action-state]) { opacity: .45; }
+.action-button:hover:not(:disabled) { filter: brightness(1.12); }
+
+/* Чекбокси й перемикачі: вибрано, не вибрано, частково вибрано, недоступно. */
+input[type="checkbox"], input[type="radio"] { accent-color: var(--ui-accent); cursor: pointer; }
+input[type="checkbox"]:indeterminate { accent-color: var(--ui-warn); }
+input[type="checkbox"]:disabled, input[type="radio"]:disabled { cursor: not-allowed; opacity: .45; }
+label:has(> input[type="checkbox"]:disabled) { cursor: not-allowed; opacity: .7; }
+
+/* Активна вкладка або режим: не лише колір, а й підкреслення та жирний шрифт. */
+[role="tab"][aria-selected="true"], button[aria-pressed="true"] {
+  font-weight: 600;
+  box-shadow: inset 0 -2px 0 currentColor;
+}
+
+/* Таблиці: заголовки в один рядок, слова не розбиваються по літерах, заголовок закріплено під час прокручування. */
+th { white-space: nowrap; }
+td { overflow-wrap: break-word; word-break: normal; }
+:where(.overflow-x-auto, .overflow-auto, [class*="-scroll"]) > table thead th { position: sticky; top: 0; z-index: 1; background: var(--ui-surface); }
+
+/* Щойно створений запис: тимчасове підсвічування. */
+.ui-created { animation: ui-created 2.4s ease-out; scroll-margin: 6rem; }
+@keyframes ui-created { 0%, 35% { box-shadow: 0 0 0 2px var(--ui-accent), 0 0 1.2rem #a3ff1240; } 100% { box-shadow: 0 0 0 0 transparent; } }
+
+/* Стани процесів і функцій: значок + текст, колір лише доповнює. */
+.ui-status { display: inline-flex; align-items: center; gap: .3rem; padding: .05rem .5rem; border-radius: 999px; font-size: .72rem;
+  line-height: 1.3rem; white-space: nowrap; color: var(--ui-muted); background: color-mix(in srgb, currentColor 13%, transparent);
+  border: 1px solid color-mix(in srgb, currentColor 35%, transparent); }
+.ui-status-icon { font-weight: 700; }
+.ui-status[data-tone="ok"] { color: var(--ui-ok); }
+.ui-status[data-tone="active"] { color: var(--ui-accent); }
+.ui-status[data-tone="info"] { color: var(--ui-info); }
+.ui-status[data-tone="warn"] { color: var(--ui-warn); }
+.ui-status[data-tone="bad"] { color: var(--ui-bad); }
+.ui-status[data-tone="active"] .ui-status-icon { animation: ui-pulse 1.4s ease-in-out infinite; }
+@keyframes ui-pulse { 50% { opacity: .35; } }
+
+/* Індикатор автозбереження. */
+.ui-save-state { display: inline-flex; align-items: center; gap: .35rem; font-size: .75rem; color: var(--ui-muted); white-space: nowrap; }
+.ui-save-state[data-state="dirty"] { color: var(--ui-warn); }
+.ui-save-state[data-state="saving"] { color: var(--ui-info); }
+.ui-save-state[data-state="saved"] { color: var(--ui-ok); }
+.ui-save-state[data-state="error"] { color: var(--ui-bad); }
+
+.ui-link { color: var(--ui-info); font-size: .8rem; }
+.ui-link:hover:not(:disabled) { text-decoration: underline; }
+.ui-link:disabled { opacity: .45; }
+.ui-empty { padding: 1rem; font-size: .8rem; color: var(--ui-muted); text-align: center; }
+
+/* Спливні сповіщення. */
+.ui-toasts { position: fixed; z-index: 200; inset-inline-end: 1rem; inset-block-end: 1rem; display: grid; gap: .5rem;
+  inline-size: min(24rem, calc(100vw - 2rem)); pointer-events: none; }
+.ui-toast { pointer-events: auto; display: flex; align-items: flex-start; gap: .6rem; padding: .65rem .75rem; border-radius: .6rem;
+  background: #111827; border: 1px solid var(--ui-line); border-inline-start: 4px solid var(--tone); color: #e5edf6;
+  box-shadow: 0 .6rem 1.6rem rgba(0,0,0,.5); font-size: .82rem; animation: ui-toast-in .18s ease-out; --tone: var(--ui-info); }
+.ui-toast[data-type="success"], .ui-bell-panel li[data-type="success"] { --tone: var(--ui-ok); }
+.ui-toast[data-type="warning"], .ui-bell-panel li[data-type="warning"] { --tone: var(--ui-warn); }
+.ui-toast[data-type="error"], .ui-bell-panel li[data-type="error"] { --tone: var(--ui-bad); }
+.ui-toast-icon { display: inline-grid; place-items: center; flex: none; inline-size: 1.25rem; block-size: 1.25rem; border-radius: 50%;
+  background: var(--tone, var(--ui-info)); color: #0b1220; font-size: .75rem; font-weight: 800; }
+.ui-toast-body { flex: 1; min-width: 0; }
+.ui-toast-body p { margin-top: .15rem; color: #c3cfdc; overflow-wrap: break-word; }
+.ui-toast-count { color: var(--ui-muted); font-weight: 400; }
+.ui-toast-close { flex: none; color: var(--ui-muted); font-size: 1.1rem; line-height: 1; padding: 0 .2rem; }
+.ui-toast-close:hover { color: #fff; }
+@keyframes ui-toast-in { from { opacity: 0; transform: translateY(.4rem); } }
+
+/* Історія сповіщень у шапці. */
+.ui-bell { position: relative; }
+.ui-bell-button { position: relative; display: inline-flex; border-radius: .75rem; border: 1px solid rgba(255,255,255,.07); padding: .625rem; color: #9ca3af; }
+.ui-bell-button:hover, .ui-bell-button[aria-expanded="true"] { color: #fff; background: rgba(255,255,255,.05); }
+.ui-bell-badge { position: absolute; top: -.35rem; right: -.35rem; min-inline-size: 1.1rem; padding: 0 .25rem; border-radius: 999px;
+  background: var(--ui-bad); color: #1b0b0e; font-size: .65rem; font-weight: 800; line-height: 1.1rem; text-align: center; }
+.ui-bell-panel { position: absolute; z-index: 60; inset-inline-end: 0; margin-top: .5rem; inline-size: min(26rem, calc(100vw - 2rem));
+  max-block-size: min(32rem, 75vh); display: flex; flex-direction: column; border: 1px solid var(--ui-line); border-radius: .75rem;
+  background: #0d1422; box-shadow: 0 1rem 2rem rgba(0,0,0,.55); }
+.ui-bell-panel header { display: flex; align-items: center; gap: .5rem; padding: .6rem .75rem; border-bottom: 1px solid var(--ui-line); font-size: .85rem; }
+.ui-bell-panel header strong { flex: 1; }
+.ui-bell-panel select { background: #090b0a; border: 1px solid var(--ui-line); border-radius: .4rem; padding: .15rem .3rem; font-size: .75rem; color: #e5edf6; }
+.ui-bell-panel ol { overflow-y: auto; }
+.ui-bell-panel li { display: flex; gap: .55rem; padding: .55rem .75rem; border-bottom: 1px solid #1c2738; font-size: .8rem; color: #dbe4ee; }
+.ui-bell-panel li p { color: #b9c6d4; overflow-wrap: break-word; }
+.ui-bell-panel time { display: block; margin-top: .15rem; font-size: .7rem; color: var(--ui-muted); }
+
+@media (prefers-reduced-motion: reduce) {
+  .ui-created, .ui-toast, .ui-status[data-tone="active"] .ui-status-icon { animation: none; }
+}

@@ -1,3 +1,4 @@
+import { why } from './uiState'
 import ActionButton, { ActionForm } from './ActionButton'
 import { failedAction, isFailedAction } from './buttonActions'
 import { useEffect, useState } from 'react'
@@ -95,7 +96,7 @@ function CandidateIntake({ Section, accounts, sources, request, execute, busy })
           onChange={event => setConsent(event.target.checked)} />
         Підтверджую добровільне звернення
       </label>
-      <ActionButton className={primaryClass + ' w-fit'} type="submit" disabled={busy || !accountId || !consent || !selected?.allowed}>
+      <ActionButton className={primaryClass + ' w-fit'} type="submit" disabled={busy || !accountId || !consent || !selected?.allowed} disabledReason={why([[busy, 'Недоступно: виконується інша операція, зачекайте.'], [!accountId, 'Недоступно: виберіть акаунт.'], [!selected?.allowed, 'Недоступно: виберіть дозволене джерело звернення.'], [!consent, 'Недоступно: підтвердьте згоду кандидата.']])}>
         Зареєструвати звернення
       </ActionButton>
     </ActionForm>

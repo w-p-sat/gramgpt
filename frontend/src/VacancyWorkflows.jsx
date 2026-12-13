@@ -1,3 +1,4 @@
+import { why } from './uiState'
 import ActionButton, { ActionForm } from './ActionButton'
 import { failedAction, isFailedAction } from './buttonActions'
 import { useState } from 'react'
@@ -270,7 +271,7 @@ export function DraftPlanner({ Section, vacancies, templates, drafts, policies, 
           {templates.map(item => <option value={item.id} key={item.id}>{item.name}</option>)}
         </select>
       </label>
-      <ActionButton type="submit" className={primary} disabled={state.busy || !selectedVacancy}>Створити чернетку</ActionButton>
+      <ActionButton type="submit" className={primary} disabled={state.busy || !selectedVacancy} disabledReason={why([[state.busy, 'Недоступно: виконується інша операція, зачекайте.'], [!selectedVacancy, 'Недоступно: спочатку виберіть вакансію.']])}>Створити чернетку</ActionButton>
     </ActionForm>
     <label className="grid max-w-lg gap-1 text-sm text-gray-300">Чернетка для публікації
       <select className={vacancyFormInput} value={draftId} disabled={state.busy} onChange={event => {

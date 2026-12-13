@@ -208,8 +208,8 @@ export default function MailingPreparation({ profile, dirty, request, perform, b
       return action === 'captcha' ? 'Позначено: потрібно пройти CAPTCHA вручну.' : 'Вступ скасовано.'
     })
   }
-  const item = (key, label, onClick) => <button key={key} type="button" role="menuitem" disabled={busy || running}
-    onClick={event => { event.currentTarget.closest('details').open = false; onClick() }}>{label}</button>
+  const item = (key, label, onClick) => <ActionButton key={key} type="button" role="menuitem" disabled={busy || running}
+    onClick={event => { event.currentTarget.closest('details').open = false; onClick() }}>{label}</ActionButton>
   const actions = group => row => <RowMenu label={`Дії: ${row.account ?? row.account_id} у ${group.title ?? group.chat_id}`} items={[
     ['captcha_required', 'join_pending', 'joined', 'member', 'not_member'].includes(row.membership) &&
       item('check', 'Оновити статус', () => membershipAction(group, row, 'check')),
@@ -265,16 +265,16 @@ export default function MailingPreparation({ profile, dirty, request, perform, b
       <Field label="Ручне втручання"><select className={input} value={filters.manual} onChange={e => filter('manual', e.target.value)}>
         <option value="">Усі групи</option><option value="yes">Потрібне</option><option value="no">Не потрібне</option>
       </select></Field>
-      {filtered && <button type="button" className="mailing-text-action" onClick={() => setFilters(emptyFilters)}>Скинути фільтри</button>}
+      {filtered && <ActionButton type="button" className="mailing-text-action" onClick={() => setFilters(emptyFilters)}>Скинути фільтри</ActionButton>}
     </div>
     <div className="mailing-prep-selection">
       <span>Вибрано груп {chosen.length} / {groups.length}{filtered ? ` · за фільтром ${visible.length}` : ''}</span>
-      <button type="button" className="mailing-text-action" aria-label="Вибрати всі групи підготовки" disabled={!groups.length}
-        onClick={() => setSelected(groups.map(group => group.chat_id))}>Вибрати всі</button>
-      <button type="button" className="mailing-text-action" aria-label="Вибрати всі групи підготовки за фільтром" disabled={!visible.length}
-        onClick={() => setSelected(current => [...new Set([...current, ...visible.map(group => group.chat_id)])])}>Вибрати всі за фільтром</button>
-      <button type="button" className="mailing-text-action" aria-label="Зняти вибір груп підготовки" disabled={!chosen.length}
-        onClick={() => setSelected([])}>Зняти весь вибір</button>
+      <ActionButton type="button" className="mailing-text-action" aria-label="Вибрати всі групи підготовки" disabled={!groups.length}
+        onClick={() => setSelected(groups.map(group => group.chat_id))}>Вибрати всі</ActionButton>
+      <ActionButton type="button" className="mailing-text-action" aria-label="Вибрати всі групи підготовки за фільтром" disabled={!visible.length}
+        onClick={() => setSelected(current => [...new Set([...current, ...visible.map(group => group.chat_id)])])}>Вибрати всі за фільтром</ActionButton>
+      <ActionButton type="button" className="mailing-text-action" aria-label="Зняти вибір груп підготовки" disabled={!chosen.length}
+        onClick={() => setSelected([])}>Зняти весь вибір</ActionButton>
     </div>
     <div className="mailing-prep-scroll">
       <table className="mailing-stats-table mailing-prep-table">

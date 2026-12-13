@@ -13,13 +13,13 @@
   cursor: progress;
 }
 
-.action-button[data-action-state="success"], .action-button-notice[data-action-state="success"] {
+.action-button[data-action-state="success"] {
   background-color: #163d2f;
   color: #b7f7d1;
   box-shadow: inset 0 0 0 1px #62d49d;
 }
 
-.action-button[data-action-state="error"], .action-button-notice[data-action-state="error"] {
+.action-button[data-action-state="error"] {
   background-color: #451f25;
   color: #ffd2d4;
   box-shadow: inset 0 0 0 1px #f1868f;
@@ -42,17 +42,8 @@
   animation: action-button-spin .75s linear infinite;
 }
 
-.action-button-error { flex-basis: 100%; max-inline-size: min(25rem, 70vi); text-align: center; overflow-wrap: anywhere; }
+.action-button-error { flex-basis: 100%; max-inline-size: min(25rem, 70vi); text-align: center; overflow-wrap: break-word; }
 
-.action-button-notice {
-  position: fixed;
-  z-index: 100;
-  inset-inline-end: 1rem;
-  inset-block-end: 1rem;
-  max-inline-size: min(25rem, calc(100vw - 2rem));
-  border-radius: .5rem;
-  padding: .65rem 1rem;
-}
 
 @keyframes action-button-spin { to { transform: rotate(360deg); } }
 

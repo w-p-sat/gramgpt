@@ -1,3 +1,4 @@
+import { why } from './uiState'
 import ActionButton, { ActionForm } from './ActionButton'
 import { actionFetch as fetch, cancelledAction, failedAction } from './buttonActions'
 import AccountPicker from './AccountPicker'
@@ -9,10 +10,13 @@ import CandidatesPage from './CandidatesPage'
 import AnalyticsPage from './AnalyticsPage'
 import NeuroControls from './NeuroControls'
 import { uiError } from './uk'
+import { notify } from './notifications'
+import { NotificationBell } from './NotificationCenter'
+import { StatusBadge } from './StatusBadge'
 
 import {
   LayoutDashboard, Send, Users, Radio, Search,
-  Bot, BarChart3, Settings, Plus, Bell,
+  Bot, BarChart3, Settings, Plus,
   Activity, ArrowUpRight,
   ArrowDownRight, MessageSquare, Zap,
   Globe, Clock, Menu, X, ShieldCheck,
@@ -60,6 +64,17 @@ const pageLabels = {
   'Neuro Chatting': 'AI-спілкування в чатах', Neurodialogs: 'AI-діалоги',
   'DM Mailings': 'Особисті розсилки', 'Mass Reactions': 'Масові реакції',
   'Mass Looking': 'Масові перегляди', Settings: 'Налаштування',
+}
+// Розділи без реалізації: показуються як «Недоступно» з поясненням і переходом до наявних функцій.
+const unavailablePages = {
+  'Neuro Chatting': { text: 'Автоматичні AI-відповіді в чатах окремим модулем не реалізовано.', related: [['Neuro Commenting', 'AI-коментування'], ['Campaigns', 'Нейродіалоги в розсилках']] },
+  Neurodialogs: { text: 'Окремий модуль AI-діалогів не реалізовано. Сценарії відповідей на звернення налаштовуються в розсилках, а звернення обробляються в кандидатах.', related: [['Campaigns', 'Нейродіалоги в розсилках'], ['Кандидати', 'Кандидати']] },
+  'DM Mailings': { text: 'Особисті розсилки не реалізовано: GramGPT не надсилає масових приватних повідомлень. Добровільні вхідні звернення обробляються в розділі «Кандидати».', related: [['Кандидати', 'Кандидати']] },
+  'Mass Reactions': { text: 'Масові реакції не реалізовано. Жодних реакцій від імені акаунтів не виконується.', related: [] },
+  'Mass Looking': { text: 'Масові перегляди не реалізовано. Жодних переглядів від імені акаунтів не виконується.', related: [] },
+  'AI Assistant': { text: 'AI-помічник ще не реалізовано. AI-функції доступні в коментуванні та підготовці вакансій.', related: [['Neuro Commenting', 'AI-коментування'], ['Вакансії', 'Вакансії']] },
+  'Activity Monitor': { text: 'Окремий моніторинг активності ще не реалізовано. Стан акаунтів, черги й завдань показують головна сторінка та менеджер завдань.', related: [['Dashboard', 'Головна'], ['Task Manager', 'Менеджер завдань']] },
+  Settings: { text: 'Загальних налаштувань поки немає: налаштування зберігаються в кожному модулі окремо.', related: [['Accounts', 'Акаунти'], ['Task Manager', 'Менеджер завдань']] },
 }
 const legacyActivityLabels = { group_added: 'Додано групу', success: 'Успішно', error: 'Помилка', draft: 'Чернетка' }
 
@@ -114,6 +129,9 @@ function Sidebar({ active, setActive, mobileOpen, setMobileOpen }) {
                   return (
                     <ActionButton
                       key={item.name}
+                      aria-current={selected ? 'page' : undefined}
+                      aria-label={pageLabels[item.name] ?? item.name}
+                      title={unavailablePages[item.name] ? 'Розділ ще не реалізовано' : undefined}
                       onClick={() => {
                         setActive(item.name)
                         setMobileOpen(false)
@@ -126,8 +144,9 @@ function Sidebar({ active, setActive, mobileOpen, setMobileOpen }) {
                     >
                       <Icon size={17} className="shrink-0"/>
                       <span className="min-w-0 break-words leading-snug">{pageLabels[item.name] ?? item.name}</span>
-                      {selected && (
-                        <span className="ml-auto h-1.5 w-1.5 shrink-0 rounded-full bg-[#a3ff12]"/>
+                      {unavailablePages[item.name] && <span className="ml-auto shrink-0 rounded border border-white/10 px-1.5 text-[9px] uppercase tracking-wide text-gray-500" title="Розділ ще не реалізовано">скоро</span>}
+                      {selected && !unavailablePages[item.name] && (
+                        <span className="ml-auto h-1.5 w-1.5 shrink-0 rounded-full bg-[#a3ff12]" aria-hidden="true"/>
                       )}
                     </ActionButton>
                   )
@@ -139,6 +158,7 @@ function Sidebar({ active, setActive, mobileOpen, setMobileOpen }) {
 
         <div className="border-t border-white/[0.06] p-4">
           <ActionButton
+            aria-current={active === 'Settings' ? 'page' : undefined}
             onClick={() => setActive('Settings')}
             className={`flex w-full items-center gap-3 rounded-xl px-3 py-3 text-sm ${
               active === 'Settings'
@@ -567,7 +587,7 @@ function SourceImportPanel({ chats, importPath = '/api/chat-sources/import', pag
         <textarea id="source-import" value={input} onChange={event => setInput(event.target.value)}
           rows={compact ? 2 : 4} placeholder={compact ? '@username, t.me/посилання або ID · по одному на рядок' : undefined}
           className="w-full rounded-xl border border-white/10 bg-black/20 p-3 text-sm text-white" />
-        <ActionButton type="submit" disabled={saving || (!references && !error) || !input.trim()}
+        <ActionButton type="submit" disabled={saving || (!references && !error) || !input.trim()} disabledReason={why([[saving, 'Недоступно: виконується інша операція, зачекайте.'], [!input.trim(), 'Недоступно: вставте посилання, username або ID.'], [!references && !error, 'Недоступно: виправте список джерел.']])}
           className="rounded-xl bg-[#a3ff12] px-3 py-2 text-sm font-semibold text-black disabled:opacity-40">
           {saving ? 'Імпорт…' : compact ? 'Додати' : 'Імпортувати'}
         </ActionButton>
@@ -1121,7 +1141,7 @@ function AccountsPage() {
             <AccountRoleOptions />
           </select>
           <ActionButton type="button" className={selectionButton}
-            disabled={controlsDisabled || !selectedIds.length || !bulkRole} onClick={applyBulkRole}>Застосувати роль</ActionButton>
+            disabled={controlsDisabled || !selectedIds.length || !bulkRole} disabledReason={why([[controlsDisabled, 'Недоступно: виконується інша операція, зачекайте.'], [!selectedIds.length, 'Недоступно: спочатку виберіть акаунти.'], [!bulkRole, 'Недоступно: виберіть роль для призначення.']])} onClick={applyBulkRole}>Застосувати роль</ActionButton>
         </div>
 
         <div className="mt-4 overflow-x-auto">
@@ -1556,12 +1576,16 @@ function Toggle({ label, checked, onChange, description }) {
           <p className="text-xs text-gray-500 mt-1">{description}</p>
         )}
       </div>
-      <input
-        type="checkbox"
-        checked={checked}
-        onChange={(e) => onChange(e.target.checked)}
-        className="h-4 w-4 accent-violet-500"
-      />
+      <span className="flex shrink-0 items-center gap-2">
+        <span className={`text-xs ${checked ? 'text-[#a3ff12]' : 'text-gray-500'}`} aria-hidden="true">{checked ? 'Увімкнено' : 'Вимкнено'}</span>
+        <input
+          type="checkbox"
+          role="switch"
+          checked={checked}
+          onChange={(e) => onChange(e.target.checked)}
+          className="h-4 w-4 accent-[#a3ff12]"
+        />
+      </span>
     </label>
   )
 }
@@ -1968,7 +1992,6 @@ async function toggleCoordinatorGroup(groupId, enabled) {
       )
     )
   } catch (error) {
-    window.alert(`Помилка: ${uiError(error.message)}`)
     return failedAction(error)
   }
 }
@@ -2009,7 +2032,6 @@ async function assignCoordinatorGroup(groupId, accountId) {
       )
     )
   } catch (error) {
-    window.alert(`Помилка: ${uiError(error.message)}`)
     return failedAction(error)
   }
 }
@@ -2018,8 +2040,7 @@ async function addCoordinatorGroup() {
   const username = newCoordinatorGroup.trim()
 
   if (!username) {
-    window.alert('Введи username або посилання на Telegram-групу')
-    return
+    return failedAction('Введіть @username або посилання на Telegram-групу.')
   }
 
   setAddingCoordinatorGroup(true)
@@ -2048,10 +2069,7 @@ async function addCoordinatorGroup() {
 
     setCoordinatorGroups(previous => [result, ...previous])
     setNewCoordinatorGroup('')
-
-    window.alert('Telegram-групу успішно додано')
   } catch (error) {
-    window.alert(`Помилка: ${uiError(error.message)}`)
     return failedAction(error)
   } finally {
     setAddingCoordinatorGroup(false)
@@ -2074,10 +2092,7 @@ async function saveCoordinatorSettings() {
     if (!response.ok) {
       throw new Error('Не вдалося зберегти налаштування')
     }
-
-    window.alert('Налаштування координатора збережено')
   } catch (error) {
-    window.alert(`Помилка: ${uiError(error.message)}`)
     return failedAction(error)
   }
 }
@@ -2309,7 +2324,7 @@ async function savePreset(nameOverride, forceCreate = false) {
       : presetName.trim()
 
   if (!nameToSave) {
-    setError('Введи назву пресету')
+    setError('Введіть назву пресету.')
     return failedAction('Введіть назву пресету.')
   }
 
@@ -2415,7 +2430,7 @@ function exportPresets() {
 }
 function exportSelectedPresets() {
   if (selectedPresetIds.length === 0) {
-    setError('Спочатку вибери пресети для експорту')
+    setError('Спочатку виберіть пресети для експорту.')
     return
   }
 
@@ -2594,8 +2609,7 @@ async function loadChannelPosts(channel) {
   )
 
   if (!account) {
-    window.alert('Спочатку підключи Telegram-акаунт')
-    return
+    return failedAction('Спочатку підключіть Telegram-акаунт у розділі «Акаунти».')
   }
 
   setSelectedChannelId(channel.id)
@@ -2615,7 +2629,6 @@ async function loadChannelPosts(channel) {
     const data = await response.json()
     setChannelPosts(data.posts)
   } catch (error) {
-    window.alert(uiError(error.message))
     return failedAction(error)
   } finally {
     setPostsLoading(false)
@@ -2641,7 +2654,6 @@ async function deleteDatabaseChannel(channel) {
 
     await loadDatabaseChannels()
   } catch (error) {
-    window.alert(uiError(error.message))
     return failedAction(error)
   }
 }
@@ -2669,7 +2681,7 @@ async function loadDatabaseChannels(quiet = false) {
 
 async function saveChannelsToDatabase() {
   if (validatedChannels.length === 0) {
-    setChannelValidation('Спочатку натисни «Перевірити канали».')
+    setChannelValidation('Спочатку натисніть «Перевірити канали».')
     return failedAction('Спочатку натисніть «Перевірити канали».')
   }
 
@@ -2795,7 +2807,7 @@ function applyPreset(preset) {
 
 async function deletePreset(id) {
   const confirmed = window.confirm(
-    'Ти впевнена, що хочеш видалити цей пресет?'
+    'Видалити цей пресет? Пресет буде видалено без можливості відновлення.'
   )
 
   if (!confirmed) return cancelledAction
@@ -2819,12 +2831,12 @@ async function deletePreset(id) {
 }
 async function deleteSelectedPresets() {
   if (selectedPresetIds.length === 0) {
-    setError('Спочатку вибери пресети для видалення')
+    setError('Спочатку виберіть пресети для видалення.')
     return failedAction('Спочатку виберіть пресети для видалення.')
   }
 
   const confirmed = window.confirm(
-    `Ти впевнена, що хочеш видалити ${selectedPresetIds.length} вибраних пресетів?`
+    `Видалити вибрані пресети (${selectedPresetIds.length})? Пресети буде видалено без можливості відновлення.`
   )
 
   if (!confirmed) return cancelledAction
@@ -2886,7 +2898,7 @@ async function deleteSelectedPresets() {
     setComments([])
 
     if (!accountId) {
-      setError('Спочатку вибери підключений акаунт')
+      setError('Спочатку виберіть підключений акаунт.')
       return failedAction('Спочатку виберіть підключений акаунт.')
     }
 
@@ -3021,13 +3033,11 @@ useEffect(() => {
 
   async function startMonitoring() {
       if (recruiterScenario === 'manual') {
-    const message = 'Зараз вибрано ручний режим. Для запуску моніторингу зміни сценарій роботи.'
-    window.alert(message)
+    const message = 'Зараз вибрано ручний режим. Для запуску моніторингу змініть сценарій роботи.'
     return failedAction(message)
   }
       if (!recruiterAccountId || !recruiterAccount) {
               const message = 'Спочатку виберіть підключений акаунт із роллю рекрутингу або моніторингу'
-              window.alert(message)
               return failedAction(message)
             }
     try {
@@ -3188,10 +3198,7 @@ const commentLengthSelector = (
 
 async function generateAIComment(post) {
     if (recruiterScenario !== 'ai_drafts') {
-    window.alert(
-      'Для генерації AI-чернеток вибери сценарій «Моніторинг + AI-чернетки відповідей».'
-    )
-    return
+    return failedAction('Для генерації AI-чернеток виберіть сценарій «Моніторинг + AI-чернетки відповідей».')
   }
   const postKey = `${post.channel}:${post.post_id}`
 
@@ -3253,7 +3260,6 @@ setGeneratedComments(previous => ({
 
   } catch (error) {
     console.error('Gemini error:', error)
-    window.alert(uiError(error.message))
     return failedAction(error)
   } finally {
     setGeneratingCommentId(null)
@@ -3727,7 +3733,7 @@ setGeneratedComments(previous => ({
                 rows={3}
                 value={keywordsText}
                 onChange={event => setKeywordsText(event.target.value)}
-                placeholder="Введи ключові слова, кожне з нового рядка"
+                placeholder="Введіть ключові слова, кожне з нового рядка"
               />
             </Field>
           )}
@@ -3749,7 +3755,7 @@ setGeneratedComments(previous => ({
 
         <ActionButton
           onClick={() => {
-            const name = window.prompt('Введи назву пресету')
+            const name = window.prompt('Введіть назву пресету')
             if (name && name.trim()) {
               return savePreset(name, true)
             }
@@ -3901,7 +3907,8 @@ setGeneratedComments(previous => ({
                                   throw new Error('Не вдалося зберегти зміни')
                                 }
                               } catch (error) {
-                                window.alert(uiError(error.message))
+                                notify({ type: 'error', title: 'Чернетку коментаря не збережено',
+                                  message: `${uiError(error.message)} Текст лишився в полі — змініть його або повторіть пізніше.` })
                               }
                             }}
                             rows={3}
@@ -4498,6 +4505,7 @@ setGeneratedComments(previous => ({
               onClick={toggleAllPresets}
               className={buttonClass}
               disabled={presets.length === 0}
+              disabledReason="Недоступно: пресетів ще немає."
             >
               {presets.length > 0 && selectedPresetIds.length === presets.length
                 ? 'Зняти весь вибір'
@@ -4507,8 +4515,9 @@ setGeneratedComments(previous => ({
               onClick={deleteSelectedPresets}
               className="rounded-xl border border-red-400/20 px-3 py-2 text-xs text-red-400"
               disabled={selectedPresetIds.length === 0}
+              disabledReason="Недоступно: спочатку виберіть пресети для видалення."
             >
-              Delete selected ({selectedPresetIds.length})
+              Видалити вибрані ({selectedPresetIds.length})
             </ActionButton>
             <label className={`${buttonClass} cursor-pointer`}>
               Імпортувати JSON
@@ -4831,7 +4840,7 @@ setGeneratedComments(previous => ({
 
           <ActionButton
             type="submit"
-            disabled={loadingComments || !accountId || !postLink.trim()}
+            disabled={loadingComments || !accountId || !postLink.trim()} disabledReason={why([[loadingComments, 'Недоступно: коментарі вже завантажуються.'], [!accountId, 'Недоступно: виберіть акаунт.'], [!postLink.trim(), 'Недоступно: вставте посилання на допис.']])}
             className={greenButton}
           >
             {loadingComments ? 'Завантаження...' : 'Завантажити коментарі'}
@@ -5057,12 +5066,14 @@ function CoordinatorPage() {
               className="accent-[#a3ff12]" onChange={event => command('automation', { enabled: event.target.checked })} />
             Загальна автоматизація
           </label>
+          <StatusBadge state={automation.emergency_stopped ? 'failed' : automation.enabled ? 'enabled' : 'disabled'}
+            label={automation.emergency_stopped ? 'Аварійно зупинено' : undefined}/>
           {automation.emergency_stopped ? (
             <ActionButton type="button" disabled={busy} className={buttonClass} onClick={() => command('reset-emergency')}>
               Скинути аварійну зупинку
             </ActionButton>
           ) : (
-            <ActionButton type="button" disabled={busy} onClick={() => command('emergency-stop')}
+            <ActionButton type="button" disabled={busy} disabledReason={why([[busy, 'Недоступно: виконується інша операція, зачекайте.']])} onClick={() => command('emergency-stop')}
               className="rounded-xl border border-red-400/30 bg-red-400/10 px-3 py-2 text-sm text-red-200 disabled:opacity-40">
               Аварійна зупинка
             </ActionButton>
@@ -5070,13 +5081,18 @@ function CoordinatorPage() {
         </div>}
         <div className="flex flex-wrap items-center gap-2">
           <span role="status" className="mr-2 text-sm text-gray-300">
-            {automation?.emergency_stopped ? 'Аварійно зупинено' :
-              status ? status.paused ? 'На паузі' : status.running ? 'Працює' : 'Зупинено' : 'Завантаження…'}
+            <StatusBadge state={automation?.emergency_stopped ? 'failed' : !status ? 'waiting' : status.paused ? 'paused' : status.running ? 'running' : 'stopped'}
+              label={automation?.emergency_stopped ? 'Аварійно зупинено' :
+                status ? status.paused ? 'На паузі' : status.running ? 'Працює' : 'Зупинено' : 'Завантаження…'}/>
           </span>
-          <ActionButton type="button" className={buttonClass} disabled={busy || !automation?.enabled || status.running} onClick={() => command('start')}>Запустити</ActionButton>
-          <ActionButton type="button" className={buttonClass} disabled={busy || !status?.running} onClick={() => command('stop')}>Зупинити</ActionButton>
-          <ActionButton type="button" className={buttonClass} disabled={busy || !automation?.enabled || status.paused} onClick={() => command('pause')}>Пауза</ActionButton>
-          <ActionButton type="button" className={buttonClass} disabled={busy || !automation?.enabled || !status.paused || cooldown} onClick={() => command('resume')}>Відновити</ActionButton>
+          <ActionButton type="button" className={buttonClass} disabled={busy || !automation?.enabled || status.running}
+            disabledReason={why([[busy, 'Недоступно: виконується інша операція, зачекайте.'], [!automation?.enabled, 'Недоступно: спочатку увімкніть загальну автоматизацію.'], [status?.running, 'Недоступно: координатор уже працює.']])} onClick={() => command('start')}>Запустити</ActionButton>
+          <ActionButton type="button" className={buttonClass} disabled={busy || !status?.running}
+            disabledReason={why([[busy, 'Недоступно: виконується інша операція, зачекайте.'], [true, 'Недоступно: координатор не працює.']])} onClick={() => command('stop')}>Зупинити</ActionButton>
+          <ActionButton type="button" className={buttonClass} disabled={busy || !automation?.enabled || status.paused}
+            disabledReason={why([[busy, 'Недоступно: виконується інша операція, зачекайте.'], [!automation?.enabled, 'Недоступно: загальну автоматизацію вимкнено.'], [status?.paused, 'Недоступно: координатор уже на паузі.']])} onClick={() => command('pause')}>Пауза</ActionButton>
+          <ActionButton type="button" className={buttonClass} disabled={busy || !automation?.enabled || !status.paused || cooldown}
+            disabledReason={why([[busy, 'Недоступно: виконується інша операція, зачекайте.'], [!automation?.enabled, 'Недоступно: загальну автоматизацію вимкнено.'], [!status?.paused, 'Недоступно: координатор не на паузі.'], [cooldown, 'Недоступно: діє обмеження Telegram, відновлення після його завершення.']])} onClick={() => command('resume')}>Відновити</ActionButton>
         </div>
         {status?.pause_reason === 'rate_limit' && <p className="text-sm text-amber-300">
           Обмеження Telegram до {localDate(status.paused_until)}
@@ -5376,13 +5392,19 @@ function VacancyAdminPage() {
   )
 }
 
-function Placeholder({ title }) {
+function Placeholder({ page, setActive }) {
+  const info = unavailablePages[page] ?? { text: 'Розділ ще не реалізовано.', related: [] }
   return (
-    <div className="flex min-h-[380px] flex-col items-center justify-center rounded-2xl border border-white/[0.07] bg-[#111512] text-center">
-      <div className="rounded-2xl bg-[#a3ff12]/10 p-4 text-[#a3ff12]"><Settings size={25}/></div>
-      <h2 className="mt-5 text-xl font-semibold text-white">{title}</h2>
-      <p className="mt-2 max-w-sm text-sm text-gray-500">Розділ ще в розробці.</p>
-    </div>
+    <section className="flex min-h-[320px] flex-col items-center justify-center gap-3 rounded-2xl border border-white/[0.07] bg-[#111512] p-6 text-center">
+      <StatusBadge state="unavailable" label="Недоступно · ще не реалізовано"/>
+      <h2 className="text-xl font-semibold text-white">{pageLabels[page] ?? page}</h2>
+      <p className="max-w-xl text-sm text-gray-400">{info.text}</p>
+      <p className="max-w-xl text-xs text-gray-500">У цьому розділі немає кнопок, які виконують дії: нічого не запускається й не надсилається.</p>
+      {info.related.length > 0 && <div className="flex flex-wrap justify-center gap-2">
+        {info.related.map(([target, label]) => <ActionButton key={target} type="button" onClick={() => setActive(target)}
+          className="rounded-lg border border-white/15 px-3 py-1.5 text-sm text-white hover:bg-white/10">Перейти: {label}</ActionButton>)}
+      </div>}
+    </section>
   )
 }
 
@@ -5451,9 +5473,7 @@ export default function App() {
               <span className={`h-1.5 w-1.5 rounded-full ${apiStatus ? 'bg-[#a3ff12]' : 'bg-red-400'}`}/>
               {apiStatus ? 'API ПІДКЛЮЧЕНО' : 'API НЕДОСТУПНИЙ'}
             </div>
-            <ActionButton aria-label="Сповіщення" className="relative rounded-xl border border-white/[0.07] p-2.5 text-gray-400 hover:text-white">
-              <Bell size={17}/>
-            </ActionButton>
+            <NotificationBell/>
             <div className="hidden h-8 w-8 items-center justify-center rounded-full bg-[#a3ff12]/15 text-xs font-bold text-[#a3ff12] sm:flex">G</div>
           </div>
         </header>
@@ -5502,7 +5522,7 @@ export default function App() {
             <AnalyticsPage Section={Section} request={vacancyRequest} apiUrl={API_URL} formatDate={localDate}
               availabilityLabels={availabilityLabels} chatTypeLabels={chatTypeLabels}/>
           ) : (
-            <Placeholder title={pageLabels[active] ?? active}/>
+            <Placeholder page={active} setActive={setActive}/>
           )}
         </main>
 

@@ -1,3 +1,4 @@
+import { why } from './uiState'
 import ActionButton from './ActionButton'
 import { actionFetch as fetch, cancelledAction, failedAction } from './buttonActions'
 import AccountPicker from './AccountPicker'
@@ -620,8 +621,8 @@ export default function GroupSearchPage({ apiUrl }) {
         value={interval} onChange={event => setInterval(event.target.value)} /></Field>
       <ActionButton type="button" disabled={busy || !presetName.trim() || !(queryList.length || targetDraft.keywords.trim() || targetDraft.categories.trim())}
         onClick={() => savePreset()}>Зберегти пресет</ActionButton>
-      <ActionButton type="button" disabled={busy || !preset || !presetName.trim()} onClick={() => savePreset(true)}>Копіювати під новою назвою</ActionButton>
-      <ActionButton type="button" disabled={busy || !preset} onClick={() => perform(async () => {
+      <ActionButton type="button" disabled={busy || !preset || !presetName.trim()} disabledReason={why([[busy, 'Недоступно: виконується інша операція, зачекайте.'], [!preset, 'Недоступно: виберіть пресет.'], [!presetName.trim(), 'Недоступно: введіть нову назву.']])} onClick={() => savePreset(true)}>Копіювати під новою назвою</ActionButton>
+      <ActionButton type="button" disabled={busy || !preset} disabledReason={why([[busy, 'Недоступно: виконується інша операція, зачекайте.'], [!preset, 'Недоступно: виберіть пресет.']])} onClick={() => perform(async () => {
         await send(`web/preset/${preset}`); return 'Пресет застосовано.'
       })}>Застосувати пресет</ActionButton>
       <ActionButton type="button" disabled={busy || !preset} onClick={() => {
@@ -754,6 +755,7 @@ export default function GroupSearchPage({ apiUrl }) {
     <Card title="Керування пошуком">
       <div className="group-search-row">
         <ActionButton type="button" className="group-search-primary" disabled={busy || active || (!activePreset && (!canStart || !queryList.length || !filters.kinds.length))}
+          disabledReason={why([[busy, 'Недоступно: виконується інша операція, зачекайте.'], [active, 'Недоступно: пошук уже виконується.'], [!activePreset && !queryList.length, 'Недоступно: додайте пошукові запити.'], [!activePreset && !filters.kinds.length, 'Недоступно: виберіть типи груп.'], [!activePreset && !canStart, 'Недоступно: немає вибраних підключених акаунтів.']])}
           onClick={() => perform(async () => {
             if (activePreset) await send(`presets/${activePreset}/run?coordinated=true&continuous=true`)
             else await send('runs', options())
@@ -761,7 +763,8 @@ export default function GroupSearchPage({ apiUrl }) {
           })}>{activePreset ? 'Запустити пошук Telegram' : 'Почати пошук'}</ActionButton>
         {[['pause', 'Пауза', running], ['resume', 'Відновити', progress?.batches.some(batch => batch.status === 'paused') || searchStatus === 'paused'],
           ['stop', 'Зупинити', active], ['repeat', 'Повторити пошук', !active && (progress || run)]].map(([action, label, enabled]) =>
-          <ActionButton key={action} type="button" disabled={busy || !enabled || run?.candidate_verification} onClick={() => perform(async () => {
+          <ActionButton key={action} type="button" disabled={busy || !enabled || run?.candidate_verification}
+          disabledReason={why([[busy, 'Недоступно: виконується інша операція, зачекайте.'], [run?.candidate_verification, 'Недоступно: триває перевірка кандидатів.'], [!enabled, {pause: 'Недоступно: пошук зараз не виконується.', resume: 'Недоступно: пошук не призупинено.', stop: 'Недоступно: пошук не виконується.', repeat: 'Недоступно: пошук виконується або ще не запускався.'}[action]]])} onClick={() => perform(async () => {
             if (!activePreset) await send(`runs/${run.id}/${action}`)
             else if (action === 'repeat') await send(`presets/${activePreset}/run?coordinated=true&continuous=true`)
             else await Promise.all(progress.batches.filter(batch =>
@@ -772,7 +775,7 @@ export default function GroupSearchPage({ apiUrl }) {
           })}>{label}</ActionButton>)}
         <ActionButton type="button" disabled={busy || active || !selected || !canStart} onClick={() => batch('recheck')}>Перевірити вибрані групи</ActionButton>
         <ActionButton type="button" disabled={busy || active} onClick={() => batch('clear')}>Очистити базу</ActionButton>
-        <ActionButton type="button" disabled={busy || !coordinator.data?.automation?.enabled} onClick={() => {
+        <ActionButton type="button" disabled={busy || !coordinator.data?.automation?.enabled} disabledReason={why([[busy, 'Недоступно: виконується інша операція, зачекайте.'], [!coordinator.data?.automation?.enabled, 'Недоступно: автоматизацію вже вимкнено.']])} onClick={() => {
           if (window.confirm('Аварійно зупинити автоматизацію всього GramGPT?')) return perform(async () => {
             await request('coordinator/emergency-stop', { method: 'POST' }); return 'Спільну автоматизацію зупинено.'
           })
@@ -947,7 +950,7 @@ export default function GroupSearchPage({ apiUrl }) {
         })}>Пропустити поточне слово</ActionButton>}
       {bot.error && <p role="status">Статус бота недоступний. {bot.error}</p>}
       <Check label="Дозволено автоматичне читання історії @en_SearchBot" checked={botHistoryAllowed} onChange={setBotHistoryAllowed} />
-      <ActionButton type="button" disabled={busy || !botHistoryAllowed || botHistory.data?.state === 'running'}
+      <ActionButton type="button" disabled={busy || !botHistoryAllowed || botHistory.data?.state === 'running'} disabledReason={why([[busy, 'Недоступно: виконується інша операція, зачекайте.'], [botHistory.data?.state === 'running', 'Недоступно: історія вже обробляється.'], [!botHistoryAllowed, 'Недоступно: обробку історії бота не дозволено в налаштуваннях.']])}
         onClick={() => perform(async () => {
           await send(route('web/bot/history/start', { account_id: botDetail }), { authorized: true })
           return 'Обробку історії запущено.'
@@ -1054,9 +1057,12 @@ export default function GroupSearchPage({ apiUrl }) {
         <Field label="Сортувати"><select value={sort} onChange={event => { setSort(event.target.value); setOffset(0) }}>
           <option value="recent">Дата перевірки</option><option value="title">Назва</option><option value="members">Кількість учасників</option>
         </select></Field>
-        <ActionButton type="button" disabled={!groups.data?.total} onClick={() => { setAll(true); setIds([]) }}>Вибрати всі за фільтром</ActionButton>
+        <ActionButton type="button" disabled={!groups.data?.total} disabledReason={why([[!groups.data?.total, 'Недоступно: за фільтром немає груп.']])} onClick={() => { setAll(true); setIds([]) }}>Вибрати всі за фільтром</ActionButton>
+        <ActionButton type="button" disabled={all || !groups.data?.items.length}
+          disabledReason={why([[all, 'Недоступно: уже вибрано всі за фільтром.'], [true, 'Недоступно: на сторінці немає груп.']])}
+          onClick={() => setIds(current => [...new Set([...current, ...groups.data.items.map(row => row.id)])].slice(0, 500))}>Вибрати поточну сторінку</ActionButton>
         <ActionButton type="button" disabled={!selected} onClick={() => { setAll(false); setIds([]) }}>Скасувати вибір</ActionButton>
-        <ActionButton type="button" disabled={busy || !selected} onClick={() => batch('catalog')}>Додати до каталогу</ActionButton>
+        <ActionButton type="button" disabled={busy || !selected} disabledReason={why([[busy, 'Недоступно: виконується інша операція, зачекайте.'], [!selected, 'Недоступно: спочатку виберіть групи.']])} onClick={() => batch('catalog')}>Додати до каталогу</ActionButton>
         <ActionButton type="button" disabled={busy || active || !selected} onClick={() => batch('delete')}>Видалити вибрані</ActionButton>
         <span>Вибрано: {selected}</span>
       </div>

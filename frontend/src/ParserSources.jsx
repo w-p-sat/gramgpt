@@ -1,3 +1,4 @@
+import { why } from './uiState'
 import ActionButton, { ActionForm } from './ActionButton'
 import { failedAction } from './buttonActions'
 import { useState } from 'react'
@@ -86,7 +87,7 @@ export default function ParserSources({ request, accounts, onVerify, canVerify }
         onChange={event => setManual({ ...manual, license: event.target.value })} />)}
       {field('Атрибуція', <input required value={manual.attribution}
         onChange={event => setManual({ ...manual, attribution: event.target.value })} />)}
-      <ActionButton disabled={busy || !manual.file}>Імпортувати каталог</ActionButton>
+      <ActionButton disabled={busy || !manual.file} disabledReason={why([[busy, 'Недоступно: виконується інша операція, зачекайте.'], [!manual.file, 'Недоступно: спочатку виберіть файл.']])}>Імпортувати каталог</ActionButton>
     </ActionForm>
     {(message || settings.error || registry.error || events.error || stats.error) && <p role="alert">
       {message || settings.error || registry.error || events.error || stats.error}</p>}

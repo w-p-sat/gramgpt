@@ -106,8 +106,8 @@ function Publications({ apiUrl, result, selected, toggle, filters, setSort, requ
     })
   }
   const rows = result.data?.rows ?? []
-  const header = (label, key) => key ? <button type="button" className="mailing-sort" onClick={() => setSort(key)}
-    aria-label={`Сортувати: ${label}`}>{label}{filters.sort === key ? (filters.order === 'desc' ? ' ↓' : ' ↑') : ''}</button> : label
+  const header = (label, key) => key ? <ActionButton type="button" className="mailing-sort" onClick={() => setSort(key)}
+    aria-label={`Сортувати: ${label}`}>{label}{filters.sort === key ? (filters.order === 'desc' ? ' ↓' : ' ↑') : ''}</ActionButton> : label
   return <div className="overflow-x-auto">
     <table className="mailing-stats-table">
       <thead><tr>
@@ -469,7 +469,7 @@ export default function MailingStatistics({ apiUrl, request, revision, perform, 
     </section>
     <section className="mailing-card">
       <header className="mailing-card-header"><h2 className="mailing-heading">Експорт та імпорт</h2>
-        {selected.length > 0 && <button type="button" className="mailing-text-action" onClick={() => setSelected([])}>Зняти вибір ({selected.length})</button>}</header>
+        {selected.length > 0 && <ActionButton type="button" className="mailing-text-action" onClick={() => setSelected([])}>Зняти вибір ({selected.length})</ActionButton>}</header>
       <div className="mailing-card-body">
         <Exports href={href} selected={selected} format={format} setFormat={setFormat} />
         <ActionButton type="button" className={button + ' mailing-icon-button'} disabled={busy} onClick={importVerified}>

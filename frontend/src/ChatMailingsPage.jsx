@@ -1,3 +1,4 @@
+import { why } from './uiState'
 import ActionButton, { ActionForm } from './ActionButton'
 import { actionFetch as fetch, cancelledAction, failedAction } from './buttonActions'
 import AccountPicker from './AccountPicker'
@@ -13,6 +14,8 @@ import MailingExclusions from './MailingExclusions'
 import MailingStatistics from './MailingStatistics'
 import MailingLibrary from './MailingLibrary'
 import MailingPreparation from './MailingPreparation'
+import { SaveState } from './StatusBadge'
+import { useUnsavedWarning } from './uiHooks'
 import MailingPace, { Duration } from './MailingPace'
 import { formatDuration, intervalSeconds, paceForPayload } from './mailingPaceUtils'
 import './chatMailings.css'
@@ -417,7 +420,7 @@ function ExtraMaterials({ form, chats, request, revision, onChange, profile, dir
   }
   return <div className="space-y-3">
     {values.length > 0 && <p className="text-sm text-gray-300">Додаткових матеріалів {values.length}</p>}
-    <ActionButton type="button" className={button + ' mailing-add-message'} disabled={!room || !groups.length}
+    <ActionButton type="button" className={button + ' mailing-add-message'} disabled={!room || !groups.length} disabledReason={why([[!groups.length, 'Недоступно: спочатку виберіть групи кампанії.'], [!room, 'Недоступно: досягнуто ліміту 100 груп разом із додатковими повідомленнями.']])}
       onClick={() => onChange([...values, { chat_id: '', vacancy_id: '', template_id: '', scheduled_at: '', media_id: null }])}>
       Додати повідомлення
     </ActionButton>
@@ -687,6 +690,7 @@ export default function ChatMailingsPage({ SourceImportPanel, apiUrl, openCandid
   const [profile, setProfile] = useState(null)
   const [form, setForm] = useState(defaultProfile)
   const [dirty, setDirty] = useState(false)
+  const [saveInfo, setSaveInfo] = useState({ state: null, at: null, error: null })
   const [revision, setRevision] = useState(0)
   const [result, setResult] = useState(null)
   const [busy, setBusy] = useState(false)
@@ -838,9 +842,18 @@ export default function ChatMailingsPage({ SourceImportPanel, apiUrl, openCandid
       const submitted = JSON.stringify(payload)
       pendingWrite.current = submitted
       keepDraft(profile, draftKey, form)
-      const row = await request(profile
-        ? route(`${root}/profiles/${profile.id}`, { revision: profile.revision })
-        : root + '/profiles', json(profile ? 'PUT' : 'POST', { ...payload, draft_key: draftKey }))
+      setSaveInfo({ state: 'saving', at: null, error: null })
+      let row
+      try {
+        row = await request(profile
+          ? route(`${root}/profiles/${profile.id}`, { revision: profile.revision })
+          : root + '/profiles', json(profile ? 'PUT' : 'POST', { ...payload, draft_key: draftKey }))
+      } catch (error) {
+        setSaveInfo({ state: 'error', at: null, error: uiError(error.message) })
+        throw error
+      }
+      // «Збережено» показується лише після відповіді backend.
+      setSaveInfo({ state: 'saved', at: Date.now(), error: null, profileId: row.id })
       const stored = JSON.stringify(profilePayload(profileForm(row)))
       if (!profile && stored !== submitted && stored !== previousWrite) {
         throw new Error('Цю чернетку вже збережено з іншими даними. Відкрийте її актуальну версію зі списку кампаній.')
@@ -855,6 +868,8 @@ export default function ChatMailingsPage({ SourceImportPanel, apiUrl, openCandid
       return automatic ? 'Чернетку збережено автоматично.' : 'Профіль кампанії збережено.'
     }, { quiet: automatic })
   }, [draftKey, form, keepDraft, perform, profile, request, select])
+  // Чернетка зберігається й у браузері, але браузер попереджає, доки SQLite не підтвердила збереження.
+  useUnsavedWarning(dirty)
   useEffect(() => {
     if (restoring || !dirty || busy || failedDraft.current === form || !profilePayload(form)) return
     const timer = setTimeout(() => { void save(true) }, 1000)
@@ -921,6 +936,9 @@ export default function ChatMailingsPage({ SourceImportPanel, apiUrl, openCandid
         <ActionButton type="button" className={primary} onClick={() => save()} disabled={busy || !dirty}>Зберегти профіль</ActionButton>
       </div>
       {(profile || dirty) && <p className="mailing-profile-state">{profile?.name ?? 'Нова заготовка'}{dirty ? ' · Незбережені зміни' : ''}</p>}
+      <SaveState state={saveInfo.state === 'saving' ? 'saving' : saveInfo.state === 'error' && dirty ? 'error'
+        : dirty ? 'dirty' : profile ? 'saved' : null}
+        savedAt={saveInfo.state === 'saved' && saveInfo.profileId === profile?.id ? saveInfo.at : profile?.updated_at} error={saveInfo.error} />
     </div>
     <Feedback result={result} />
     {accountPicker && <AccountPicker accounts={recruiters} selected={form.account_ids}
@@ -1062,7 +1080,7 @@ export default function ChatMailingsPage({ SourceImportPanel, apiUrl, openCandid
       </div>}
       <div className="flex flex-wrap gap-2">
         <ActionButton type="button" className={button} onClick={openSchedule}>Налаштувати розклад</ActionButton>
-        <ActionButton type="button" className={button + ' text-red-200'} disabled={busy || !status || status.automation.emergency_stopped}
+        <ActionButton type="button" className={button + ' text-red-200'} disabled={busy || !status || status.automation.emergency_stopped} disabledReason={why([[busy, 'Недоступно: виконується інша операція, зачекайте.'], [!status, 'Недоступно: стан координатора ще завантажується.'], [status?.automation.emergency_stopped, 'Недоступно: аварійну зупинку вже виконано.']])}
           onClick={() => dispatch('emergency-stop', 'Глобальну аварійну зупинку активовано.', 'Аварійно зупинити автоматизацію всього GramGPT?')}>Аварійна зупинка</ActionButton>
       </div>
       <Control key={`${profile?.id}:${profile?.revision}`} {...historyProps} profile={profile} dirty={dirty} busy={busy} coordinator={status} history={history} />
