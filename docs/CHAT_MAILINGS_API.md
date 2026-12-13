@@ -157,6 +157,9 @@ Pop-Location
   | `POST profiles/{id}/preparation/sync` | Синхронізація діалогів вибраних акаунтів, узгодження станів |
   | `POST profiles/{id}/preparation/resolve` (`confirm`) | Пошук до 20 невідомих `@username` (лише читання) |
   | `POST profiles/{id}/preparation/join` (`confirm`, `chat_ids`) | Постановка підтвердженого вступу в чергу |
+  | `POST profiles/{id}/preparation/refresh` (`confirm`, `chat_ids?`) | Масове оновлення статусів (202). Без `chat_ids` — усі групи кампанії. 409, якщо перевірка вже виконується |
+  | `GET profiles/{id}/preparation/refresh` | Стан перевірки: `status` (`idle`, `running`, `stopping`, `stopped`, `finished`, `failed`), `total`, `checked`, `reads`, `updated`, `error_count`, `errors`, `skipped_count`, `skipped` |
+  | `POST profiles/{id}/preparation/refresh/stop` | Зупинка після поточного запиту |
   | `POST preparation/memberships/{account}/{chat}/check` (`confirm`) | Ручне оновлення статусу після CAPTCHA чи схвалення |
   | `POST preparation/memberships/{account}/{chat}/captcha` | Позначка «потрібна CAPTCHA» |
   | `POST preparation/memberships/{account}/{chat}/cancel` | Скасування вступу з черги |
@@ -169,5 +172,12 @@ Pop-Location
   - `PeerFloodError`, бан і втрата авторизації → scope `account` (ручне підтвердження);
   - `InviteRequestSentError` → `join_pending`;
   - приватна група, недійсне посилання → `join_failed`.
+- **Масове оновлення статусів** (`RefreshJob`, `run_refresh`): фонове завдання в пам'яті процесу, одне на весь застосунок.
+  - Лише `probe_mailing_group` (читання сутності групи через `guarded_telegram_read`), без `join_mailing_group` і надсилань. `mailing_source_approvals` не змінюються.
+  - Пауза `REFRESH_PAUSE` (1,5 с) між читаннями, тайм-аут `REFRESH_TIMEOUT` (30 с). Учасник читає групу за ID зі своєї сесії, інші — за `@username`.
+  - Перед кожним читанням перевіряються `telegram_read_retry_after` і `account_restricted`. `rate_limit` → `flood_wait`, `unauthorized` → `account_unauthorized`: решта пар акаунта отримує ту саму помилку без запитів і не передається іншим акаунтам.
+  - Без запиту пропускаються: вимкнені й непідключені акаунти (`disabled`, `disconnected`), `joined` без `verified_at` (`new_member_check`), `captcha_required` з `manual_captcha`.
+  - Інша `chat_id` у відповіді → `group_mismatch`, група недоступна → `group_unavailable`; членство в цих випадках не змінюється.
+  - Запис результату (`apply_refresh`): для станів `joined`, `captcha_required`, `join_pending` — `apply_probe` (для заявки — як звичайний вступ із перевіркою нового учасника); інакше `store_membership` або деактивація членства й `reconcile_memberships`.
 - **Перевірка обмежень в інших модулях.** Ручні запити `POST /api/accounts/{id}/comments`, `GET /api/channels/{id}/posts` і `verify-deletion` повертають 409 для акаунта з активним обмеженням Telegram.
-- **Тести:** `test_mailing_preparation.py`. Chrome: `browser_mailing_smoke.py <dist> --mailing-stats` перевіряє розділ «Підготовка груп» і імпорт у збережену кампанію.
+- **Тести:** `test_mailing_preparation.py`. Chrome: `browser_mailing_smoke.py <dist> --mailing-stats` перевіряє розділ «Підготовка груп» і імпорт у збережену кампанію. `--mailing-preparation` перевіряє масове оновлення статусів (вибір, зупинка, FloodWait), фільтри, меню дій і верстку таблиці на ширині 1536 і 820 px.

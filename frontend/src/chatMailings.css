@@ -144,9 +144,41 @@
 .mailing-prep-ready, .mailing-prep-posting_allowed, .mailing-prep-member, .mailing-prep-joined { color: #5eead4; }
 .mailing-prep-posting_forbidden, .mailing-prep-join_failed, .mailing-prep-telegram_restricted { color: #fda4af; }
 .mailing-prep-captcha_required, .mailing-prep-join_pending, .mailing-prep-join_queued, .mailing-prep-not_member { color: #f8cf8a; }
-.mailing-prep-accounts { display: grid; gap: .3rem; }
-.mailing-prep-accounts > li { display: flex; flex-wrap: wrap; align-items: center; gap: .3rem; }
+.mailing-prep-accounts { display: grid; gap: .2rem; }
+.mailing-prep-accounts > li { display: flex; flex-wrap: wrap; align-items: center; gap: .25rem .35rem; }
+.mailing-prep-account { white-space: nowrap; }
 .mailing-prep-actions { display: flex; flex-wrap: wrap; gap: .4rem; align-items: center; }
+/* Компактні кольорові статуси: колір задає клас стану, фон і рамка — його прозорі відтінки. */
+.mailing-badge { display: inline-flex; align-items: center; padding: .05rem .45rem; border-radius: 999px; font-size: .7rem; line-height: 1.25rem;
+  white-space: nowrap; overflow-wrap: normal; background: color-mix(in srgb, currentColor 14%, transparent);
+  border: 1px solid color-mix(in srgb, currentColor 35%, transparent); }
+.mailing-prep-filters { display: grid; grid-template-columns: repeat(auto-fill, minmax(11rem, 1fr)); gap: .5rem; align-items: end; }
+.mailing-prep-filters > label { min-width: 0; }
+.mailing-prep-filters select { width: 100%; min-width: 0; }
+.mailing-prep-selection { display: flex; flex-wrap: wrap; align-items: center; gap: .35rem 1rem; font-size: .8rem; color: var(--mailing-muted); }
+.mailing-prep-selection .mailing-text-action:disabled { opacity: .4; text-decoration: none; cursor: default; }
+.mailing-prep-scroll { overflow-x: auto; contain: inline-size; }
+.mailing-prep-table { min-width: 64rem; }
+.mailing-prep-table td { padding: .25rem .45rem; vertical-align: middle; overflow-wrap: normal; word-break: normal; }
+.mailing-prep-table td:first-child, .mailing-prep-table th:first-child { width: 2rem; }
+.mailing-prep-table td:last-child { white-space: nowrap; }
+.mailing-prep-table tr[aria-selected="true"] td { background: var(--mailing-inset); }
+.mailing-prep-group { max-width: 20rem; }
+.mailing-prep-group strong { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.mailing-prep-group .mailing-link { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.mailing-row-menu { position: relative; display: inline-block; }
+.mailing-row-menu > summary { display: inline-flex; padding: .1rem .3rem; border-radius: .4rem; cursor: pointer; list-style: none; color: var(--mailing-muted); }
+.mailing-row-menu > summary::-webkit-details-marker { display: none; }
+.mailing-row-menu > summary:hover, .mailing-row-menu[open] > summary { background: rgba(255,255,255,.1); color: #fff; }
+.mailing-row-menu > div { position: absolute; right: 0; z-index: 20; display: grid; min-width: 11rem; margin-top: .2rem; padding: .25rem;
+  border: 1px solid var(--mailing-line); border-radius: .5rem; background: #0f1a2b; box-shadow: 0 .5rem 1.5rem rgba(0,0,0,.45); }
+.mailing-row-menu > div > button { padding: .35rem .55rem; border-radius: .35rem; text-align: left; font-size: .8rem; white-space: nowrap; color: #d7e1ec; }
+.mailing-row-menu > div > button:hover { background: rgba(255,255,255,.08); }
+.mailing-row-menu > div > button:disabled { opacity: .4; }
+.mailing-refresh { display: grid; gap: .4rem; }
+.mailing-refresh-head { display: flex; flex-wrap: wrap; align-items: center; gap: .3rem 1rem; font-size: .82rem; }
+.mailing-progress { width: 100%; height: .5rem; accent-color: var(--mailing-accent); }
+.mailing-refresh ul { max-height: 12rem; overflow-y: auto; margin-top: .3rem; }
 
 @media (max-width: 62rem) {
   .mailing-columns { grid-template-columns: minmax(0, 1fr); }

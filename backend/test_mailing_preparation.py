@@ -21,10 +21,10 @@ from models import AutomationControl
 from mailing_models import MailingAssignment, MailingImportReference, MailingMembership, MailingSourceApproval
 from mailing_preparation import JOIN_INTERVAL, GroupProbe, join_failure, preparation_step
 from models import (
-    CoordinatorRestriction, PublicationPlan, RecruitingSourcePolicy, TelegramAccountChat, TelegramChat,
+    CoordinatorRestriction, PublicationPlan, TelegramAccount, RecruitingSourcePolicy, TelegramAccountChat, TelegramChat,
     TelegramSourcePermission,
 )
-from telegram_service import AccountDialog
+from telegram_service import AccountDialog, DialogSyncError
 
 ROOT = base.ROOT
 CHAT = base.CHAT
@@ -56,6 +56,7 @@ class MailingPreparationTests(unittest.IsolatedAsyncioTestCase):
         self.probe = self.enterContext(patch("mailing_preparation.probe_mailing_group", new_callable=AsyncMock))
         self.probe.side_effect = AssertionError("Unexpected Telegram read")
         self.enterContext(patch("mailing_preparation.RESOLVE_PAUSE", 0))
+        self.enterContext(patch("mailing_preparation.REFRESH_PAUSE", 0))
 
     def now(self):
         return self.aware_now().replace(tzinfo=None)
@@ -486,6 +487,106 @@ class MailingPreparationTests(unittest.IsolatedAsyncioTestCase):
             synced = await self.request(client, "POST", f"/profiles/{profile['id']}/preparation/sync")
             self.assertEqual(synced["sync"][0]["reason"], "account_restricted")
             self.probe.assert_not_awaited()
+
+    async def refresh_done(self, client, profile):
+        for _ in range(500):
+            state = await self.request(client, "GET", f"/profiles/{profile['id']}/preparation/refresh")
+            if state["status"] not in ("running", "stopping"):
+                return state
+            await asyncio.sleep(0.01)
+        self.fail("Перевірка статусів не завершилася")
+
+    async def approvals(self):
+        async with self.sessions() as db:
+            return sorted((row.chat_id, row.revision, row.enabled) for row in await db.scalars(select(MailingSourceApproval)))
+
+    # Масове оновлення статусів: лише читання, без вступу, без повідомлень і без зміни погоджень.
+    async def test_bulk_status_refresh_reads_without_join_or_send(self):
+        async with self.backend() as (client, _):
+            await self.seed(client, accounts=3)
+            await self.add_groups([A, B, C], members=[1])
+            await self.add_groups([P])
+            now = self.now()
+            async with self.sessions() as db:
+                db.add_all([
+                    TelegramAccountChat(account_id=2, telegram_chat_id=A, active=True,
+                                        rights={"can_read": True, "can_send_text": True}, last_seen_at=now),
+                    TelegramAccountChat(account_id=2, telegram_chat_id=B, active=True,
+                                        rights={"can_read": True, "can_send_text": True}, last_seen_at=now),
+                    MailingMembership(account_id=2, chat_id=B, status="joined", joined_at=now, verified_at=None,
+                                      verify_after=now + timedelta(minutes=10), updated_at=now),
+                    MailingMembership(account_id=2, chat_id=C, status="captcha_required", reason="manual_captcha",
+                                      updated_at=now),
+                    MailingMembership(account_id=1, chat_id=P, status="join_pending", reason="admin_approval",
+                                      updated_at=now),
+                ])
+                await db.commit()
+            profile = await self.profile(client, account_ids=[1, 2, 3], chat_ids=[CHAT, A, B, C, P])
+            async with self.sessions() as db:
+                await db.execute(update(TelegramAccount).where(TelegramAccount.id == 3).values(enabled=False))
+                await db.commit()
+            before = await self.approvals()
+            path = f"/profiles/{profile['id']}/preparation/refresh"
+            await self.request(client, "POST", path, 422, json={})
+            self.assertEqual((await self.request(client, "GET", path))["status"], "idle")
+
+            async def read(phone, reference):
+                if phone == "0000002":
+                    raise DialogSyncError("rate_limit", 60, scope="account")
+                return {CHAT: probe(CHAT, send=False, forbidden=True), A: probe(A, member=False), B: probe(-39999),
+                        C: probe(C), "@g30004": probe(P)}[reference]
+
+            self.probe.side_effect = read
+            started = await self.request(client, "POST", path, 202, json={"confirm": True})
+            self.assertEqual((started["scope"], started["total"]), ("all", 5))
+            state = await self.refresh_done(client, profile)
+            self.assertEqual(state["status"], "finished")
+            self.assertEqual((state["checked"], state["reads"], state["updated"]), (5, 6, 4))
+            self.assertEqual(sorted((item["chat_id"], item["account_id"], item["reason"]) for item in state["errors"]),
+                             sorted([(CHAT, 2, "flood_wait"), (A, 2, "flood_wait"), (B, 1, "group_mismatch")]))
+            self.assertEqual(sorted((item["chat_id"], item["account_id"], item["reason"]) for item in state["skipped"]),
+                             sorted([(CHAT, 3, "disabled"), (B, 2, "new_member_check"), (C, 2, "manual_captcha")]))
+            # Акаунт з FloodWait більше не читає групи, а його перевірки не передаються іншим акаунтам.
+            self.assertEqual([call.args[0] for call in self.probe.await_args_list].count("0000002"), 1)
+            self.assertEqual([call.args for call in self.probe.await_args_list if call.args[0] == "0000001"],
+                             [("0000001", CHAT), ("0000001", A), ("0000001", B), ("0000001", C), ("0000001", "@g30004")])
+            async with self.sessions() as db:
+                chat = await db.get(TelegramAccountChat, (1, CHAT))
+                left = await db.get(TelegramAccountChat, (1, A))
+                plans = list(await db.scalars(select(PublicationPlan.id)))
+            self.assertFalse(chat.rights["can_send_text"])
+            self.assertFalse(left.active)
+            self.assertEqual(plans, [])
+            pending, hold, captcha = await self.membership(1, P), await self.membership(2, B), await self.membership(2, C)
+            self.assertEqual((pending.status, pending.verified_at), ("joined", None))
+            self.assertEqual((hold.status, hold.verified_at), ("joined", None))
+            self.assertEqual((captcha.status, captcha.reason), ("captcha_required", "manual_captcha"))
+            self.assertEqual(await self.approvals(), before)
+            self.join.assert_not_awaited()
+            _, groups = await self.view(client, profile)
+            self.assertEqual({item["account_id"]: item["membership"] for item in groups[A]["accounts"]},
+                             {1: "not_member", 2: "member", 3: "not_member"})
+
+            # Вибрані групи та зупинка: незавершена перевірка не змінює решту груп.
+            self.probe.reset_mock()
+            release = asyncio.Event()
+
+            async def slow(phone, reference):
+                await release.wait()
+                return probe(C)
+
+            self.probe.side_effect = slow
+            started = await self.request(client, "POST", path, 202, json={"confirm": True, "chat_ids": [C, CHAT]})
+            self.assertEqual((started["scope"], started["total"]), ("selected", 2))
+            await self.request(client, "POST", path, 409, json={"confirm": True})
+            await asyncio.sleep(0.05)
+            stopping = await self.request(client, "POST", path + "/stop")
+            self.assertEqual(stopping["status"], "stopping")
+            release.set()
+            state = await self.refresh_done(client, profile)
+            self.assertEqual((state["status"], state["checked"], state["reads"]), ("stopped", 0, 1))
+            self.assertEqual(self.probe.await_count, 1)
+            self.join.assert_not_awaited()
 
 
 if __name__ == "__main__":

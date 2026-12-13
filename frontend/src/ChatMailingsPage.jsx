@@ -953,10 +953,6 @@ export default function ChatMailingsPage({ SourceImportPanel, apiUrl, openCandid
       chats={catalog} accountIds={form.account_ids} selected={form.chat_ids}
       setSelected={ids => edit('chat_ids', ids)} request={request} perform={perform} revision={revision} SourceImportPanel={SourceImportPanel}
       mediaKind={media.data?.kind} vacancyId={form.vacancy_id} busy={busy} extraCount={form.extra_materials.length} /></Fold>
-    <Fold id="mailing-preparation" title="Підготовка груп і членство акаунтів" Icon={ShieldCheck}>
-      <MailingPreparation profile={profile} dirty={dirty} request={request} perform={perform} busy={busy}
-        revision={revision} onProfile={select} />
-    </Fold>
         <div className="mailing-card mailing-options">
           <Check label="Пропускати некритичні помилки" checked={form.skip_noncritical_errors}
             onChange={value => edit('skip_noncritical_errors', value)} />
@@ -1002,6 +998,10 @@ export default function ChatMailingsPage({ SourceImportPanel, apiUrl, openCandid
         </Fold>
       </div>
     </div>
+    <Fold id="mailing-preparation" title="Підготовка груп і членство акаунтів" Icon={ShieldCheck}>
+      <MailingPreparation profile={profile} dirty={dirty} request={request} perform={perform} busy={busy}
+        revision={revision} onProfile={select} />
+    </Fold>
     <Fold id="mailing-calendar" title="Темп і режим роботи" Icon={SlidersHorizontal}>
       <div className="mailing-stack">
       <Section title="Темп і ліміти">

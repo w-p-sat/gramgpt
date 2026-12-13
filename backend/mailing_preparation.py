@@ -9,14 +9,16 @@ import asyncio
 import logging
 import re
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import timedelta
+from uuid import uuid4
 from typing import Annotated, Literal
 
 from fastapi import HTTPException, Query
 from pydantic import BaseModel, ConfigDict, Field, StrictBool
 from sqlalchemy import and_, delete, func, or_, select, update
 from sqlalchemy.dialects.sqlite import insert
+from sqlalchemy.ext.asyncio import async_sessionmaker
 from starlette.responses import StreamingResponse
 import telegram_service
 from telethon import errors
@@ -70,6 +72,10 @@ CHECK_RETRY = timedelta(minutes=10)
 TOO_MANY_CHANNELS = timedelta(days=7)
 RESOLVE_BATCH = 20
 RESOLVE_PAUSE = 1.5
+# Масове оновлення статусів: пауза між читаннями Telegram і максимум записів про помилки у відповіді.
+REFRESH_PAUSE = 1.5
+REFRESH_TIMEOUT = 30
+REFRESH_REPORT_LIMIT = 200
 WORKER_INTERVAL = 5
 INVITE_LINK = re.compile(r"(?:t\.me|telegram\.me)/(?:\+|joinchat/)", re.IGNORECASE)
 ChatID = Annotated[int, Field(ge=-(2**63), lt=0)]
@@ -721,6 +727,145 @@ async def preparation_worker(sessions, interval=WORKER_INTERVAL):
 
 
 # ---------------------------------------------------------------------------
+# Масове оновлення статусів: лише читання групи, без вступу та без повідомлень.
+# ---------------------------------------------------------------------------
+
+@dataclass
+class RefreshJob:
+    profile_id: int
+    scope: str
+    plan: list
+    names: dict
+    titles: dict
+    id: str = field(default_factory=lambda: uuid4().hex)
+    status: str = "running"
+    checked: int = 0
+    reads: int = 0
+    updated: int = 0
+    errors: list = field(default_factory=list)
+    skipped: list = field(default_factory=list)
+    started_at: object = field(default_factory=utc_now)
+    finished_at: object = None
+    stop: asyncio.Event = field(default_factory=asyncio.Event)
+
+    def note(self, target, chat_id, account_id, reason):
+        target.append({"chat_id": chat_id, "title": self.titles.get(chat_id), "account_id": account_id,
+                       "account": self.names.get(account_id), "reason": reason})
+
+    def view(self):
+        return {
+            "id": self.id, "profile_id": self.profile_id, "scope": self.scope, "status": self.status,
+            "total": len(self.plan), "checked": self.checked, "reads": self.reads, "updated": self.updated,
+            "error_count": len(self.errors), "errors": self.errors[-REFRESH_REPORT_LIMIT:],
+            "skipped_count": len(self.skipped), "skipped": self.skipped[-REFRESH_REPORT_LIMIT:],
+            "started_at": stamp(self.started_at), "finished_at": stamp(self.finished_at) if self.finished_at else None,
+        }
+
+
+def refresh_skip_reason(row):
+    """Стан, який масове оновлення не змінює: перевірку нового учасника та CAPTCHA, позначену оператором."""
+    if row is None:
+        return None
+    if row.status == "joined" and row.verified_at is None:
+        return "new_member_check"
+    if row.status == "captcha_required" and row.reason == "manual_captcha":
+        return "manual_captcha"
+    return None
+
+
+async def apply_refresh(db, account_id, chat_id, probe, now):
+    """Записує фактичне членство й права акаунта. Погодження групи не змінюється."""
+    row = await db.get(MailingMembership, (account_id, chat_id))
+    if reason := refresh_skip_reason(row):
+        return reason
+    if row is not None and row.status in ("joined", "captcha_required", "join_pending"):
+        # Заявку на вступ підтверджуємо як звичайний вступ: далі діє перевірка нового учасника.
+        await apply_probe(db, row, probe, now, operator=row.status != "join_pending")
+        return None
+    if probe.member:
+        await store_membership(db, account_id, chat_id, probe.dialog.rights if probe.dialog else {}, now)
+    else:
+        await db.execute(update(TelegramAccountChat).where(
+            TelegramAccountChat.account_id == account_id, TelegramAccountChat.telegram_chat_id == chat_id,
+        ).values(active=False))
+    await reconcile_memberships(db, [account_id], now)
+    return None
+
+
+async def run_refresh(sessions, job, phones):
+    """Перевіряє групи по черзі з паузою між читаннями. Обмежений акаунт пропускається до кінця перевірки."""
+    limited = {}
+    try:
+        for chat_id, pairs in job.plan:
+            if job.stop.is_set():
+                break
+            for account_id, reference in pairs:
+                if job.stop.is_set():
+                    break
+                phone = phones[account_id]
+                if account_id in limited:
+                    job.note(job.errors, chat_id, account_id, limited[account_id])
+                    continue
+                if telegram_read_retry_after(phone):
+                    limited[account_id] = "flood_wait"
+                    job.note(job.errors, chat_id, account_id, "flood_wait")
+                    continue
+                async with sessions() as db:
+                    restricted = await db.scalar(select(account_restricted(account_id, utc_now())))
+                if restricted:
+                    limited[account_id] = "account_restricted"
+                    job.note(job.errors, chat_id, account_id, "account_restricted")
+                    continue
+                if job.reads:
+                    try:
+                        await asyncio.wait_for(job.stop.wait(), REFRESH_PAUSE)
+                        break
+                    except TimeoutError:
+                        pass
+                job.reads += 1
+                try:
+                    async with asyncio.timeout(REFRESH_TIMEOUT):
+                        probe = await probe_mailing_group(phone, reference)
+                except asyncio.CancelledError:
+                    raise
+                except DialogSyncError as error:
+                    reason = {"rate_limit": "flood_wait", "unauthorized": "account_unauthorized"}.get(error.category)
+                    if reason:
+                        limited[account_id] = reason
+                    job.note(job.errors, chat_id, account_id, reason or "unavailable")
+                    continue
+                except (TimeoutError, OSError):
+                    job.note(job.errors, chat_id, account_id, "unavailable")
+                    continue
+                if probe is None:
+                    # Група недоступна за посиланням: членство не змінюємо, оператор перевіряє вручну.
+                    job.note(job.errors, chat_id, account_id, "group_unavailable")
+                    continue
+                if probe.chat_id != chat_id:
+                    job.note(job.errors, chat_id, account_id, "group_mismatch")
+                    continue
+                async with sessions() as db:
+                    await write_transaction(db)
+                    skipped = await apply_refresh(db, account_id, chat_id, probe, utc_now())
+                    await db.commit()
+                if skipped:
+                    job.note(job.skipped, chat_id, account_id, skipped)
+                else:
+                    job.updated += 1
+            else:
+                job.checked += 1
+        job.status = "stopped" if job.stop.is_set() else "finished"
+    except asyncio.CancelledError:
+        job.status = "stopped"
+        raise
+    except Exception:
+        logger.exception("Помилка масового оновлення статусів груп")
+        job.status = "failed"
+    finally:
+        job.finished_at = utc_now()
+
+
+# ---------------------------------------------------------------------------
 # API
 # ---------------------------------------------------------------------------
 
@@ -736,6 +881,11 @@ class ConfirmInput(BaseModel):
 
 class JoinInput(ConfirmInput):
     chat_ids: list[ChatID] = Field(min_length=1, max_length=CAMPAIGN_LIMIT)
+
+
+class RefreshInput(ConfirmInput):
+    # None — усі групи кампанії; інакше лише вибрані.
+    chat_ids: list[ChatID] | None = Field(None, min_length=1, max_length=CAMPAIGN_LIMIT)
 
 
 class PreparationFilters(BaseModel):
@@ -811,6 +961,94 @@ def add_preparation_routes(router, DB, *, required, save_profile, profile_data):
                 "limits": {"join_interval_seconds": int(JOIN_INTERVAL.total_seconds()),
                            "join_daily_limit": JOIN_DAILY_LIMIT,
                            "new_member_hold_seconds": int(NEW_MEMBER_HOLD.total_seconds())}}
+
+    refresh = {"job": None, "task": None}
+
+    def refresh_running():
+        job = refresh["job"]
+        return job is not None and job.status in ("running", "stopping")
+
+    @router.post("/profiles/{profile_id}/preparation/refresh", status_code=202)
+    async def start_refresh(profile_id: int, data: RefreshInput, db: DB):
+        """Масово перевіряє членство й права акаунтів у групах кампанії. Лише читання: без вступу й повідомлень."""
+        if not data.confirm:
+            raise HTTPException(422, "Підтвердьте перевірку статусів груп у Telegram")
+        if refresh_running():
+            raise HTTPException(409, "Перевірка статусів уже виконується")
+        row = await required(db, MailingProfile, profile_id)
+        options = get_options(row)
+        imported = await imported_group_ids(db, row.id)
+        sources = options.account_group_sources
+        chat_ids = list(options.chat_ids)
+        if data.chat_ids is not None:
+            wanted = set(data.chat_ids)
+            chat_ids = [chat_id for chat_id in chat_ids if chat_id in wanted]
+        if not chat_ids:
+            raise HTTPException(422, "Немає груп кампанії для перевірки")
+        account_ids = list(options.account_ids)
+        accounts = {account.id: account for account in await db.scalars(
+            select(TelegramAccount).where(TelegramAccount.id.in_(account_ids)))} if account_ids else {}
+        chats, members, preps = {}, set(), {}
+        for part in chunks(chat_ids):
+            chats.update({chat.telegram_chat_id: chat for chat in await db.scalars(
+                select(TelegramChat).where(TelegramChat.telegram_chat_id.in_(part)))})
+            if account_ids:
+                members.update((item.account_id, item.telegram_chat_id) for item in await db.scalars(
+                    select(TelegramAccountChat).where(TelegramAccountChat.telegram_chat_id.in_(part),
+                                                      TelegramAccountChat.account_id.in_(account_ids),
+                                                      TelegramAccountChat.active.is_(True))))
+                preps.update({(item.account_id, item.chat_id): item for item in await db.scalars(
+                    select(MailingMembership).where(MailingMembership.chat_id.in_(part),
+                                                    MailingMembership.account_id.in_(account_ids)))})
+        names = {account_id: account.name for account_id, account in accounts.items()}
+        titles = {chat_id: chat.title for chat_id, chat in chats.items()}
+        plan, skipped = [], []
+        for chat_id in chat_ids:
+            chat, pairs = chats.get(chat_id), []
+            for account_id in account_ids:
+                if sources.get(account_id) == "imported" and chat_id not in imported:
+                    continue
+                member, prep = (account_id, chat_id) in members, preps.get((account_id, chat_id))
+                if not member and prep is None:
+                    # Членство не відоме: його показує «Синхронізувати членство акаунтів» без читання кожної групи.
+                    continue
+                account = accounts.get(account_id)
+                reason = ("account_missing" if account is None else "disabled" if not account.enabled
+                          else "disconnected" if account.status != "connected" else refresh_skip_reason(prep))
+                if reason:
+                    skipped.append((chat_id, account_id, reason))
+                    continue
+                # Учасник читає групу за ID зі своєї сесії: без зайвих запитів на пошук @username.
+                reference = chat_id if member or not (chat and chat.username) else f"@{chat.username}"
+                pairs.append((account_id, reference))
+            plan.append((chat_id, pairs))
+        phones = {account_id: account.phone for account_id, account in accounts.items()}
+        await db.rollback()
+        job = RefreshJob(profile_id=profile_id, scope="all" if data.chat_ids is None else "selected",
+                         plan=plan, names=names, titles=titles)
+        for chat_id, account_id, reason in skipped:
+            job.note(job.skipped, chat_id, account_id, reason)
+        sessions = async_sessionmaker(db.bind, expire_on_commit=False)
+        refresh["job"] = job
+        refresh["task"] = asyncio.create_task(run_refresh(sessions, job, phones))
+        return job.view()
+
+    @router.get("/profiles/{profile_id}/preparation/refresh")
+    async def refresh_status(profile_id: int):
+        job = refresh["job"]
+        if job is None or job.profile_id != profile_id:
+            return {"status": "idle", "profile_id": profile_id, "busy": refresh_running()}
+        return job.view()
+
+    @router.post("/profiles/{profile_id}/preparation/refresh/stop")
+    async def stop_refresh(profile_id: int):
+        job = refresh["job"]
+        if job is None or job.profile_id != profile_id:
+            raise HTTPException(404, "Перевірку статусів не запущено")
+        if job.status == "running":
+            job.status = "stopping"
+            job.stop.set()
+        return job.view()
 
     @router.get("/profiles/{profile_id}/preparation")
     async def preparation(profile_id: int, db: DB):

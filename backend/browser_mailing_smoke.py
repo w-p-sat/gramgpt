@@ -1539,6 +1539,138 @@ async def exercise_mailing_language(page, base, fixture, client):
     assert not await page.request("chat-mailings/runs")
     fixture.sender.assert_not_awaited()
 
+async def exercise_mailing_preparation(page, base, fixture, client):
+    """Масове оновлення статусів груп: лише підмінне читання, без вступу, повідомлень і зміни погоджень."""
+    from unittest.mock import AsyncMock, patch
+    from mailing_models import MailingMembership, MailingSourceApproval
+    from mailing_preparation import GroupProbe
+    from models import TelegramAccountChat
+    from telegram_service import AccountDialog, DialogSyncError
+    await fixture.approve(client)
+    now = fixture.aware_now().replace(tzinfo=None)
+    groups = [-100000020000 - index for index in range(12)]
+    async with fixture.sessions() as db:
+        db.add_all(TelegramChat(telegram_chat_id=chat, username=f"prep_group_{index}", chat_type="supergroup",
+                                title=f"Довга назва групи підготовки для перевірки верстки таблиці {index:02d}",
+                                observed_at=now) for index, chat in enumerate(groups))
+        await db.flush()
+        db.add_all(TelegramAccountChat(account_id=account, telegram_chat_id=chat, active=True, last_seen_at=now,
+                                       rights={"can_read": True, "can_send_text": index % 4 != 1})
+                   for index, chat in enumerate(groups) for account in (1, 2) if account == 1 or index < 6)
+        db.add(MailingMembership(account_id=1, chat_id=groups[3], status="captcha_required", reason="manual_captcha",
+                                 updated_at=now))
+        await db.commit()
+    async with fixture.sessions() as db:
+        approvals = sorted((row.chat_id, row.revision) for row in await db.scalars(select(MailingSourceApproval)))
+    profile = await fixture.profile(client, account_ids=[1, 2], chat_ids=[CHAT, *groups])
+    release = asyncio.Event()
+
+    async def read(phone, reference):
+        await release.wait()
+        if phone == "0000002":
+            raise DialogSyncError("rate_limit", 600, scope="account")
+        chat = int(reference)
+        rights = {"can_read": True, "can_send_text": True}
+        return GroupProbe(chat, f"Група {chat}", None, "supergroup", True, False,
+                          AccountDialog(chat, f"Група {chat}", None, "supergroup", rights), False, False)
+
+    await page.call("Page.enable")
+    probe = fixture.enterContext(patch("mailing_preparation.probe_mailing_group", AsyncMock(side_effect=read)))
+    join = fixture.enterContext(patch("mailing_preparation.join_mailing_group", AsyncMock(side_effect=AssertionError("join"))))
+    fixture.enterContext(patch("mailing_preparation.REFRESH_PAUSE", 0.05))
+    await page.call("Emulation.setDeviceMetricsOverride", width=1536, height=1000, deviceScaleFactor=1, mobile=False)
+    await page.call("Page.navigate", url=base + "/index.html")
+    await page.click("Розсилки в чати")
+    await page.wait("document.querySelector('.mailing-profile-state')?.textContent === 'Fixture'")
+    await page.capture("preparation-closed")
+    baseline = await page.evaluate("document.documentElement.scrollWidth - document.documentElement.clientWidth")
+    await page.click("Підготовка груп і членство акаунтів")
+    await page.contains("Вибрано груп 0 / 13")
+    # Верстка: таблиця на всю ширину модуля, без перенесення слів по літерах, компактні рядки, без прокручування сторінки.
+    layout = await page.wait("""(() => {
+      const fold = document.querySelector('#mailing-preparation'), scroll = fold?.querySelector('.mailing-prep-scroll');
+      const columns = document.querySelector('.mailing-columns');
+      const rows = [...(fold?.querySelectorAll('.mailing-prep-table tbody tr') ?? [])];
+      if (!scroll || !columns || rows.length !== 13) return null;
+      const badges = [...fold.querySelectorAll('.mailing-prep-table .mailing-badge')];
+      return {fold: fold.getBoundingClientRect().width, columns: columns.getBoundingClientRect().width,
+        badge: Math.max(...badges.map(node => node.getBoundingClientRect().height)),
+        row: Math.max(...rows.map(node => node.getBoundingClientRect().height)),
+        heads: Math.max(...[...fold.querySelectorAll('.mailing-prep-table th')].map(node => node.getBoundingClientRect().height)),
+        page: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+        wide: [...document.querySelectorAll('body *')].filter(node => node.getBoundingClientRect().right >
+          document.documentElement.clientWidth + 1).slice(0, 5).map(node => node.className || node.tagName)};
+    })()""")
+    assert layout["fold"] >= layout["columns"] - 2, layout
+    assert layout["badge"] < 26 and layout["heads"] < 40 and layout["row"] < 100 and layout["page"] <= max(0, baseline), (layout, baseline)
+    await page.evaluate("document.querySelector('#mailing-preparation .mailing-prep-actions').scrollIntoView()")
+    await page.capture("preparation-table")
+    # Фільтри: ручне втручання, акаунт, членство, права публікації.
+    await page.fill("Ручне втручання", "yes")
+    # Ручне втручання: CAPTCHA (група 03) і заборонені публікації (групи 01, 05, 09).
+    await page.contains("за фільтром 4")
+    await page.click("Вибрати всі групи підготовки за фільтром")
+    await page.contains("Вибрано груп 4 / 13")
+    await page.fill("Ручне втручання", "")
+    await page.fill("Права публікації", "forbidden")
+    await page.contains("за фільтром 3")
+    await page.fill("Акаунт", "2")
+    await page.contains("за фільтром 2")
+    await page.fill("Членство", "captcha_required")
+    await page.contains("Груп за цими фільтрами немає.")
+    await page.click("Скинути фільтри")
+    await page.click("Вибрати всі групи підготовки")
+    await page.contains("Вибрано груп 13 / 13")
+    await page.click("Зняти вибір груп підготовки")
+    await page.contains("Вибрано груп 0 / 13")
+    # Меню дій замість повторюваних кнопок у кожному рядку.
+    await page.click("Дії: Recruiter 1 у Довга назва групи підготовки для перевірки верстки таблиці 00")
+    await page.contains("Потрібна CAPTCHA")
+    await page.click("Дії: Recruiter 1 у Довга назва групи підготовки для перевірки верстки таблиці 00")
+    # Оновлення вибраних груп і зупинка перевірки.
+    await page.fill_named("Вибрати Довга назва групи підготовки для перевірки верстки таблиці 00", True)
+    await page.contains("Вибрано груп 1 / 13")
+    await page.fill_named("Вибрати Довга назва групи підготовки для перевірки верстки таблиці 01", True)
+    await page.click("Оновити статуси вибраних груп (2)")
+    await page.contains("Перевірку статусів запущено: груп 2.")
+    await page.contains("Перевірено груп: 0 з 2")
+    await page.evaluate("document.querySelector('#mailing-preparation .mailing-prep-actions').scrollIntoView()")
+    await page.capture("preparation-progress")
+    await page.click("Зупинити перевірку")
+    release.set()
+    await page.contains("Перевірку зупинено")
+    state = await page.request(f"chat-mailings/profiles/{profile['id']}/preparation/refresh")
+    assert state["status"] == "stopped" and state["reads"] == 1 and state["checked"] == 0, state
+    # Усі групи: FloodWait одного акаунта не передається іншому, помилки показуються в інтерфейсі.
+    await page.click("Оновити статуси всіх груп")
+    await page.contains("Перевірку завершено")
+    await page.contains("Перевірено груп: 13 з 13")
+    state = await page.request(f"chat-mailings/profiles/{profile['id']}/preparation/refresh")
+    assert state["status"] == "finished" and state["checked"] == 13, state
+    assert {item["account_id"] for item in state["errors"]} == {2}, state["errors"]
+    assert [item["reason"] for item in state["skipped"]] == ["manual_captcha"], state["skipped"]
+    assert [call.args[0] for call in probe.await_args_list].count("0000002") == 1, probe.await_args_list
+    await page.contains(f"Помилок: {state['error_count']}")
+    await page.click(f"Помилки перевірки ({state['error_count']})")
+    await page.contains("Telegram FloodWait")
+    await page.evaluate("document.querySelector('#mailing-preparation .mailing-prep-actions').scrollIntoView()")
+    await page.capture("preparation-finished")
+    # Вузький екран: таблиця прокручується горизонтально всередині блоку, сторінка — ні.
+    await page.call("Emulation.setDeviceMetricsOverride", width=820, height=1000, deviceScaleFactor=1, mobile=False)
+    await page.wait("""(scroll => scroll && scroll.scrollWidth > scroll.clientWidth &&
+        document.documentElement.scrollWidth <= window.innerWidth)(document.querySelector('.mailing-prep-scroll'))""")
+    await page.evaluate("document.querySelector('#mailing-preparation .mailing-prep-actions').scrollIntoView()")
+    await page.capture("preparation-narrow")
+    await page.call("Emulation.clearDeviceMetricsOverride")
+    async with fixture.sessions() as db:
+        after = sorted((row.chat_id, row.revision) for row in await db.scalars(select(MailingSourceApproval)))
+        captcha = await db.get(MailingMembership, (1, groups[3]))
+    assert after == approvals, (approvals, after)
+    assert (captcha.status, captcha.reason) == ("captcha_required", "manual_captcha")
+    join.assert_not_awaited()
+    assert not await page.request("chat-mailings/runs")
+    fixture.sender.assert_not_awaited()
+
 
 async def launch_chrome(profile, client):
     debugger = profile / "DevToolsActivePort"
@@ -1679,6 +1811,8 @@ async def run(dist, fixture):
                             await socket.send(json.dumps({"id": 1000000, "method": "Browser.close"}))
                         elif "--mailing-bulk" in sys.argv:
                             await exercise_mailing_bulk(page, base, fixture, client)
+                        elif "--mailing-preparation" in sys.argv:
+                            await exercise_mailing_preparation(page, base, fixture, client)
                         elif "--mailing-language" in sys.argv:
                             await exercise_mailing_language(page, base, fixture, client)
                         elif "--mailing-stats" in sys.argv:
