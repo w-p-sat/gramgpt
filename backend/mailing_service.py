@@ -24,6 +24,7 @@ from mailing_models import (
     MailingRunAccount, MailingSlot, MailingSourceApproval,
 )
 from mailing_rules import fits_hours, respects_account_interval, respects_interval
+from mailing_schedule import spread_schedule
 from models import (
     CoordinatorRoleWorkHours, PublicationDraft, PublicationPlan, PublicationTemplate,
     RecruitingSourcePolicy, TelegramAccount, TelegramAccountAvailability, TelegramAccountChat,
@@ -414,9 +415,12 @@ async def prepare_material(db, profile, coordinator, chat_ids):
             f"{profile.revision}:{chat_id}".encode(),
         ).digest())
     campaign_positions = {chat_id: index for index, chat_id in enumerate(campaign_chats)}
-    group_languages = dict((await db.execute(select(
-        MailingGroupLanguage.chat_id, group_language_expression(),
-    ).where(MailingGroupLanguage.chat_id.in_(options.chat_ids)))).all())
+    language_rows = (await db.execute(select(
+        MailingGroupLanguage.chat_id, group_language_expression(), MailingGroupLanguage.reason,
+    ).where(MailingGroupLanguage.chat_id.in_(options.chat_ids)))).all()
+    group_languages = {chat_id: language for chat_id, language, _ in language_rows}
+    # Конкретна причина невизначеної мови: її показує симуляція замість загального «мову не визначено».
+    language_reasons = {chat_id: reason for chat_id, _, reason in language_rows}
     language_positions = {}
     language_counts = {}
     by_language = {}
@@ -456,7 +460,7 @@ async def prepare_material(db, profile, coordinator, chat_ids):
         .where(TelegramChat.telegram_chat_id.in_(chat_ids)))
     sources = {row[0].telegram_chat_id: row for row in source_rows}
     paces = {account: account_pace(options, account) for account in options.account_ids}
-    for index, (chat_id, scheduled, override) in enumerate(targets):
+    async def evaluate(index, chat_id, scheduled, override):
         chat, policy, approval, permission, excluded, category = sources.get(chat_id, (None,) * 6)
         errors = list(material_errors)
         if scheduled <= utc_now():
@@ -567,8 +571,7 @@ async def prepare_material(db, profile, coordinator, chat_ids):
             PublicationPlan.status.in_(("planned", "processing", "published", "review")),
         ).limit(1)):
             errors.append("duplicate")
-        choice_map.setdefault(chat_id, choices)
-        previews.append({"chat_id": chat_id, "title": chat.title if chat else None,
+        preview = {"chat_id": chat_id, "title": chat.title if chat else None,
                          "text": selected_text, "template_id": selected_template.id if selected_template else None,
                          "display_text": displayed, "entities": entities, "text_format": text_format,
                          "vacancy_id": vacancy_id,
@@ -577,13 +580,22 @@ async def prepare_material(db, profile, coordinator, chat_ids):
                          "library_material": {"id": chosen.id, "name": chosen.name, "format": chosen.format,
                                               "verified": chosen.verified_at is not None} if chosen else None,
                          "group_language": group_language, "material_language": publication_language,
+                         "language_reason": (language_reasons.get(chat_id) or "language_not_analyzed")
+                         if group_language == "unknown" else None,
                          "rules": policy.rules if policy else None, "eligible_account_ids": choices,
-                         "errors": errors})
-        revisions.append((chat_id, scheduled.isoformat(), approval.revision if approval else None, selected_text, text_format,
+                         "errors": errors}
+        revision = (chat_id, scheduled.isoformat(), approval.revision if approval else None, selected_text, text_format,
                           (vacancy_id, str(selected_vacancy.updated_at) if selected_vacancy
                            else (str(chosen.valid_until), str(chosen.verified_at)) if chosen else None),
                           None if selected_template is None else (selected_template.id, str(selected_template.updated_at)),
-                          media_details(media), chosen.id if chosen else None, group_language, publication_language))
+                          media_details(media), chosen.id if chosen else None, group_language, publication_language)
+        return preview, revision, choices
+
+    for index, (chat_id, scheduled, override) in enumerate(targets):
+        preview, revision, choices = await evaluate(index, chat_id, scheduled, override)
+        previews.append(preview)
+        revisions.append(revision)
+        choice_map.setdefault(chat_id, choices)
     previous = await previous_assignment(db, profile.id) if profile.id else {}
     restricted = set(await db.scalars(select(TelegramAccount.id).where(
         TelegramAccount.id.in_(options.account_ids), account_restricted(TelegramAccount.id, utc_now()),
@@ -615,6 +627,23 @@ async def prepare_material(db, profile, coordinator, chat_ids):
     for item in previews:
         item["assigned_account_id"] = assignment.get(item["chat_id"])
         item["reserve"] = reserve.get(item["chat_id"])
+    # Спільний час старту — найраніший момент публікації, а не вимога публікувати все одночасно.
+    # Групи кожного акаунта розподіляються з урахуванням інтервалів, робочих графіків і правил груп.
+    automatic = [index for index, (chat_id, _, override) in enumerate(targets)
+                 if chat_id not in options.group_schedule and not isinstance(override, ExtraMaterial)]
+    moved = await spread_schedule(db, options, targets, previews, automatic, paces, sources,
+                                  max_daily=settings["maxPostsPerGroupPerDay"])
+    if moved:
+        changed = {targets[index][0] for index in moved}
+        for index, (chat_id, scheduled, override) in enumerate(targets):
+            if chat_id not in changed:
+                continue
+            preview, revision, choices = await evaluate(index, chat_id, scheduled, override)
+            preview["assigned_account_id"] = previews[index]["assigned_account_id"]
+            preview["reserve"] = previews[index]["reserve"]
+            if preview["assigned_account_id"] is not None and preview["assigned_account_id"] not in choices:
+                preview["errors"].append("account_hours")
+            previews[index], revisions[index] = preview, revision
     active = [item for item in previews if not item["reserve"]]
     by_account = {}
     for item in sorted(active, key=lambda source: source["scheduled_at"]):
@@ -642,6 +671,9 @@ async def prepare_material(db, profile, coordinator, chat_ids):
         "media": previews[0]["media"] if len(previews) == 1 else media_details(shared_media),
         "sources": previews, "approval_token": token,
         "eligible": bool(active) and all(not item["errors"] for item in active),
+        # Межі розподілу публікацій у часі: від першої до останньої запланованої.
+        "schedule_start": min((item["scheduled_at"] for item in active), default=None),
+        "schedule_end": max((item["scheduled_at"] for item in active), default=None),
         "reserve": [{"chat_id": chat_id, "reason": reason} for chat_id, reason in reserve.items()],
     }
 

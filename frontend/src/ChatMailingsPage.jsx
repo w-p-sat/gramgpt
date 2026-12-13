@@ -5,7 +5,7 @@ import AccountPicker from './AccountPicker'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { BarChart3, Ban, CalendarClock, Hash, MessageSquare, Play, ShieldCheck, SlidersHorizontal, Users, X } from 'lucide-react'
 import { uiError } from './uk'
-import { button, primary, grid, input, root, route, json, useData, statuses, errors, dateLabel, mediaNames,
+import { button, primary, grid, input, root, route, json, useData, statuses, errors, languageReasons, dateLabel, mediaNames,
   groupLanguages, materialLanguages, materialCurrent, profileValidationError, today } from './mailingData'
 import { CatalogPicker, Field, Check, Feedback, Hours, PanePages } from './MailingControls'
 import { BulkApproval, Media, Sources } from './MailingEditor'
@@ -325,7 +325,59 @@ function FormatSelect({ value, onChange, inherited = false }) {
   </select></Field>
 }
 
-function Preview({ value, accounts, apiUrl }) {
+const detectionActive = job => ['running', 'stopping'].includes(job?.status)
+const sourceBlocks = ['source_not_approved', 'source_excluded', 'source_rejected', 'ads_forbidden']
+
+/** Одна дія: прочитати доступну історію погоджених груп і визначити їхню мову. */
+function LanguageDetection({ profileId, sources, request, perform, busy, onDone }) {
+  const [job, setJob] = useState(null)
+  const path = `${root}/profiles/${profileId}/languages/detect`
+  const running = detectionActive(job)
+  const unknown = sources.filter(source => source.reserve === 'group_language_unknown')
+  // Історію читаємо лише для погоджених груп; решта спершу потребує погодження в кроці 2.
+  const unapproved = unknown.filter(source => source.errors.some(error => sourceBlocks.includes(error)))
+  const readable = unknown.filter(source => !unapproved.includes(source))
+  const pending = readable.filter(source => source.language_reason !== 'language_no_reader')
+  const counts = Object.entries(Object.groupBy?.(readable, source => source.language_reason) ?? {})
+  useEffect(() => {
+    if (!running) return undefined
+    const timer = setInterval(async () => {
+      try {
+        const next = await request(path)
+        setJob(next)
+        if (!detectionActive(next)) onDone()
+      } catch { /* Наступна спроба оновить стан. */ }
+    }, 1500)
+    return () => clearInterval(timer)
+  }, [running, path, request, onDone])
+  if (!unknown.length && !job) return null
+  const reason = why([
+    [busy, 'Недоступно: виконується інша операція, зачекайте.'],
+    [running, 'Визначення мови вже виконується.'],
+    [!pending.length, 'Немає груп, історію яких можуть прочитати акаунти кампанії.'],
+  ])
+  function detect() {
+    if (!window.confirm(`Прочитати доступну історію груп (${pending.length}) акаунтами кампанії, які вже є їх учасниками? Без вступу до груп і без повідомлень.`)) return
+    return perform(async () => {
+      setJob(await request(path, json('POST', { confirm: true })))
+      return 'Читання історії груп розпочато.'
+    })
+  }
+  return <div className="mailing-language-detection space-y-1 text-gray-300">
+    {counts.length > 0 && <ul className="list-inside list-disc text-gray-400">
+      {counts.map(([key, items]) => <li key={key}>Мову не визначено: {languageReasons[key] ?? key} — {items.length}</li>)}
+    </ul>}
+    {unapproved.length > 0 && <p className="text-gray-400">Груп без чинного погодження: {unapproved.length}. Мову визначимо після погодження в кроці 2.</p>}
+    <ActionButton type="button" className={button} disabled={Boolean(reason)} disabledReason={reason} onClick={detect}>
+      Визначити мову з історії Telegram ({pending.length})</ActionButton>
+    {job && <p role="status">{running ? `Читання історії: ${job.checked} з ${job.total}`
+      : `Визначення мови завершено: визначено ${job.detected} з ${job.total}.`}
+      {!running && Object.keys(job.reasons ?? {}).length > 0 && ` Не визначено: ${Object.entries(job.reasons)
+        .map(([key, count]) => `${languageReasons[key] ?? key} — ${count}`).join(', ')}.`}</p>}
+  </div>
+}
+
+function Preview({ value, accounts, apiUrl, extra = null }) {
   if (!value) return null
   const reserve = value.sources?.filter(source => source.reserve) ?? []
   const blocked = value.sources?.filter(source => !source.reserve && source.errors.length) ?? []
@@ -339,7 +391,10 @@ function Preview({ value, accounts, apiUrl }) {
         {reasons.map(([reason, items]) => <li key={reason}>{errors[reason] ?? reason} — {items.length}</li>)}
       </ul>}
       {reasons.some(([reason]) => reason === 'group_language_unknown') && <p className="text-gray-400">
-        Мову цих груп не визначено. Вкажіть її в правилах групи або виберіть «Мова для груп із невизначеною мовою» в бібліотеці матеріалів.</p>}
+        Мову цих груп не визначено. Визначте її з доступної історії Telegram або виберіть «Мова для груп із невизначеною мовою» в бібліотеці матеріалів.</p>}
+      {value.schedule_start && value.schedule_end && value.schedule_start !== value.schedule_end && <p className="text-gray-400">
+        Публікації розподілено з {dateLabel(value.schedule_start)} до {dateLabel(value.schedule_end)} з урахуванням інтервалів, робочих годин і правил груп.</p>}
+      {extra}
     </div>}
     {value.missing_fields?.length > 0 && <p className="text-sm text-gray-400">Заповніть поля зі списку «Перед запуском».</p>}
     {value.scheduled_at && <p className="text-sm text-gray-400">{dateLabel(value.scheduled_at)}{value.media ? ' · З вкладенням' : ''}</p>}
@@ -353,6 +408,7 @@ function Preview({ value, accounts, apiUrl }) {
         </p>}
         {source.library_material && <small className="ml-2 text-gray-400">{source.library_material.name} · {source.library_material.id}</small>}
         {source.scheduled_at && <small className="ml-2 text-gray-400">{dateLabel(source.scheduled_at)}</small>}
+        {source.language_reason && <p className="text-gray-400">Мову групи не визначено: {languageReasons[source.language_reason] ?? source.language_reason}</p>}
         {value.sources.length > 1 && <FormattedText source={source} />}
         {value.sources.length > 1 && <AttachmentPreview media={source.media} apiUrl={apiUrl} />}
         {source.rules && <p className="whitespace-pre-wrap text-gray-400">{source.rules}</p>}
@@ -688,7 +744,8 @@ function Control({ Section, profile, dirty, request, revision, perform, chats, a
             {live ? 'Запланувати підтверджену публікацію' : 'Запланувати тестовий запуск'}
           </ActionButton>
         </div>
-        {!dirty && <Preview value={simulation} accounts={accounts} apiUrl={apiUrl} />}
+        {!dirty && <Preview value={simulation} accounts={accounts} apiUrl={apiUrl} extra={simulation?.sources && <LanguageDetection
+          profileId={profile.id} sources={simulation.sources} request={request} perform={perform} busy={busy} onDone={simulate} />} />}
         {!dirty && live && simulation?.eligible && <div className="space-y-2">
           <Check label="Підтверджую цей матеріал, групи й час публікації" checked={confirmed} onChange={setConfirmed} />
           <Check label="Підтверджую, що вибрані акаунти належать справжнім рекрутерам" checked={recruiters} onChange={setRecruiters} />

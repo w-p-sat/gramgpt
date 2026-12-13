@@ -120,6 +120,11 @@ async def init_db():
                     await connection.exec_driver_sql(
                         f"ALTER TABLE mailing_source_approvals ADD COLUMN {name} BOOLEAN NOT NULL DEFAULT 0"
                     )
+        languages = await connection.exec_driver_sql("PRAGMA table_info(mailing_group_languages)")
+        language_fields = {row[1] for row in languages}
+        for name in ("method", "reason"):
+            if language_fields and name not in language_fields:
+                await connection.exec_driver_sql(f"ALTER TABLE mailing_group_languages ADD COLUMN {name} VARCHAR")
         slots = await connection.exec_driver_sql("PRAGMA table_info(mailing_slots)")
         slot_fields = {row[1] for row in slots}
         if slot_fields and "text_format" not in slot_fields:

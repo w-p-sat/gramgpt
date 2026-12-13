@@ -98,6 +98,16 @@ export const statuses = {
   planned: 'Заплановано', processing: 'В обробці', published: 'Опубліковано', simulated: 'Симуляцію виконано',
   cancelled: 'Скасовано', failed: 'Помилка', review: 'Потребує звірки',
 }
+// Чому мову групи не визначено: показується в симуляції для кожної групи.
+export const languageReasons = {
+  language_not_analyzed: 'історію групи ще не прочитано',
+  language_few_messages: 'у доступній історії замало текстових повідомлень',
+  language_no_reader: 'жоден акаунт кампанії не є учасником групи з правом читання',
+  language_flood_wait: 'Telegram тимчасово обмежив читання акаунтом (FloodWait)',
+  language_account_restricted: 'акаунт для читання обмежено',
+  language_account_unauthorized: 'акаунт для читання не авторизовано',
+  language_unavailable: 'група недоступна для читання',
+}
 export const errors = {
   group_language_unknown: 'Потребує перевірки: мову групи не визначено',
   material_language_unavailable: 'Потребує перевірки: бракує матеріалів потрібною мовою для вибраного режиму',

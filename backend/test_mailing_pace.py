@@ -4,7 +4,7 @@
 """
 import asyncio
 import unittest
-from datetime import timedelta
+from datetime import datetime, timedelta
 from uuid import uuid4
 
 from sqlalchemy import select, update
@@ -151,11 +151,19 @@ class MailingPaceTests(unittest.IsolatedAsyncioTestCase):
                 with self.subTest(gap=gap):
                     _, preview, sources = await self.simulate(
                         client, chat_ids=[A, B], scheduled_at=first.isoformat(), account_min_interval_seconds=0,
-                        group_schedule={str(B): (first + gap).isoformat()},
+                        group_schedule={str(A): first.isoformat(), str(B): (first + gap).isoformat()},
                         account_pace={"2": {"interval_seconds": {"minutes": 5}}},
                     )
                     self.assertEqual(preview["eligible"], eligible, preview)
                     self.assertEqual("account_minimum_interval" in sources[B]["errors"], not eligible)
+            # Спільний час старту: друга група акаунта отримує час із власним інтервалом акаунта.
+            _, preview, sources = await self.simulate(
+                client, chat_ids=[A, B], scheduled_at=first.isoformat(), account_min_interval_seconds=0,
+                account_pace={"2": {"interval_seconds": {"minutes": 5}}},
+            )
+            self.assertTrue(preview["eligible"], preview)
+            times = sorted(datetime.fromisoformat(sources[chat]["scheduled_at"]) for chat in (A, B))
+            self.assertEqual(times, [first, first + timedelta(minutes=5)])
             self.sender.assert_not_awaited()
 
     async def test_coordinator_and_daily_limit_use_account_pace_from_run_snapshot(self):

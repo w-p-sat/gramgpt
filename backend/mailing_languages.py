@@ -4,7 +4,7 @@ import re
 from collections import Counter
 from typing import Literal
 
-from sqlalchemy import case, func, select
+from sqlalchemy import case, func, or_, select
 
 from mailing_models import MailingGroupLanguage
 from parser_models import ParserMessage, ParserRunMessage
@@ -61,11 +61,24 @@ def material_language(choice, text, media_id=None):
 
 
 def group_language_expression():
+    # Результат парсера діє, поки є дозвіл на читання; результат з історії погодженої групи — завжди.
     return func.coalesce(
         MailingGroupLanguage.manual,
-        case((allowed_source(MailingGroupLanguage.chat_id), MailingGroupLanguage.detected)),
+        case((or_(allowed_source(MailingGroupLanguage.chat_id), MailingGroupLanguage.method == "telegram_history"),
+              MailingGroupLanguage.detected)),
         "unknown",
     )
+
+
+def vote_language(texts):
+    """Мова групи за повідомленнями: (мова, кількість повідомлень із визначеною мовою)."""
+    votes = Counter(detect_language(text) for text in texts)
+    votes.pop("unknown", None)
+    samples = votes.total()
+    if samples < 2:
+        return "unknown", samples
+    language, count = votes.most_common(1)[0]
+    return (language if count / samples >= .75 else "mixed"), samples
 
 
 async def analyze_group(db, chat_id):
@@ -76,10 +89,4 @@ async def analyze_group(db, chat_id):
     texts = await db.scalars(select(func.substr(ParserMessage.content, 1, 1500)).where(
         ParserMessage.chat_id == chat_id, allowed_source(ParserMessage.chat_id), live_result,
     ).order_by(ParserMessage.published_at.desc(), ParserMessage.id.desc()).limit(100))
-    votes = Counter(detect_language(text) for text in texts)
-    votes.pop("unknown", None)
-    samples = votes.total()
-    if samples < 2:
-        return "unknown", samples
-    language, count = votes.most_common(1)[0]
-    return (language if count / samples >= .75 else "mixed"), samples
+    return vote_language(texts)

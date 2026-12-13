@@ -1707,20 +1707,12 @@ async def exercise_restart_copy(page, base, fixture):
         return result, reserve
 
     approved = 0
-    simulation, reserve = await simulate("робочі мови груп")
-    if reserve.get("group_language_unknown"):
-        await page.contains("Мову цих груп не визначено.")
-        # Лише на копії: оператор явно вибирає мову для груп, мову яких не визначено.
-        await page.fill("Мова для груп із невизначеною мовою", "uk")
-        await page.wait(f"""fetch('/api/chat-mailings/profiles/{profile_id}').then(r => r.json()).then(row =>
-            row.unknown_group_language === 'uk')""")
-        await page.wait("document.body.innerText.includes('Симулюйте кампанію')")
-        simulation, reserve = await simulate("невизначені групи → українська")
-    if not simulation["eligible"] and reserve.get("source_not_approved"):
+    simulation, reserve = await simulate("робочі дані")
+    query = "&".join(f"chat_ids={chat_id}" for chat_id in options["chat_ids"])
+    summary = await page.request(f"chat-mailings/sources/approval-summary?{query}")
+    assert summary["total"] == len(options["chat_ids"]), summary
+    if summary["pending"]:
         # Лише на тимчасовій копії: оператор однією дією підтверджує правила всіх вибраних груп кампанії.
-        query = "&".join(f"chat_ids={chat_id}" for chat_id in options["chat_ids"])
-        summary = await page.request(f"chat-mailings/sources/approval-summary?{query}")
-        assert summary["total"] == len(options["chat_ids"]) and summary["pending"], summary
         await page.contains(f"Погоджено — {summary['approved']} з {summary['total']}. Очікують погодження — {summary['pending']}.")
         label = f"Погодити вибрані групи ({summary['pending']})"
         reason = await page.evaluate(f"""[...document.querySelectorAll('button')].find(button =>
@@ -1734,12 +1726,59 @@ async def exercise_restart_copy(page, base, fixture):
         approved = summary["pending"]
         print(f"RE:START: одним підтвердженням погоджено груп {summary['pending']}, не погоджено {after['blocked']}", flush=True)
         simulation, reserve = await simulate("групи погоджено однією дією на копії")
+    if reserve.get("group_language_unknown"):
+        # Мова визначається з доступної історії Telegram (підмінний клієнт), без ручного вибору мови.
+        from unittest.mock import AsyncMock, patch
+        await page.contains("Мову цих груп не визначено.")
+        samples = {"uk": ["Шукаємо працівників на склад, робота щодня", "Пропонуємо роботу, графік зручний",
+                          "Доброго дня, потрібно працівників також на завтра"],
+                   "ru": ["Ищем работников на склад, работа ежедневно", "Предлагаем работу, график удобный",
+                          "Требуется сотрудников, зарплата каждую неделю"]}
+
+        async def history(phone, chat_id):
+            return ["ok"] if chat_id % 5 == 4 else samples["uk" if chat_id % 2 else "ru"]
+
+        read = fixture.enterContext(patch("mailing_group_language.read_group_texts", AsyncMock(side_effect=history)))
+        fixture.enterContext(patch("mailing_group_language.READ_PAUSE", 0.01))
+        blocks = {"source_not_approved", "source_excluded", "source_rejected", "ads_forbidden"}
+        readable = [item for item in simulation["sources"] if item.get("reserve") == "group_language_unknown"
+                    and not blocks.intersection(item["errors"]) and item["language_reason"] != "language_no_reader"]
+        await page.click(f"Визначити мову з історії Telegram ({len(readable)})")
+        job = await page.wait(f"""fetch('/api/chat-mailings/profiles/{profile_id}/languages/detect').then(r => r.json())
+            .then(job => job.status === 'finished' ? job : null)""")
+        assert job["checked"] == len(readable) and read.await_count == len(readable), (job, read.await_count)
+        assert len({call.args[1] for call in read.await_args_list}) == len(readable)
+        print(f"RE:START: мову визначено з історії для {job['detected']} з {job['total']} груп, "
+              f"причини {job['reasons']}", flush=True)
+        await page.contains("Визначити мову з історії Telegram (")
+        simulation, reserve = await simulate("мову визначено з історії Telegram")
+        assert options["unknown_group_language"] == "reserve"
+    blocking = Counter(error for item in simulation["sources"] if not item.get("reserve") for error in item["errors"])
+    assert "account_minimum_interval" not in blocking, blocking
+    if simulation.get("schedule_start") != simulation.get("schedule_end"):
+        await page.contains("Публікації розподілено з ")
     if simulation["eligible"]:
         await page.click("Запланувати тестовий запуск")
         await page.contains("Запуск додано до спільного календаря.")
         runs = await page.request(f"chat-mailings/runs?profile_id={profile_id}")
         assert runs and runs[0]["dry_run"] is True, runs
         print(f"RE:START: тестовий запуск №{runs[0]['id']} без надсилання, цілей {runs[0]['total']}", flush=True)
+        with closing(sqlite3.connect(fixture.db_path)) as db:
+            rows = db.execute("""SELECT a.account_id, p.scheduled_at FROM mailing_slots s
+                JOIN publication_plans p ON p.id = s.plan_id
+                JOIN mailing_assignments a ON a.run_id = s.run_id AND a.chat_id = p.chat_id
+                WHERE s.run_id = ? ORDER BY a.account_id, p.scheduled_at""", (runs[0]["id"],)).fetchall()
+        gap = timedelta(seconds=options.get("account_min_interval_seconds") or options["account_min_interval_minutes"] * 60)
+        by_account = {}
+        for account_id, at in rows:
+            by_account.setdefault(account_id, []).append(datetime.fromisoformat(at))
+        for times in by_account.values():
+            assert all(later - earlier >= gap for earlier, later in zip(times, times[1:])), times
+        start_at = datetime.fromisoformat(simulation["schedule_start"]).replace(tzinfo=None)
+        assert min(time for times in by_account.values() for time in times) >= start_at
+        print(f"RE:START: плани {len(rows)} для акаунтів {len(by_account)}, найбільше на акаунт "
+              f"{max(len(times) for times in by_account.values())}, з {simulation['schedule_start']} "
+              f"до {simulation['schedule_end']}, інтервал акаунта не менше {gap}", flush=True)
     else:
         reason = await page.evaluate("""[...document.querySelectorAll('button')].find(button =>
             button.innerText.trim() === 'Запланувати тестовий запуск')?.dataset.disabledReason""")
@@ -2091,7 +2130,18 @@ async def run(dist, fixture):
         if restart_copy:
             from backup_sqlite import copy_database
             copy_database(Path(__file__).resolve().parents[1] / "data" / "gramgpt.db", fixture.db_path)
+            # Штатна міграція застосунку на копії робочої бази (із резервною копією через Backup API поруч).
+            import database
+            from unittest.mock import patch as patch_engine
+            from sqlalchemy.ext.asyncio import create_async_engine
+            copy_engine = create_async_engine(f"sqlite+aiosqlite:///{fixture.db_path.as_posix()}")
+            with patch_engine.object(database, "engine", copy_engine):
+                await database.init_db()
+            await copy_engine.dispose()
             with closing(sqlite3.connect(fixture.db_path)) as db, db:
+                columns = {row[1] for row in db.execute("PRAGMA table_info(mailing_group_languages)")}
+                assert {"method", "reason"} <= columns, columns
+                assert db.execute("PRAGMA quick_check").fetchone()[0] == "ok"
                 db.execute("UPDATE automation_control SET enabled=0 WHERE id=1 AND emergency_stopped=0")
                 db.execute("DELETE FROM coordinator_dispatch_lease")
                 db.execute("INSERT INTO coordinator_control(id,pause_reason,paused_until) VALUES(1,'manual',NULL) "

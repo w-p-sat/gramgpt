@@ -135,6 +135,10 @@ class MailingGroupLanguage(Base):
     manual: Mapped[str | None]
     samples: Mapped[int] = mapped_column(default=0)
     analyzed_at: Mapped[datetime | None]
+    # Джерело визначення: parser (результати парсера) або telegram_history (доступна історія групи).
+    method: Mapped[str | None]
+    # Причина, з якої мову не визначено (language_few_messages, language_no_reader, ...).
+    reason: Mapped[str | None]
 
 
 class MailingPublicationLanguage(Base):

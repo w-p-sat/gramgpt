@@ -24,6 +24,7 @@ from mailing_rules import exclude_mailing_sources, finish_mailing_runs
 from mailing_groups import set_category
 from mailing_library import review_verifications, sync_library_vacancies
 from mailing_approvals import add_approval_routes
+from mailing_group_language import add_language_routes
 from mailing_preparation import CAMPAIGN_LIMIT, add_preparation_routes, source_reasons
 from mailing_stats import add_stats_routes
 from mailing_service import (
@@ -775,15 +776,20 @@ def mailing_router(get_db):
             await write_transaction(db)
             pending = list(await db.scalars(select(TelegramChat.telegram_chat_id).outerjoin(MailingGroupLanguage).where(
                 TelegramChat.telegram_chat_id.in_(options.chat_ids), allowed_source(TelegramChat.telegram_chat_id),
-                MailingGroupLanguage.manual.is_(None), MailingGroupLanguage.analyzed_at.is_(None),
+                MailingGroupLanguage.manual.is_(None),
+                or_(MailingGroupLanguage.analyzed_at.is_(None), MailingGroupLanguage.detected == "unknown"),
             )))
             reasons = await source_reasons(db, pending)
             for chat_id in pending:
                 if reasons[chat_id] is None:
                     language = await db.get(MailingGroupLanguage, chat_id) or MailingGroupLanguage(chat_id=chat_id)
-                    language.detected, language.samples = await analyze_group(db, chat_id)
-                    language.analyzed_at = utc_now()
-                    db.add(language)
+                    detected, samples = await analyze_group(db, chat_id)
+                    # Нові дані парсера уточнюють невизначену мову; невдала спроба не стирає причину з історії.
+                    if detected != "unknown" or language.analyzed_at is None:
+                        language.detected, language.samples, language.method = detected, samples, "parser"
+                        language.reason = None if detected != "unknown" else "language_few_messages"
+                        language.analyzed_at = utc_now()
+                        db.add(language)
             await db.commit()
         return await prepare_material(db, row, account_coordinator, row.options["chat_ids"])
 
@@ -1073,4 +1079,5 @@ def mailing_router(get_db):
 
     add_preparation_routes(router, DB, required=required, save_profile=save_profile, profile_data=profile_data)
     add_approval_routes(router, DB)
+    add_language_routes(router, DB, required=required)
     return add_stats_routes(router, DB)

@@ -412,13 +412,22 @@ class MailingAPITests(unittest.IsolatedAsyncioTestCase):
                        "scheduled_at": first.isoformat()}
             for gap, eligible in ((4, False), (5, True)):
                 with self.subTest(gap=gap):
+                    # Обидва моменти задані явно: конфлікт інтервалу акаунта лишається перешкодою.
                     second = first + timedelta(minutes=gap)
-                    profile = await self.profile(client, **options, group_schedule={str(other_chat): second.isoformat()})
+                    profile = await self.profile(client, **options, group_schedule={
+                        str(CHAT): first.isoformat(), str(other_chat): second.isoformat()})
                     preview = await self.request(client, "POST", f"/profiles/{profile['id']}/simulate")
                     self.assertEqual(preview["eligible"], eligible, preview)
                     target = next(item for item in preview["sources"] if item["chat_id"] == other_chat)
                     self.assertEqual(target["assigned_account_id"], 2)
                     self.assertEqual("account_minimum_interval" in target["errors"], not eligible)
+            # Група без власного часу переноситься після явно запланованої з дотриманням інтервалу акаунта.
+            second = first + timedelta(minutes=4)
+            profile = await self.profile(client, **options, group_schedule={str(other_chat): second.isoformat()})
+            preview = await self.request(client, "POST", f"/profiles/{profile['id']}/simulate")
+            self.assertTrue(preview["eligible"], preview)
+            times = {item["chat_id"]: datetime.fromisoformat(item["scheduled_at"]) for item in preview["sources"]}
+            self.assertEqual(times, {other_chat: second, CHAT: second + timedelta(minutes=5)})
             for mode, numbers in (("ordered", (1, 2)), ("ab", (3, 4))):
                 materials = [{"id": f"{number:032x}", "name": f"Варіант {number}", "text": f"Текст {number}"}
                              for number in numbers]
@@ -526,11 +535,16 @@ class MailingAPITests(unittest.IsolatedAsyncioTestCase):
             await self.request(client, "POST", "/profiles", 422, json=self.profile_body(
                 **common, extra_materials=[{**material, "vacancy_id": self.vacancy}],
             ))
-            conflicting = await self.profile(client, **common, extra_materials=[
-                {**material, "scheduled_at": (first + timedelta(minutes=1)).isoformat()},
-            ])
+            near = first + timedelta(minutes=1)
+            conflicting = await self.profile(client, **common, group_schedule={str(CHAT): first.isoformat()},
+                                             extra_materials=[{**material, "scheduled_at": near.isoformat()}])
             preview = await self.request(client, "POST", f"/profiles/{conflicting['id']}/simulate")
             self.assertIn("minimum_interval", preview["sources"][1]["errors"])
+            # Основна публікація без власного часу переноситься з дотриманням інтервалу групи.
+            shifted = await self.profile(client, **common, extra_materials=[{**material, "scheduled_at": near.isoformat()}])
+            preview = await self.request(client, "POST", f"/profiles/{shifted['id']}/simulate")
+            self.assertTrue(preview["eligible"], preview)
+            self.assertEqual(datetime.fromisoformat(preview["sources"][0]["scheduled_at"]), near + timedelta(minutes=60))
             profile = await self.profile(client, **common, extra_materials=[material])
             draft_preview = await self.request(client, "POST", "/preview", params={"chat_id": CHAT},
                                                json=self.profile_body(**common, extra_materials=[material]))
@@ -747,9 +761,19 @@ class MailingAPITests(unittest.IsolatedAsyncioTestCase):
 
             _, run = await self.live(client, task_concurrency=1)
             at = self.aware_now() + timedelta(minutes=120)
-            profile = await self.profile(client, scheduled_at=at.isoformat(), min_interval_minutes=180)
+            profile = await self.profile(client, scheduled_at=at.isoformat(), min_interval_minutes=180,
+                                         group_schedule={str(CHAT): at.isoformat()})
             preview = await self.request(client, "POST", f"/profiles/{profile['id']}/simulate")
             self.assertIn("minimum_interval", preview["sources"][0]["errors"])
+            # Без власного часу групи публікація переноситься, а інтервал групи не послаблюється.
+            profile = await self.profile(client, scheduled_at=at.isoformat(), min_interval_minutes=180)
+            preview = await self.request(client, "POST", f"/profiles/{profile['id']}/simulate")
+            self.assertNotIn("minimum_interval", preview["sources"][0]["errors"])
+            async with self.sessions() as db:
+                existing = await db.scalar(select(PublicationPlan.scheduled_at).join(MailingSlot).where(
+                    MailingSlot.run_id == run["id"]))
+            moved = datetime.fromisoformat(preview["sources"][0]["scheduled_at"]).replace(tzinfo=None)
+            self.assertGreaterEqual(moved - existing, timedelta(minutes=180))
             async with self.sessions() as db:
                 plan_id = await db.scalar(select(MailingSlot.plan_id).where(MailingSlot.run_id == run["id"]))
                 now = self.aware_now().replace(tzinfo=None)
