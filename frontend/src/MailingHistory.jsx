@@ -84,7 +84,7 @@ export function AccountJournal({ runId, request, revision, perform }) {
   const accounts = useMemo(() => (result.data ?? []).map(account => {
     const accountMatch = !term || String(account.name ?? '').toLocaleLowerCase('uk').includes(term)
     const rows = account.rows.filter(row => rowMatches(row, filter) && (accountMatch
-      || [row.title, row.username, row.chat_id].some(value => String(value ?? '').toLocaleLowerCase('uk').includes(term))))
+      || [row.title, row.topic_title, row.username, row.chat_id].some(value => String(value ?? '').toLocaleLowerCase('uk').includes(term))))
     return { ...account, visible: rows }
   }).filter(account => account.visible.length || (filter === 'all' && !term)), [result.data, term, filter])
   const key = account => String(account.account_id ?? 'none')
@@ -124,6 +124,7 @@ export function AccountJournal({ runId, request, revision, perform }) {
           <tbody>{account.visible.map(row => <tr key={row.plan_id} className="border-t border-white/10" data-plan-id={row.plan_id}>
             <td className="p-2">{row.group_link ? <a className="text-[#a3ff12] hover:underline" href={row.group_link} target="_blank" rel="noreferrer">
               {row.title ?? row.chat_id}</a> : (row.title ?? row.chat_id)}
+              {row.topic_id && <span className="text-gray-300" data-topic-id={row.topic_id}> › {row.topic_title ?? `гілка #${row.topic_id}`}</span>}
               <small className="block text-gray-500">{row.username ? `@${row.username}` : `ID ${row.chat_id}`}</small></td>
             <td className="p-2">{row.material ?? '—'}</td>
             <td className="whitespace-nowrap p-2">{dateLabel(row.scheduled_at)}</td>

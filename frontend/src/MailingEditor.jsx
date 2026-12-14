@@ -1,7 +1,7 @@
 import { why } from './uiState'
 import ActionButton, { ActionForm } from './ActionButton'
 import { useCallback, useRef, useState } from 'react'
-import { button, primary, grid, input, root, route, json, useData, mediaNames, groupLanguages, dateLabel } from './mailingData'
+import { button, primary, grid, input, root, route, json, useData, mediaNames, groupLanguages, dateLabel, errors } from './mailingData'
 import { CatalogPicker, Field, Check, Feedback, Hours, PanePages } from './MailingControls'
 
 const mediaRights = { photo: 'can_send_photos', video: 'can_send_videos', document: 'can_send_docs', sticker: 'can_send_stickers' }
@@ -88,6 +88,35 @@ function SourceLanguage({ chatId, request, revision, perform, busy }) {
   </div>
 }
 
+const topicKinds = { job: 'вакансії', excluded: 'не за темою', other: 'інша тема' }
+
+/** Гілка форумної групи для вакансій: система пропонує, оператор підтверджує. Звичайні групи панелі не мають. */
+function SourceTopic({ chatId, request, revision, perform, busy }) {
+  const path = `${root}/sources/${chatId}/topic`
+  const result = useData(request, path, revision)
+  const data = result.data
+  if (!data?.forum) return null
+  const save = topic_id => perform(async () => {
+    await request(path, json('PUT', { topic_id }))
+    return topic_id ? 'Гілку для вакансій підтверджено.' : 'Підтвердження гілки скасовано.'
+  })
+  const suggested = data.topics.find(topic => topic.id === data.suggested)
+  return <div className="space-y-2 border-t border-white/10 pt-2" data-forum-topics={chatId}>
+    <Feedback result={result} />
+    <p className="text-sm">Форумна група · гілок {data.topics.length}{data.observed_at && <> · Перелік отримано {dateLabel(data.observed_at)}</>}</p>
+    {data.reason && <p className="text-sm text-amber-300">{errors[data.reason] ?? data.reason}</p>}
+    {suggested && data.confirmed !== suggested.id && <p className="text-sm text-gray-300">
+      Пропозиція: «{suggested.title}» (ID {suggested.id}). Назва гілки не є дозволом на публікацію — звірте з правилами групи.</p>}
+    <Field label="Гілка для вакансій"><select className={input} value={data.confirmed ?? ''} disabled={busy}
+      onChange={event => save(event.target.value ? Number(event.target.value) : null)}>
+      <option value="">Не підтверджено — група в резерві</option>
+      {data.topics.filter(topic => !topic.hidden).map(topic => <option key={topic.id} value={topic.id}
+        disabled={topic.closed || topic.kind === 'excluded'}>
+        {topic.title} · ID {topic.id} · {topicKinds[topic.kind]}{topic.closed ? ' · закрита' : ''}</option>)}
+    </select></Field>
+  </div>
+}
+
 function SourceDetails({ chat, request, revision, perform, accountIds, mediaKind, busy }) {
   const result = useData(request, groupType(chat) ? `${root}/sources/${chat.telegram_chat_id}/approval` : null, revision)
   const policyResult = useData(request, groupType(chat) ? route('publication-sources', { chat_id: chat.telegram_chat_id }) : null, revision)
@@ -112,6 +141,8 @@ function SourceDetails({ chat, request, revision, perform, accountIds, mediaKind
       {result.data && policyResult.data && <ApprovalForm key={JSON.stringify([result.data, policy])} chat={chat} approval={result.data}
         policy={policy} request={request} perform={perform} />}
       {result.data?.current && <SourceLanguage chatId={chat.telegram_chat_id} request={request}
+        revision={revision} perform={perform} busy={busy} />}
+      {result.data?.current && <SourceTopic chatId={chat.telegram_chat_id} request={request}
         revision={revision} perform={perform} busy={busy} />}
     </>}
   </div>

@@ -332,7 +332,7 @@ function AccountRoleOptions() {
 
 const availabilityLabels = {
   unknown: 'Ще не перевірено',
-  available: 'Доступний',
+  available: 'Сесія активна',
   unauthorized: 'Авторизацію втрачено',
   unavailable: 'Тимчасово недоступний',
 }

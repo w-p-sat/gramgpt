@@ -19,11 +19,11 @@ from telethon.tl.types import Channel, ChatPhotoEmpty, DocumentAttributeSticker
 import database
 import test_classification_queue_api as fixtures
 from backup_sqlite import restore
-from mailing_models import MailingProfile, MailingPublicationMaterial, MailingRun, MailingSlot, MailingSourceApproval
+from mailing_models import MailingGroupCategory, MailingProfile, MailingPublicationMaterial, MailingRun, MailingSlot, MailingSourceApproval
 from mailing_rules import MailingMaterialError, mailing_task_capacity
 from models import (
     Candidate, CandidateInquiry, CoordinatorTask, PublicationDraft, PublicationPlan,
-    TelegramAccount, TelegramAccountChat, TelegramChat, TelegramSourcePermission,
+    TelegramAccount, TelegramAccountChat, TelegramChat, TelegramChatTopic, TelegramSourcePermission,
 )
 from publication_plans_api import publication_day_bounds
 from parser_models import ParserMessage, ParserProfile, ParserRun, ParserRunMessage
@@ -1145,6 +1145,93 @@ class MailingAPITests(unittest.IsolatedAsyncioTestCase):
             await self.request(client, "POST", "/coordinator/emergency-stop", base="/api")
         async with self.engine.begin() as db:
             await db.run_sync(database.Base.metadata.drop_all)
+
+    async def forum(self, topics):
+        async with self.sessions() as db:
+            await db.execute(update(TelegramChat).where(TelegramChat.telegram_chat_id == CHAT).values(forum=True))
+            now = self.aware_now().replace(tzinfo=None)
+            db.add_all(TelegramChatTopic(chat_id=CHAT, topic_id=topic_id, title=title, closed=closed, observed_at=now)
+                       for topic_id, title, closed in topics)
+            await db.commit()
+
+    async def reasons(self, client, profile):
+        result = await self.request(client, "POST", f"/profiles/{profile['id']}/simulate")
+        return result, result["sources"][0]["errors"]
+
+    async def test_forum_group_publishes_only_to_confirmed_job_topic(self):
+        async with self.backend() as (client, _):
+            await self.seed(client)
+            await self.forum([])
+            profile = await self.profile(client, enabled=True, dry_run=False)
+            result, errors = await self.reasons(client, profile)
+            self.assertFalse(result["eligible"])
+            self.assertIn("forum_topics_unknown", errors)
+            await self.forum([(1, "General", False), (5, "Знайомства", False), (7, "Вакансії", False),
+                              (9, "Spam", False), (11, "Продаж авто", False)])
+            self.assertIn("forum_topic_unconfirmed", (await self.reasons(client, profile))[1])
+            path = f"/sources/{CHAT}/topic"
+            data = await self.request(client, "GET", path)
+            self.assertTrue(data["forum"])
+            self.assertEqual((data["suggested"], data["confirmed"], data["reason"]), (7, None, "forum_topic_unconfirmed"))
+            self.assertEqual({item["id"]: item["kind"] for item in data["topics"]},
+                             {1: "other", 5: "excluded", 7: "job", 9: "excluded", 11: "excluded"})
+            for unsuitable in (5, 9, 11, 404):
+                await self.request(client, "PUT", path, 422, json={"topic_id": unsuitable})
+            confirmed = await self.request(client, "PUT", path, json={"topic_id": 7})
+            self.assertEqual((confirmed["confirmed"], confirmed["reason"]), (7, None))
+            self.sender.assert_not_awaited()
+            self.sender.side_effect = None
+            self.sender.return_value = 77
+            _, run = await self.live(client)
+            await self.request(client, "POST", "/coordinator/start", base="/api")
+            await self.await_state(client, run, "published")
+            self.assertEqual(self.sender.await_args.kwargs.get("topic_id"), 7)
+            journal = await self.request(client, "GET", f"/runs/{run['id']}/journal")
+            row = journal[0]["rows"][0]
+            self.assertEqual((row["title"], row["topic_id"], row["topic_title"]), (f"Fixture {CHAT}", 7, "Вакансії"))
+            await self.request(client, "POST", "/coordinator/emergency-stop", base="/api")
+
+    async def test_forum_without_single_open_job_topic_stays_in_reserve(self):
+        async with self.backend() as (client, _):
+            await self.seed(client)
+            await self.forum([(1, "General", False), (3, "Робота", False), (4, "Job offers", False)])
+            profile = await self.profile(client)
+            self.assertIn("forum_topic_ambiguous", (await self.reasons(client, profile))[1])
+            async with self.sessions() as db:
+                await db.execute(update(TelegramChatTopic).where(TelegramChatTopic.topic_id == 4).values(title="Знайомства"))
+                await db.execute(update(TelegramChatTopic).where(TelegramChatTopic.topic_id == 3).values(closed=True))
+                await db.commit()
+            self.assertIn("forum_topic_closed", (await self.reasons(client, profile))[1])
+            await self.request(client, "PUT", f"/sources/{CHAT}/topic", 422, json={"topic_id": 3})
+            async with self.sessions() as db:
+                await db.execute(update(TelegramChatTopic).where(TelegramChatTopic.topic_id == 3).values(title="Флуд"))
+                await db.commit()
+            self.assertIn("forum_topic_missing", (await self.reasons(client, profile))[1])
+            # Звичайна група (не форум) гілки не потребує й панелі гілок не має.
+            async with self.sessions() as db:
+                await db.execute(update(TelegramChat).values(forum=False))
+                await db.commit()
+            self.assertTrue((await self.reasons(client, profile))[0]["eligible"])
+            self.assertIsNone((await self.request(client, "GET", f"/sources/{CHAT}/topic"))["reason"])
+            self.sender.assert_not_awaited()
+
+    async def test_closed_topic_during_publication_keeps_group_and_blocks_next_runs(self):
+        async with self.backend() as (client, _):
+            await self.seed(client)
+            await self.forum([(1, "General", False), (7, "Praca", False)])
+            await self.request(client, "PUT", f"/sources/{CHAT}/topic", json={"topic_id": 7})
+            self.sender.side_effect = PublicationNotSent("Forum topic is closed", source_reason="forum_topic_closed")
+            profile, run = await self.live(client)
+            await self.request(client, "POST", "/coordinator/start", base="/api")
+            await self.await_state(client, run, "failed")
+            await self.request(client, "POST", "/coordinator/emergency-stop", base="/api")
+            async with self.sessions() as db:
+                slot = await db.scalar(select(MailingSlot).where(MailingSlot.run_id == run["id"]))
+                self.assertEqual((slot.failure_reason, slot.topic_id), ("forum_topic_closed", 7))
+                self.assertIsNone(await db.get(MailingGroupCategory, CHAT))
+                self.assertTrue((await db.get(TelegramChatTopic, (CHAT, 7))).closed)
+            self.assertIn("forum_topic_closed", (await self.reasons(client, profile))[1])
+            self.sender.assert_awaited_once()
 
     async def test_additive_migration_uses_backup_and_is_repeatable(self):
         async with self.backend(automation_on=False) as (client, _):

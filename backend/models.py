@@ -270,6 +270,8 @@ class TelegramAccountAntispam(Base):
     # FloodWait, отриманий під час перевірки; операція, під час якої виявлено поточний стан.
     flood_until: Mapped[datetime | None] = mapped_column(DateTime)
     operation: Mapped[str | None] = mapped_column(String(32))
+    # Текст останньої відповіді @SpamBot (для перевірки оператором; не містить секретів сесії).
+    reply_text: Mapped[str | None] = mapped_column(String(1000))
 
 
 class TelegramAccountAntispamEvent(Base):
@@ -342,6 +344,22 @@ class TelegramChat(Base):
     title: Mapped[str] = mapped_column(String)
     username: Mapped[str | None] = mapped_column(String)
     chat_type: Mapped[str] = mapped_column(String)
+    observed_at: Mapped[datetime] = mapped_column(DateTime)
+    # Форумна супергрупа з тематичними гілками (Topics). None — ще не перевірено.
+    forum: Mapped[bool | None] = mapped_column(Boolean)
+
+
+class TelegramChatTopic(Base):
+    """Тематична гілка форумної групи, прочитана з Telegram (GetForumTopics)."""
+
+    __tablename__ = "telegram_chat_topics"
+
+    chat_id: Mapped[int] = mapped_column(ForeignKey("telegram_chats.telegram_chat_id", ondelete="CASCADE"),
+                                         primary_key=True)
+    topic_id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    title: Mapped[str] = mapped_column(String(128))
+    closed: Mapped[bool] = mapped_column(Boolean, default=False)
+    hidden: Mapped[bool] = mapped_column(Boolean, default=False)
     observed_at: Mapped[datetime] = mapped_column(DateTime)
 
 

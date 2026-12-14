@@ -12,7 +12,8 @@ from telethon import TelegramClient
 from telethon.utils import get_display_name, get_peer_id
 from telethon.errors import FloodWaitError, SessionPasswordNeededError, UnauthorizedError
 from telethon.tl.types import Channel, Chat, DocumentAttributeSticker, InputStickerSetEmpty, MessageEmpty, User
-from telethon.tl.functions.messages import GetDiscussionMessageRequest
+from telethon.tl.functions.messages import GetDiscussionMessageRequest, GetForumTopicsByIDRequest
+from telethon.tl.types import ForumTopic
 
 from config import TELEGRAM_API_ID, TELEGRAM_API_HASH
 from mailing_formats import MEDIA_RIGHTS, format_mailing_text
@@ -407,9 +408,33 @@ def rights_loss_reason(entity, dialog):
     return "access_lost"
 
 
+async def forum_reply_to(client, entity, dialog, topic_id):
+    """Адресація публікації у форумній групі: ID підтвердженої гілки (None — гілка «General»).
+
+    Без підтвердженої гілки, у видалену або закриту гілку нічого не надсилається; закриття й права
+    адміністраторів не обходяться.
+    """
+    forum = isinstance(entity, Channel) and bool(getattr(entity, "forum", False))
+    if not forum:
+        if topic_id is not None:
+            # Група перестала бути форумом: підтверджена гілка більше не діє, потрібна повторна перевірка.
+            raise PublicationNotSent("Forum topic is unavailable", source_reason="forum_topic_missing")
+        return None
+    if topic_id is None:
+        raise PublicationNotSent("Forum topic is not confirmed", source_reason="forum_topic_required")
+    result = await client(GetForumTopicsByIDRequest(peer=entity, topics=[topic_id]))
+    topic = next((item for item in result.topics if isinstance(item, ForumTopic) and item.id == topic_id), None)
+    if topic is None:
+        raise PublicationNotSent("Forum topic is unavailable", source_reason="forum_topic_missing")
+    if topic.closed and not dialog.rights.get("is_admin"):
+        raise PublicationNotSent("Forum topic is closed", source_reason="forum_topic_closed")
+    return None if topic_id == 1 else topic_id
+
+
 @serialized_telegram_session
 async def publish_recruiting_announcement(phone: str, chat_id: int, text: str, can_send, *,
-                                          attachment=None, media_kind=None, text_format="plain") -> int:
+                                          attachment=None, media_kind=None, text_format="plain",
+                                          topic_id=None) -> int:
     client = TelegramClient(
         str(get_session_path(phone)), TELEGRAM_API_ID, TELEGRAM_API_HASH,
         receive_updates=False, flood_sleep_threshold=0, request_retries=0,
@@ -427,11 +452,14 @@ async def publish_recruiting_announcement(phone: str, chat_id: int, text: str, c
         permission = "can_post" if dialog.chat_type == "channel" else "can_send_text"
         if dialog.chat_type not in ("channel", "group", "supergroup") or dialog.rights.get(permission) is not True:
             raise PublicationNotSent("Publication rights are unavailable", source_reason=rights_loss_reason(entity, dialog))
+        reply_to = await forum_reply_to(client, entity, dialog, topic_id)
+        # Звичайна група й «General» надсилаються без reply_to, як і раніше.
+        addressing = {"reply_to": reply_to} if reply_to is not None else {}
         if not await can_send():
             raise PublicationNotSent("Publication approval was withdrawn")
         parse_mode = "md" if text_format == "markdown" else None
         if attachment is None:
-            message = await client.send_message(entity, text, parse_mode=parse_mode, link_preview=False)
+            message = await client.send_message(entity, text, parse_mode=parse_mode, link_preview=False, **addressing)
         else:
             permission = MEDIA_RIGHTS.get(media_kind)
             if permission is None or dialog.rights.get(permission) is not True:
@@ -447,7 +475,7 @@ async def publish_recruiting_announcement(phone: str, chat_id: int, text: str, c
                 media_options.update(mime_type="image/webp", attributes=[
                     DocumentAttributeSticker(alt="🙂", stickerset=InputStickerSetEmpty()),
                 ])
-            message = await client.send_file(entity, uploaded, caption=text, parse_mode=parse_mode,
+            message = await client.send_file(entity, uploaded, caption=text, parse_mode=parse_mode, **addressing,
                                              supports_streaming=media_kind == "video", **media_options)
             if media_kind == "sticker" and getattr(message, "message", None) != format_mailing_text(text, text_format)[0]:
                 raise RuntimeError("Sticker caption outcome requires verification")

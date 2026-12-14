@@ -140,6 +140,7 @@ export function StatusChecks({ directory, selectedIds, busy, names }) {
 export function StatusDialog({ account, status, onClose }) {
   const dialog = useRef(null)
   const [history, setHistory] = useState(null)
+  const [reply, setReply] = useState(null)
   const [state, setState] = useState('spam_block')
   const [until, setUntil] = useState('')
   const [reason, setReason] = useState('')
@@ -147,8 +148,9 @@ export function StatusDialog({ account, status, onClose }) {
   useEffect(() => {
     let alive = true
     accountRequest(`account-status/${account.id}/history`).then(rows => alive && setHistory(rows)).catch(() => alive && setHistory([]))
+    accountRequest(`account-status/${account.id}/reply`).then(data => alive && setReply(data?.text ?? null)).catch(() => alive && setReply(null))
     return () => { alive = false }
-  }, [account.id, status?.antispam?.changed_at])
+  }, [account.id, status?.antispam?.changed_at, status?.antispam?.attempt_at])
   return <dialog ref={dialog} onClose={onClose} aria-label={`Статус акаунта ${account.name}`}
     className="m-auto w-[min(94vw,40rem)] rounded-xl border border-white/10 bg-[#111512] p-5 text-sm text-gray-200 backdrop:bg-black/70">
     <div className="flex items-center justify-between gap-3">
@@ -158,6 +160,8 @@ export function StatusDialog({ account, status, onClose }) {
     <div className="mt-3 space-y-1">
       <AccountStatusBadge status={status} details />
       <p className="text-xs text-gray-400">{statusDetails(status)}</p>
+      {reply && <details className="text-xs text-gray-400"><summary>Текст останньої відповіді @SpamBot</summary>
+        <p className="mt-1 whitespace-pre-wrap rounded border border-white/10 p-2 text-gray-300" dir="auto">{reply}</p></details>}
     </div>
     <div className="mt-4 flex flex-wrap gap-2">
       <ActionButton type="button" className={button} disabled={status?.connection !== 'connected'}

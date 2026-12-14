@@ -135,14 +135,16 @@ async def init_db():
             await connection.exec_driver_sql("ALTER TABLE mailing_slots ADD COLUMN deleted_confirmed_at DATETIME")
         for name, kind in (("failure_reason", "VARCHAR"), ("check_state", "VARCHAR"), ("check_after", "DATETIME"),
                            ("checked_at", "DATETIME"), ("check_attempts", "INTEGER NOT NULL DEFAULT 0"),
-                           ("telegram_error", "VARCHAR")):
+                           ("telegram_error", "VARCHAR"), ("topic_id", "INTEGER")):
             if slot_fields and name not in slot_fields:
                 await connection.exec_driver_sql(f"ALTER TABLE mailing_slots ADD COLUMN {name} {kind}")
         if slot_fields:
             await connection.exec_driver_sql(
                 "CREATE INDEX IF NOT EXISTS ix_mailing_slots_check_after ON mailing_slots (check_after)"
             )
-        for table, additions in (("telegram_account_antispam", (("flood_until", "DATETIME"), ("operation", "VARCHAR(32)"))),
+        for table, additions in (("telegram_chats", (("forum", "BOOLEAN"),)),
+                                 ("telegram_account_antispam", (("flood_until", "DATETIME"), ("operation", "VARCHAR(32)"),
+                                                                ("reply_text", "VARCHAR(1000)"))),
                                  ("telegram_account_antispam_events", (("previous_state", "VARCHAR(24)"),
                                                                         ("operation", "VARCHAR(32)")))):
             present = {row[1] for row in await connection.exec_driver_sql(f"PRAGMA table_info({table})")}

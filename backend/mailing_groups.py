@@ -76,6 +76,7 @@ def telegram_failure(error) -> tuple[str, str] | None:
         (errors.ChatRestrictedError, "chat_restricted", "ambiguous"),
         (errors.ChatGuestSendForbiddenError, "guest_forbidden", "ambiguous"),
         ((errors.ChannelPrivateError, errors.ChannelInvalidError), "access_lost", "ambiguous"),
+        (errors.TopicDeletedError, "forum_topic_missing", "topic"),
     )
     for kinds, reason, scope in mapping:
         if isinstance(error, kinds):
@@ -83,6 +84,8 @@ def telegram_failure(error) -> tuple[str, str] | None:
     # «Заморожений» акаунт: Telegram відхиляє методи з кодом FROZEN_*; повідомлення не надіслано.
     if isinstance(error, errors.RPCError) and str(getattr(error, "message", "")).startswith("FROZEN_"):
         return "account_frozen", "account"
+    if isinstance(error, errors.RPCError) and str(getattr(error, "message", "")) in ("TOPIC_CLOSED", "TOPIC_ID_INVALID"):
+        return ("forum_topic_closed" if error.message == "TOPIC_CLOSED" else "forum_topic_missing"), "topic"
     return None
 
 

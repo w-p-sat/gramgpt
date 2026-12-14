@@ -110,7 +110,7 @@ _CLEAR = _rx(
     r"kabar baik", r"tidak ada batasan", r"خبر خوب", r"محدودیتی",
 )
 _REPORTS = _rx(r"annoying", r"reported", r"report", r"пожаловал", r"жалоб", r"скарг", r"إبلاغ", r"denunci",
-               r"gemeldet", r"signal")
+               r"gemeldet", r"signal", r"dilaporkan", r"melaporkan", r"laporan pengguna")
 
 _MONTHS = {
     # 4+ символи перевіряються раніше за 3-символьні префікси.
@@ -125,6 +125,8 @@ _MONTHS = {
     "sty": 1, "lut": 2, "kwi": 4, "maj": 5, "cze": 6, "lip": 7, "sie": 8, "wrz": 9, "paź": 10, "paz": 10,
     "lis_pl": 11, "gru_pl": 12, "oca": 1, "şub": 2, "nis": 4, "haz": 6, "tem": 7, "ağu": 8, "eyl": 9,
     "eki": 10, "kas": 11, "ara": 12,
+    # Індонезійська: Januari … Desember (решта збігається з англійськими префіксами).
+    "mei": 5, "agu": 8, "des": 12,
     "يناير": 1, "فبراير": 2, "مارس": 3, "أبريل": 4, "ابريل": 4, "مايو": 5, "يونيو": 6, "يوليو": 7,
     "أغسطس": 8, "اغسطس": 8, "سبتمبر": 9, "أكتوبر": 10, "اكتوبر": 10, "نوفمبر": 11, "ديسمبر": 12,
 }
@@ -226,7 +228,8 @@ def parse_spambot_reply(text: str | None) -> SpamBotVerdict:
 
 # ---------------------------------------------------------------- збереження
 
-async def record_antispam(db, account_id, state, source, *, until=None, reason=None, now=None, operation=None):
+async def record_antispam(db, account_id, state, source, *, until=None, reason=None, now=None, operation=None,
+                          reply=None):
     """Зберігає підтверджений стан. Подія історії додається лише тоді, коли стан, дата або причина змінилися."""
     now = now or utc_now()
     row = await db.get(TelegramAccountAntispam, account_id)
@@ -244,6 +247,8 @@ async def record_antispam(db, account_id, state, source, *, until=None, reason=N
     row.attempt_at, row.attempt_error, row.operation = now, None, operation
     if source == "spambot":
         row.flood_until = None
+    # Текст відповіді зберігається лише для результату @SpamBot; інше джерело не залишає застарілого тексту.
+    row.reply_text = reply.strip()[:1000] if source == "spambot" and reply else None
     if state == "clear":
         # Підтверджена відсутність обмежень знімає лише антиспам-обмеження; втрата авторизації лишається.
         await db.execute(update(CoordinatorRestriction).where(
@@ -253,7 +258,7 @@ async def record_antispam(db, account_id, state, source, *, until=None, reason=N
     return changed
 
 
-async def record_attempt_failure(db, account_id, error, *, now=None, flood_until=None, operation=None):
+async def record_attempt_failure(db, account_id, error, *, now=None, flood_until=None, operation=None, reply=None):
     """Невдала спроба не змінює вже підтверджений стан; без нього акаунт отримує «помилка перевірки».
 
     FloodWait, отриманий під час перевірки, зберігається окремо (flood_until) і показується як FloodWait.
@@ -268,6 +273,8 @@ async def record_attempt_failure(db, account_id, error, *, now=None, flood_until
                                             reason=error, occurred_at=now, previous_state="unchecked",
                                             operation=operation))
     row.attempt_at, row.attempt_error = now, error
+    if reply:
+        row.reply_text = reply.strip()[:1000]  # нерозпізнана відповідь — для перевірки оператором
     if flood_until is not None:
         row.flood_until = max(flood_until, row.flood_until or flood_until)
     if row.state == "check_failed":
@@ -522,7 +529,7 @@ async def check_account(sessions, account_id, *, ask=None, operation="manual_che
     flood = utc_now() + timedelta(seconds=wait) if wait else None
     error = ("disabled" if not enabled else "not_connected" if not connected
              else "flood_wait" if flood_until is not None or wait else None)
-    verdict = confirmed = None
+    verdict = confirmed = reply = None
     if error is None:
         try:
             async with asyncio.timeout(CHECK_TIMEOUT):
@@ -549,10 +556,11 @@ async def check_account(sessions, account_id, *, ask=None, operation="manual_che
             result = state
         elif error is None:
             await record_antispam(db, account_id, verdict.state, "spambot", until=verdict.until,
-                                  reason=verdict.reason, now=now, operation=operation)
+                                  reason=verdict.reason, now=now, operation=operation, reply=reply)
             result = verdict.state
         else:
-            await record_attempt_failure(db, account_id, error, now=now, flood_until=flood, operation=operation)
+            await record_attempt_failure(db, account_id, error, now=now, flood_until=flood, operation=operation,
+                                         reply=reply if error == "unrecognized_reply" else None)
             if error == "account_unauthorized":
                 # Telegram відхилив сесію під час перевірки: показуємо втрату авторизації в усіх модулях.
                 availability = await db.get(TelegramAccountAvailability, account_id)
@@ -949,6 +957,14 @@ def account_status_router(get_db, *, ask=None):
         return [{"state": row.state, "previous_state": row.previous_state, "source": row.source,
                  "until": stamp(row.until), "reason": row.reason, "operation": row.operation,
                  "occurred_at": stamp(row.occurred_at)} for row in rows]
+
+    @router.get("/{account_id}/reply")
+    async def last_reply(account_id: int, db: DB):
+        """Текст останньої відповіді @SpamBot, на якій ґрунтується поточний статус."""
+        row = await db.get(TelegramAccountAntispam, account_id)
+        if row is None:
+            return {"text": None, "checked_at": None, "attempt_at": None}
+        return {"text": row.reply_text, "checked_at": stamp(row.checked_at), "attempt_at": stamp(row.attempt_at)}
 
     async def startup(sessions):
         STATUS_BUS.reopen()

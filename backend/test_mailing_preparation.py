@@ -9,6 +9,7 @@ import io
 import unittest
 from contextlib import asynccontextmanager
 from datetime import timedelta
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 from uuid import uuid4
@@ -22,8 +23,9 @@ from mailing_models import MailingAssignment, MailingImportReference, MailingMem
 from mailing_preparation import JOIN_INTERVAL, GroupProbe, join_failure, preparation_step
 from models import (
     CoordinatorRestriction, PublicationPlan, TelegramAccount, RecruitingSourcePolicy, TelegramAccountChat, TelegramChat,
-    TelegramSourcePermission,
+    TelegramChatTopic, TelegramSourcePermission,
 )
+from mailing_topics import Topic
 from telegram_service import AccountDialog, DialogSyncError
 
 ROOT = base.ROOT
@@ -556,8 +558,9 @@ class MailingPreparationTests(unittest.IsolatedAsyncioTestCase):
             async def read(phone, reference):
                 if phone == "0000002":
                     raise DialogSyncError("rate_limit", 60, scope="account")
+                forum = replace(probe(C), forum=True, topics=(Topic(1, "General"), Topic(7, "Вакансії", closed=True)))
                 return {CHAT: probe(CHAT, send=False, forbidden=True), A: probe(A, member=False), B: probe(-39999),
-                        C: probe(C), "@g30004": probe(P)}[reference]
+                        C: forum, "@g30004": probe(P)}[reference]
 
             self.probe.side_effect = read
             started = await self.request(client, "POST", path, 202, json={"confirm": True})
@@ -580,6 +583,14 @@ class MailingPreparationTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(chat.rights["can_send_text"])
             self.assertFalse(left.active)
             self.assertEqual(plans, [])
+            # Форумна група: ознака форуму й перелік гілок збережено під час того самого читання.
+            async with self.sessions() as db:
+                forum, regular = await db.get(TelegramChat, C), await db.get(TelegramChat, CHAT)
+                topics = (await db.execute(select(TelegramChatTopic.topic_id, TelegramChatTopic.title,
+                                                  TelegramChatTopic.closed).where(TelegramChatTopic.chat_id == C)
+                                           .order_by(TelegramChatTopic.topic_id))).all()
+            self.assertEqual((forum.forum, regular.forum), (True, False))
+            self.assertEqual(topics, [(1, "General", False), (7, "Вакансії", True)])
             pending, hold, captcha = await self.membership(1, P), await self.membership(2, B), await self.membership(2, C)
             self.assertEqual((pending.status, pending.verified_at), ("joined", None))
             self.assertEqual((hold.status, hold.verified_at), ("joined", None))

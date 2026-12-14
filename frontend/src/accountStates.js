@@ -1,5 +1,5 @@
 export const technicalLabels = {
-  available: 'Доступний', unknown: 'Статус невідомий', unauthorized: 'Помилка авторизації',
+  available: 'Сесія активна', unknown: 'Статус невідомий', unauthorized: 'Помилка авторизації',
   session_invalid: 'Сесія недійсна', unavailable: 'Недоступний', network_error: 'Помилка мережі',
   spam_block: 'Спам-блок', banned: 'Акаунт заблоковано',
 }

@@ -1630,6 +1630,14 @@ async def exercise_account_folders(page, base, fixture, client):
         db.add_all(TelegramAccountChat(account_id=account, telegram_chat_id=chat_id, active=True,
                                        rights={"can_read": True, "can_send_text": True}, last_seen_at=now)
                    for account, chat_id in ((2, groups[0]), (3, groups[1])))
+        # Друга група — форумна з підтвердженою гілкою вакансій: журнал показує «Група › Гілка».
+        from mailing_models import MailingGroupTopic
+        from models import TelegramChatTopic
+        await db.flush()
+        await db.execute(update(TelegramChat).where(TelegramChat.telegram_chat_id == groups[1]).values(forum=True))
+        db.add_all(TelegramChatTopic(chat_id=groups[1], topic_id=topic_id, title=title, observed_at=now)
+                   for topic_id, title in ((1, "General"), (4, "Вакансії"), (6, "Spam")))
+        db.add(MailingGroupTopic(chat_id=groups[1], topic_id=4, confirmed_at=now))
         await db.commit()
     await fixture.approve(client)
     for chat_id in groups:
@@ -1762,6 +1770,9 @@ async def exercise_account_folders(page, base, fixture, client):
     await page.wait("[...document.querySelectorAll('[data-journal-account]')].every(e => e.open)")
     await page.contains("journal_group_1")
     assert await page.evaluate("[...document.querySelectorAll('[data-journal-account] a')].some(a => a.href === 'https://t.me/journal_group_1')")
+    topic = "document.querySelector('[data-journal-account=\"Chat-1\"] [data-topic-id=\"4\"]')"
+    await page.wait(f"{topic}?.textContent.includes('› Вакансії')")
+    assert await page.evaluate("document.querySelectorAll('[data-topic-id]').length === 1")
     await page.fill("Пошук за акаунтом або групою", "Chat-2")
     await page.wait("document.querySelectorAll('[data-journal-account]').length === 1")
     await page.fill("Пошук за акаунтом або групою", "")
@@ -1793,6 +1804,15 @@ async def exercise_mailing_language(page, base, fixture, client):
             {"id": "b" * 32, "name": "Польський варіант", "text": "Szukamy pracowników, oferujemy pracę"},
         ],
     )
+    from sqlalchemy import update
+    from models import TelegramChatTopic
+    async with fixture.sessions() as db:
+        observed = fixture.aware_now().replace(tzinfo=None)
+        await db.execute(update(TelegramChat).where(TelegramChat.telegram_chat_id == CHAT).values(forum=True))
+        db.add_all(TelegramChatTopic(chat_id=CHAT, topic_id=topic_id, title=title, closed=closed, observed_at=observed)
+                   for topic_id, title, closed in ((1, "General", False), (3, "Знайомства", False),
+                                                   (5, "Praca", False), (8, "Spam", False), (9, "Робота", True)))
+        await db.commit()
     await page.call("Page.navigate", url=base + "/index.html")
     await page.click("Розсилки в чати")
     await page.contains("Fixture")
@@ -1800,6 +1820,18 @@ async def exercise_mailing_language(page, base, fixture, client):
     await page.click(f"Права та правила Fixture {CHAT}")
     await page.fill("Мова групи вручну", "pl")
     await page.contains("Мову групи збережено.")
+    # Форумна група: пропозиція гілки, недоступні розділи не за темою й закриті гілки, підтвердження оператором.
+    await page.contains("Форумна група · гілок 5")
+    await page.contains("Форумна група: підтвердьте запропоновану гілку для вакансій")
+    await page.contains("Пропозиція: «Praca» (ID 5)")
+    disabled = await page.evaluate("[...document.querySelectorAll('[data-forum-topics] option')]"
+                                   ".filter(option => option.disabled).map(option => option.value)")
+    assert sorted(disabled) == ["3", "8", "9"], disabled
+    await page.fill("Гілка для вакансій", "5")
+    await page.contains("Гілку для вакансій підтверджено.")
+    assert (await page.request(f"chat-mailings/sources/{CHAT}/topic"))["confirmed"] == 5
+    await page.wait("!document.body.innerText.includes('підтвердьте запропоновану гілку')")
+    await page.capture("forum-topic")
     await library(page, 2)
     await page.fill("Автоматичний вибір мови публікації", True)
     await page.fill("Фільтр бібліотеки за мовою", "pl")

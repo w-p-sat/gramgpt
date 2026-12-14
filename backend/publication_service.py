@@ -12,6 +12,7 @@ from mailing_groups import (
     membership_hold, record_failure, rules_forbid_ads, schedule_check, telegram_error_code, telegram_failure,
 )
 from mailing_media import available_media, media_path
+from mailing_topics import TOPIC_FAILURES, confirmed_topic, note_topic_failure
 from mailing_models import (
     MailingGroupCategory, MailingMedia, MailingRun, MailingRunAccount, MailingSlot, MailingSourceApproval,
 )
@@ -225,18 +226,29 @@ async def run_publication_task(db: AsyncSession, task: CoordinatorTask) -> None:
         await db.rollback()
         return ready and allowed is not None
 
+    topic_id = None
     try:
         phone = await db.scalar(account)
-        await db.rollback()
+        topic_id = await confirmed_topic(db, task.chat_id)
+        if slot and topic_id is not None:
+            # Гілка фіксується в слоті до надсилання: журнал показує, куди саме адресовано публікацію.
+            await db.execute(update(MailingSlot).where(MailingSlot.plan_id == plan_id).values(topic_id=topic_id))
+            await db.commit()
+        else:
+            await db.rollback()
         if phone is None:
             raise PublicationNotSent("Recruiting account is unavailable")
         formatting = {"text_format": text_format} if text_format != "plain" else {}
+        if topic_id is not None:
+            formatting["topic_id"] = topic_id
         message_id = await publish_recruiting_announcement(phone, task.chat_id, text, can_send, **attachment, **formatting)
     except PublicationNotSent as error:
         reason = error.source_reason or "not_sent"
+        if reason in TOPIC_FAILURES:
+            await note_topic_failure(db, task.chat_id, topic_id, reason, utc_now())
         if run_id is not None:
             scope = ("group" if reason in GROUP_FORBIDDEN else "ambiguous" if reason in GROUP_AMBIGUOUS
-                     else "account")
+                     else "topic" if reason in TOPIC_FAILURES else "account")
             await record_failure(db, plan_id, task.chat_id, reason, scope)
         await update_publication_outcome(db, plan_id, "processing", "failed", reason=reason if slot else None)
         raise
@@ -261,6 +273,8 @@ async def run_publication_task(db: AsyncSession, task: CoordinatorTask) -> None:
                                              reason="unknown_outcome" if slot else None)
             raise
         reason, scope = failure
+        if scope == "topic":
+            await note_topic_failure(db, task.chat_id, topic_id, reason, utc_now())
         await record_failure(db, plan_id, task.chat_id, reason, scope)
         await update_publication_outcome(db, plan_id, "processing", "failed", reason=reason)
         if scope == "account":

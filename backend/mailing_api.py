@@ -1,4 +1,5 @@
 import asyncio
+import mailing_topics
 import re
 from datetime import timedelta
 from hmac import compare_digest
@@ -8,6 +9,7 @@ from uuid import uuid4
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, StrictBool, model_validator
 from sqlalchemy import String, cast, delete, func, or_, select, text, union_all, update
+from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.responses import FileResponse, StreamingResponse
 
@@ -18,7 +20,8 @@ from coordinator_service import account_coordinator
 from mailing_media import available_media, media_path, media_usage, upload_media
 from mailing_languages import GroupLanguage, analyze_group, detect_language, group_language_expression
 from mailing_models import (
-    MailingAssignment, MailingDialoguePreset, MailingExcludedGroup, MailingGroupLanguage, MailingImportReference,
+    MailingAssignment, MailingDialoguePreset, MailingExcludedGroup, MailingGroupLanguage, MailingGroupTopic,
+    MailingImportReference,
     MailingMedia, MailingProfile, MailingPublicationMaterial,
     MailingRun, MailingSlot, MailingSourceApproval, MailingStorage,
 )
@@ -35,7 +38,7 @@ from mailing_service import (
 )
 from models import (
     CoordinatorTask, CoordinatorTaskActivity, PublicationPlan, RecruitingSourcePolicy, TelegramAccount, TelegramAccountChat, TelegramChat,
-    TelegramSourcePermission, Vacancy,
+    TelegramChatTopic, TelegramSourcePermission, Vacancy,
 )
 from parser_api import stamp
 from parser_exports import MEDIA_TYPES, csv_line, stream_xlsx
@@ -103,6 +106,10 @@ class GroupSelectionQuery(BaseModel):
 
 class GroupLanguageInput(BaseModel):
     language: GroupLanguage | None
+
+
+class GroupTopicInput(BaseModel):
+    topic_id: Annotated[int, Field(strict=True, gt=0, le=2**31 - 1)] | None
 
 
 class MaterialLanguageInput(BaseModel):
@@ -344,9 +351,10 @@ async def run_journal(db, run_id):
     assigned = MailingAssignment.account_id
     rows = (await db.execute(select(
         PublicationPlan, MailingSlot.failure_reason, MailingSlot.telegram_error, MailingSlot.check_state,
-        MailingSlot.deleted_confirmed_at,
+        MailingSlot.deleted_confirmed_at, func.coalesce(MailingSlot.topic_id, MailingGroupTopic.topic_id),
         TelegramChat.title, TelegramChat.username, MailingPublicationMaterial.name, assigned,
     ).join(MailingSlot, MailingSlot.plan_id == PublicationPlan.id)
+     .outerjoin(MailingGroupTopic, MailingGroupTopic.chat_id == PublicationPlan.chat_id)
      .outerjoin(TelegramChat, TelegramChat.telegram_chat_id == PublicationPlan.chat_id)
      .outerjoin(MailingPublicationMaterial, MailingPublicationMaterial.plan_id == PublicationPlan.id)
      .outerjoin(MailingAssignment, (MailingAssignment.run_id == MailingSlot.run_id)
@@ -360,8 +368,15 @@ async def run_journal(db, run_id):
     names = dict((await db.execute(select(TelegramAccount.id, TelegramAccount.name).where(
         TelegramAccount.id.in_(ids)))).all()) if ids else {}
     statuses = await account_statuses(db, ids) if ids else {}
+    # Назва гілки форуму поруч із назвою групи; звичайні групи відображаються як раніше.
+    topic_titles = {}
+    forum_chats = {row[0].chat_id for row in rows if row[5] is not None}
+    if forum_chats:
+        topic_titles = {(chat_id, topic_id): title for chat_id, topic_id, title in (await db.execute(select(
+            TelegramChatTopic.chat_id, TelegramChatTopic.topic_id, TelegramChatTopic.title,
+        ).where(TelegramChatTopic.chat_id.in_(forum_chats)))).all()}
     accounts = {}
-    for plan, failure, telegram_error, check, deleted, title, username, material, account in rows:
+    for plan, failure, telegram_error, check, deleted, topic_id, title, username, material, account in rows:
         owner = plan.account_id or account
         group_link, message_link = telegram_links(plan.chat_id, username, plan.telegram_message_id)
         entry = accounts.setdefault(owner, {"rows": []})
@@ -373,6 +388,7 @@ async def run_journal(db, run_id):
             "telegram_message_id": plan.telegram_message_id,
             "message_link": message_link if plan.status == "published" and not plan.dry_run else None,
             "check_state": check, "deleted_confirmed_at": stamp(deleted), "account_id": plan.account_id,
+            "topic_id": topic_id, "topic_title": topic_titles.get((plan.chat_id, topic_id)),
         })
     for owner in groups:
         accounts.setdefault(owner, {"rows": []})
@@ -571,12 +587,59 @@ def mailing_router(get_db):
             "reading_allowed": bool(await db.scalar(select(allowed_source(chat_id)))),
         }
 
-    async def require_language_source(db, chat_id):
+    async def require_language_source(db, chat_id, message="Налаштування мови доступне для погоджених груп"):
         chat = await db.get(TelegramChat, chat_id)
         if chat is None or chat.chat_type not in GROUPS:
             raise HTTPException(404, "Групу не знайдено")
         if (await source_reasons(db, [chat_id]))[chat_id] is not None:
-            raise HTTPException(409, "Налаштування мови доступне для погоджених груп")
+            raise HTTPException(409, message)
+        return chat
+
+    async def topic_data(db, chat):
+        topics = (await mailing_topics.load_topics(db, [chat.telegram_chat_id])).get(chat.telegram_chat_id, [])
+        rules = await db.scalar(select(RecruitingSourcePolicy.rules).where(
+            RecruitingSourcePolicy.telegram_chat_id == chat.telegram_chat_id))
+        confirmed = await mailing_topics.confirmed_topic(db, chat.telegram_chat_id)
+        suggested, _ = mailing_topics.suggest_topic(topics, rules) if chat.forum else (None, None)
+        observed = await db.scalar(select(func.max(TelegramChatTopic.observed_at)).where(
+            TelegramChatTopic.chat_id == chat.telegram_chat_id))
+        return {
+            "forum": chat.forum, "confirmed": confirmed, "suggested": suggested, "observed_at": stamp(observed),
+            "reason": mailing_topics.forum_reason(chat.forum, topics, confirmed, rules),
+            "topics": [{"id": item.id, "title": item.title, "closed": item.closed, "hidden": item.hidden,
+                        "kind": mailing_topics.topic_kind(item.title)} for item in topics],
+        }
+
+    @router.get("/sources/{chat_id}/topic")
+    async def read_group_topic(chat_id: int, db: DB):
+        chat = await db.get(TelegramChat, chat_id)
+        if chat is None or chat.chat_type not in GROUPS:
+            raise HTTPException(404, "Групу не знайдено")
+        return await topic_data(db, chat)
+
+    @router.put("/sources/{chat_id}/topic")
+    async def set_group_topic(chat_id: int, data: GroupTopicInput, db: DB):
+        """Оператор підтверджує гілку для вакансій. Розділи не за темою, закриті й приховані гілки не приймаються."""
+        await write_transaction(db)
+        chat = await require_language_source(db, chat_id, "Вибір гілки доступний для погоджених груп")
+        if data.topic_id is None:
+            await db.execute(delete(MailingGroupTopic).where(MailingGroupTopic.chat_id == chat_id))
+        else:
+            if not chat.forum:
+                raise HTTPException(409, "Група не є форумною")
+            topic = await db.get(TelegramChatTopic, (chat_id, data.topic_id))
+            if topic is None or topic.hidden:
+                raise HTTPException(422, "Гілку не знайдено. Оновіть статус групи")
+            if topic.closed:
+                raise HTTPException(422, "Гілка закрита адміністраторами групи")
+            if mailing_topics.topic_kind(topic.title) == "excluded":
+                raise HTTPException(422, "Гілка не відповідає тематиці вакансій")
+            statement = insert(MailingGroupTopic).values(chat_id=chat_id, topic_id=data.topic_id, confirmed_at=utc_now())
+            await db.execute(statement.on_conflict_do_update(
+                index_elements=[MailingGroupTopic.chat_id],
+                set_={"topic_id": data.topic_id, "confirmed_at": utc_now()}))
+        await db.commit()
+        return await topic_data(db, chat)
 
     @router.get("/sources/{chat_id}/language")
     async def read_group_language(chat_id: int, db: DB):

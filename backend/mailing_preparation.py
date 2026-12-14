@@ -9,7 +9,7 @@ import asyncio
 import logging
 import re
 from contextlib import asynccontextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import timedelta
 from uuid import uuid4
 from typing import Annotated, Literal
@@ -20,6 +20,7 @@ from sqlalchemy import and_, delete, func, or_, select, update
 from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.ext.asyncio import async_sessionmaker
 from starlette.responses import StreamingResponse
+import mailing_topics
 import telegram_service
 from telethon import errors
 from telethon.tl.functions.channels import JoinChannelRequest
@@ -112,6 +113,8 @@ class GroupProbe:
     dialog: AccountDialog | None
     muted: bool
     group_forbidden: bool
+    forum: bool = False
+    topics: tuple | None = None  # гілки форуму; None — не читалися
 
 
 def describe_entity(entity) -> GroupProbe | None:
@@ -128,6 +131,7 @@ def describe_entity(entity) -> GroupProbe | None:
         dialog=account_dialog(entity) if member else None,
         muted=bool(own and (own.send_messages or own.send_plain)),
         group_forbidden=bool(defaults and (defaults.send_messages or defaults.send_plain)),
+        forum=bool(getattr(entity, "forum", False)),
     )
 
 
@@ -150,7 +154,16 @@ async def probe_mailing_group(phone: str, reference) -> GroupProbe | None:
         except (errors.UsernameNotOccupiedError, errors.UsernameInvalidError, errors.ChannelPrivateError,
                 errors.ChannelInvalidError, ValueError):
             return None
-        return describe_entity(entity)
+        probe = describe_entity(entity)
+        if probe is not None and probe.forum:
+            try:
+                topics = await mailing_topics.read_forum_topics(client, entity)
+            except errors.FloodWaitError:
+                raise
+            except errors.RPCError:
+                topics = None  # перелік гілок недоступний: група лишається в резерві
+            probe = replace(probe, topics=topics)
+        return probe
     finally:
         await client.disconnect()
 
@@ -852,6 +865,7 @@ async def run_refresh(sessions, job, phones):
                 async with sessions() as db:
                     await write_transaction(db)
                     skipped = await apply_refresh(db, account_id, chat_id, probe, utc_now())
+                    await mailing_topics.store_topics(db, chat_id, probe.forum, probe.topics, utc_now())
                     await db.commit()
                 if skipped:
                     job.note(job.skipped, chat_id, account_id, skipped)

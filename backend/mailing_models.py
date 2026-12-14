@@ -109,6 +109,8 @@ class MailingSlot(Base):
     failure_reason: Mapped[str | None]
     # Код відповіді Telegram для невдалої або невизначеної публікації (наприклад, FROZEN_METHOD_INVALID).
     telegram_error: Mapped[str | None]
+    # Гілка форумної групи, у яку адресовано публікацію.
+    topic_id: Mapped[int | None]
     check_state: Mapped[str | None]
     check_after: Mapped[datetime | None] = mapped_column(index=True)
     checked_at: Mapped[datetime | None]
@@ -141,6 +143,15 @@ class MailingGroupLanguage(Base):
     method: Mapped[str | None]
     # Причина, з якої мову не визначено (language_few_messages, language_no_reader, ...).
     reason: Mapped[str | None]
+
+
+class MailingGroupTopic(Base):
+    """Гілка форумної групи, яку оператор підтвердив для публікації вакансій."""
+    __tablename__ = "mailing_group_topics"
+
+    chat_id: Mapped[int] = mapped_column(ForeignKey("telegram_chats.telegram_chat_id", ondelete="CASCADE"), primary_key=True)
+    topic_id: Mapped[int]
+    confirmed_at: Mapped[datetime]
 
 
 class MailingPublicationLanguage(Base):

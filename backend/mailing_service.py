@@ -15,6 +15,7 @@ from account_antispam import antispam_blocked
 from automation_control import account_restricted
 from mailing_groups import assign_groups, membership_hold, previous_assignment, rules_forbid_ads
 from mailing_media import available_media
+from mailing_topics import FORUM_REASONS, forum_reasons
 from mailing_languages import MaterialLanguage, MixedLanguage, detect_language, group_language_expression, material_language
 from mailing_library import (
     library_template, library_template_condition, library_vacancy_ids, material_current, sync_library_vacancies,
@@ -40,7 +41,8 @@ GROUPS = ("group", "supergroup")
 # Причини, через які окрема група йде в резерв, а не блокує всю кампанію:
 # немає членства, погодження чи потрібних дозволів.
 GROUP_RESERVE = ("source_not_approved", "no_account", "media_not_allowed", "source_excluded", "source_rejected",
-                 "ads_forbidden", "group_language_unknown", "material_language_unavailable", "account_hours")
+                 "ads_forbidden", "group_language_unknown", "material_language_unavailable", "account_hours",
+                 *FORUM_REASONS)
 PositiveID = Annotated[int, Field(strict=True, gt=0, le=2**63 - 1)]
 ChatID = Annotated[int, Field(strict=True, ge=-(2**63), lt=0)]
 GroupSourceMode = Literal["existing", "imported", "combined"]
@@ -461,6 +463,7 @@ async def prepare_material(db, profile, coordinator, chat_ids):
         .outerjoin(MailingGroupCategory, MailingGroupCategory.chat_id == TelegramChat.telegram_chat_id)
         .where(TelegramChat.telegram_chat_id.in_(chat_ids)))
     sources = {row[0].telegram_chat_id: row for row in source_rows}
+    forum_blocks = await forum_reasons(db, chat_ids)
     paces = {account: account_pace(options, account) for account in options.account_ids}
     async def evaluate(index, chat_id, scheduled, override):
         chat, policy, approval, permission, excluded, category = sources.get(chat_id, (None,) * 6)
@@ -543,6 +546,9 @@ async def prepare_material(db, profile, coordinator, chat_ids):
         if not allowed:
             errors.append("source_not_approved")
         else:
+            if chat_id in forum_blocks:
+                # Форумна група без однозначної, відкритої й підтвердженої гілки вакансій — резерв.
+                errors.append(forum_blocks[chat_id])
             if media and not getattr(approval, MEDIA_APPROVALS[media.kind]):
                 errors.append("media_not_allowed")
             if not fits_hours(approval.hours, scheduled):

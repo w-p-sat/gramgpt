@@ -49,6 +49,13 @@ REPLIES = {
     "en_offset": "Your account will be automatically released on Dec 17, 2026 at 2:30 PM UTC+2.",
     "es_until": "Lamentablemente, tu cuenta está limitada hasta el 17 dic. 2026, 10:00 UTC.",
     "tr_clear": "İyi haber, hesabınıza şu anda herhangi bir sınırlama uygulanmıyor.",
+    # Індонезійська (мова відповіді не залежить від мови інтерфейсу Telegram). Синтетичні тексти.
+    "id_clear": "Kabar baik, tidak ada batasan yang dikenakan pada akun Anda saat ini. Anda bebas seperti burung!",
+    "id_open": ("Pengguna yang terhormat, sayangnya beberapa tindakan dapat memicu respons keras dari sistem anti-spam "
+                "kami. Selama akun Anda dibatasi, Anda tidak akan dapat mengirim pesan kepada orang yang tidak "
+                "menyimpan nomor Anda di Kontak mereka."),
+    "id_until": ("Sayangnya, beberapa pengguna telah melaporkan pesan Anda. Akun Anda dibatasi hingga "
+                 "17 Des 2026, 09:40 UTC."),
 }
 
 
@@ -65,6 +72,8 @@ class SpamBotReplyTests(unittest.TestCase):
             # Без дати — SpamBlock без зазначеного завершення, а не підтверджене довічне блокування.
             "en_open": ("spam_block", None),
             "frozen": ("banned", None),
+            "id_clear": ("clear", None), "id_open": ("spam_block", None),
+            "id_until": ("spam_block", datetime(2026, 12, 17, 9, 40)),
         }
         for key, (state, until) in expected.items():
             with self.subTest(key):
@@ -72,6 +81,8 @@ class SpamBotReplyTests(unittest.TestCase):
                 self.assertEqual((verdict.state, verdict.until), (state, until))
         self.assertEqual(parse_spambot_reply(REPLIES["en_until"]).reason, "user_reports")
         self.assertEqual(parse_spambot_reply(REPLIES["en_open"]).reason, "antispam_system")
+        self.assertEqual(parse_spambot_reply(REPLIES["id_until"]).reason, "user_reports")
+        self.assertEqual(parse_spambot_reply(REPLIES["id_open"]).reason, "antispam_system")
 
     def test_frozen_account_error_is_an_account_restriction(self):
         from telethon.errors import rpc_message_to_error
@@ -349,6 +360,33 @@ class AccountStatusAPITests(Fixtures):
             self.assertFalse(any(row["antispam"]["state"] == "clear" for row in rows.values()))
         self.sender.assert_not_awaited()
 
+    async def test_open_ended_indonesian_restriction_replaces_stale_clear_status(self):
+        """Сценарій Chat-16: раніше «без обмежень», тепер @SpamBot індонезійською повідомляє обмеження без дати."""
+        async with self.backend() as (client, _):
+            await self.seed(client, accounts=2)
+            await self.check(client, {"0000001": REPLIES["id_clear"], "0000002": REPLIES["en_clear"]})
+            rows = await self.statuses(client)
+            self.assertEqual((rows[1]["status"], rows[2]["status"]), ("clear", "clear"))
+            job = await self.check(client, {"0000001": REPLIES["id_open"], "0000002": REPLIES["en_clear"]})
+            self.assertEqual(job["results"], {"1": "spam_block", "2": "clear"})
+            rows = await self.statuses(client)
+            self.assertEqual((rows[1]["status"], rows[1]["tone"], rows[1]["antispam"]["until"]), ("spam_block", "red", None))
+            self.assertTrue(rows[1]["publication_blocked"])
+            dashboard = await self.request(client, "GET", "/account-dashboard", base="/api")
+            self.assertEqual(dashboard["counts"]["spam_block"], 1)
+            # Текст відповіді збережено для перевірки оператором; історія містить попередній стан.
+            reply = await self.request(client, "GET", "/account-status/1/reply", base="/api")
+            self.assertEqual(reply["text"], REPLIES["id_open"])
+            history = await self.request(client, "GET", "/account-status/1/history", base="/api")
+            self.assertEqual([(item["previous_state"], item["state"]) for item in history][0], ("clear", "spam_block"))
+            # Нерозпізнана відповідь не знімає обмеження, але її текст доступний для звірки.
+            await self.check(client, {"0000001": REPLIES["menu"]}, account_ids=[1])
+            rows = await self.statuses(client)
+            self.assertEqual((rows[1]["status"], rows[1]["antispam"]["attempt_error"]), ("spam_block", "unrecognized_reply"))
+            self.assertEqual((await self.request(client, "GET", "/account-status/1/reply", base="/api"))["text"],
+                             REPLIES["menu"])
+        self.sender.assert_not_awaited()
+
     async def test_auto_check_is_off_by_default_and_respects_pauses_and_priorities(self):
         async with self.backend() as (client, _):
             await self.seed(client, accounts=3)
@@ -376,6 +414,8 @@ class AccountStatusAPITests(Fixtures):
                 await db.commit()
             now = account_antispam.utc_now()
             # Відмова Telegram для акаунта 3 має пріоритет над ніколи не перевіреними акаунтами.
+            # Множина спільна для процесу: прибираємо записи, залишені тестами інших модулів.
+            CONFIRM_REQUESTS.clear()
             CONFIRM_REQUESTS.add(3)
             self.assertEqual(await auto.tick(self.sessions, now), 3)
             # Пауза між автоматичними запитами: наступний не раніше ніж через AUTO_PAUSE.

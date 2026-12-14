@@ -17,7 +17,7 @@ const cards = [
   ['disconnected', 'Не підключені'], ['unknown', 'Статус невідомий'],
 ]
 const columns = [
-  ['name', 'Акаунт'], ['username', 'Username'], ['status', 'Підключення'], ['technical', 'Технічний статус'],
+  ['name', 'Акаунт'], ['username', 'Username'], ['status', 'Підключення'], ['technical', 'Сесія та антиспам-статус'],
   ['module', 'Модуль'], ['task_id', 'Завдання'], ['today', 'Сьогодні'], ['day', '24 години'],
   ['pending', 'Навантаження'], ['latest', 'Остання активність'], ['reason', 'Обмеження'], ['retry_at', 'Відновлення'],
 ]
@@ -189,7 +189,7 @@ export default function AccountDashboard({ apiUrl, navigate }) {
       <tbody>{rows.map(row => <tr key={row.id}>
         <td><ActionButton className="account-link" onClick={() => setSelected(row.id)}>{row.name}</ActionButton></td>
         <td>{row.username ? `@${row.username}` : '—'}</td><td>{connectionLabel(row)}</td>
-        <td><span className="account-state" data-state={row.reason ? 'restricted' : row.technical}>{technicalLabels[row.technical]}</span>
+        <td><span className="account-state" data-state={row.reason || directory.statuses.get(row.id)?.tone === 'red' ? 'restricted' : row.technical}>{technicalLabels[row.technical]}</span>
           <div className="account-muted">{row.checked_at ? `Telegram · ${dateLabel(row.checked_at)}` : 'Без перевірки'}</div>
           <AccountStatusBadge status={directory.statuses.get(row.id)} details /></td>
         <td>{modules[row.module] ?? taskTypes[row.module] ?? '—'}</td><td>{row.task_id ? `№${row.task_id}` : '—'}</td>
