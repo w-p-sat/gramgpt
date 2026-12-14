@@ -2,6 +2,7 @@ import ActionButton, { ActionForm } from './ActionButton'
 import { failedAction } from './buttonActions'
 import { useEffect, useState } from 'react'
 import AccountPicker from './AccountPicker'
+import { statusText, useAccountDirectory } from './accountStatus'
 import { FieldError, SaveState } from './StatusBadge'
 import { useAutosave, useDraftState, useUnsavedWarning } from './uiHooks'
 import { why } from './uiState'
@@ -287,6 +288,7 @@ function ScheduleForm({ chats, accounts, request, onSave }) {
 }
 
 export default function NeuroControls({ Section, accounts, request, onSave }) {
+  const directory = useAccountDirectory()
   const [scope, setScope] = useState('role:monitoring')
   const [data, setData] = useState(null)
   const [failed, setFailed] = useState(false)
@@ -306,7 +308,7 @@ export default function NeuroControls({ Section, accounts, request, onSave }) {
         <select className={input} value={scope} onChange={event => setScope(event.target.value)}>
           <optgroup label="Ролі">{roles.map(([id, label]) => <option key={id} value={`role:${id}`}>{label}</option>)}</optgroup>
           <optgroup label="Акаунти">{accounts.map(account =>
-            <option key={account.id} value={`account:${account.id}`}>{account.name}</option>)}</optgroup>
+            <option key={account.id} value={`account:${account.id}`}>{account.name} · {statusText(directory.statuses.get(account.id))}</option>)}</optgroup>
         </select>
       </label>
       <HoursLoader key={path} path={path} request={request} onSave={onSave} />

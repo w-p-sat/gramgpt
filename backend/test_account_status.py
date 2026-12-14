@@ -1,18 +1,23 @@
 """Антиспам-статуси, папки акаунтів і журнал запуску, згрупований за акаунтами. Лише підмінні клієнти."""
 
 import asyncio
+import json
+import time
 import unittest
-from datetime import datetime
+from datetime import datetime, timedelta
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 from sqlalchemy import func, select, update
 from telethon.errors import UserBannedInChannelError
 
-from account_antispam import parse_spambot_reply, parse_until
+import account_antispam
+import main
+from account_antispam import CONFIRM_REQUESTS, STATUS_BUS, collect_reply, parse_spambot_reply, parse_until
 from mailing_models import MailingAssignment, MailingSlot
 from models import (
-    CoordinatorRestriction, PublicationPlan, TelegramAccount, TelegramAccountAntispamEvent,
-    TelegramAccountChat, TelegramAccountFolderMember,
+    AutomationControl, CoordinatorRestriction, PublicationPlan, TelegramAccount, TelegramAccountAntispam,
+    TelegramAccountAntispamEvent, TelegramAccountAvailability, TelegramAccountChat, TelegramAccountFolderMember,
 )
 from telegram_service import DialogSyncError
 from test_mailing_api import CHAT
@@ -36,6 +41,14 @@ REPLIES = {
     "de_until": "Dein Konto ist bis 25.12.2026 eingeschränkt.",
     "frozen": "Your account was frozen for violations of the Telegram Terms of Service.",
     "menu": "Hello! Choose an option below.",
+    # Типова відповідь без дати завершення (довга форма з поясненням обмежень).
+    "en_open_long": ("Dear user, I'm very sorry that you had to contact me. Unfortunately, some actions can trigger a "
+                     "harsh response from our anti-spam systems. While the account is limited, you will not be able "
+                     "to send messages to people who do not have your number saved in their Contacts."),
+    "ru_moscow": "Ваш аккаунт ограничен до 17 декабря 2026 года, 13:00 МСК.",
+    "en_offset": "Your account will be automatically released on Dec 17, 2026 at 2:30 PM UTC+2.",
+    "es_until": "Lamentablemente, tu cuenta está limitada hasta el 17 dic. 2026, 10:00 UTC.",
+    "tr_clear": "İyi haber, hesabınıza şu anda herhangi bir sınırlama uygulanmıyor.",
 }
 
 
@@ -76,6 +89,42 @@ class SpamBotReplyTests(unittest.TestCase):
         self.assertEqual(telegram_error_code(unknown), "SOMETHING_NEW")
         self.assertEqual(telegram_error_code(TimeoutError()), "TimeoutError")
 
+    def test_time_zones_and_long_forms(self):
+        expected = {
+            "en_open_long": ("spam_block", None),
+            "ru_moscow": ("spam_block", datetime(2026, 12, 17, 10, 0)),      # 13:00 МСК = 10:00 UTC
+            "en_offset": ("spam_block", datetime(2026, 12, 17, 12, 30)),     # 14:30 UTC+2 = 12:30 UTC
+            "es_until": ("spam_block", datetime(2026, 12, 17, 10, 0)),
+            "tr_clear": ("clear", None),
+        }
+        for key, (state, until) in expected.items():
+            with self.subTest(key):
+                verdict = parse_spambot_reply(REPLIES[key])
+                self.assertEqual((verdict.state, verdict.until), (state, until))
+        self.assertEqual(parse_until("limited until 2026-12-17T08:00 GMT-05:30"), datetime(2026, 12, 17, 13, 30))
+
+    def test_reply_from_several_messages_is_read_in_order(self):
+        messages = [SimpleNamespace(id=12, out=False, message="limited until 17 Dec 2026, 10:00 UTC."),
+                    SimpleNamespace(id=11, out=False, message="I'm afraid your account is now"),
+                    SimpleNamespace(id=10, out=True, message="/start")]
+
+        class Client:
+            calls = 0
+
+            def iter_messages(self, bot, limit, min_id):
+                Client.calls += 1
+                visible = messages[1:] if Client.calls == 1 else messages
+
+                async def rows():
+                    for message in visible:
+                        if message.id > min_id:
+                            yield message
+                return rows()
+        with patch("account_antispam.REPLY_INTERVAL", 0), patch("account_antispam.REPLY_SETTLE", 0):
+            text = asyncio.run(collect_reply(Client(), "bot", 10))
+        self.assertEqual(text, "I'm afraid your account is now\nlimited until 17 Dec 2026, 10:00 UTC.")
+        self.assertEqual(parse_spambot_reply(text).until, datetime(2026, 12, 17, 10, 0))
+
     def test_unrecognized_reply_is_never_clear(self):
         for text in (REPLIES["menu"], "", None, "   ", "🤖"):
             self.assertEqual(parse_spambot_reply(text).state, "unrecognized")
@@ -87,6 +136,51 @@ class SpamBotReplyTests(unittest.TestCase):
 
 Fixtures = type("Fixtures", (MailingGroupsAPITests,), {
     name: None for name in dir(MailingGroupsAPITests) if name.startswith("test_")})
+
+
+class StatusStream:
+    """Читає SSE /api/account-status/stream безпосередньо через ASGI, подію за подією, з часом отримання."""
+
+    def __init__(self):
+        self.events, self.buffer, self.gone = asyncio.Queue(), "", asyncio.Event()
+
+    async def __aenter__(self):
+        async def receive():
+            await self.gone.wait()
+            return {"type": "http.disconnect"}
+
+        async def send(message):
+            if message["type"] == "http.response.start":
+                self.status = message["status"]
+                self.headers = dict(message["headers"])
+            elif message["type"] == "http.response.body":
+                self.buffer += message.get("body", b"").decode()
+                while "\n\n" in self.buffer:
+                    block, self.buffer = self.buffer.split("\n\n", 1)
+                    fields = dict(line.split(": ", 1) for line in block.split("\n") if ": " in line)
+                    if "event" in fields:
+                        await self.events.put((fields["event"], json.loads(fields["data"]), time.perf_counter()))
+        scope = {"type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1", "method": "GET", "scheme": "http",
+                 "path": "/api/account-status/stream", "raw_path": b"/api/account-status/stream", "root_path": "",
+                 "query_string": b"", "headers": [(b"host", b"test")], "client": ("127.0.0.1", 1),
+                 "server": ("test", 80)}
+        self.task = asyncio.create_task(main.app(scope, receive, send))
+        return self
+
+    async def next(self, name=None, timeout=3):
+        async with asyncio.timeout(timeout):
+            while True:
+                event = await self.events.get()
+                if name is None or event[0] == name:
+                    return event
+
+    async def __aexit__(self, *_):
+        self.gone.set()
+        try:
+            async with asyncio.timeout(5):
+                await self.task
+        except (asyncio.CancelledError, TimeoutError):
+            self.task.cancel()
 
 
 class AccountStatusAPITests(Fixtures):
@@ -170,6 +264,136 @@ class AccountStatusAPITests(Fixtures):
                 await self.request(client, "POST", "/account-status/check", 409, base="/api", json={"all": True})
                 slow.set()
                 await self.wait_check(client)
+        self.sender.assert_not_awaited()
+
+    async def test_stream_pushes_changes_within_a_second_and_reconnect_gets_current_state(self):
+        async with self.backend() as (client, _):
+            await self.seed(client, accounts=3)
+            async with StatusStream() as stream:
+                name, snapshot, _ = await stream.next()
+                self.assertEqual((stream.status, name), (200, "snapshot"))
+                self.assertEqual(stream.headers[b"content-type"].split(b";")[0], b"text/event-stream")
+                self.assertEqual({row["id"]: row["status"] for row in snapshot["accounts"]},
+                                 {1: "unchecked", 2: "unchecked", 3: "unchecked"})
+                self.assertFalse(snapshot["auto"]["auto_check"])
+                delays = []
+                # 1) Відмова Telegram під час операції записується в SQLite іншою сесією backend.
+                async with self.sessions() as db:
+                    await account_antispam.record_publication_block(db, 2, "spam_block")
+                    started = time.perf_counter()
+                    await db.commit()
+                _, update_event, received = await stream.next("update")
+                delays.append(received - started)
+                self.assertEqual([(row["id"], row["status"], row["antispam"]["operation"])
+                                  for row in update_event["accounts"]], [(2, "spam_block", "publication")])
+                # 2) Ручне внесення оператором через API.
+                started = time.perf_counter()
+                await self.request(client, "PUT", "/account-status/1", base="/api",
+                                   json={"state": "spam_block", "until": "2026-12-17T10:00:00Z"})
+                _, update_event, received = await stream.next("update")
+                delays.append(received - started)
+                self.assertEqual([(row["id"], row["status"]) for row in update_event["accounts"]],
+                                 [(1, "spam_block_until")])
+                # 3) FloodWait координатора (обмеження в coordinator_restrictions).
+                async with self.sessions() as db:
+                    db.add(CoordinatorRestriction(scope="account", subject_id=3, operation="", reason="rate_limit",
+                                                  retry_at=account_antispam.utc_now() + timedelta(minutes=10)))
+                    started = time.perf_counter()
+                    await db.commit()
+                _, update_event, received = await stream.next("update")
+                delays.append(received - started)
+                self.assertEqual([(row["id"], row["status"]) for row in update_event["accounts"]], [(3, "flood_wait")])
+                # 4) Переміщення в папку змінює лише папку, статус лишається.
+                folder = await self.request(client, "POST", "/account-folders", 201, base="/api", json={"name": "A"})
+                await self.request(client, "POST", "/account-folders/move", base="/api",
+                                   json={"account_ids": [1], "folder_id": folder["id"]})
+                while True:
+                    _, update_event, _ = await stream.next("update")
+                    if update_event.get("accounts"):
+                        break
+                self.assertEqual([(row["id"], row["status"], row["folder_id"]) for row in update_event["accounts"]],
+                                 [(1, "spam_block_until", folder["id"])])
+                self.assertTrue(all(delay < 1 for delay in delays), delays)
+                self.measured_delays = delays
+            # Розрив і повторне підключення: зміна, зроблена без підключення, є в новому повному стані.
+            await self.request(client, "PUT", "/account-status/2", base="/api", json={"state": "clear"})
+            async with StatusStream() as stream:
+                name, snapshot, _ = await stream.next()
+                rows = {row["id"]: row for row in snapshot["accounts"]}
+                self.assertEqual(name, "snapshot")
+                self.assertEqual((rows[1]["status"], rows[2]["status"], rows[3]["status"]),
+                                 ("spam_block_until", "clear", "flood_wait"))
+            history = await self.request(client, "GET", "/account-status/2/history", base="/api")
+            self.assertEqual([(item["previous_state"], item["state"], item["source"], item["operation"])
+                              for item in history],
+                             [("spam_block", "clear", "manual", "manual_entry"),
+                              ("unchecked", "spam_block", "telegram_error", "publication")])
+        self.sender.assert_not_awaited()
+
+    async def test_check_records_flood_wait_lost_authorization_and_telegram_refusals(self):
+        from telethon.errors import AuthKeyUnregisteredError, FloodWaitError
+        async with self.backend() as (client, _):
+            await self.seed(client, accounts=3)
+            replies = {"0000001": DialogSyncError("rate_limit", 600, scope="account"),
+                       "0000002": AuthKeyUnregisteredError(request=None),
+                       "0000003": FloodWaitError(request=None, capture=90)}
+            job = await self.check(client, replies)
+            self.assertEqual(job["results"], {"1": "flood_wait", "2": "account_unauthorized", "3": "flood_wait"})
+            rows = await self.statuses(client)
+            self.assertEqual((rows[1]["status"], rows[1]["tone"]), ("flood_wait", "orange"))
+            self.assertEqual((rows[3]["status"], rows[3]["antispam"]["attempt_error"]), ("flood_wait", "flood_wait"))
+            self.assertEqual((rows[2]["status"], rows[2]["connection"]), ("unauthorized", "unauthorized"))
+            async with self.sessions() as db:
+                self.assertEqual((await db.get(TelegramAccountAvailability, 2)).state, "unauthorized")
+            # FloodWait не підтверджує відсутність обмежень і не знімає SpamBlock.
+            self.assertFalse(any(row["antispam"]["state"] == "clear" for row in rows.values()))
+        self.sender.assert_not_awaited()
+
+    async def test_auto_check_is_off_by_default_and_respects_pauses_and_priorities(self):
+        async with self.backend() as (client, _):
+            await self.seed(client, accounts=3)
+            auto = main.account_status_api.auto
+            await auto.stop()
+            asked = []
+
+            async def ask(phone):
+                asked.append(phone)
+                return REPLIES["en_clear"] if phone != "0000003" else REPLIES["en_until"]
+            auto.ask = ask
+            auto.last_at = None
+            self.assertEqual((await self.request(client, "GET", "/account-status/settings", base="/api"))["auto_check"],
+                             False)
+            self.assertIsNone(await auto.tick(self.sessions))
+            self.assertEqual((asked, auto.blocked), ([], "disabled"))
+            await self.request(client, "PUT", "/account-status/settings", base="/api", json={"auto_check": True})
+            async with self.sessions() as db:
+                await db.execute(update(AutomationControl).values(emergency_stopped=True))
+                await db.commit()
+            self.assertIsNone(await auto.tick(self.sessions))
+            self.assertEqual(auto.blocked, "emergency_stop")
+            async with self.sessions() as db:
+                await db.execute(update(AutomationControl).values(emergency_stopped=False))
+                await db.commit()
+            now = account_antispam.utc_now()
+            # Відмова Telegram для акаунта 3 має пріоритет над ніколи не перевіреними акаунтами.
+            CONFIRM_REQUESTS.add(3)
+            self.assertEqual(await auto.tick(self.sessions, now), 3)
+            # Пауза між автоматичними запитами: наступний не раніше ніж через AUTO_PAUSE.
+            self.assertIsNone(await auto.tick(self.sessions, now + timedelta(seconds=30)))
+            self.assertEqual(await auto.tick(self.sessions, now + timedelta(seconds=61)), 1)
+            self.assertEqual(await auto.tick(self.sessions, now + timedelta(seconds=122)), 2)
+            # Усі перевірені менш ніж добу тому: нових запитів немає.
+            self.assertIsNone(await auto.tick(self.sessions, now + timedelta(seconds=183)))
+            self.assertEqual(asked, ["0000003", "0000001", "0000002"])
+            rows = await self.statuses(client)
+            self.assertEqual((rows[3]["status"], rows[3]["antispam"]["operation"]), ("spam_block_until", "auto_check"))
+            self.assertEqual(rows[1]["status"], "clear")
+            self.assertNotIn(3, CONFIRM_REQUESTS)
+            # Дата завершення минула — повторна перевірка; без підтвердження SpamBlock не знімається.
+            later = datetime(2026, 12, 25, 14, 30)
+            with patch("account_antispam.utc_now", return_value=later):
+                self.assertEqual(await auto.tick(self.sessions, later), 3)
+            self.assertEqual((await self.statuses(client))[3]["status"], "spam_block_until")
         self.sender.assert_not_awaited()
 
     async def test_status_survives_restart_and_restrictions_need_reliable_confirmation(self):

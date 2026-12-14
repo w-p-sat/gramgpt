@@ -76,7 +76,7 @@ export default function AccountPicker({ accounts, selected, onConfirm, onClose, 
         <span>{account.name} · #{account.id}{account.username && ` · @${account.username}`}</span>
         <small>{connectionLabel(account)} · {account.retry_at ? 'Тимчасове обмеження'
           : technicalLabels[technicalState(account)] ?? technicalLabels.unknown} · {workLabels[account.workload ?? 'idle']}</small>
-        <AccountStatusBadge status={directory.statuses.get(account.id)} />
+        <AccountStatusBadge status={directory.statuses.get(account.id)} details />
       </label>)}
       {!rows.length && <p>Акаунтів не знайдено.</p>}
     </div>

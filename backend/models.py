@@ -267,6 +267,9 @@ class TelegramAccountAntispam(Base):
     # Остання спроба перевірки та її помилка; невдала спроба не замінює вже підтверджений стан.
     attempt_at: Mapped[datetime | None] = mapped_column(DateTime)
     attempt_error: Mapped[str | None] = mapped_column(String(48))
+    # FloodWait, отриманий під час перевірки; операція, під час якої виявлено поточний стан.
+    flood_until: Mapped[datetime | None] = mapped_column(DateTime)
+    operation: Mapped[str | None] = mapped_column(String(32))
 
 
 class TelegramAccountAntispamEvent(Base):
@@ -282,6 +285,18 @@ class TelegramAccountAntispamEvent(Base):
     until: Mapped[datetime | None] = mapped_column(DateTime)
     reason: Mapped[str | None] = mapped_column(String(48))
     occurred_at: Mapped[datetime] = mapped_column(DateTime)
+    previous_state: Mapped[str | None] = mapped_column(String(24))
+    operation: Mapped[str | None] = mapped_column(String(32))
+
+
+class AccountStatusSettings(Base):
+    """Автоматична перевірка антиспам-статусів через @SpamBot. Починає роботу у вимкненому стані."""
+
+    __tablename__ = "account_status_settings"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    auto_check: Mapped[bool] = mapped_column(Boolean, default=False)
+    updated_at: Mapped[datetime | None] = mapped_column(DateTime)
 
 
 class TelegramAccountFolder(Base):

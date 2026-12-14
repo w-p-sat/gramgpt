@@ -5,7 +5,7 @@ import { SaveState } from './StatusBadge'
 import { useAutosave, useUnsavedWarning } from './uiHooks'
 import { why } from './uiState'
 import { connectionLabel, technicalLabels, workLabels } from './accountStates'
-import { useAccountDirectory } from './accountStatus'
+import { accountRequest, dateTime, useAccountDirectory } from './accountStatus'
 import { AccountStatusBadge } from './AccountStatusBadge'
 import { dateLabel, json, route, useData } from './mailingData'
 import { Hours } from './MailingControls'
@@ -69,7 +69,7 @@ function AccountDetail({ id, request, modules, modulePages, navigate, revision, 
     {data && <>
       <p>{connectionLabel(data)} · {technicalLabels[data.technical]} · {workLabels[data.workload]} ·
         {data.checked_at ? ` Перевірка Telegram ${dateLabel(data.checked_at)}` : ' Перевірку не збережено'}</p>
-      <p>Антиспам-статус: <AccountStatusBadge status={directory.statuses.get(data.id)} /></p>
+      <p>Антиспам-статус: <AccountStatusBadge status={directory.statuses.get(data.id)} details /></p>
       {data.reason && <p>{restrictions[data.reason] ?? 'Обмеження Telegram'} · <Deadline value={data.retry_at} instant={instant} /></p>}
       <div className="account-bar">
         <label>Назва<input maxLength={100} value={name ?? data.name} onChange={event => setName(event.target.value)} /></label>
@@ -144,9 +144,11 @@ export default function AccountDashboard({ apiUrl, navigate }) {
     }
     return response.status === 204 ? null : response.json()
   }, [apiUrl])
+  // Лічильники й таблиця перечитуються, щойно потік статусів повідомив про зміну.
+  const checking = directory.job?.status === 'running'
   const result = useData(request, route('account-dashboard', {
     q: submittedQuery, state: filter, sort: order.key, descending: order.direction < 0, offset: page * pageSize,
-  }), revision, 5000)
+  }), `${revision}:${directory.receivedAt ?? 0}`, 5000)
   useEffect(() => {
     const id = setInterval(() => setInstant(Date.now()), 1000)
     return () => clearInterval(id)
@@ -161,7 +163,17 @@ export default function AccountDashboard({ apiUrl, navigate }) {
   const modulePages = Object.fromEntries((result.data?.modules ?? []).map(item => [item.id, item.page]))
   const refresh = () => setRevision(value => value + 1)
   return <section className="account-dashboard" aria-label="Стан Telegram-акаунтів">
-    <div className="account-bar"><h2>Telegram-акаунти</h2><ActionButton type="button" onClick={result.refresh}>Оновити статуси</ActionButton></div>
+    <div className="account-bar"><h2>Telegram-акаунти</h2>
+      {/* Перевіряє Telegram (@SpamBot), а не лише перечитує збережені дані: таблиця оновлюється наживо. */}
+      <ActionButton type="button" disabled={checking || !directory.total}
+        disabledReason={checking ? 'Перевірка вже виконується.' : 'Акаунтів немає.'} onClick={async () => {
+          if (!window.confirm(`Перевірити антиспам-статус усіх акаунтів (${directory.total}) через офіційний @SpamBot?\n\nКожен акаунт надішле боту /start і прочитає відповідь. Між акаунтами пауза 4 с, апеляції не надсилаються. Акаунти з FloodWait або без підключення буде пропущено з причиною.`)) return
+          await accountRequest('account-status/check', 'POST', { all: true })
+        }}>Оновити статуси</ActionButton></div>
+    {directory.job && <p className="account-muted" role="status">
+      {checking ? `Перевірка через @SpamBot: ${directory.job.done} із ${directory.job.total}`
+        : `Остання перевірка через @SpamBot: ${directory.job.done} із ${directory.job.total}${directory.job.finished_at ? ` · завершено ${dateTime(directory.job.finished_at)}` : ''}`}
+    </p>}
     {result.error && <p role="alert">{result.error}</p>}
     <div className="account-cards">{cards.map(([key, title]) =>
       <ActionButton key={key} type="button" aria-pressed={filter === key} onClick={() => { setFilter(key); setPage(0) }}>
@@ -179,7 +191,7 @@ export default function AccountDashboard({ apiUrl, navigate }) {
         <td>{row.username ? `@${row.username}` : '—'}</td><td>{connectionLabel(row)}</td>
         <td><span className="account-state" data-state={row.reason ? 'restricted' : row.technical}>{technicalLabels[row.technical]}</span>
           <div className="account-muted">{row.checked_at ? `Telegram · ${dateLabel(row.checked_at)}` : 'Без перевірки'}</div>
-          <AccountStatusBadge status={directory.statuses.get(row.id)} /></td>
+          <AccountStatusBadge status={directory.statuses.get(row.id)} details /></td>
         <td>{modules[row.module] ?? taskTypes[row.module] ?? '—'}</td><td>{row.task_id ? `№${row.task_id}` : '—'}</td>
         <td>{row.today}</td><td>{row.day}</td><td>{row.paused && !row.task_id ? 'Пауза координатора' : workLabels[row.workload]} · {row.pending}</td>
         <td>{dateLabel(row.latest)}</td><td>{row.reason ? restrictions[row.reason] ?? 'Обмеження Telegram' : '—'}</td>

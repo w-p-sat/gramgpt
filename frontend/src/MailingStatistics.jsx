@@ -7,6 +7,7 @@ import { Field, Feedback, PanePages } from './MailingControls'
 import { MembershipList, PreparationMetrics } from './MailingPreparation'
 import { MaterialImage } from './MailingLibrary'
 import { AccountStatusBadge } from './AccountStatusBadge'
+import { useAccountDirectory } from './accountStatus'
 
 const size = 25
 const publicationStates = {
@@ -385,7 +386,8 @@ export default function MailingStatistics({ apiUrl, request, revision, perform, 
   const publications = useData(request, route(root + '/stats/publications', {
     ...scope, state: filters.state, sort: filters.sort, order: filters.order, limit: size, offset: page * size,
   }), revision, 5000)
-  const accounts = useData(request, root + '/stats/accounts', revision, 10000)
+  const directory = useAccountDirectory()
+  const accounts = useData(request, root + '/stats/accounts', `${revision}:${directory.receivedAt ?? 0}`, 10000)
   const profiles = useData(request, root + '/profiles?limit=200', revision)
   function filter(name, value) { setFilters(current => ({ ...current, [name]: value })); setPage(0) }
   function setSort(key) {

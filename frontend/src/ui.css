@@ -130,6 +130,10 @@ input[type="file"] {
 .ui-account-status[data-tone="red"] { color: #f87171; background: rgb(248 113 113 / .1); }
 .ui-account-status[data-tone="orange"] { color: #fb923c; background: rgb(251 146 60 / .1); }
 .ui-account-status[data-tone="grey"] { color: var(--ui-muted); background: rgb(154 168 184 / .08); }
+.ui-account-status-details { display: inline-grid; gap: .15rem; justify-items: start; }
+.ui-account-status-facts { font-size: .68rem; line-height: 1.25; color: var(--ui-muted); }
+.ui-status-live { font-size: .72rem; color: var(--ui-muted); }
+.ui-status-live[data-live="false"] { color: #fb923c; }
 .ui-folders { display: flex; flex-wrap: wrap; gap: .4rem; }
 .ui-folders [role="tab"] { border: 1px solid var(--ui-line); border-radius: .6rem; padding: .3rem .7rem; font-size: .75rem;
   color: #d1d5db; }

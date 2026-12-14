@@ -11,21 +11,26 @@ SpamBlock не знімається автоматично: лише відпо�
 """
 
 import asyncio
+import json
 import logging
 import re
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
+from itertools import chain
 from typing import Annotated, Literal
 from uuid import uuid4
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, StrictBool
-from sqlalchemy import func, or_, select, update
+from sqlalchemy import event, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy.orm import Session
 
 from models import (
-    CoordinatorRestriction, TelegramAccount, TelegramAccountAntispam, TelegramAccountAntispamEvent,
-    TelegramAccountAvailability, TelegramAccountChat, TelegramAccountFolderMember, TelegramChat,
+    AccountStatusSettings, AutomationControl, CoordinatorRestriction, TelegramAccount, TelegramAccountAntispam,
+    TelegramAccountAntispamEvent, TelegramAccountAvailability, TelegramAccountChat, TelegramAccountFolderMember,
+    TelegramChat,
 )
 
 logger = logging.getLogger(__name__)
@@ -35,6 +40,17 @@ CHECK_PAUSE = 4.0          # пауза між акаунтами під час 
 REPLY_POLLS = 6            # скільки разів читати відповідь бота
 REPLY_INTERVAL = 2.0
 CHECK_TIMEOUT = 40
+REPLY_SETTLE = 2.0         # після першої відповіді бота ще стільки чекаємо на продовження (кілька повідомлень)
+# Автоматична перевірка (вимкнена за замовчуванням): не частіше одного запиту до @SpamBot на хвилину
+# для всього застосунку, кожен акаунт — раз на добу; після відмови Telegram — підтвердження не раніше ніж через годину.
+AUTO_PAUSE = 60.0
+AUTO_TICK = 15.0
+AUTO_INTERVAL = timedelta(hours=24)
+AUTO_RETRY = timedelta(hours=6)
+CONFIRM_RETRY = timedelta(hours=1)
+# Потік статусів (SSE): повідомлення про зміну — одразу після запису в SQLite, контрольний перерахунок — раз на 10 с.
+STREAM_RECHECK = 10.0
+STREAM_DEBOUNCE = 0.05
 GROUP_FAILURE_WINDOW = timedelta(days=14)
 BLOCKING = ("spam_block", "banned")
 CONFIRMED = ("clear", "spam_block", "banned")
@@ -114,12 +130,16 @@ _MONTHS = {
 }
 _DIGITS = str.maketrans("٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹", "01234567890123456789")
 _WORD = r"([^\W\d_]{3,}\.?)"
-_TIME = r"(?:[,،\s]+(?:в|at|um|à|alle|o|saat|في|pukul)?\s*(\d{1,2}):(\d{2}))?"
+_YEAR_WORD = r"(?:\s*(?:г\.|года|р\.|року|рік|year))?"
+_TIME = (_YEAR_WORD + r"(?:[,،\s]+(?:в|о|at|um|à|alle|o|saat|في|الساعة|pukul|a las|às)?\s*(\d{1,2}):(\d{2})"
+         r"(?::\d{2})?\s*([AaPp]\.?[Mm]\.?)?)?")
+# Часовий пояс після дати: UTC, GMT, UTC+3, GMT-05:30, МСК/MSK. Без поясу @SpamBot вказує час у UTC.
+_ZONE = re.compile(r"^\s*\(?\s*(?:(UTC|GMT|Z\b|МСК|MSK)\s*(?:([+-−])\s*(\d{1,2})(?::?(\d{2}))?)?)", re.IGNORECASE)
 _DATE_PATTERNS = (
     re.compile(r"(\d{1,2})\s+" + _WORD + r"\s+(\d{4})" + _TIME, re.UNICODE),            # 25 Dec 2026, 14:00
     re.compile(_WORD + r"\s+(\d{1,2}),?\s+(\d{4})" + _TIME, re.UNICODE),                 # Dec 25, 2026 14:00
     re.compile(r"(\d{1,2})[./](\d{1,2})[./](\d{4})" + _TIME),                             # 25.12.2026 14:00
-    re.compile(r"(\d{4})-(\d{2})-(\d{2})(?:[T\s](\d{1,2}):(\d{2}))?"),                    # 2026-12-25 14:00
+    re.compile(r"(\d{4})-(\d{2})-(\d{2})(?:[T\s](\d{1,2}):(\d{2})(?::\d{2})?)?"),         # 2026-12-25 14:00
 )
 
 
@@ -131,8 +151,27 @@ def _month(word):
     return _MONTHS.get(word)
 
 
-def _clock(hour, minute):
-    return (int(hour), int(minute)) if hour is not None else (0, 0)
+def _clock(hour, minute, meridiem=None):
+    if hour is None:
+        return 0, 0
+    hour, minute = int(hour), int(minute)
+    if meridiem:
+        hour = hour % 12 + (12 if meridiem[0] in "Pp" else 0)
+    return hour, minute
+
+
+def _zone_offset(rest):
+    """Зсув часового поясу, вказаного одразу після дати, у хвилинах (UTC+3 -> 180)."""
+    match = _ZONE.match(rest)
+    if match is None:
+        return 0
+    name, sign, hours, minutes = match.groups()
+    if name.upper() in ("МСК", "MSK"):
+        return 180
+    if sign is None:
+        return 0
+    value = int(hours) * 60 + int(minutes or 0)
+    return -value if sign in "-−" else value
 
 
 def parse_until(text):
@@ -144,19 +183,19 @@ def parse_until(text):
             try:
                 if index == 0:
                     day, month, year = int(groups[0]), _month(groups[1]), int(groups[2])
-                    hour, minute = _clock(groups[3], groups[4])
+                    hour, minute = _clock(groups[3], groups[4], groups[5])
                 elif index == 1:
                     month, day, year = _month(groups[0]), int(groups[1]), int(groups[2])
-                    hour, minute = _clock(groups[3], groups[4])
+                    hour, minute = _clock(groups[3], groups[4], groups[5])
                 elif index == 2:
                     day, month, year = int(groups[0]), int(groups[1]), int(groups[2])
-                    hour, minute = _clock(groups[3], groups[4])
+                    hour, minute = _clock(groups[3], groups[4], groups[5])
                 else:
                     year, month, day = int(groups[0]), int(groups[1]), int(groups[2])
                     hour, minute = _clock(groups[3], groups[4])
                 if month is None:
                     continue
-                return datetime(year, month, day, hour, minute)
+                return datetime(year, month, day, hour, minute) - timedelta(minutes=_zone_offset(text[match.end():]))
             except ValueError:
                 continue
     return None
@@ -187,20 +226,24 @@ def parse_spambot_reply(text: str | None) -> SpamBotVerdict:
 
 # ---------------------------------------------------------------- збереження
 
-async def record_antispam(db, account_id, state, source, *, until=None, reason=None, now=None):
+async def record_antispam(db, account_id, state, source, *, until=None, reason=None, now=None, operation=None):
     """Зберігає підтверджений стан. Подія історії додається лише тоді, коли стан, дата або причина змінилися."""
     now = now or utc_now()
     row = await db.get(TelegramAccountAntispam, account_id)
     changed = row is None or (row.state, row.until, row.reason) != (state, until, reason)
+    previous = row.state if row is not None else "unchecked"
     if row is None:
         row = TelegramAccountAntispam(account_id=account_id, changed_at=now)
         db.add(row)
     if changed:
         row.changed_at = now
         db.add(TelegramAccountAntispamEvent(account_id=account_id, state=state, source=source, until=until,
-                                            reason=reason, occurred_at=now))
+                                            reason=reason, occurred_at=now, previous_state=previous,
+                                            operation=operation))
     row.state, row.source, row.until, row.reason, row.checked_at = state, source, until, reason, now
-    row.attempt_at, row.attempt_error = now, None
+    row.attempt_at, row.attempt_error, row.operation = now, None, operation
+    if source == "spambot":
+        row.flood_until = None
     if state == "clear":
         # Підтверджена відсутність обмежень знімає лише антиспам-обмеження; втрата авторизації лишається.
         await db.execute(update(CoordinatorRestriction).where(
@@ -210,8 +253,11 @@ async def record_antispam(db, account_id, state, source, *, until=None, reason=N
     return changed
 
 
-async def record_attempt_failure(db, account_id, error, *, now=None):
-    """Невдала спроба не змінює вже підтверджений стан; без нього акаунт отримує «не вдалося перевірити»."""
+async def record_attempt_failure(db, account_id, error, *, now=None, flood_until=None, operation=None):
+    """Невдала спроба не змінює вже підтверджений стан; без нього акаунт отримує «помилка перевірки».
+
+    FloodWait, отриманий під час перевірки, зберігається окремо (flood_until) і показується як FloodWait.
+    """
     now = now or utc_now()
     row = await db.get(TelegramAccountAntispam, account_id)
     if row is None:
@@ -219,22 +265,37 @@ async def record_attempt_failure(db, account_id, error, *, now=None):
                                       changed_at=now)
         db.add(row)
         db.add(TelegramAccountAntispamEvent(account_id=account_id, state="check_failed", source="spambot",
-                                            reason=error, occurred_at=now))
+                                            reason=error, occurred_at=now, previous_state="unchecked",
+                                            operation=operation))
     row.attempt_at, row.attempt_error = now, error
+    if flood_until is not None:
+        row.flood_until = max(flood_until, row.flood_until or flood_until)
     if row.state == "check_failed":
         row.reason, row.checked_at = error, now
 
 
-async def record_publication_block(db, account_id, category, now=None):
-    """Відмова Telegram під час публікації (PEER_FLOOD, USER_BANNED_IN_CHANNEL, FROZEN_*) — підтверджене обмеження."""
+async def record_publication_block(db, account_id, category, now=None, operation="publication"):
+    """Відмова Telegram під час операції (PEER_FLOOD, USER_BANNED_IN_CHANNEL, FROZEN_*) — підтверджене обмеження.
+
+    Якщо ввімкнено автоматичну перевірку, @SpamBot буде запитано про дату завершення (не частіше разу на годину).
+    """
     if (mapped := RESTRICTION_ANTISPAM.get(category)) is None:
         return
     state, reason = mapped
+    CONFIRM_REQUESTS.add(account_id)
     row = await db.get(TelegramAccountAntispam, account_id)
-    if row is not None and row.state == state and row.until is None and row.reason == reason:
-        row.checked_at = now or utc_now()
+    if row is not None and row.state == state and row.reason == reason:
+        row.checked_at, row.operation = now or utc_now(), operation
         return
-    await record_antispam(db, account_id, state, "telegram_error", reason=reason, now=now)
+    if row is not None and row.state == "spam_block" and state == "spam_block" and row.source == "spambot":
+        # @SpamBot уже назвав дату чи причину: нова відмова підтверджує обмеження, але не стирає ці дані.
+        row.checked_at, row.operation = now or utc_now(), operation
+        return
+    await record_antispam(db, account_id, state, "telegram_error", reason=reason, now=now, operation=operation)
+
+
+# Акаунти, для яких Telegram щойно відмовив в операції: автоматична перевірка уточнить статус у @SpamBot.
+CONFIRM_REQUESTS: set[int] = set()
 
 
 def antispam_blocked(account_id):
@@ -292,10 +353,11 @@ async def account_statuses(db, ids=None, now=None):
         if stored is not None:
             antispam = {"state": stored.state, "source": stored.source, "checked_at": stamp(stored.checked_at),
                         "until": stamp(stored.until), "reason": stored.reason, "changed_at": stamp(stored.changed_at),
-                        "attempt_at": stamp(stored.attempt_at), "attempt_error": stored.attempt_error}
+                        "attempt_at": stamp(stored.attempt_at), "attempt_error": stored.attempt_error,
+                        "operation": stored.operation}
         else:
             antispam = {"state": "unchecked", "source": None, "checked_at": None, "until": None, "reason": None,
-                        "changed_at": None, "attempt_at": None, "attempt_error": None}
+                        "changed_at": None, "attempt_at": None, "attempt_error": None, "operation": None}
         # Активне обмеження координатора після відмови Telegram показується навіть без запису перевірки.
         derived = next((item for item in held if item.reason in RESTRICTION_ANTISPAM and item.recovered_at is None), None)
         if derived is not None and antispam["state"] not in BLOCKING:
@@ -306,7 +368,10 @@ async def account_statuses(db, ids=None, now=None):
         unauthorized = availability in ("unauthorized", "session_invalid") or any(
             item.reason == "account_unauthorized" and item.recovered_at is None for item in held)
         connection = ("not_connected" if status != "connected" else "unauthorized" if unauthorized else "connected")
-        flood = max((item.retry_at for item in held if item.reason == "rate_limit" and item.retry_at > now), default=None)
+        floods = [item.retry_at for item in held if item.reason == "rate_limit" and item.retry_at > now]
+        if stored is not None and stored.flood_until is not None and stored.flood_until > now:
+            floods.append(stored.flood_until)
+        flood = max(floods, default=None)
         code, tone = combine(connection, antispam, flood, len(groups.get(account_id, ())), now)
         output[account_id] = {
             "id": account_id, "status": code, "tone": tone, "connection": connection, "enabled": enabled,
@@ -366,16 +431,31 @@ async def ask_spambot(phone: str) -> str | None:
                 raise DialogSyncError("unauthorized")
             bot = await client.get_input_entity(SPAMBOT)
             sent = await client.send_message(bot, "/start")
-            for _ in range(REPLY_POLLS):
-                await asyncio.sleep(REPLY_INTERVAL)
-                async for message in client.iter_messages(bot, limit=3, min_id=sent.id):
-                    if not message.out and message.message:
-                        return message.message
-            return None
+            return await collect_reply(client, bot, sent.id)
         finally:
             await client.disconnect()
 
     return await run(phone)
+
+
+async def collect_reply(client, bot, after_id):
+    """Усі повідомлення бота після /start у хронологічному порядку, одним текстом.
+
+    Бот може відповісти кількома повідомленнями (статус і окремо пояснення), тому після першої відповіді
+    ще REPLY_SETTLE секунд чекаємо продовження. None — бот не відповів.
+    """
+    texts, settled = {}, None
+    for _ in range(REPLY_POLLS):
+        await asyncio.sleep(settled is not None and REPLY_SETTLE or REPLY_INTERVAL)
+        before = len(texts)
+        async for message in client.iter_messages(bot, limit=10, min_id=after_id):
+            if not message.out and message.message:
+                texts[message.id] = message.message
+        if texts and len(texts) == before and settled is not None:
+            break
+        if texts:
+            settled = True
+    return "\n".join(texts[key] for key in sorted(texts)) if texts else None
 
 
 def classify_error(error):
@@ -385,6 +465,8 @@ def classify_error(error):
     if isinstance(error, DialogSyncError):
         return None, {"rate_limit": "flood_wait", "unauthorized": "account_unauthorized"}.get(error.category,
                                                                                               "network_error")
+    if isinstance(error, errors.FloodWaitError):
+        return None, "flood_wait"
     if isinstance(error, errors.UserDeactivatedBanError):
         return ("banned", "account_deactivated"), None
     if isinstance(error, (errors.AuthKeyUnregisteredError, errors.SessionRevokedError, errors.UserDeactivatedError)):
@@ -420,21 +502,26 @@ class CheckJob:
                 "summary": summary, "started_at": stamp(self.started_at), "finished_at": stamp(self.finished_at)}
 
 
-async def check_account(sessions, account_id, *, ask=None):
-    """Одна перевірка акаунта. Повертає підсумковий код для прогресу."""
-    from telegram_service import telegram_read_retry_after
+async def check_account(sessions, account_id, *, ask=None, operation="manual_check"):
+    """Одна перевірка акаунта через @SpamBot. Повертає підсумковий код для прогресу.
+
+    Результат одразу записується в SQLite; після запису шина статусів передає зміну всім відкритим сторінкам.
+    """
+    from telegram_service import DialogSyncError, telegram_read_retry_after
     ask = ask or ask_spambot
     async with sessions() as db:
         account = await db.get(TelegramAccount, account_id)
         if account is None:
             return "missing"
-        flood = await db.scalar(select(CoordinatorRestriction.subject_id).where(
+        flood_until = await db.scalar(select(func.max(CoordinatorRestriction.retry_at)).where(
             CoordinatorRestriction.scope == "account", CoordinatorRestriction.subject_id == account_id,
             CoordinatorRestriction.reason == "rate_limit", CoordinatorRestriction.retry_at > utc_now(),
         ))
         phone, connected, enabled = account.phone, account.status == "connected", account.enabled
+    wait = telegram_read_retry_after(phone)
+    flood = utc_now() + timedelta(seconds=wait) if wait else None
     error = ("disabled" if not enabled else "not_connected" if not connected
-             else "flood_wait" if flood is not None or telegram_read_retry_after(phone) else None)
+             else "flood_wait" if flood_until is not None or wait else None)
     verdict = confirmed = None
     if error is None:
         try:
@@ -444,26 +531,38 @@ async def check_account(sessions, account_id, *, ask=None):
                 error = "no_reply"
             elif verdict.state == "unrecognized":
                 error = "unrecognized_reply"
+                logger.warning("Нерозпізнана відповідь @SpamBot для акаунта %s (%d символів)", account_id, len(reply))
         except asyncio.CancelledError:
             raise
         except TimeoutError:
             error = "no_reply"
         except Exception as failure:  # noqa: BLE001 - класифікуємо будь-яку відмову Telegram
             confirmed, error = classify_error(failure)
+            if error == "flood_wait":
+                seconds = getattr(failure, "retry_after", None) or getattr(failure, "seconds", None) or 1
+                flood = utc_now() + timedelta(seconds=seconds)
     async with sessions() as db:
         now = utc_now()
         if confirmed is not None:
             state, reason = confirmed
-            await record_antispam(db, account_id, state, "telegram_error", reason=reason, now=now)
+            await record_antispam(db, account_id, state, "telegram_error", reason=reason, now=now, operation=operation)
             result = state
         elif error is None:
             await record_antispam(db, account_id, verdict.state, "spambot", until=verdict.until,
-                                  reason=verdict.reason, now=now)
+                                  reason=verdict.reason, now=now, operation=operation)
             result = verdict.state
         else:
-            await record_attempt_failure(db, account_id, error, now=now)
+            await record_attempt_failure(db, account_id, error, now=now, flood_until=flood, operation=operation)
+            if error == "account_unauthorized":
+                # Telegram відхилив сесію під час перевірки: показуємо втрату авторизації в усіх модулях.
+                availability = await db.get(TelegramAccountAvailability, account_id)
+                if availability is None:
+                    db.add(TelegramAccountAvailability(account_id=account_id, state="unauthorized", checked_at=now))
+                else:
+                    availability.state, availability.checked_at = "unauthorized", now
             result = error
         await db.commit()
+    CONFIRM_REQUESTS.discard(account_id)
     return result
 
 
@@ -480,6 +579,7 @@ async def run_checks(sessions, job, *, ask=None, pause=None):
                 except TimeoutError:
                     pass
             job.current = account_id
+            STATUS_BUS.bump()
             job.results[account_id] = await check_account(sessions, account_id, ask=ask)
             job.done += 1
         job.status = "stopped" if job.stop.is_set() else "finished"
@@ -492,6 +592,213 @@ async def run_checks(sessions, job, *, ask=None, pause=None):
     finally:
         job.current = None
         job.finished_at = utc_now()
+        STATUS_BUS.bump()
+
+
+# ---------------------------------------------------------------- шина змін статусів
+
+class StatusBus:
+    """Сигнал «статуси акаунтів змінилися». Підіймається після коміту SQLite, що змінив пов'язані таблиці.
+
+    Працює в межах одного процесу backend (GramGPT запускає один процес uvicorn).
+    """
+
+    def __init__(self):
+        self.version = 0
+        self.closed = False
+        self._waiters = set()
+
+    def bump(self):
+        self.version += 1
+        waiters, self._waiters = self._waiters, set()
+        for waiter in waiters:
+            loop = waiter.get_loop()
+            if not loop.is_closed():
+                loop.call_soon_threadsafe(_resolve, waiter)
+
+    def close(self):
+        self.closed = True
+        self.bump()
+
+    def reopen(self):
+        self.closed = False
+
+    async def wait(self, version, timeout):
+        """Чекає на зміну після version або timeout. True — зміна була."""
+        if self.version != version or self.closed:
+            return True
+        waiter = asyncio.get_running_loop().create_future()
+        self._waiters.add(waiter)
+        try:
+            await asyncio.wait({waiter}, timeout=timeout)
+        finally:
+            self._waiters.discard(waiter)
+        return self.version != version
+
+
+def _resolve(waiter):
+    if not waiter.done():
+        waiter.set_result(None)
+
+
+STATUS_BUS = StatusBus()
+# Таблиці, від яких залежить статус акаунта в будь-якому модулі.
+WATCHED_TABLES = frozenset({
+    "telegram_accounts", "telegram_account_availability", "telegram_account_antispam", "coordinator_restrictions",
+    "telegram_account_folders", "telegram_account_folder_members", "telegram_account_chats", "publication_plans",
+    "mailing_slots", "account_status_settings", "automation_control",
+})
+_DIRTY = "account_status_dirty"
+
+
+@event.listens_for(Session, "before_flush")
+def _track_flush(session, _context, _instances):
+    if any(getattr(item, "__tablename__", None) in WATCHED_TABLES
+           for item in chain(session.new, session.dirty, session.deleted)):
+        session.info[_DIRTY] = True
+
+
+@event.listens_for(Session, "do_orm_execute")
+def _track_statement(state):
+    if state.is_insert or state.is_update or state.is_delete:
+        table = getattr(state.statement, "table", None)
+        if getattr(table, "name", None) in WATCHED_TABLES:
+            state.session.info[_DIRTY] = True
+
+
+@event.listens_for(Session, "after_commit")
+def _publish_commit(session):
+    if session.info.pop(_DIRTY, False):
+        STATUS_BUS.bump()
+
+
+@event.listens_for(Session, "after_rollback")
+def _forget_rollback(session):
+    session.info.pop(_DIRTY, None)
+
+
+# ---------------------------------------------------------------- автоматична перевірка
+
+async def auto_settings(db):
+    row = await db.get(AccountStatusSettings, 1)
+    return {"auto_check": bool(row and row.auto_check), "updated_at": stamp(row.updated_at) if row else None}
+
+
+async def due_account(db, now):
+    """Наступний акаунт для автоматичної перевірки або None.
+
+    Пріоритет: відмова Telegram без уточнення в @SpamBot (не частіше разу на годину), SpamBlock з датою,
+    що вже минула, ніколи не перевірені, перевірені понад добу тому. Після невдалої спроби — пауза 6 год.
+    """
+    rows = (await db.execute(select(TelegramAccount.id, TelegramAccountAntispam).outerjoin(
+        TelegramAccountAntispam, TelegramAccountAntispam.account_id == TelegramAccount.id,
+    ).where(TelegramAccount.enabled.is_(True), TelegramAccount.status == "connected"
+    ).order_by(TelegramAccount.id))).all()
+    ranked = []
+    for account_id, row in rows:
+        attempt = row.attempt_at if row is not None else None
+        if row is not None and row.flood_until is not None and row.flood_until > now:
+            continue
+        if account_id in CONFIRM_REQUESTS and (attempt is None or attempt <= now - CONFIRM_RETRY):
+            ranked.append((0, account_id))
+        elif attempt is not None and attempt > now - AUTO_RETRY:
+            continue
+        elif row is not None and row.state == "spam_block" and row.until is not None and row.until <= now:
+            ranked.append((1, account_id))
+        elif row is None or row.state in ("unchecked", "check_failed"):
+            ranked.append((2, account_id))
+        elif row.checked_at <= now - AUTO_INTERVAL:
+            ranked.append((3, account_id))
+    return min(ranked)[1] if ranked else None
+
+
+class AutoChecker:
+    """Фонова перевірка: один запит до @SpamBot не частіше ніж раз на AUTO_PAUSE секунд.
+
+    Працює лише тоді, коли оператор увімкнув її, автоматизацію GramGPT увімкнено і аварійну зупинку не активовано.
+    Ручна перевірка має пріоритет: під час неї автоматична чекає.
+    """
+
+    def __init__(self, state, ask=None):
+        self.state, self.ask = state, ask
+        self.task = None
+        self.last_at = None
+        self.last_account = None
+        self.last_result = None
+        self.blocked = None
+
+    def view(self):
+        return {"last_at": stamp(self.last_at), "last_account": self.last_account, "last_result": self.last_result,
+                "blocked": self.blocked}
+
+    def start(self, sessions):
+        if self.task is None or self.task.done():
+            self.task = asyncio.create_task(self.run(sessions))
+
+    async def stop(self):
+        if self.task is not None and not self.task.done():
+            self.task.cancel()
+            await asyncio.gather(self.task, return_exceptions=True)
+        self.task = None
+
+    async def tick(self, sessions, now=None):
+        """Одна спроба. Повертає id перевіреного акаунта або None."""
+        now = now or utc_now()
+        async with sessions() as db:
+            settings = await auto_settings(db)
+            control = await db.get(AutomationControl, 1)
+            blocked = ("disabled" if not settings["auto_check"]
+                       else "automation_disabled" if control is None or not control.enabled
+                       else "emergency_stop" if control.emergency_stopped
+                       else "manual_check" if self.state["job"] is not None and self.state["job"].status == "running"
+                       else None)
+            if blocked != self.blocked:
+                self.blocked = blocked
+                STATUS_BUS.bump()
+            if blocked is not None:
+                return None
+            if self.last_at is not None and (now - self.last_at).total_seconds() < AUTO_PAUSE:
+                return None
+            account_id = await due_account(db, now)
+        if account_id is None:
+            return None
+        self.last_at, self.last_account = now, account_id
+        self.last_result = await check_account(sessions, account_id, ask=self.ask, operation="auto_check")
+        STATUS_BUS.bump()
+        return account_id
+
+    async def run(self, sessions):
+        while True:
+            try:
+                await self.tick(sessions)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.exception("Помилка автоматичної перевірки антиспам-статусів")
+            await asyncio.sleep(AUTO_TICK)
+
+
+async def backfill_restrictions(sessions):
+    """Активні обмеження координатора після відмов Telegram, записані до появи журналу статусів,
+    переносяться в історію антиспам-статусу. Час виявлення — початок обмеження."""
+    from mailing_groups import ACCOUNT_BLOCKS
+    async with sessions() as db:
+        rows = await db.scalars(select(CoordinatorRestriction).where(
+            CoordinatorRestriction.scope == "account", CoordinatorRestriction.recovered_at.is_(None),
+            CoordinatorRestriction.reason.in_(tuple(RESTRICTION_ANTISPAM)),
+            ~select(TelegramAccountAntispam.account_id).where(
+                TelegramAccountAntispam.account_id == CoordinatorRestriction.subject_id).exists(),
+            select(TelegramAccount.id).where(TelegramAccount.id == CoordinatorRestriction.subject_id).exists(),
+        ))
+        added = 0
+        for row in rows:
+            state, reason = RESTRICTION_ANTISPAM[row.reason]
+            detected = row.retry_at - ACCOUNT_BLOCKS.get(row.reason, timedelta(0))
+            await record_antispam(db, row.subject_id, state, "telegram_error", reason=reason, now=detected,
+                                  operation="publication")
+            added += 1
+        await db.commit()
+        return added
 
 
 # ---------------------------------------------------------------- API
@@ -509,15 +816,73 @@ class ManualInput(BaseModel):
     reason: Literal[REASONS] | None = None  # type: ignore[valid-type]
 
 
+class SettingsInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    auto_check: StrictBool
+
+
+def sse(name, payload):
+    return f"event: {name}\ndata: {json.dumps(payload, ensure_ascii=False, separators=(',', ':'))}\n\n"
+
+
 def account_status_router(get_db, *, ask=None):
     router = APIRouter(prefix="/api/account-status")
     DB = Annotated[AsyncSession, Depends(get_db)]
     state = {"job": None, "task": None}
+    auto = AutoChecker(state, ask)
+    STATUS_BUS.reopen()
+
+    async def overview(db):
+        from account_folders import folder_list
+        rows = await account_statuses(db)
+        return {"accounts": list(rows.values()), "job": state["job"].view() if state["job"] else None,
+                "auto": {**await auto_settings(db), **auto.view()}, "folders": await folder_list(db),
+                "sent_at": stamp(utc_now())}
 
     @router.get("")
     async def statuses(db: DB):
-        rows = await account_statuses(db)
-        return {"accounts": list(rows.values()), "job": state["job"].view() if state["job"] else None}
+        return await overview(db)
+
+    @router.get("/stream")
+    async def stream(request: Request, db: DB):
+        """SSE: повний стан при підключенні, далі лише змінені акаунти одразу після запису в SQLite.
+
+        Після розриву браузер перепідключається (retry 1 с) і знову отримує повний стан.
+        """
+        sessions = async_sessionmaker(db.bind, expire_on_commit=False)
+        await db.close()
+
+        async def load():
+            async with sessions() as session:
+                return await overview(session)
+
+        async def events():
+            yield "retry: 1000\n\n"
+            previous = None
+            while not STATUS_BUS.closed:
+                version = STATUS_BUS.version
+                # Закриття вкладки під час читання не перериває сесію SQLite посередині запиту.
+                current = await asyncio.shield(asyncio.ensure_future(load()))
+                if previous is None:
+                    yield sse("snapshot", {**current, "version": version})
+                else:
+                    old = {row["id"]: row for row in previous["accounts"]}
+                    changed = [row for row in current["accounts"] if old.get(row["id"]) != row]
+                    ids = {row["id"] for row in current["accounts"]}
+                    removed = [key for key in old if key not in ids]
+                    extra = {key: current[key] for key in ("job", "auto", "folders") if current[key] != previous[key]}
+                    if changed or removed or extra:
+                        yield sse("update", {"accounts": changed, "removed": removed, **extra,
+                                             "sent_at": current["sent_at"], "version": version})
+                previous = current
+                if await request.is_disconnected():
+                    break
+                if not await STATUS_BUS.wait(version, STREAM_RECHECK):
+                    yield ": ping\n\n"
+                await asyncio.sleep(STREAM_DEBOUNCE)
+
+        return StreamingResponse(events(), media_type="text/event-stream",
+                                 headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
 
     @router.get("/check")
     async def check_status():
@@ -539,6 +904,7 @@ def account_status_router(get_db, *, ask=None):
         state["job"] = job
         sessions = async_sessionmaker(db.bind, expire_on_commit=False)
         state["task"] = asyncio.create_task(run_checks(sessions, job, ask=ask))
+        STATUS_BUS.bump()
         return job.view()
 
     @router.post("/check/stop")
@@ -546,7 +912,22 @@ def account_status_router(get_db, *, ask=None):
         if state["job"] is None or state["job"].status != "running":
             raise HTTPException(409, "Перевірка не виконується")
         state["job"].stop.set()
+        STATUS_BUS.bump()
         return state["job"].view()
+
+    @router.get("/settings")
+    async def settings(db: DB):
+        return {**await auto_settings(db), **auto.view()}
+
+    @router.put("/settings")
+    async def save_settings(data: SettingsInput, db: DB):
+        row = await db.get(AccountStatusSettings, 1)
+        if row is None:
+            row = AccountStatusSettings(id=1)
+            db.add(row)
+        row.auto_check, row.updated_at = data.auto_check, utc_now()
+        await db.commit()
+        return {**await auto_settings(db), **auto.view()}
 
     @router.put("/{account_id}")
     async def manual(account_id: int, data: ManualInput, db: DB):
@@ -555,7 +936,8 @@ def account_status_router(get_db, *, ask=None):
         if data.state != "spam_block" and data.until is not None:
             raise HTTPException(422, "Дату завершення можна вказати лише для SpamBlock")
         until = data.until.astimezone(timezone.utc).replace(tzinfo=None) if data.until and data.until.tzinfo else data.until
-        await record_antispam(db, account_id, data.state, "manual", until=until, reason=data.reason)
+        await record_antispam(db, account_id, data.state, "manual", until=until, reason=data.reason,
+                              operation="manual_entry")
         await db.commit()
         return (await account_statuses(db, [account_id]))[account_id]
 
@@ -564,13 +946,26 @@ def account_status_router(get_db, *, ask=None):
         rows = await db.scalars(select(TelegramAccountAntispamEvent).where(
             TelegramAccountAntispamEvent.account_id == account_id,
         ).order_by(TelegramAccountAntispamEvent.id.desc()).limit(50))
-        return [{"state": row.state, "source": row.source, "until": stamp(row.until), "reason": row.reason,
+        return [{"state": row.state, "previous_state": row.previous_state, "source": row.source,
+                 "until": stamp(row.until), "reason": row.reason, "operation": row.operation,
                  "occurred_at": stamp(row.occurred_at)} for row in rows]
 
+    async def startup(sessions):
+        STATUS_BUS.reopen()
+        try:
+            added = await backfill_restrictions(sessions)
+            if added:
+                logger.info("Перенесено в історію антиспам-статусів обмежень: %s", added)
+        except Exception:
+            logger.exception("Не вдалося перенести обмеження в історію антиспам-статусів")
+        auto.start(sessions)
+
     async def shutdown():
+        STATUS_BUS.close()
+        await auto.stop()
         if state["job"] is not None:
             state["job"].stop.set()
         if state["task"] is not None and not state["task"].done():
             state["task"].cancel()
-    router.shutdown = shutdown
+    router.startup, router.shutdown, router.auto = startup, shutdown, auto
     return router

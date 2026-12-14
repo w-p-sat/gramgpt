@@ -26,6 +26,7 @@ from telethon.tl.functions.channels import JoinChannelRequest
 from telethon.tl.types import Channel, Chat
 from telethon.utils import get_peer_id
 
+from account_antispam import antispam_blocked, record_publication_block
 from automation_control import account_restricted, automation_allowed
 from chat_sync_service import ChatSyncConflict, normalize_source_reference, sync_account_chats
 from config import TELEGRAM_API_HASH, TELEGRAM_API_ID
@@ -553,7 +554,8 @@ async def run_join(sessions, now):
             .join(TelegramChat, TelegramChat.telegram_chat_id == MailingMembership.chat_id)
             .where(MailingMembership.status == "join_queued",
                    or_(MailingMembership.retry_at.is_(None), MailingMembership.retry_at <= now),
-                   usable_account(now), ~join_blocked(TelegramAccount.id, now))
+                   usable_account(now), ~join_blocked(TelegramAccount.id, now),
+                   ~antispam_blocked(TelegramAccount.id))
             .order_by(MailingMembership.requested_at, MailingMembership.account_id, MailingMembership.chat_id).limit(50)
         )).all()
         day = now.replace(hour=0, minute=0, second=0, microsecond=0)
@@ -635,6 +637,9 @@ async def run_join(sessions, now):
             if restriction:
                 scope, cause, hold = restriction
                 await restrict_account(db, account_id, scope, cause, hold, finished)
+                if scope == "account":
+                    # PEER_FLOOD, USER_BANNED_IN_CHANNEL, FROZEN_* під час вступу — підтверджене обмеження акаунта.
+                    await record_publication_block(db, account_id, cause, finished, operation="join")
                 if status == "join_queued":
                     row.retry_at = finished + hold
         elif attempts >= JOIN_ATTEMPTS:

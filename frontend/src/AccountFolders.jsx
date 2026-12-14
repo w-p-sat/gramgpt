@@ -3,12 +3,13 @@ import { useEffect, useRef, useState } from 'react'
 import ActionButton from './ActionButton'
 import { failedAction } from './buttonActions'
 import { why } from './uiState'
-import { accountRequest, antispamReasons, antispamSources, statusDetails } from './accountStatus'
-import { AccountStatusBadge } from './AccountStatusBadge'
+import {
+  accountRequest, antispamReasons, antispamSources, antispamStateLabels, dateTime, operationLabels, statusDetails,
+} from './accountStatus'
+import { AccountStatusBadge, StatusLiveNote } from './AccountStatusBadge'
 
 const control = 'rounded-xl border border-white/10 bg-[#111512] px-3 py-2 text-xs text-gray-200 disabled:opacity-50'
 const button = 'rounded-xl border border-white/10 px-3 py-2 text-xs text-gray-200 hover:bg-white/5 disabled:opacity-40'
-const dateTime = value => value ? new Date(value).toLocaleString('uk-UA', { dateStyle: 'short', timeStyle: 'short' }) : '—'
 
 export function FolderTabs({ directory, folder, setFolder }) {
   const tabs = [['all', `Усі акаунти (${directory.total})`], ['none', `Без папки (${directory.unfiled})`],
@@ -75,8 +76,30 @@ export function FolderMove({ directory, selectedIds, busy }) {
 const resultLabels = {
   clear: 'без обмежень', spam_block: 'SpamBlock', banned: 'заблоковано', missing: 'акаунт не знайдено',
 }
+const autoBlocked = {
+  automation_disabled: 'Автоматизацію GramGPT вимкнено в координаторі — автоматична перевірка чекає.',
+  emergency_stop: 'Діє аварійна зупинка — автоматична перевірка не виконується.',
+  manual_check: 'Виконується ручна перевірка — автоматична чекає на її завершення.',
+}
 
-export function StatusChecks({ directory, selectedIds, busy }) {
+function AutoCheck({ directory, busy }) {
+  const auto = directory.auto
+  const enabled = Boolean(auto?.auto_check)
+  return <div className="space-y-1">
+    <label className="flex items-center gap-2 text-xs text-gray-300">
+      <input type="checkbox" checked={enabled} disabled={busy || !directory.loaded} onChange={async event => {
+        const next = event.target.checked
+        if (next && !window.confirm('Увімкнути автоматичну перевірку через @SpamBot?\n\nКожен підключений акаунт раз на добу надсилатиме боту /start; між запитами щонайменше 1 хв. Після відмови Telegram під час операції статус уточнюється не частіше разу на годину. Апеляції не надсилаються.')) return
+        try { await accountRequest('account-status/settings', 'PUT', { auto_check: next }) } catch (error) { failedAction(error) }
+      }} />
+      Автоматично перевіряти статуси через @SpamBot (раз на добу на акаунт)
+    </label>
+    {enabled && auto?.blocked && autoBlocked[auto.blocked] && <p className="text-xs text-orange-300">{autoBlocked[auto.blocked]}</p>}
+    {enabled && auto?.last_at && <p className="text-xs text-gray-500">Остання автоматична перевірка: {dateTime(auto.last_at)}</p>}
+  </div>
+}
+
+export function StatusChecks({ directory, selectedIds, busy, names }) {
   const job = directory.job
   const running = job?.status === 'running'
   async function start(body, count) {
@@ -85,6 +108,7 @@ export function StatusChecks({ directory, selectedIds, busy }) {
   }
   const summary = job ? Object.entries(job.summary ?? {}).map(([key, count]) =>
     `${resultLabels[key] ?? antispamReasons[key] ?? key}: ${count}`).join(' · ') : ''
+  const failures = job ? Object.entries(job.results ?? {}).filter(([, code]) => !(code in resultLabels)) : []
   return <div className="space-y-2">
     <div className="flex flex-wrap items-center gap-2">
       <ActionButton type="button" className={button} disabled={busy || running || !selectedIds.length}
@@ -101,7 +125,15 @@ export function StatusChecks({ directory, selectedIds, busy }) {
       <progress aria-label="Прогрес перевірки статусів" className="mr-2 align-middle accent-[#a3ff12]" value={job.done} max={Math.max(job.total, 1)} />
       {running ? `Перевірено ${job.done} із ${job.total}` : `${{ finished: 'Перевірку завершено', stopped: 'Перевірку зупинено', failed: 'Перевірка завершилася помилкою' }[job.status] ?? ''}: ${job.done} із ${job.total}`}
       {summary && ` · ${summary}`}
+      {running && job.current && ` · зараз: ${names?.get(job.current) ?? `№${job.current}`}`}
     </div>}
+    {failures.length > 0 && <details className="text-xs text-gray-400">
+      <summary>Не вдалося перевірити: {failures.length}</summary>
+      <ul className="mt-1 space-y-0.5">{failures.map(([id, code]) => <li key={id} data-check-failure={id}>
+        {names?.get(Number(id)) ?? `№${id}`} — {antispamReasons[code] ?? code}</li>)}</ul>
+    </details>}
+    <AutoCheck directory={directory} busy={busy} />
+    <StatusLiveNote directory={directory} />
   </div>
 }
 
@@ -124,7 +156,7 @@ export function StatusDialog({ account, status, onClose }) {
       <ActionButton type="button" className={button} onClick={() => dialog.current.close()}>Закрити</ActionButton>
     </div>
     <div className="mt-3 space-y-1">
-      <AccountStatusBadge status={status} />
+      <AccountStatusBadge status={status} details />
       <p className="text-xs text-gray-400">{statusDetails(status)}</p>
     </div>
     <div className="mt-4 flex flex-wrap gap-2">
@@ -163,8 +195,10 @@ export function StatusDialog({ account, status, onClose }) {
     {history === null ? <p className="text-xs text-gray-500">Завантаження…</p> : !history.length
       ? <p className="text-xs text-gray-500">Змін ще не було.</p>
       : <ul className="mt-1 max-h-48 space-y-1 overflow-y-auto text-xs text-gray-300">
-        {history.map((item, index) => <li key={index}>{dateTime(item.occurred_at)} · {{ clear: 'Без обмежень', spam_block: 'SpamBlock', banned: 'Заблоковано', check_failed: 'Не вдалося перевірити' }[item.state] ?? item.state}
+        {history.map((item, index) => <li key={index}>{dateTime(item.occurred_at)} · {item.previous_state
+          ? `${antispamStateLabels[item.previous_state] ?? item.previous_state} → ` : ''}{antispamStateLabels[item.state] ?? item.state}
           {item.until && ` до ${dateTime(item.until)}`} · {antispamSources[item.source] ?? item.source}
+          {item.operation && ` · ${operationLabels[item.operation] ?? item.operation}`}
           {item.reason && ` · ${antispamReasons[item.reason] ?? item.reason}`}</li>)}
       </ul>}
   </dialog>

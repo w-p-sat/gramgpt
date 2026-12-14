@@ -180,6 +180,10 @@ async def run_backend(marker):
     async def listen_for_stop():
         while not marker.exists():
             await asyncio.sleep(0.25)
+        # Відкриті потоки статусів (SSE) завершуються одразу, щоб зупинка не чекала на них.
+        stream = sys.modules.get("account_antispam")
+        if stream is not None:
+            stream.STATUS_BUS.close()
         server.should_exit = True
 
     listener = asyncio.create_task(listen_for_stop())

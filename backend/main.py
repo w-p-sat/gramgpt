@@ -102,6 +102,7 @@ async def lifespan(app: FastAPI):
     async with AsyncSessionLocal() as db:
         await initialize_candidates(db)
         await discovery.recover(db)
+    await account_status_api.startup(AsyncSessionLocal)
     control = QueueControl(ClassificationQueue(allowed_chat_ids=(), sessions=AsyncSessionLocal))
     parsers = ParserService(account_coordinator)
     app.state.classification_queue = control

@@ -4,7 +4,7 @@ import { actionFetch as fetch, cancelledAction, failedAction } from './buttonAct
 import AccountPicker from './AccountPicker'
 import AccountDashboard from './AccountDashboard'
 import { FolderManager, FolderMove, FolderTabs, StatusChecks, StatusDialog } from './AccountFolders'
-import { accountStatusLabels, inFolder, useAccountDirectory, useStoredState } from './accountStatus'
+import { accountStatusLabels, inFolder, statusText, useAccountDirectory, useStoredState } from './accountStatus'
 import { AccountStatusBadge } from './AccountStatusBadge'
 
 import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react'
@@ -252,7 +252,7 @@ function Dashboard({ apiData, apiStatus, setActive }) {
             {[
               { label: 'API', status: apiStatus ? 'Підключено' : 'Немає зв’язку', icon: Server, ok: apiStatus },
               { label: 'SQLite', status: apiStatus ? 'Доступна' : 'Очікує відповіді API', icon: Globe, ok: apiStatus },
-              { label: 'Перевірені доступні акаунти', status: apiData?.available_accounts ?? '—', icon: Send, ok: apiData?.available_accounts > 0 },
+              { label: 'Акаунти зі зв’язком (без урахування антиспам-статусу)', status: apiData?.available_accounts ?? '—', icon: Send, ok: apiData?.available_accounts > 0 },
             ].map(item => {
               const Icon = item.icon
               return (
@@ -1231,7 +1231,8 @@ function AccountsPage() {
         </div>
         <div className="mt-2 flex flex-wrap items-start justify-between gap-3 rounded-xl border border-white/[0.07] p-3">
           <FolderMove directory={directory} selectedIds={selectedIds} busy={controlsDisabled} />
-          <StatusChecks directory={directory} selectedIds={selectedIds} busy={controlsDisabled} />
+          <StatusChecks directory={directory} selectedIds={selectedIds} busy={controlsDisabled}
+            names={new Map(accounts.map(account => [account.id, account.name]))} />
         </div>
 
         <div className="mt-4 overflow-x-auto">
@@ -1317,7 +1318,7 @@ function AccountsPage() {
                     </td>
 
                     <td className="px-3 py-4">
-                      <AccountStatusBadge status={directory.statuses.get(account.id)} />
+                      <AccountStatusBadge status={directory.statuses.get(account.id)} details />
                       {directory.statuses.get(account.id)?.folder_id && <p className="mt-1 text-[10px] text-gray-500">
                         Папка: {directory.folders.find(item => item.id === directory.statuses.get(account.id).folder_id)?.name}</p>}
                     </td>
@@ -1958,6 +1959,8 @@ function AccountRoleSelector({ accounts, publisherAccountId, setPublisherAccount
   </div>
 }
 function NeuroCommentingPage({ setActive, focusedSource, clearFocus }) {
+  const directory = useAccountDirectory()
+  const accountState = id => statusText(directory.statuses.get(id))
   const [monitorRunning, setMonitorRunning] = useState(false)
   const [monitorLastError, setMonitorLastError] = useState(null)
   const [monitoredPosts, setMonitoredPosts] = useState([])
@@ -3727,7 +3730,7 @@ setGeneratedComments(previous => ({
 
   {connectedAccounts.map(account => (
     <option key={account.id} value={account.id}>
-      {account.name || account.phone}
+      {account.name || account.phone} · {accountState(account.id)}
     </option>
   ))}
 </select>
@@ -4877,6 +4880,7 @@ setGeneratedComments(previous => ({
                   <p className="mt-1 text-[10px] text-gray-500">
                     ID: {account.id} · {account.phone}
                   </p>
+                  <AccountStatusBadge status={directory.statuses.get(account.id)} details />
                 </div>
                 <span className="text-[10px] text-[#a3ff12]">Підключено</span>
               </label>
@@ -4930,7 +4934,7 @@ setGeneratedComments(previous => ({
               <option value="">Вибрати підключений акаунт</option>
               {connectedAccounts.map(account => (
                 <option key={account.id} value={account.id}>
-                  {account.name} · {account.phone}
+                  {account.name} · {account.phone} · {accountState(account.id)}
                 </option>
               ))}
             </select>
@@ -5250,7 +5254,7 @@ function CoordinatorPage() {
               <span>{account.name}</span>
               <span className="flex flex-wrap items-center justify-end gap-2 text-right text-gray-400">
                 {account.enabled === false ? 'Вимкнено' : availabilityLabels[account.availability?.state ?? 'unknown']}
-                <AccountStatusBadge status={directory.statuses.get(account.id)} compact />
+                <AccountStatusBadge status={directory.statuses.get(account.id)} details />
               </span>
             </li>)}
           </ul>

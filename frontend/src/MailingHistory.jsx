@@ -2,7 +2,7 @@ import ActionButton, { ActionForm } from './ActionButton'
 import { useMemo, useState } from 'react'
 import { button, grid, input, root, route, json, useData, statuses, errors, dateLabel } from './mailingData'
 import { Field, Feedback, PanePages } from './MailingControls'
-import { useStoredState } from './accountStatus'
+import { useAccountDirectory, useStoredState } from './accountStatus'
 import { AccountStatusBadge } from './AccountStatusBadge'
 
 const size = 20
@@ -74,7 +74,9 @@ function DeletionCheck({ row, request, perform }) {
 
 /** Журнал запуску: публікації згруповано за акаунтами (Chat-1, Chat-2, … у числовому порядку). */
 export function AccountJournal({ runId, request, revision, perform }) {
-  const result = useData(request, `${root}/runs/${runId}/journal`, revision, 5000)
+  // Зміна статусу будь-якого акаунта (потік SSE) одразу оновлює журнал.
+  const directory = useAccountDirectory()
+  const result = useData(request, `${root}/runs/${runId}/journal`, `${revision}:${directory.receivedAt ?? 0}`, 5000)
   const [query, setQuery] = useStoredState('mailingJournal.query', '')
   const [filter, setFilter] = useStoredState('mailingJournal.filter', 'all')
   const [open, setOpen] = useState(() => new Set())
@@ -111,7 +113,7 @@ export function AccountJournal({ runId, request, revision, perform }) {
       onToggle={event => toggle(key(account), event.currentTarget.open)} data-journal-account={account.name ?? ''}>
       <summary>
         <strong>{account.name ?? (account.account_id ? `#${account.account_id}` : 'Ще не призначено')}</strong>
-        {account.account_id && <AccountStatusBadge status={account.account_status} />}
+        {account.account_id && <AccountStatusBadge status={directory.statuses.get(account.account_id) ?? account.account_status} />}
         <span className="text-xs text-gray-400">груп {account.groups} · опубліковано {account.published} · невдалих {account.failed}
           {' · '}у черзі {account.queued} · звірка {account.review}{account.simulated ? ` · симуляцій ${account.simulated}` : ''}</span>
       </summary>

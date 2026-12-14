@@ -142,6 +142,13 @@ async def init_db():
             await connection.exec_driver_sql(
                 "CREATE INDEX IF NOT EXISTS ix_mailing_slots_check_after ON mailing_slots (check_after)"
             )
+        for table, additions in (("telegram_account_antispam", (("flood_until", "DATETIME"), ("operation", "VARCHAR(32)"))),
+                                 ("telegram_account_antispam_events", (("previous_state", "VARCHAR(24)"),
+                                                                        ("operation", "VARCHAR(32)")))):
+            present = {row[1] for row in await connection.exec_driver_sql(f"PRAGMA table_info({table})")}
+            for name, kind in additions:
+                if present and name not in present:
+                    await connection.exec_driver_sql(f"ALTER TABLE {table} ADD COLUMN {name} {kind}")
         columns = await connection.exec_driver_sql("PRAGMA table_info(telegram_accounts)")
         account_columns = {row[1] for row in columns}
         if "role" not in account_columns:

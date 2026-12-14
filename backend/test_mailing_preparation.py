@@ -370,6 +370,11 @@ class MailingPreparationTests(unittest.IsolatedAsyncioTestCase):
             async with self.sessions() as db:
                 scopes = {(row.scope, row.subject_id, row.reason) for row in await db.scalars(select(CoordinatorRestriction))}
             self.assertEqual(scopes, {("mailing_join", 1, "flood_wait"), ("account", 2, "spam_block")})
+            # PEER_FLOOD під час вступу — підтверджений антиспам-статус з операцією «вступ».
+            status = (await self.request(client, "GET", "/account-status", base="/api"))["accounts"]
+            status = {row["id"]: row for row in status}
+            self.assertEqual((status[2]["status"], status[2]["antispam"]["operation"]), ("spam_block", "join"))
+            self.assertEqual(status[1]["antispam"]["state"], "unchecked")
             self.join.side_effect = None
             self.join.return_value = ("joined", None)
             self.assertFalse(await self.step(minutes=9))
@@ -377,6 +382,24 @@ class MailingPreparationTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(self.join.await_args.args, ("0000001", f"g{abs(A)}"))
             self.assertEqual((await self.membership(2, B)).status, "telegram_restricted")
             self.assertEqual(self.join.await_count, 3)
+
+    async def test_confirmed_spam_block_stops_joins(self):
+        async with self.backend() as (client, _):
+            await self.seed(client)
+            await self.add_groups([A])
+            profile = await self.profile(client, account_ids=[1], chat_ids=[A])
+            await self.request(client, "POST", f"/profiles/{profile['id']}/preparation/join",
+                               json={"confirm": True, "chat_ids": [A]})
+            await self.request(client, "PUT", "/account-status/1", base="/api", json={"state": "spam_block"})
+            self.assertFalse(await self.step())
+            self.join.assert_not_awaited()
+            self.assertEqual((await self.membership(1, A)).status, "join_queued")
+            # Після підтвердженої відсутності обмежень вступ відбувається тим самим акаунтом.
+            await self.request(client, "PUT", "/account-status/1", base="/api", json={"state": "clear"})
+            self.join.side_effect = None
+            self.join.return_value = ("joined", None)
+            self.assertTrue(await self.step())
+            self.assertEqual(self.join.await_args.args, ("0000001", f"g{abs(A)}"))
 
     def test_join_failure_mapping(self):
         self.assertEqual(join_failure(errors.ChannelsTooMuchError(request=None))[:2], ("telegram_restricted", "channels_too_much"))

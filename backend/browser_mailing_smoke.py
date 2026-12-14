@@ -478,6 +478,7 @@ async def exercise_action_feedback(page, base, fixture):
         await db.commit()
     await page.call("Emulation.setDeviceMetricsOverride", width=1440, height=900, deviceScaleFactor=1, mobile=False)
     await check_sections(page, base + "/index.html", buttons=True)
+    await page.call("Page.enable")  # «Оновити статуси» просить підтвердження перевірки через @SpamBot.
     await page.click("Головна")
     await page.contains("Оновити статуси")
     await page.evaluate("""(() => {
@@ -502,8 +503,8 @@ async def exercise_action_feedback(page, base, fixture):
         };
     })()""")
 
-    async def expect_pending(title, path, method, label, *, fail):
-        setup = {"match": path, "method": method, "calls": 0, "fail": fail, "release": None}
+    async def expect_pending(title, path, method, label, *, fail, reply=None):
+        setup = {"match": path, "method": method, "calls": 0, "fail": fail, "release": None, "reply": reply}
         await page.evaluate("Object.assign(window.actionTest, " + json.dumps(setup) + ")")
         await page.wait(f"Boolean([...document.querySelectorAll('button')].find(e=>e.innerText.trim()==={json.dumps(title)} && !e.disabled))")
         await page.evaluate(f"void (window.actionTarget=[...document.querySelectorAll('button')].find(e=>e.innerText.trim()==={json.dumps(title)} && !e.disabled))")
@@ -521,7 +522,10 @@ async def exercise_action_feedback(page, base, fixture):
         assert await page.evaluate("actionTest.calls === 1")
         await page.evaluate("actionTest.release()")
 
-    await expect_pending("Оновити статуси", "/api/account-dashboard", "GET", "Оновлення…", fail=False)
+    # «Оновити статуси» запускає перевірку через @SpamBot; відповідь сервера підмінена, Telegram не викликається.
+    await expect_pending("Оновити статуси", "/api/account-status/check", "POST", "Оновлення…", fail=False, reply={
+        "id": "x", "status": "finished", "total": 0, "done": 0, "current": None, "results": {}, "summary": {},
+        "started_at": None, "finished_at": None})
     await page.wait("actionTarget.dataset.actionState === 'success' && actionTarget.innerText.trim() === 'Оновлено ✓'")
     await page.wait("!actionTarget.dataset.actionState && actionTarget.innerText.trim() === 'Оновити статуси'")
     await page.click("Аналітика")
@@ -1661,6 +1665,58 @@ async def exercise_account_folders(page, base, fixture, client):
     assert spambot.await_count == 2
     await page.capture("account-status")
 
+    # Наживо: backend фіксує відмову Telegram без дій на сторінці; статус з'являється без перезавантаження.
+    import time
+    import account_antispam
+    await page.wait("document.querySelector('.ui-status-live')?.dataset.live === 'true'")
+    await page.evaluate("window.__noReload = true")
+    delays = []
+    for identity, apply in ((4, lambda db: account_antispam.record_publication_block(db, 4, "spam_block")),
+                            (6, lambda db: account_antispam.record_antispam(db, 6, "spam_block", "spambot",
+                                                                            until=now + timedelta(days=3),
+                                                                            operation="auto_check"))):
+        condition = row.format(identity) + "?.dataset.status?.startsWith('spam_block')"
+        watcher = asyncio.create_task(page.evaluate(
+            f"new Promise(resolve => {{ const tick = () => ({condition}) ? resolve(true) : setTimeout(tick, 5); tick() }})", 10))
+        await asyncio.sleep(0.3)
+        async with fixture.sessions() as db:
+            await apply(db)
+            started = time.perf_counter()
+            await db.commit()
+        await watcher
+        delays.append(time.perf_counter() - started)
+    assert all(delay < 1 for delay in delays), delays
+    print("Account status UI delay, ms: " + ", ".join(f"{delay * 1000:.0f}" for delay in delays), flush=True)
+    facts = "(document.querySelector('tr[data-account-id=\"4\"] .ui-account-status-facts')?.textContent ?? '')"
+    await page.wait(f"{facts}.includes('Відмова Telegram') && {facts}.includes('публікація')")
+    # Інший модуль (Головна) показує той самий стан без перезавантаження сторінки.
+    await page.click("Головна")
+    await page.wait("[...document.querySelectorAll('.account-cards button')].some(b => b.textContent === '3SpamBlock')")
+    await page.click("Акаунти")
+    # Автоматична перевірка: вимкнена за замовчуванням, вмикається й вимикається оператором.
+    assert (await page.request("account-status/settings"))["auto_check"] is False
+    toggle = ("[...document.querySelectorAll('label')].find(l => l.textContent.includes('Автоматично перевіряти'))"
+              ".querySelector('input').click()")
+    # Під час завантаження розділу елементи керування вимкнені: чекаємо, доки перемикач стане доступним.
+    await page.wait("[...document.querySelectorAll('label')].find(l => l.textContent.includes('Автоматично перевіряти'))"
+                    "?.querySelector('input').disabled === false")
+    await page.evaluate(toggle)
+    await page.wait("fetch('/api/account-status/settings').then(r => r.json()).then(row => row.auto_check)")
+    await page.wait("document.querySelector('[role=status]') && [...document.querySelectorAll('label')].find(l => l.textContent.includes('Автоматично перевіряти')).querySelector('input').checked")
+    await page.evaluate(toggle)
+    await page.wait("fetch('/api/account-status/settings').then(r => r.json()).then(row => !row.auto_check)")
+    # Розрив потоку: зміна під час розриву з'являється після автоматичного перепідключення.
+    account_antispam.STATUS_BUS.close()
+    await page.wait("document.querySelector('.ui-status-live')?.dataset.live === 'false'")
+    async with fixture.sessions() as db:
+        await account_antispam.record_antispam(db, 5, "banned", "manual", operation="manual_entry")
+        await db.commit()
+    account_antispam.STATUS_BUS.reopen()
+    await page.wait(row.format(5) + "?.dataset.status === 'banned'")
+    await page.wait("document.querySelector('.ui-status-live')?.dataset.live === 'true'")
+    assert await page.evaluate("window.__noReload === true"), "Сторінку перезавантажено"
+    await page.capture("account-status-live")
+
     # Папки: створення, масове переміщення, перейменування, збереження вибраної папки після перезавантаження.
     await page.fill("Нова папка", "Польща")
     await page.click("Створити папку")
@@ -2413,7 +2469,7 @@ async def run(dist, fixture):
                         await asyncio.gather(page.reader, return_exceptions=True)
                 if stored_draft is not None:
                     await asyncio.to_thread(chrome.wait, 15)
-                    server.should_exit = True
+                    stop_server(server)
                     await task
                     await fixture.engine.dispose()
                     server = uvicorn.Server(uvicorn.Config(main.app, host="127.0.0.1", port=18783, log_level="warning"))
@@ -2450,10 +2506,16 @@ async def run(dist, fixture):
             if chrome is not None and chrome.poll() is None:
                 chrome.terminate()
                 await asyncio.to_thread(chrome.wait)
-            server.should_exit = True
+            stop_server(server)
             await task
             # Release discarded SQLite connection objects before Windows removes the fixture directory.
             gc.collect()
+
+
+def stop_server(server):
+    import account_antispam
+    account_antispam.STATUS_BUS.close()
+    server.should_exit = True
 
 
 class MailingBrowser(MailingAPITests):
