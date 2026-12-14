@@ -191,7 +191,38 @@ export function BulkApproval({ selected, request, perform, revision, busy }) {
     <div><ActionButton type="button" className={primary} disabled={Boolean(reason)} disabledReason={reason} onClick={approve}>
       Погодити вибрані групи{data?.pending ? ` (${data.pending})` : ''}</ActionButton></div>
     <Feedback result={state} />
+    <BulkTopics selected={selected} request={request} perform={perform} revision={revision} busy={busy} />
   </section>
+}
+
+const topicStates = {
+  source_not_approved: 'спершу погодьте групу', forum_topics_unknown: 'перелік гілок не отримано — оновіть статус груп',
+  forum_topic_missing: 'немає гілки для вакансій', forum_topic_ambiguous: 'кілька можливих гілок — виберіть вручну',
+  forum_topic_closed: 'гілку закрито адміністраторами',
+}
+
+/** Гілки форумних груп: однозначні пропозиції погоджених груп підтверджуються однією дією, решта — вручну. */
+function BulkTopics({ selected, request, perform, revision, busy }) {
+  const params = new URLSearchParams(selected.map(id => ['chat_ids', id]))
+  const state = useData(request, selected.length ? root + '/sources/topic-summary?' + params : null, revision)
+  const data = state.data
+  if (!data?.forum) return null
+  const ready = data.items.filter(item => item.state === 'ready')
+  const manual = data.items.filter(item => topicStates[item.state])
+  return <div className="grid gap-1 border-t border-white/10 pt-2" data-bulk-topics>
+    <p className="text-sm text-gray-300" role="status">Форумних груп — {data.forum}. Гілку підтверджено — {data.confirmed}.
+      Однозначна пропозиція — {data.ready}. Потребують рішення — {manual.length}.</p>
+    {ready.length > 0 && <details className="text-xs text-gray-400"><summary>Запропоновані гілки ({ready.length})</summary>
+      <ul className="mt-1 space-y-0.5">{ready.map(item => <li key={item.chat_id}>{item.title} › {item.topic_title} · ID {item.topic_id}</li>)}</ul></details>}
+    {manual.length > 0 && <details className="text-xs text-gray-400"><summary>Потребують рішення ({manual.length})</summary>
+      <ul className="mt-1 space-y-0.5">{manual.map(item => <li key={item.chat_id}>{item.title} — {topicStates[item.state]}</li>)}</ul></details>}
+    {ready.length > 0 && <div><ActionButton type="button" className={button} disabled={busy}
+      disabledReason={busy ? 'Недоступно: виконується інша операція, зачекайте.' : ''}
+      onClick={() => perform(async () => {
+        const result = await request(root + '/sources/topics', json('POST', { chat_ids: selected, confirm_suggested_topics: true }))
+        return `Гілки підтверджено — ${result.newly_confirmed}. Потребують рішення — ${Object.values(result.manual).reduce((sum, count) => sum + count, 0)}.`
+      })}>Підтвердити запропоновані гілки ({ready.length})</ActionButton></div>}
+  </div>
 }
 
 export function Sources({ chats, accountIds, selected, setSelected, request, perform, revision, SourceImportPanel,

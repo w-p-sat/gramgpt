@@ -1607,6 +1607,28 @@ async def exercise_mailing_bulk(page, base, fixture, client):
     await page.click("Вибрати всі")
     await page.contains("Вибрано груп 100 / 100")
     await page.contains("Понад ліміт — 6")
+    # Гілки форумних груп: однозначна гілка погодженої групи підтверджується однією дією, неоднозначна — ні.
+    from sqlalchemy import update
+    from models import TelegramChatTopic
+    async with fixture.sessions() as db:
+        observed = fixture.aware_now().replace(tzinfo=None)
+        await db.execute(update(TelegramChat).where(TelegramChat.telegram_chat_id.in_((-100000010000, -100000010021)))
+                         .values(forum=True, chat_type="supergroup"))
+        db.add_all(TelegramChatTopic(chat_id=chat_id, topic_id=topic_id, title=title, observed_at=observed)
+                   for chat_id, topic_id, title in ((-100000010000, 1, "General"), (-100000010000, 4, "Вакансії"),
+                                                    (-100000010000, 6, "Spam"), (-100000010021, 2, "Робота"),
+                                                    (-100000010021, 3, "Job offers")))
+        await db.commit()
+    await page.click("Зняти весь вибір")
+    await page.click("Вибрати всі погоджені")
+    await page.contains("Форумних груп — 2. Гілку підтверджено — 0. Однозначна пропозиція — 1. Потребують рішення — 1.")
+    await page.click("Запропоновані гілки (1)")
+    await page.contains("Вибір 000 › Вакансії · ID 4")
+    await page.click("Підтвердити запропоновані гілки (1)")
+    await page.contains("Гілки підтверджено — 1. Потребують рішення — 1.")
+    assert (await page.request("chat-mailings/sources/-100000010000/topic"))["confirmed"] == 4
+    assert (await page.request("chat-mailings/sources/-100000010021/topic"))["confirmed"] is None
+    await page.contains("Форумних груп — 2. Гілку підтверджено — 1. Однозначна пропозиція — 0. Потребують рішення — 1.")
     assert not await page.request("chat-mailings/profiles")
     assert not await page.request("chat-mailings/runs")
     fixture.sender.assert_not_awaited()
@@ -1711,7 +1733,10 @@ async def exercise_account_folders(page, base, fixture, client):
     await page.evaluate(toggle)
     await page.wait("fetch('/api/account-status/settings').then(r => r.json()).then(row => row.auto_check)")
     await page.wait("document.querySelector('[role=status]') && [...document.querySelectorAll('label')].find(l => l.textContent.includes('Автоматично перевіряти')).querySelector('input').checked")
+    # Розклад: найближча запланована перевірка показується, доки автоматичну перевірку ввімкнено.
+    await page.wait("document.querySelector('[data-auto-next]')?.textContent.includes('Наступна запланована:')")
     await page.evaluate(toggle)
+    await page.wait("!document.querySelector('[data-auto-next]')")
     await page.wait("fetch('/api/account-status/settings').then(r => r.json()).then(row => !row.auto_check)")
     # Розрив потоку: зміна під час розриву з'являється після автоматичного перепідключення.
     account_antispam.STATUS_BUS.close()
@@ -1876,6 +1901,14 @@ async def exercise_restart_copy(page, base, fixture):
                                     "JOIN mailing_slots s ON s.plan_id=p.id").fetchone()[0]
     options = json.loads(options)
     assert len(options["library_materials"]) == 6 and not options["vacancy_id"] and not options["template_id"]
+    if active_run is None and not (options["dry_run"] is True and options["enabled"] is False):
+        # Лише тимчасова копія: без активного запуску сценарій працює в тестовому режимі без надсилання,
+        # навіть якщо робоча кампанія налаштована на фактичні публікації. Робоча база не змінюється.
+        options.update(dry_run=True, enabled=False)
+        with closing(sqlite3.connect(fixture.db_path)) as db:
+            db.execute("UPDATE mailing_profiles SET options=? WHERE id=?", (json.dumps(options), profile_id))
+            db.commit()
+        print("RE:START: активного запуску немає; копію кампанії переведено в тестовий режим", flush=True)
     if active_run is None:
         assert options["dry_run"] is True and options["enabled"] is False
     await page.call("Page.enable")  # Підтвердження window.confirm приймає обробник діалогів.

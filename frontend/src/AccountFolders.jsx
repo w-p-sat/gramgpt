@@ -4,7 +4,7 @@ import ActionButton from './ActionButton'
 import { failedAction } from './buttonActions'
 import { why } from './uiState'
 import {
-  accountRequest, antispamReasons, antispamSources, antispamStateLabels, dateTime, operationLabels, statusDetails,
+  accountRequest, antispamReasons, antispamSources, antispamStateLabels, dateTime, operationLabels, statusDetails, useAccountDirectory,
 } from './accountStatus'
 import { AccountStatusBadge, StatusLiveNote } from './AccountStatusBadge'
 
@@ -82,7 +82,7 @@ const autoBlocked = {
   manual_check: 'Виконується ручна перевірка — автоматична чекає на її завершення.',
 }
 
-function AutoCheck({ directory, busy }) {
+function AutoCheck({ directory, busy, names }) {
   const auto = directory.auto
   const enabled = Boolean(auto?.auto_check)
   return <div className="space-y-1">
@@ -96,6 +96,9 @@ function AutoCheck({ directory, busy }) {
     </label>
     {enabled && auto?.blocked && autoBlocked[auto.blocked] && <p className="text-xs text-orange-300">{autoBlocked[auto.blocked]}</p>}
     {enabled && auto?.last_at && <p className="text-xs text-gray-500">Остання автоматична перевірка: {dateTime(auto.last_at)}</p>}
+    {enabled && auto?.next_account && <p className="text-xs text-gray-500" data-auto-next={auto.next_account}>
+      Наступна запланована: {names?.get(auto.next_account) ?? `№${auto.next_account}`} · {auto.next_at
+        ? `не раніше ${dateTime(auto.next_at)}` : 'найближчим часом'}</p>}
   </div>
 }
 
@@ -132,9 +135,17 @@ export function StatusChecks({ directory, selectedIds, busy, names }) {
       <ul className="mt-1 space-y-0.5">{failures.map(([id, code]) => <li key={id} data-check-failure={id}>
         {names?.get(Number(id)) ?? `№${id}`} — {antispamReasons[code] ?? code}</li>)}</ul>
     </details>}
-    <AutoCheck directory={directory} busy={busy} />
+    <AutoCheck directory={directory} busy={busy} names={names} />
     <StatusLiveNote directory={directory} />
   </div>
+}
+
+/** Розклад автоматичної перевірки акаунта; показується лише тоді, коли її ввімкнено. */
+function NextCheck({ status }) {
+  const directory = useAccountDirectory()
+  if (!directory.auto?.auto_check || !status?.check_scheduled) return null
+  return <p className="text-xs text-gray-400" data-next-check>Наступна автоматична перевірка: {status.next_check_at
+    ? `не раніше ${dateTime(status.next_check_at)}` : 'найближчим часом'} (запити йдуть по черзі з паузою щонайменше 1 хв)</p>
 }
 
 export function StatusDialog({ account, status, onClose }) {
@@ -160,6 +171,7 @@ export function StatusDialog({ account, status, onClose }) {
     <div className="mt-3 space-y-1">
       <AccountStatusBadge status={status} details />
       <p className="text-xs text-gray-400">{statusDetails(status)}</p>
+      <NextCheck status={status} />
       {reply && <details className="text-xs text-gray-400"><summary>Текст останньої відповіді @SpamBot</summary>
         <p className="mt-1 whitespace-pre-wrap rounded border border-white/10 p-2 text-gray-300" dir="auto">{reply}</p></details>}
     </div>

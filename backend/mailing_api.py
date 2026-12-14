@@ -1216,5 +1216,6 @@ def mailing_router(get_db):
 
     add_preparation_routes(router, DB, required=required, save_profile=save_profile, profile_data=profile_data)
     add_approval_routes(router, DB)
+    mailing_topics.add_topic_routes(router, DB)
     add_language_routes(router, DB, required=required)
     return add_stats_routes(router, DB)

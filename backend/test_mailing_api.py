@@ -1215,6 +1215,46 @@ class MailingAPITests(unittest.IsolatedAsyncioTestCase):
             self.assertIsNone((await self.request(client, "GET", f"/sources/{CHAT}/topic"))["reason"])
             self.sender.assert_not_awaited()
 
+    async def test_unambiguous_topics_of_approved_groups_are_confirmed_in_bulk(self):
+        async with self.backend() as (client, _):
+            await self.seed(client)
+            await self.forum([(1, "General", False), (5, "Вакансії", False), (6, "Spam", False)])
+            others = {-10031: [(2, "Робота", False), (3, "Praca", False)],      # неоднозначно
+                      -10032: [(2, "Знайомства", False), (4, "Авто", False)],   # немає гілки вакансій
+                      -10033: [(7, "Job offers", False)]}                       # не погоджена група
+            now = self.aware_now().replace(tzinfo=None)
+            async with self.sessions() as db:
+                for chat_id, topics in others.items():
+                    db.add(TelegramChat(telegram_chat_id=chat_id, title=f"Forum {chat_id}", chat_type="supergroup",
+                                        forum=True, observed_at=now))
+                    await db.flush()
+                    db.add_all(TelegramChatTopic(chat_id=chat_id, topic_id=topic_id, title=title, closed=closed,
+                                                 observed_at=now) for topic_id, title, closed in topics)
+                await db.commit()
+            for chat_id in (-10031, -10032):
+                policy = await self.request(client, "PUT", f"/publication-sources/{chat_id}", base="/api", json=self.policy_data)
+                await self.request(client, "PUT", f"/sources/{chat_id}/approval", json={
+                    "enabled": True, "rules_reviewed_at": policy["updated_at"]})
+            selected = [CHAT, -10031, -10032, -10033]
+            query = {"chat_ids": selected}
+            summary = await self.request(client, "GET", "/sources/topic-summary", params=query)
+            self.assertEqual((summary["forum"], summary["confirmed"], summary["ready"]), (4, 0, 1))
+            self.assertEqual(summary["manual"], {"forum_topic_ambiguous": 1, "forum_topic_missing": 1,
+                                                 "source_not_approved": 1})
+            await self.request(client, "POST", "/sources/topics", 422, json={"chat_ids": selected})
+            result = await self.request(client, "POST", "/sources/topics", json={
+                "chat_ids": selected, "confirm_suggested_topics": True})
+            self.assertEqual((result["newly_confirmed"], result["confirmed"], result["ready"]), (1, 1, 0))
+            self.assertEqual((await self.request(client, "GET", f"/sources/{CHAT}/topic"))["confirmed"], 5)
+            for chat_id in (-10031, -10032, -10033):
+                self.assertIsNone((await self.request(client, "GET", f"/sources/{chat_id}/topic"))["confirmed"])
+            # Погоджена гілка зберігається між запусками: повторне підтвердження не потрібне.
+            again = await self.request(client, "GET", "/sources/topic-summary", params=query)
+            self.assertEqual((again["confirmed"], again["ready"]), (1, 0))
+            profile = await self.profile(client)
+            self.assertTrue((await self.request(client, "POST", f"/profiles/{profile['id']}/simulate"))["eligible"])
+            self.sender.assert_not_awaited()
+
     async def test_closed_topic_during_publication_keeps_group_and_blocks_next_runs(self):
         async with self.backend() as (client, _):
             await self.seed(client)

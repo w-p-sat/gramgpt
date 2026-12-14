@@ -236,6 +236,11 @@ Pop-Location
 - **Підтвердження оператором.** Таблиця `mailing_group_topics` (`chat_id`, `topic_id`, `confirmed_at`).
   - `GET /api/chat-mailings/sources/{chat_id}/topic` → `forum`, `topics` (з `kind`: `job`, `excluded`, `other`), `suggested`, `confirmed`, `reason`, `observed_at`.
   - `PUT …/topic` з `{"topic_id": id}` або `null` — лише для погодженої групи. 422 для закритої, прихованої, відсутньої або тематично невідповідної гілки; 409 для групи, яка не є форумом.
+- **Масове підтвердження** (у наявному блоці «Погодження вибраних груп»).
+  - `GET /api/chat-mailings/sources/topic-summary?chat_ids=…` → `forum`, `confirmed`, `ready`, `manual` (причини), `items` (група, стан, запропонована або підтверджена гілка).
+  - `POST …/sources/topics` з `{"chat_ids": […], "confirm_suggested_topics": true}` підтверджує лише гілки погоджених груп, де пропозиція однозначна, а гілка відкрита й тематично відповідна.
+  - Неоднозначні, відсутні, закриті гілки та непогоджені групи лишаються для індивідуального рішення.
+  - Підтверджена гілка зберігається й діє для всіх наступних запусків до її зміни чи закриття.
 - **Резерв у симуляції** (`GROUP_RESERVE`): `forum_topics_unknown`, `forum_topic_missing`, `forum_topic_ambiguous`, `forum_topic_closed`, `forum_topic_unconfirmed`. Звичайні групи (не форум) перевірок гілок не мають.
 - **Публікація** (`telegram_service.forum_reply_to`). Безпосередньо перед надсиланням:
   - сутність групи перечитується;

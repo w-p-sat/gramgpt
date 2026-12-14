@@ -385,6 +385,10 @@ async def account_statuses(db, ids=None, now=None):
             "availability_checked_at": stamp(availability_at), "antispam": antispam,
             "flood_until": stamp(flood), "group_restrictions": sorted(groups.get(account_id, ())),
             "publication_blocked": antispam["state"] in BLOCKING, "folder_id": folder_id,
+            # Розклад автоматичної перевірки (діє, коли її ввімкнено): не раніше цього часу; None — найближчим часом.
+            "next_check_at": stamp(next_at) if (next_at := scheduled_check(account_id, stored)[1]) > datetime.min
+            else None,
+            "check_scheduled": status == "connected" and bool(enabled),
         }
     return output
 
@@ -692,32 +696,62 @@ async def auto_settings(db):
     return {"auto_check": bool(row and row.auto_check), "updated_at": stamp(row.updated_at) if row else None}
 
 
-async def due_account(db, now):
-    """Наступний акаунт для автоматичної перевірки або None.
+def scheduled_check(account_id, row):
+    """(пріоритет, не раніше якого часу) автоматичної перевірки акаунта; той самий розклад показує інтерфейс.
 
-    Пріоритет: відмова Telegram без уточнення в @SpamBot (не частіше разу на годину), SpamBlock з датою,
-    що вже минула, ніколи не перевірені, перевірені понад добу тому. Після невдалої спроби — пауза 6 год.
+    Пріоритет: 0 — відмова Telegram без уточнення в @SpamBot (повтор не частіше разу на годину; ознака береться
+    з бази, тож переживає перезапуск), 1 — SpamBlock з датою завершення, 2 — ніколи не перевірені або невдала
+    спроба (повтор через 6 год), 3 — щоденна перевірка. FloodWait відкладає перевірку до свого завершення.
     """
+    attempt = row.attempt_at if row is not None else None
+    confirm = account_id in CONFIRM_REQUESTS or (
+        row is not None and row.source == "telegram_error" and row.state in BLOCKING)
+    if confirm:
+        # Після невдалої спроби уточнення (без нової відмови Telegram) — звичайна пауза 6 год.
+        retry = CONFIRM_RETRY if account_id in CONFIRM_REQUESTS or row is None or row.attempt_error is None else AUTO_RETRY
+        priority, at = 0, (attempt + retry if attempt else datetime.min)
+    else:
+        if row is None or row.state in ("unchecked", "check_failed"):
+            priority, at = 2, datetime.min
+        elif row.state == "spam_block" and row.until is not None:
+            priority, at = 1, min(row.until, row.checked_at + AUTO_INTERVAL)
+        else:
+            priority, at = 3, row.checked_at + AUTO_INTERVAL
+        if attempt is not None:
+            at = max(at, attempt + AUTO_RETRY)
+    if row is not None and row.flood_until is not None:
+        at = max(at, row.flood_until)
+    return priority, at
+
+
+async def schedule(db):
+    """account_id -> (пріоритет, час) для підключених увімкнених акаунтів."""
     rows = (await db.execute(select(TelegramAccount.id, TelegramAccountAntispam).outerjoin(
         TelegramAccountAntispam, TelegramAccountAntispam.account_id == TelegramAccount.id,
     ).where(TelegramAccount.enabled.is_(True), TelegramAccount.status == "connected"
     ).order_by(TelegramAccount.id))).all()
-    ranked = []
-    for account_id, row in rows:
-        attempt = row.attempt_at if row is not None else None
-        if row is not None and row.flood_until is not None and row.flood_until > now:
-            continue
-        if account_id in CONFIRM_REQUESTS and (attempt is None or attempt <= now - CONFIRM_RETRY):
-            ranked.append((0, account_id))
-        elif attempt is not None and attempt > now - AUTO_RETRY:
-            continue
-        elif row is not None and row.state == "spam_block" and row.until is not None and row.until <= now:
-            ranked.append((1, account_id))
-        elif row is None or row.state in ("unchecked", "check_failed"):
-            ranked.append((2, account_id))
-        elif row.checked_at <= now - AUTO_INTERVAL:
-            ranked.append((3, account_id))
+    return {account_id: scheduled_check(account_id, row) for account_id, row in rows}
+
+
+async def due_account(db, now):
+    """Наступний акаунт для автоматичної перевірки або None (див. scheduled_check)."""
+    ranked = [(priority, account_id) for account_id, (priority, at) in (await schedule(db)).items() if at <= now]
     return min(ranked)[1] if ranked else None
+
+
+async def upcoming(db, last_at):
+    """Найближча автоматична перевірка: акаунт і час «не раніше» з урахуванням паузи між запитами.
+
+    Час, що вже минув, означає «найближчим часом». Поточний час не враховується, щоб значення не змінювалося
+    без зміни стану (потік статусів передає лише фактичні зміни).
+    """
+    plan = await schedule(db)
+    if not plan:
+        return None, None
+    pause = last_at + timedelta(seconds=AUTO_PAUSE) if last_at else datetime.min
+    account_id, (_, at) = min(plan.items(), key=lambda item: (item[1][1], item[1][0], item[0]))
+    at = max(at, pause)
+    return account_id, at if at > datetime.min else None
 
 
 class AutoChecker:
@@ -738,6 +772,12 @@ class AutoChecker:
     def view(self):
         return {"last_at": stamp(self.last_at), "last_account": self.last_account, "last_result": self.last_result,
                 "blocked": self.blocked}
+
+    async def payload(self, db):
+        """Налаштування, останній запит і найближча запланована перевірка (лише коли автоматичну ввімкнено)."""
+        settings = await auto_settings(db)
+        account_id, at = await upcoming(db, self.last_at) if settings["auto_check"] else (None, None)
+        return {**settings, **self.view(), "next_account": account_id, "next_at": stamp(at)}
 
     def start(self, sessions):
         if self.task is None or self.task.done():
@@ -844,7 +884,7 @@ def account_status_router(get_db, *, ask=None):
         from account_folders import folder_list
         rows = await account_statuses(db)
         return {"accounts": list(rows.values()), "job": state["job"].view() if state["job"] else None,
-                "auto": {**await auto_settings(db), **auto.view()}, "folders": await folder_list(db),
+                "auto": await auto.payload(db), "folders": await folder_list(db),
                 "sent_at": stamp(utc_now())}
 
     @router.get("")
@@ -925,7 +965,7 @@ def account_status_router(get_db, *, ask=None):
 
     @router.get("/settings")
     async def settings(db: DB):
-        return {**await auto_settings(db), **auto.view()}
+        return await auto.payload(db)
 
     @router.put("/settings")
     async def save_settings(data: SettingsInput, db: DB):
@@ -935,7 +975,7 @@ def account_status_router(get_db, *, ask=None):
             db.add(row)
         row.auto_check, row.updated_at = data.auto_check, utc_now()
         await db.commit()
-        return {**await auto_settings(db), **auto.view()}
+        return await auto.payload(db)
 
     @router.put("/{account_id}")
     async def manual(account_id: int, data: ManualInput, db: DB):

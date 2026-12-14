@@ -436,6 +436,52 @@ class AccountStatusAPITests(Fixtures):
             self.assertEqual((await self.statuses(client))[3]["status"], "spam_block_until")
         self.sender.assert_not_awaited()
 
+    async def test_auto_check_schedule_is_shown_and_runs_after_restart(self):
+        """Розклад береться з SQLite: після перезапуску фонова перевірка сама уточнює відмову Telegram."""
+        auto = main.account_status_api.auto
+        async with self.backend() as (client, _):
+            await self.seed(client, accounts=2)
+            await auto.stop()
+            await self.request(client, "PUT", "/account-status/settings", base="/api", json={"auto_check": True})
+            await self.check(client, {"0000001": REPLIES["en_clear"]}, account_ids=[1])
+            async with self.sessions() as db:
+                await account_antispam.record_publication_block(db, 2, "spam_block")
+                await db.commit()
+                first = await db.get(account_antispam.TelegramAccountAntispam, 1)
+                second = await db.get(account_antispam.TelegramAccountAntispam, 2)
+            CONFIRM_REQUESTS.clear()  # пам'ять процесу втрачається під час перезапуску
+            auto.last_at, auto.ask = None, None
+            result = await self.request(client, "GET", "/account-status", base="/api")
+            rows = {row["id"]: row for row in result["accounts"]}
+            stamp = account_antispam.stamp
+            self.assertEqual(rows[2]["next_check_at"], stamp(second.attempt_at + account_antispam.CONFIRM_RETRY))
+            self.assertEqual(rows[1]["next_check_at"], stamp(first.checked_at + account_antispam.AUTO_INTERVAL))
+            self.assertEqual((result["auto"]["next_account"], result["auto"]["next_at"]), (2, rows[2]["next_check_at"]))
+            async with self.sessions() as db:
+                # Минула година: уточнення відмови вже на черзі.
+                await db.execute(update(account_antispam.TelegramAccountAntispam).where(
+                    account_antispam.TelegramAccountAntispam.account_id == 2,
+                ).values(attempt_at=second.attempt_at - timedelta(hours=2)))
+                await db.commit()
+        spambot = AsyncMock(side_effect=lambda phone: {"0000002": REPLIES["en_open"]}[phone])
+        with patch("account_antispam.ask_spambot", spambot):
+            async with self.backend() as (client, _):
+                self.assertTrue((await self.request(client, "GET", "/account-status/settings", base="/api"))["auto_check"])
+                async with asyncio.timeout(10):
+                    while True:
+                        row = (await self.statuses(client))[2]
+                        if row["antispam"]["source"] == "spambot":
+                            break
+                        await asyncio.sleep(0.05)
+                await auto.stop()
+                self.assertEqual((row["status"], row["antispam"]["operation"]), ("spam_block", "auto_check"))
+                self.assertEqual(spambot.await_args_list[0].args, ("0000002",))
+                self.assertEqual(spambot.await_count, 1)
+                reply = await self.request(client, "GET", "/account-status/2/reply", base="/api")
+                self.assertEqual(reply["text"], REPLIES["en_open"])
+        auto.last_at = None
+        self.sender.assert_not_awaited()
+
     async def test_status_survives_restart_and_restrictions_need_reliable_confirmation(self):
         async with self.backend() as (client, _):
             await self.seed(client)

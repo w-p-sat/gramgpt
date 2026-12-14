@@ -169,3 +169,82 @@ async def note_topic_failure(db, chat_id, topic_id, reason, now):
     elif topic_id is not None and reason == "forum_topic_missing":
         await db.execute(delete(TelegramChatTopic).where(
             TelegramChatTopic.chat_id == chat_id, TelegramChatTopic.topic_id == topic_id))
+
+
+async def topic_states(db, chat_ids):
+    """Стан гілок вибраних форумних груп: підтверджено, готово до масового підтвердження або причина резерву.
+
+    Масово підтверджується лише погоджена група (оператор підтвердив, що правила дозволяють вакансії), у якій
+    пропозиція однозначна, гілка відкрита й тематично відповідна.
+    """
+    from mailing_approvals import approval_states
+    rows = (await db.execute(select(TelegramChat.telegram_chat_id, TelegramChat.title, RecruitingSourcePolicy.rules,
+                                    MailingGroupTopic.topic_id).outerjoin(
+        RecruitingSourcePolicy, RecruitingSourcePolicy.telegram_chat_id == TelegramChat.telegram_chat_id,
+    ).outerjoin(MailingGroupTopic, MailingGroupTopic.chat_id == TelegramChat.telegram_chat_id).where(
+        TelegramChat.telegram_chat_id.in_(chat_ids), TelegramChat.forum.is_(True)))).all()
+    if not rows:
+        return []
+    topics = await load_topics(db, [row[0] for row in rows])
+    approvals = await approval_states(db, [row[0] for row in rows])
+    result = []
+    for chat_id, title, rules, confirmed in rows:
+        items = topics.get(chat_id, [])
+        by_id = {item.id: item for item in items}
+        reason = forum_reason(True, items, confirmed, rules)
+        suggested = None
+        if confirmed is not None and reason is None:
+            state = "confirmed"
+        elif reason == "forum_topic_unconfirmed":
+            suggested, _ = suggest_topic(items, rules)
+            state = "ready" if approvals.get(chat_id) == "approved" else "source_not_approved"
+        else:
+            state = reason
+        topic = by_id.get(confirmed if state == "confirmed" else suggested)
+        result.append({"chat_id": chat_id, "title": title, "state": state,
+                       "topic_id": topic.id if topic else None, "topic_title": topic.title if topic else None})
+    return result
+
+
+def add_topic_routes(router, DB):
+    from typing import Annotated, Literal
+
+    from fastapi import Query
+    from pydantic import BaseModel, ConfigDict, Field
+
+    from parser_service import write_transaction
+    from vacancy_api import utc_now
+
+    class BulkTopicInput(BaseModel):
+        model_config = ConfigDict(extra="forbid")
+        chat_ids: list[Annotated[int, Field(strict=True, ge=-(2**63), lt=0)]] = Field(min_length=1, max_length=500)
+        # Явне рішення оператора: підтвердити запропоновані однозначні гілки вакансій.
+        confirm_suggested_topics: Literal[True]
+
+    def summary(items):
+        counts = {}
+        for item in items:
+            counts[item["state"]] = counts.get(item["state"], 0) + 1
+        return {"forum": len(items), "confirmed": counts.get("confirmed", 0), "ready": counts.get("ready", 0),
+                "manual": {state: count for state, count in counts.items() if state not in ("confirmed", "ready")},
+                "items": items}
+
+    @router.get("/sources/topic-summary")
+    async def topic_summary(db: DB, chat_ids: Annotated[list[int], Query(max_length=500)] = ()):
+        return summary(await topic_states(db, list(dict.fromkeys(chat_ids))))
+
+    @router.post("/sources/topics")
+    async def confirm_topics(data: BulkTopicInput, db: DB):
+        await write_transaction(db)
+        items = await topic_states(db, list(dict.fromkeys(data.chat_ids)))
+        now, confirmed = utc_now(), 0
+        for item in items:
+            if item["state"] != "ready" or topic_kind(item["topic_title"]) == "excluded":
+                continue
+            statement = insert(MailingGroupTopic).values(chat_id=item["chat_id"], topic_id=item["topic_id"],
+                                                         confirmed_at=now)
+            await db.execute(statement.on_conflict_do_update(
+                index_elements=[MailingGroupTopic.chat_id], set_={"topic_id": item["topic_id"], "confirmed_at": now}))
+            item["state"], confirmed = "confirmed", confirmed + 1
+        await db.commit()
+        return {**summary(items), "newly_confirmed": confirmed}
