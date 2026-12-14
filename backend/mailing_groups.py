@@ -24,9 +24,10 @@ GROUP_FORBIDDEN = ("posting_forbidden", "plain_forbidden", "media_forbidden", "a
 GROUP_AMBIGUOUS = ("write_forbidden", "chat_restricted", "removed", "access_lost", "guest_forbidden")
 # Обмеження самого акаунта: групу не відсіюємо, операції акаунта зупиняємо.
 ACCOUNT_BLOCKS = {"spam_block": timedelta(hours=24), "account_banned": timedelta(hours=24),
-                  "account_unauthorized": timedelta(hours=24), "account_restricted": None}
+                  "account_frozen": timedelta(hours=24), "account_unauthorized": timedelta(hours=24),
+                  "account_restricted": None}
 # Ці обмеження знімаються лише після підтвердження оператора, а не автоматичною перевіркою з’єднання.
-MANUAL_RECOVERY = ("spam_block", "account_banned", "account_unauthorized")
+MANUAL_RECOVERY = ("spam_block", "account_banned", "account_frozen", "account_unauthorized")
 
 CHECK_DELAY = timedelta(minutes=10)
 FINAL_CHECK = timedelta(hours=24)
@@ -66,6 +67,7 @@ def telegram_failure(error) -> tuple[str, str] | None:
         (errors.UserBannedInChannelError, "account_banned", "account"),
         ((errors.UserDeactivatedBanError, errors.UserDeactivatedError, errors.AuthKeyUnregisteredError,
           errors.SessionRevokedError), "account_unauthorized", "account"),
+        ((errors.FrozenMethodInvalidError, errors.FrozenParticipantMissingError), "account_frozen", "account"),
         (errors.ChatSendPlainForbiddenError, "plain_forbidden", "group"),
         ((errors.ChatSendMediaForbiddenError, errors.ChatSendPhotosForbiddenError,
           errors.ChatSendVideosForbiddenError, errors.ChatSendStickersForbiddenError), "media_forbidden", "group"),
@@ -78,7 +80,24 @@ def telegram_failure(error) -> tuple[str, str] | None:
     for kinds, reason, scope in mapping:
         if isinstance(error, kinds):
             return reason, scope
+    # «Заморожений» акаунт: Telegram відхиляє методи з кодом FROZEN_*; повідомлення не надіслано.
+    if isinstance(error, errors.RPCError) and str(getattr(error, "message", "")).startswith("FROZEN_"):
+        return "account_frozen", "account"
     return None
+
+
+def telegram_error_code(error) -> str:
+    """Короткий код відповіді Telegram (RPC) або назва винятку — без тексту повідомлення чи даних акаунта."""
+    from telethon import errors
+
+    if not isinstance(error, errors.RPCError):
+        return type(error).__name__[:64]
+    if type(error).__module__.endswith("rpcbaseerrors"):
+        # Невідомий Telethon код: оригінальний текст коду зберігається в message.
+        return str(error.message)[:64]
+    # Відомий клас (UserBannedInChannelError) -> USER_BANNED_IN_CHANNEL.
+    name = type(error).__name__.removesuffix("Error")
+    return re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", name).upper()[:64]
 
 
 def utc_now():

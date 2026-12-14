@@ -252,6 +252,55 @@ class TelegramAccountStatusEvent(Base):
     checked_at: Mapped[datetime] = mapped_column(DateTime)
 
 
+class TelegramAccountAntispam(Base):
+    """Антиспам-статус Telegram акаунта. Не залежить від стану підключення та прав у групах."""
+
+    __tablename__ = "telegram_account_antispam"
+
+    account_id: Mapped[int] = mapped_column(ForeignKey("telegram_accounts.id", ondelete="CASCADE"), primary_key=True)
+    state: Mapped[str] = mapped_column(String(24))
+    source: Mapped[str] = mapped_column(String(24))
+    checked_at: Mapped[datetime] = mapped_column(DateTime)
+    until: Mapped[datetime | None] = mapped_column(DateTime)
+    reason: Mapped[str | None] = mapped_column(String(48))
+    changed_at: Mapped[datetime] = mapped_column(DateTime)
+    # Остання спроба перевірки та її помилка; невдала спроба не замінює вже підтверджений стан.
+    attempt_at: Mapped[datetime | None] = mapped_column(DateTime)
+    attempt_error: Mapped[str | None] = mapped_column(String(48))
+
+
+class TelegramAccountAntispamEvent(Base):
+    """Історія змін антиспам-статусу: новий запис лише тоді, коли змінився стан, дата або причина."""
+
+    __tablename__ = "telegram_account_antispam_events"
+    __table_args__ = (Index("ix_antispam_events_account", "account_id", "id"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    account_id: Mapped[int] = mapped_column(ForeignKey("telegram_accounts.id", ondelete="CASCADE"))
+    state: Mapped[str] = mapped_column(String(24))
+    source: Mapped[str] = mapped_column(String(24))
+    until: Mapped[datetime | None] = mapped_column(DateTime)
+    reason: Mapped[str | None] = mapped_column(String(48))
+    occurred_at: Mapped[datetime] = mapped_column(DateTime)
+
+
+class TelegramAccountFolder(Base):
+    """Папка оператора для впорядкування акаунтів. Не впливає на права, кампанії чи завдання."""
+
+    __tablename__ = "telegram_account_folders"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    name: Mapped[str] = mapped_column(String(60), unique=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime)
+
+
+class TelegramAccountFolderMember(Base):
+    __tablename__ = "telegram_account_folder_members"
+
+    account_id: Mapped[int] = mapped_column(ForeignKey("telegram_accounts.id", ondelete="CASCADE"), primary_key=True)
+    folder_id: Mapped[int] = mapped_column(ForeignKey("telegram_account_folders.id", ondelete="CASCADE"), index=True)
+
+
 class TelegramAccountWorkHours(Base):
     __tablename__ = "telegram_account_work_hours"
 

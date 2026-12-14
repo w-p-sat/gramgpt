@@ -107,6 +107,8 @@ class MailingSlot(Base):
     deleted_confirmed_at: Mapped[datetime | None]
     expires_at: Mapped[datetime]
     failure_reason: Mapped[str | None]
+    # Код відповіді Telegram для невдалої або невизначеної публікації (наприклад, FROZEN_METHOD_INVALID).
+    telegram_error: Mapped[str | None]
     check_state: Mapped[str | None]
     check_after: Mapped[datetime | None] = mapped_column(index=True)
     checked_at: Mapped[datetime | None]

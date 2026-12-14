@@ -11,6 +11,7 @@ from sqlalchemy import and_, func, or_, select
 from sqlalchemy.dialects.sqlite import insert
 
 from mailing_formats import MEDIA_APPROVALS, MEDIA_RIGHTS, format_mailing_text
+from account_antispam import antispam_blocked
 from automation_control import account_restricted
 from mailing_groups import assign_groups, membership_hold, previous_assignment, rules_forbid_ads
 from mailing_media import available_media
@@ -317,6 +318,7 @@ async def account_choices(db, chat_id, ids, instant, media_kind):
             TelegramAccount.status == "connected", TelegramAccount.enabled.is_(True),
             TelegramAccountChat.telegram_chat_id == chat_id, TelegramAccountChat.active.is_(True),
             rights["can_read"].as_boolean().is_(True), predicate, ~membership_hold(TelegramAccount.id, chat_id),
+            ~antispam_blocked(TelegramAccount.id),
             or_(TelegramAccountAvailability.account_id.is_(None), TelegramAccountAvailability.state == "available"),
         ).order_by(TelegramAccount.id)
     )
@@ -598,7 +600,8 @@ async def prepare_material(db, profile, coordinator, chat_ids):
         choice_map.setdefault(chat_id, choices)
     previous = await previous_assignment(db, profile.id) if profile.id else {}
     restricted = set(await db.scalars(select(TelegramAccount.id).where(
-        TelegramAccount.id.in_(options.account_ids), account_restricted(TelegramAccount.id, utc_now()),
+        TelegramAccount.id.in_(options.account_ids),
+        or_(account_restricted(TelegramAccount.id, utc_now()), antispam_blocked(TelegramAccount.id)),
     ))) if options.account_ids else set()
     blocked = {}
     for item in previews:

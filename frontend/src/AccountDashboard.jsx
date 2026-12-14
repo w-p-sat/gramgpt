@@ -5,13 +5,15 @@ import { SaveState } from './StatusBadge'
 import { useAutosave, useUnsavedWarning } from './uiHooks'
 import { why } from './uiState'
 import { connectionLabel, technicalLabels, workLabels } from './accountStates'
+import { useAccountDirectory } from './accountStatus'
+import { AccountStatusBadge } from './AccountStatusBadge'
 import { dateLabel, json, route, useData } from './mailingData'
 import { Hours } from './MailingControls'
 
 const cards = [
   ['all', 'Усього акаунтів'], ['connected', 'Підключені'], ['running', 'У роботі'],
   ['idle', 'Вільні'], ['pending', 'Очікують завдання'], ['restricted', 'Тимчасово обмежені'],
-  ['spam_block', 'Спам-блок'], ['banned', 'Заблоковані'], ['authorization', 'Проблеми авторизації'],
+  ['spam_block', 'SpamBlock'], ['banned', 'Заблоковані'], ['authorization', 'Проблеми авторизації'],
   ['disconnected', 'Не підключені'], ['unknown', 'Статус невідомий'],
 ]
 const columns = [
@@ -37,6 +39,7 @@ function Deadline({ value, instant }) {
 }
 
 function AccountDetail({ id, request, modules, modulePages, navigate, revision, refresh, close, instant }) {
+  const directory = useAccountDirectory()
   const [offset, setOffset] = useState(0)
   const [errorsOnly, setErrorsOnly] = useState(false)
   const [name, setName] = useState(null)
@@ -66,6 +69,7 @@ function AccountDetail({ id, request, modules, modulePages, navigate, revision, 
     {data && <>
       <p>{connectionLabel(data)} · {technicalLabels[data.technical]} · {workLabels[data.workload]} ·
         {data.checked_at ? ` Перевірка Telegram ${dateLabel(data.checked_at)}` : ' Перевірку не збережено'}</p>
+      <p>Антиспам-статус: <AccountStatusBadge status={directory.statuses.get(data.id)} /></p>
       {data.reason && <p>{restrictions[data.reason] ?? 'Обмеження Telegram'} · <Deadline value={data.retry_at} instant={instant} /></p>}
       <div className="account-bar">
         <label>Назва<input maxLength={100} value={name ?? data.name} onChange={event => setName(event.target.value)} /></label>
@@ -123,6 +127,7 @@ function AccountDetail({ id, request, modules, modulePages, navigate, revision, 
 }
 
 export default function AccountDashboard({ apiUrl, navigate }) {
+  const directory = useAccountDirectory()
   const [revision, setRevision] = useState(0)
   const [instant, setInstant] = useState(Date.now)
   const [filter, setFilter] = useState('all')
@@ -173,7 +178,8 @@ export default function AccountDashboard({ apiUrl, navigate }) {
         <td><ActionButton className="account-link" onClick={() => setSelected(row.id)}>{row.name}</ActionButton></td>
         <td>{row.username ? `@${row.username}` : '—'}</td><td>{connectionLabel(row)}</td>
         <td><span className="account-state" data-state={row.reason ? 'restricted' : row.technical}>{technicalLabels[row.technical]}</span>
-          <div className="account-muted">{row.checked_at ? `Telegram · ${dateLabel(row.checked_at)}` : 'Без перевірки'}</div></td>
+          <div className="account-muted">{row.checked_at ? `Telegram · ${dateLabel(row.checked_at)}` : 'Без перевірки'}</div>
+          <AccountStatusBadge status={directory.statuses.get(row.id)} /></td>
         <td>{modules[row.module] ?? taskTypes[row.module] ?? '—'}</td><td>{row.task_id ? `№${row.task_id}` : '—'}</td>
         <td>{row.today}</td><td>{row.day}</td><td>{row.paused && !row.task_id ? 'Пауза координатора' : workLabels[row.workload]} · {row.pending}</td>
         <td>{dateLabel(row.latest)}</td><td>{row.reason ? restrictions[row.reason] ?? 'Обмеження Telegram' : '—'}</td>

@@ -6,6 +6,7 @@ import { button, input, root, route, json, useData, errors, dateLabel, preparati
 import { Field, Feedback, PanePages } from './MailingControls'
 import { MembershipList, PreparationMetrics } from './MailingPreparation'
 import { MaterialImage } from './MailingLibrary'
+import { AccountStatusBadge } from './AccountStatusBadge'
 
 const size = 25
 const publicationStates = {
@@ -62,9 +63,10 @@ function Accounts({ result, request, perform, busy }) {
     <Feedback result={result} />
     <div className="overflow-x-auto">
       <table className="mailing-stats-table">
-        <thead><tr>{['Акаунт', 'Стан', 'Причина', 'До', 'Опубліковано сьогодні', 'Закріплено груп', 'Вступ до груп', 'Дії'].map(label => <th key={label}>{label}</th>)}</tr></thead>
+        <thead><tr>{['Акаунт', 'Антиспам-статус', 'Стан', 'Причина', 'До', 'Опубліковано сьогодні', 'Закріплено груп', 'Вступ до груп', 'Дії'].map(label => <th key={label}>{label}</th>)}</tr></thead>
         <tbody>{result.data?.map(item => <tr key={item.account_id}>
           <td>{item.name}</td>
+          <td><AccountStatusBadge status={item.account_status} /></td>
           <td className={item.state === 'active' ? 'mailing-ok' : 'mailing-bad'}>{accountStates[item.state] ?? item.state}</td>
           <td>{reason(item.reason)}</td><td>{item.needs_confirmation ? 'До підтвердження оператора' : dateLabel(item.until)}</td>
           <td>{item.published_today}</td><td>{item.assigned_groups}</td>
@@ -74,7 +76,7 @@ function Accounts({ result, request, perform, busy }) {
         </tr>)}</tbody>
       </table>
     </div>
-    <p className="mailing-state">Обмежений акаунт не публікує й не вступає до груп до завершення обмеження. Після SpamBlock чи бану роботу відновлює лише підтвердження оператора. Групи не передаються іншим акаунтам.</p>
+    <p className="mailing-state">Обмежений акаунт не публікує й не вступає до груп до завершення обмеження. Після SpamBlock чи бану роботу відновлює лише підтвердження оператора. Групи не передаються іншим акаунтам. Статус @SpamBot перевіряється й вноситься в розділі «Акаунти» → «Статус».</p>
   </details>
 }
 

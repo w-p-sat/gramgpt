@@ -18,6 +18,7 @@ from sqlalchemy.orm import aliased
 from pydantic import AwareDatetime, BaseModel, Field, StrictBool
 from telethon.errors import FloodWaitError, SlowModeWaitError, UnauthorizedError
 
+from account_antispam import antispam_blocked, record_publication_block
 from automation_control import account_restricted, automation_allowed, operation_restricted
 from models import (
     CoordinatorControl, CoordinatorDispatchLease, CoordinatorRestriction, CoordinatorRoleWorkHours,
@@ -322,6 +323,7 @@ class AccountCoordinator:
                 ~active_task,
                 ~account_restricted(TelegramAccount.id, now),
                 ~operation_restricted(CoordinatorTask.chat_id, CoordinatorTask.task_type, now),
+                or_(CoordinatorTask.task_type != "publication", ~antispam_blocked(TelegramAccount.id)),
                 or_(
                     and_(CoordinatorTask.attempts == 0, CoordinatorTask.targeted.is_(False)),
                     CoordinatorTask.account_id == TelegramAccount.id,
@@ -515,6 +517,8 @@ class AccountCoordinator:
                 set_={"retry_at": retry_at, "reason": error.category, "task_id": failed.id, "recovered_at": None},
                 where=or_(CoordinatorRestriction.retry_at < retry_at, CoordinatorRestriction.recovered_at.is_not(None)),
             ))
+            # Та сама відмова Telegram стає антиспам-статусом акаунта, який бачать усі модулі.
+            await record_publication_block(db, failed.account_id, error.category, now)
         await db.commit()
         return failed is not None
 
@@ -805,6 +809,7 @@ class AccountCoordinator:
             if not await db.scalar(select(and_(
                 automation_allowed(), ~account_restricted(task.account_id, now),
                 ~operation_restricted(task.chat_id, task.task_type, now),
+                or_(literal(task.task_type != "publication"), ~antispam_blocked(task.account_id)),
             ))):
                 await db.execute(update(CoordinatorTask).where(
                     CoordinatorTask.id == task.id, CoordinatorTask.status == "running",

@@ -1,7 +1,9 @@
 import ActionButton, { ActionForm } from './ActionButton'
-import { useState } from 'react'
+import { useMemo, useState } from 'react'
 import { button, grid, input, root, route, json, useData, statuses, errors, dateLabel } from './mailingData'
 import { Field, Feedback, PanePages } from './MailingControls'
+import { useStoredState } from './accountStatus'
+import { AccountStatusBadge } from './AccountStatusBadge'
 
 const size = 20
 const planStates = ['planned', 'processing', 'published', 'simulated', 'cancelled', 'failed', 'review']
@@ -47,6 +49,99 @@ export function TaskTable({ rows, chats, accounts, request, perform }) {
       </tr>)}</tbody>
     </table>
     {!rows.length && <p className="py-3 text-sm text-gray-400">Завдань за цими умовами немає.</p>}
+  </div>
+}
+
+const checkStates = {
+  pending: 'Перевірка наявності очікує', present: 'Повідомлення на місці', absent: 'Повідомлення не знайдено',
+  missing: 'Повідомлення не знайдено, повторна перевірка', unverifiable: 'Наявність перевірити неможливо',
+  deleted: 'Видалення підтверджено',
+}
+const journalFilters = [['all', 'Усі'], ['published', 'Опубліковано'], ['queued', 'У черзі'], ['failed', 'Невдалі'],
+  ['review', 'Потребують звірки'], ['simulated', 'Симуляції'], ['cancelled', 'Скасовано']]
+const rowMatches = (row, filter) => filter === 'all' || (filter === 'queued'
+  ? ['planned', 'processing'].includes(row.status) : row.status === filter)
+
+function DeletionCheck({ row, request, perform }) {
+  return <ActionButton type="button" className={button + ' block mt-1'} onClick={() => {
+    if (!window.confirm('Перевірити наявність цього повідомлення в Telegram?')) return
+    return perform(async () => {
+      const result = await request(`${root}/plans/${row.plan_id}/verify-deletion`, json('POST', { confirm: true }))
+      return result.deleted_confirmed_at ? 'Видалення підтверджено.' : 'Публікація все ще доступна.'
+    })
+  }}>Перевірити видалення</ActionButton>
+}
+
+/** Журнал запуску: публікації згруповано за акаунтами (Chat-1, Chat-2, … у числовому порядку). */
+export function AccountJournal({ runId, request, revision, perform }) {
+  const result = useData(request, `${root}/runs/${runId}/journal`, revision, 5000)
+  const [query, setQuery] = useStoredState('mailingJournal.query', '')
+  const [filter, setFilter] = useStoredState('mailingJournal.filter', 'all')
+  const [open, setOpen] = useState(() => new Set())
+  const term = query.trim().replace(/^@/, '').toLocaleLowerCase('uk')
+  const accounts = useMemo(() => (result.data ?? []).map(account => {
+    const accountMatch = !term || String(account.name ?? '').toLocaleLowerCase('uk').includes(term)
+    const rows = account.rows.filter(row => rowMatches(row, filter) && (accountMatch
+      || [row.title, row.username, row.chat_id].some(value => String(value ?? '').toLocaleLowerCase('uk').includes(term))))
+    return { ...account, visible: rows }
+  }).filter(account => account.visible.length || (filter === 'all' && !term)), [result.data, term, filter])
+  const key = account => String(account.account_id ?? 'none')
+  const toggle = (id, value) => setOpen(current => {
+    const next = new Set(current)
+    if (value) next.add(id)
+    else next.delete(id)
+    return next
+  })
+  return <div className="space-y-3">
+    <h3 className="font-semibold">Журнал за акаунтами</h3>
+    <Feedback result={result} />
+    <div className="flex flex-wrap items-end gap-2">
+      <Field label="Пошук за акаунтом або групою"><input className={input} value={query} maxLength={100}
+        onChange={event => setQuery(event.target.value)} placeholder="Chat-3 або @група" /></Field>
+      <Field label="Статус публікації"><select className={input} value={filter} onChange={event => setFilter(event.target.value)}>
+        {journalFilters.map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+      </select></Field>
+      <ActionButton type="button" className={button} disabled={!accounts.length}
+        onClick={() => setOpen(new Set(accounts.map(key)))}>Розгорнути всі</ActionButton>
+      <ActionButton type="button" className={button} disabled={!open.size}
+        onClick={() => setOpen(new Set())}>Згорнути всі</ActionButton>
+    </div>
+    {result.data && !accounts.length && <p className="text-sm text-gray-400">Записів за цими умовами немає.</p>}
+    {accounts.map(account => <details key={key(account)} className="ui-journal-account" open={open.has(key(account))}
+      onToggle={event => toggle(key(account), event.currentTarget.open)} data-journal-account={account.name ?? ''}>
+      <summary>
+        <strong>{account.name ?? (account.account_id ? `#${account.account_id}` : 'Ще не призначено')}</strong>
+        {account.account_id && <AccountStatusBadge status={account.account_status} />}
+        <span className="text-xs text-gray-400">груп {account.groups} · опубліковано {account.published} · невдалих {account.failed}
+          {' · '}у черзі {account.queued} · звірка {account.review}{account.simulated ? ` · симуляцій ${account.simulated}` : ''}</span>
+      </summary>
+      <div className="overflow-x-auto px-2 pb-2">
+        <table className="w-full text-left text-sm text-gray-300">
+          <thead className="text-gray-400"><tr>{['Група', 'Матеріал', 'Заплановано', 'Опубліковано', 'Статус', 'Причина помилки', 'ID повідомлення', 'Дії'].map(label =>
+            <th className="p-2" key={label}>{label}</th>)}</tr></thead>
+          <tbody>{account.visible.map(row => <tr key={row.plan_id} className="border-t border-white/10" data-plan-id={row.plan_id}>
+            <td className="p-2">{row.group_link ? <a className="text-[#a3ff12] hover:underline" href={row.group_link} target="_blank" rel="noreferrer">
+              {row.title ?? row.chat_id}</a> : (row.title ?? row.chat_id)}
+              <small className="block text-gray-500">{row.username ? `@${row.username}` : `ID ${row.chat_id}`}</small></td>
+            <td className="p-2">{row.material ?? '—'}</td>
+            <td className="whitespace-nowrap p-2">{dateLabel(row.scheduled_at)}</td>
+            <td className="whitespace-nowrap p-2">{row.status === 'published' ? dateLabel(row.finished_at ?? row.started_at) : '—'}</td>
+            <td className="p-2">{statuses[row.status] ?? 'Невідомий стан'}{row.dry_run && <small className="block text-gray-400">Тестовий режим</small>}
+              {row.check_state && row.status === 'published' && <small className="block text-gray-400">{checkStates[row.check_state] ?? row.check_state}</small>}</td>
+            <td className="p-2">{row.failure_reason ? (errors[row.failure_reason] ?? row.failure_reason) : '—'}
+              {row.telegram_error && <small className="block text-gray-500">Код Telegram: {row.telegram_error}</small>}</td>
+            <td className="p-2">{row.telegram_message_id ? (row.message_link
+              ? <a className="text-[#a3ff12] hover:underline" href={row.message_link} target="_blank" rel="noreferrer">{row.telegram_message_id}</a>
+              : row.telegram_message_id) : '—'}</td>
+            <td className="p-2">{row.status === 'review' && <Reconcile row={row} request={request} perform={perform} />}
+              {!!row.deleted_confirmed_at && <small className="block text-amber-200">Видалення підтверджено {dateLabel(row.deleted_confirmed_at)}</small>}
+              {row.status === 'published' && !row.dry_run && row.account_id && row.telegram_message_id && !row.deleted_confirmed_at &&
+                <DeletionCheck row={row} request={request} perform={perform} />}</td>
+          </tr>)}</tbody>
+        </table>
+        {!account.visible.length && <p className="py-2 text-sm text-gray-400">Публікацій ще немає.</p>}
+      </div>
+    </details>)}
   </div>
 }
 

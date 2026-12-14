@@ -134,7 +134,8 @@ async def init_db():
         if slot_fields and "deleted_confirmed_at" not in slot_fields:
             await connection.exec_driver_sql("ALTER TABLE mailing_slots ADD COLUMN deleted_confirmed_at DATETIME")
         for name, kind in (("failure_reason", "VARCHAR"), ("check_state", "VARCHAR"), ("check_after", "DATETIME"),
-                           ("checked_at", "DATETIME"), ("check_attempts", "INTEGER NOT NULL DEFAULT 0")):
+                           ("checked_at", "DATETIME"), ("check_attempts", "INTEGER NOT NULL DEFAULT 0"),
+                           ("telegram_error", "VARCHAR")):
             if slot_fields and name not in slot_fields:
                 await connection.exec_driver_sql(f"ALTER TABLE mailing_slots ADD COLUMN {name} {kind}")
         if slot_fields:

@@ -1,4 +1,5 @@
 import asyncio
+import re
 from datetime import timedelta
 from hmac import compare_digest
 from typing import Annotated, Literal
@@ -10,14 +11,15 @@ from sqlalchemy import String, cast, delete, func, or_, select, text, union_all,
 from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.responses import FileResponse, StreamingResponse
 
+from account_antispam import account_statuses
 from automation_control import account_restricted, automation_allowed, emergency_latched
 from chat_sync_service import SourceImportRequest, get_chat_catalog, import_source_references, normalize_source_reference
 from coordinator_service import account_coordinator
 from mailing_media import available_media, media_path, media_usage, upload_media
 from mailing_languages import GroupLanguage, analyze_group, detect_language, group_language_expression
 from mailing_models import (
-    MailingDialoguePreset, MailingExcludedGroup, MailingGroupLanguage, MailingImportReference, MailingMedia, MailingProfile,
-    MailingPublicationMaterial,
+    MailingAssignment, MailingDialoguePreset, MailingExcludedGroup, MailingGroupLanguage, MailingImportReference,
+    MailingMedia, MailingProfile, MailingPublicationMaterial,
     MailingRun, MailingSlot, MailingSourceApproval, MailingStorage,
 )
 from mailing_rules import exclude_mailing_sources, finish_mailing_runs
@@ -321,6 +323,73 @@ def report_row(plan, run_id, profile_id, deleted_confirmed_at):
         "telegram_message_id": plan.telegram_message_id,
         "deleted_confirmed_at": stamp(deleted_confirmed_at),
     }
+
+
+def natural_key(name):
+    """Chat-2 перед Chat-10: числа в назві порівнюються як числа."""
+    return [(0, int(part), "") if part.isdigit() else (1, 0, part.casefold())
+            for part in re.split(r"(\d+)", name or "") if part]
+
+
+def telegram_links(chat_id, username, message_id):
+    if username:
+        return f"https://t.me/{username}", f"https://t.me/{username}/{message_id}" if message_id else None
+    text = str(chat_id)
+    internal = text[4:] if text.startswith("-100") else None
+    return None, f"https://t.me/c/{internal}/{message_id}" if internal and message_id else None
+
+
+async def run_journal(db, run_id):
+    """Публікації запуску, згруповані за акаунтами в числовому порядку назв."""
+    assigned = MailingAssignment.account_id
+    rows = (await db.execute(select(
+        PublicationPlan, MailingSlot.failure_reason, MailingSlot.telegram_error, MailingSlot.check_state,
+        MailingSlot.deleted_confirmed_at,
+        TelegramChat.title, TelegramChat.username, MailingPublicationMaterial.name, assigned,
+    ).join(MailingSlot, MailingSlot.plan_id == PublicationPlan.id)
+     .outerjoin(TelegramChat, TelegramChat.telegram_chat_id == PublicationPlan.chat_id)
+     .outerjoin(MailingPublicationMaterial, MailingPublicationMaterial.plan_id == PublicationPlan.id)
+     .outerjoin(MailingAssignment, (MailingAssignment.run_id == MailingSlot.run_id)
+                & (MailingAssignment.chat_id == PublicationPlan.chat_id))
+     .where(MailingSlot.run_id == run_id))).all()
+    groups = dict((await db.execute(select(MailingAssignment.account_id, func.count()).where(
+        MailingAssignment.run_id == run_id, MailingAssignment.account_id.is_not(None),
+    ).group_by(MailingAssignment.account_id))).all())
+    ids = {plan.account_id or account for plan, *_, account in rows} | set(groups)
+    ids.discard(None)
+    names = dict((await db.execute(select(TelegramAccount.id, TelegramAccount.name).where(
+        TelegramAccount.id.in_(ids)))).all()) if ids else {}
+    statuses = await account_statuses(db, ids) if ids else {}
+    accounts = {}
+    for plan, failure, telegram_error, check, deleted, title, username, material, account in rows:
+        owner = plan.account_id or account
+        group_link, message_link = telegram_links(plan.chat_id, username, plan.telegram_message_id)
+        entry = accounts.setdefault(owner, {"rows": []})
+        entry["rows"].append({
+            "plan_id": plan.id, "chat_id": plan.chat_id, "title": title, "username": username,
+            "group_link": group_link, "material": material, "scheduled_at": stamp(plan.scheduled_at),
+            "started_at": stamp(plan.started_at), "finished_at": stamp(plan.finished_at), "status": plan.status,
+            "dry_run": plan.dry_run, "failure_reason": failure, "telegram_error": telegram_error,
+            "telegram_message_id": plan.telegram_message_id,
+            "message_link": message_link if plan.status == "published" and not plan.dry_run else None,
+            "check_state": check, "deleted_confirmed_at": stamp(deleted), "account_id": plan.account_id,
+        })
+    for owner in groups:
+        accounts.setdefault(owner, {"rows": []})
+    result = []
+    for owner, entry in accounts.items():
+        entry["rows"].sort(key=lambda item: (item["scheduled_at"] or "", item["plan_id"]))
+        statuses_of = [item["status"] for item in entry["rows"]]
+        result.append({
+            "account_id": owner, "name": names.get(owner) if owner else None,
+            "account_status": statuses.get(owner), "groups": groups.get(owner, 0),
+            "published": statuses_of.count("published"), "failed": statuses_of.count("failed"),
+            "queued": statuses_of.count("planned") + statuses_of.count("processing"),
+            "review": statuses_of.count("review"), "simulated": statuses_of.count("simulated"),
+            "rows": entry["rows"],
+        })
+    result.sort(key=lambda item: (item["account_id"] is None, natural_key(item["name"] or ""), item["account_id"] or 0))
+    return result
 
 
 def error_query():
@@ -926,6 +995,11 @@ def mailing_router(get_db):
         rows = await db.execute(report_query().where(MailingSlot.run_id == run_id)
                                 .order_by(PublicationPlan.id).limit(limit).offset(offset))
         return [report_row(*row) for row in rows]
+
+    @router.get("/runs/{run_id}/journal")
+    async def journal(run_id: int, db: DB):
+        await required(db, MailingRun, run_id)
+        return await run_journal(db, run_id)
 
     @router.get("/calendar")
     async def calendar(filters: Annotated[PagedReportFilters, Query()], db: DB):

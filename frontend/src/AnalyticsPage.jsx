@@ -1,6 +1,8 @@
 import ActionButton from './ActionButton'
 import { actionFetch as fetch, failedAction } from './buttonActions'
 import { useCallback, useEffect, useState } from 'react'
+import { useAccountDirectory } from './accountStatus'
+import { AccountStatusBadge } from './AccountStatusBadge'
 
 const durationFormat = new Intl.NumberFormat('uk', { maximumFractionDigits: 1 })
 const costFormat = new Intl.NumberFormat('uk', { style: 'currency', currency: 'USD', maximumFractionDigits: 6 })
@@ -22,7 +24,7 @@ function MetricTable({ columns, rows, empty }) {
 }
 
 const accountColumns = [
-  ['name', 'Акаунт'], ['state', 'Доступність'], ['checked', 'Остання успішна перевірка'],
+  ['name', 'Акаунт'], ['state', 'Доступність'], ['antispam', 'Антиспам-статус'], ['checked', 'Остання успішна перевірка'],
   ['completed', 'Завершено'], ['errors', 'Помилки'], ['duration', 'Тривалість, с'],
   ['pending', 'У черзі'], ['running', 'У роботі'],
 ]
@@ -116,6 +118,7 @@ function Reports({ Section, request, apiUrl, revision }) {
 }
 
 export default function AnalyticsPage({ Section, request, apiUrl, formatDate, availabilityLabels, chatTypeLabels }) {
+  const directory = useAccountDirectory()
   const [accounts, setAccounts] = useState(null)
   const [sources, setSources] = useState(null)
   const [gemini, setGemini] = useState(null)
@@ -149,6 +152,7 @@ export default function AnalyticsPage({ Section, request, apiUrl, formatDate, av
       {accounts && <MetricTable columns={accountColumns} empty="Збережених акаунтів поки немає." rows={
         accounts.map(row => ({
           ...row, id: row.account_id, state: row.enabled ? availabilityLabels[row.availability] : 'Вимкнено',
+          antispam: <AccountStatusBadge status={directory.statuses.get(row.account_id)} />,
           checked: formatDate(row.last_success_at), duration: durationFormat.format(row.duration_ms / 1000),
         }))
       } />}

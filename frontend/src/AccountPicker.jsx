@@ -4,6 +4,8 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 import './accountDashboard.css'
 
 import { canSelectNow, connectionLabel, matchAccount, technicalLabels, technicalState, workLabels } from './accountStates'
+import { accountStatusLabels, inFolder, useAccountDirectory, useStoredState } from './accountStatus'
+import { AccountStatusBadge, FolderSelect } from './AccountStatusBadge'
 
 export default function AccountPicker({ accounts, selected, onConfirm, onClose, title = 'Вибрати акаунти', single = false }) {
   const dialog = useRef(null)
@@ -12,6 +14,10 @@ export default function AccountPicker({ accounts, selected, onConfirm, onClose, 
   const [status, setStatus] = useState('')
   const [country, setCountry] = useState('')
   const [work, setWork] = useState('')
+  const [antispam, setAntispam] = useState('')
+  // Папка лише формує список для вибору; права й обмеження акаунтів вона не змінює.
+  const [folder, setFolder] = useStoredState('accountPicker.folder', 'all')
+  const directory = useAccountDirectory()
   const [page, setPage] = useState(0)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
@@ -22,7 +28,11 @@ export default function AccountPicker({ accounts, selected, onConfirm, onClose, 
     && (!status || (status === 'disconnected' ? account.status !== 'connected'
       : status === 'restricted' ? Boolean(account.retry_at) : technicalState(account) === status))
     && (!country || (account.country ?? account.mailing_country) === country)
-    && (!work || (account.workload ?? 'idle') === work)), [accounts, query, status, country, work])
+    && (!work || (account.workload ?? 'idle') === work)
+    && inFolder(directory.statuses.get(account.id), folder)
+    && (!antispam || (directory.statuses.get(account.id)?.status ?? 'unchecked') === antispam)),
+  [accounts, query, status, country, work, folder, antispam, directory.statuses])
+  const available = account => canSelectNow(account) && !directory.statuses.get(account.id)?.publication_blocked
   useEffect(() => { dialog.current.showModal() }, [])
   const pageSize = 25
   const current = Math.min(page, Math.max(0, Math.ceil(rows.length / pageSize) - 1))
@@ -47,10 +57,14 @@ export default function AccountPicker({ accounts, selected, onConfirm, onClose, 
         {countries.map(value => <option key={value}>{value}</option>)}</select></label>
       <label>Зайнятість<select value={work} onChange={filter(setWork)}><option value="">Усі</option>
         {Object.entries(workLabels).map(([key, text]) => <option key={key} value={key}>{text}</option>)}</select></label>
+      <FolderSelect value={folder} directory={directory} onChange={value => { setFolder(value); setPage(0) }} />
+      <label>Антиспам-статус<select value={antispam} onChange={filter(setAntispam)}><option value="">Усі</option>
+        {Object.entries(accountStatusLabels).map(([key, text]) => <option key={key} value={key}>{text}</option>)}</select></label>
     </div>
     <div className="account-bar">
-      {!single && <><ActionButton type="button" onClick={() => bulk(rows)}>Вибрати всі</ActionButton>
-        <ActionButton type="button" onClick={() => bulk(rows.filter(canSelectNow))}>Вибрати доступні</ActionButton></>}
+      {!single && <><ActionButton type="button" onClick={() => bulk(rows)}>
+        {folder === 'all' ? 'Вибрати всі' : 'Вибрати всю папку'}</ActionButton>
+        <ActionButton type="button" onClick={() => bulk(rows.filter(available))}>Вибрати доступні</ActionButton></>}
       <ActionButton type="button" onClick={() => setPicked(new Set())}>Зняти весь вибір</ActionButton>
       <strong>Вибрано {picked.size}</strong>
     </div>
@@ -62,6 +76,7 @@ export default function AccountPicker({ accounts, selected, onConfirm, onClose, 
         <span>{account.name} · #{account.id}{account.username && ` · @${account.username}`}</span>
         <small>{connectionLabel(account)} · {account.retry_at ? 'Тимчасове обмеження'
           : technicalLabels[technicalState(account)] ?? technicalLabels.unknown} · {workLabels[account.workload ?? 'idle']}</small>
+        <AccountStatusBadge status={directory.statuses.get(account.id)} />
       </label>)}
       {!rows.length && <p>Акаунтів не знайдено.</p>}
     </div>

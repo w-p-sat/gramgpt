@@ -9,7 +9,7 @@ import { button, primary, grid, input, root, route, json, useData, statuses, err
   groupLanguages, materialLanguages, materialCurrent, profileValidationError, today } from './mailingData'
 import { CatalogPicker, Field, Check, Feedback, Hours, PanePages } from './MailingControls'
 import { BulkApproval, Media, Sources } from './MailingEditor'
-import { Counts, History, RunJournal, TaskTable } from './MailingHistory'
+import { AccountJournal, Counts, History, RunJournal } from './MailingHistory'
 import MailingExclusions from './MailingExclusions'
 import { undoableDelete } from './undo'
 import MailingStatistics from './MailingStatistics'
@@ -685,13 +685,12 @@ function EditorPreview({ profile, form, chats, request, dirty, accounts, apiUrl,
   </div>
 }
 
-function Control({ Section, profile, dirty, request, revision, perform, chats, accounts, busy, coordinator, apiUrl, history }) {
+function Control({ Section, profile, dirty, request, revision, perform, accounts, busy, coordinator, apiUrl, history }) {
   const [simulation, setSimulation] = useState(null)
   const [confirmed, setConfirmed] = useState(false)
   const [recruiters, setRecruiters] = useState(false)
   const [approvedMaterials, setApprovedMaterials] = useState([])
   const current = history.data?.find(run => active.includes(run.status)) ?? history.data?.[0]
-  const tasks = useData(request, current ? `${root}/runs/${current.id}/tasks?limit=100` : null, revision, 3000)
   const live = profile && !profile.dry_run
   const separateApprovals = Boolean(profile?.extra_materials?.length)
   const startReason = why([
@@ -758,7 +757,7 @@ function Control({ Section, profile, dirty, request, revision, perform, chats, a
       </>}
     </Fold>
     <Section title="Стан і журнал виконання">
-      <Feedback result={history} /><Feedback result={tasks} />
+      <Feedback result={history} />
       {current ? <div className="space-y-3">
         <p>{statuses[current.status]} · запуск #{current.id} · оброблено {current.processed} із {current.total}</p>
         <p className="mailing-state">Створено {dateLabel(current.created_at)}
@@ -770,7 +769,7 @@ function Control({ Section, profile, dirty, request, revision, perform, chats, a
             : <ActionButton type="button" className={button} disabled={busy} onClick={() => control('resume')}>Відновити кампанію</ActionButton>}
           <ActionButton type="button" className={button} disabled={busy} onClick={() => control('stop')}>Зупинити кампанію</ActionButton>
         </div>}
-        {tasks.data && <TaskTable rows={tasks.data} chats={chats} accounts={accounts} request={request} perform={perform} />}
+        <AccountJournal key={`journal-${current.id}`} runId={current.id} request={request} revision={revision} perform={perform} />
         <RunJournal key={current.id} request={request} revision={revision} runId={current.id} />
       </div> : <p className="mailing-state">Зупинено · запусків кампанії ще немає</p>}
     </Section>

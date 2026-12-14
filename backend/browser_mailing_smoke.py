@@ -79,22 +79,22 @@ class ChromePage:
                     status = int(response["status"])
                     self.api_statuses[status] = self.api_statuses.get(status, 0) + 1
 
-    async def call(self, method, **params):
+    async def call(self, method, timeout=20, **params):
         self.sequence += 1
         number = self.sequence
         future = asyncio.get_running_loop().create_future()
         self.pending[number] = future
         await self.socket.send(json.dumps({"id": number, "method": method, "params": params}))
         try:
-            packet = await asyncio.wait_for(future, 20)
+            packet = await asyncio.wait_for(future, timeout)
         finally:
             self.pending.pop(number, None)
         if "error" in packet:
             raise AssertionError(packet["error"])
         return packet["result"]
 
-    async def evaluate(self, source):
-        result = await self.call("Runtime.evaluate", expression=source, returnByValue=True, awaitPromise=True)
+    async def evaluate(self, source, timeout=20):
+        result = await self.call("Runtime.evaluate", timeout=timeout, expression=source, returnByValue=True, awaitPromise=True)
         if "exceptionDetails" in result:
             raise AssertionError(result["result"])
         return result["result"].get("value")
@@ -177,8 +177,8 @@ class ChromePage:
                              f"if (box.checked !== {json.dumps(checked)}) box.click()}})()")
         await self.wait(f"({option})?.querySelector('input').checked === {json.dumps(checked)}")
 
-    async def request(self, path, method="GET"):
-        return await self.evaluate(f"fetch({json.dumps('/api/' + path)}, {{method: {json.dumps(method)}}}).then(r => r.json())")
+    async def request(self, path, method="GET", timeout=20):
+        return await self.evaluate(f"fetch({json.dumps('/api/' + path)}, {{method: {json.dumps(method)}}}).then(r => r.json())", timeout)
 
     async def capture(self, name):
         target = os.environ.get("MAILING_SCREENSHOTS")
@@ -345,6 +345,8 @@ async def exercise(page, fixture, base_url, downloads, video):
     await page.click("Діагностика акаунтів і черги")
     await page.click("Увімкнути спільну автоматизацію")
     await page.click("Запустити координатор")
+    await page.contains("симуляцій 1")  # лічильник у заголовку акаунта в журналі
+    await page.click("Розгорнути всі")
     await page.contains("Симуляцію виконано")
     async with asyncio.timeout(15):
         while (await page.request(f"chat-mailings/runs/{runs[0]['id']}"))["status"] != "completed":
@@ -404,6 +406,7 @@ async def exercise(page, fixture, base_url, downloads, video):
             restriction.retry_at = now
             task.available_at = now
             await db.commit()
+    await page.click("Розгорнути всі")
     await page.contains("Потребує звірки")
     recovered.assert_awaited_once()
     await page.contains("Вичерпано час очікування")
@@ -1605,6 +1608,127 @@ async def exercise_mailing_bulk(page, base, fixture, client):
     fixture.sender.assert_not_awaited()
 
 
+async def exercise_account_folders(page, base, fixture, client):
+    """Папки акаунтів, антиспам-статуси з підмінним @SpamBot і журнал запуску, згрупований за акаунтами."""
+    from unittest.mock import AsyncMock, patch
+    from sqlalchemy import update
+    from models import TelegramAccount, TelegramAccountChat
+
+    names = {1: "Chat-10", 2: "Chat-2", 3: "Chat-1"}
+    now = fixture.aware_now().replace(tzinfo=None)
+    groups = (-100000020001, -100000020002)
+    async with fixture.sessions() as db:
+        for identity, name in names.items():
+            await db.execute(update(TelegramAccount).where(TelegramAccount.id == identity).values(name=name))
+        db.add_all(TelegramChat(telegram_chat_id=chat_id, title=f"Група журналу {index}", username=f"journal_group_{index}",
+                                chat_type="supergroup", observed_at=now) for index, chat_id in enumerate(groups, 1))
+        await db.flush()
+        db.add_all(TelegramAccountChat(account_id=account, telegram_chat_id=chat_id, active=True,
+                                       rights={"can_read": True, "can_send_text": True}, last_seen_at=now)
+                   for account, chat_id in ((2, groups[0]), (3, groups[1])))
+        await db.commit()
+    await fixture.approve(client)
+    for chat_id in groups:
+        policy = await fixture.request(client, "PUT", f"/publication-sources/{chat_id}", base="/api", json=fixture.policy_data)
+        await fixture.request(client, "PUT", f"/sources/{chat_id}/approval", json={
+            "enabled": True, "rules_reviewed_at": policy["updated_at"]})
+    profile = await fixture.profile(client, enabled=True, account_ids=[1, 2, 3], chat_ids=[CHAT, *groups])
+    simulated = await fixture.request(client, "POST", f"/profiles/{profile['id']}/simulate")
+    assert simulated["eligible"], simulated
+    await fixture.start(client, profile)
+
+    replies = {"0000001": "Ваш аккаунт ограничен до 25 декабря 2026 г.",
+               "0000002": "Good news, no limits are currently applied to your account. You're free as a bird!"}
+    spambot = fixture.enterContext(patch("account_antispam.ask_spambot", AsyncMock(side_effect=lambda phone: replies[phone])))
+    fixture.enterContext(patch("account_antispam.CHECK_PAUSE", 0))
+    await page.call("Page.enable")  # Підтвердження window.confirm приймає обробник діалогів.
+    await page.call("Emulation.setDeviceMetricsOverride", width=1536, height=1000, deviceScaleFactor=1, mobile=False)
+    await page.call("Page.navigate", url=base + "/index.html")
+    await page.click("Акаунти")
+    await page.contains("Усі акаунти (101)")
+    await page.contains("Не перевірено")
+    for identity in (1, 2):
+        box = f"document.querySelector('input[aria-label=\"Вибрати {names[identity]}\"]')"
+        await page.wait(f"Boolean({box}) && !{box}.disabled")
+        await page.evaluate(f"{box}.click()")
+    await page.contains("Вибрано: 2")
+    await page.click("Оновити статуси вибраних (2)")
+    await page.contains("Перевірку завершено: 2 із 2")
+    row = "document.querySelector('tr[data-account-id=\"{}\"] .ui-account-status')"
+    await page.wait(row.format(1) + "?.textContent.includes('SpamBlock до') && " + row.format(1) + ".dataset.status === 'spam_block_until'")
+    await page.wait(row.format(2) + "?.textContent.includes('Без обмежень — підтверджено')")
+    assert await page.evaluate(row.format(4) + ".textContent.includes('Не перевірено')")
+    assert spambot.await_count == 2
+    await page.capture("account-status")
+
+    # Папки: створення, масове переміщення, перейменування, збереження вибраної папки після перезавантаження.
+    await page.fill("Нова папка", "Польща")
+    await page.click("Створити папку")
+    await page.contains("Польща (0)")
+    folder = next(item for item in (await page.request("account-folders"))["folders"] if item["name"] == "Польща")
+    await page.click("Усі акаунти (101)")
+    for identity in (1, 2, 3):
+        box = f"document.querySelector('input[aria-label=\"Вибрати {names[identity]}\"]')"
+        await page.wait(f"Boolean({box}) && !{box}.disabled")
+        await page.evaluate(f"{box}.click()")
+    await page.contains("Вибрано: 3")
+    await page.fill_named("Папка для вибраних акаунтів", str(folder["id"]))
+    await page.click("Перемістити вибрані")
+    await page.contains("Польща (3)")
+    await page.contains("Без папки (98)")
+    await page.click("Польща (3)")
+    await page.wait("document.querySelectorAll('tr[data-account-id]').length === 3")
+    await page.call("Page.reload")
+    await page.wait("document.querySelector('[data-folder][aria-selected=true]')?.textContent === 'Польща (3)'")
+    await page.wait("document.querySelectorAll('tr[data-account-id]').length === 3")
+    await page.fill("Нова назва папки «Польща»", "Резерв")
+    await page.click("Перейменувати папку")
+    await page.contains("Резерв (3)")
+    await page.capture("account-folders")
+
+    # Вибір акаунтів у модулі: фільтр папки, «Вибрати всю папку», кількість вибраних.
+    await page.click("Розсилки в чати")
+    await page.click("Вибрати акаунти")
+    await page.fill("Папка", str(folder["id"]))
+    await page.wait("document.querySelectorAll('dialog[open] .account-option').length === 3")
+    await page.click("Зняти весь вибір")
+    await page.click("Вибрати всю папку")
+    await page.contains("Вибрано 3")
+    await page.wait("document.querySelectorAll('dialog[open] .ui-account-status').length === 3")
+    await page.click("Закрити")
+
+    # Журнал за акаунтами: числовий порядок, розгортання, пошук.
+    await page.contains("Журнал за акаунтами")
+    await page.wait("document.querySelectorAll('[data-journal-account]').length === 3")
+    order = await page.evaluate("[...document.querySelectorAll('[data-journal-account]')].map(e => e.dataset.journalAccount)")
+    assert order == ["Chat-1", "Chat-2", "Chat-10"], order
+    await page.click("Розгорнути всі")
+    await page.wait("[...document.querySelectorAll('[data-journal-account]')].every(e => e.open)")
+    await page.contains("journal_group_1")
+    assert await page.evaluate("[...document.querySelectorAll('[data-journal-account] a')].some(a => a.href === 'https://t.me/journal_group_1')")
+    await page.fill("Пошук за акаунтом або групою", "Chat-2")
+    await page.wait("document.querySelectorAll('[data-journal-account]').length === 1")
+    await page.fill("Пошук за акаунтом або групою", "")
+    await page.fill("Статус публікації", "published")
+    await page.contains("Записів за цими умовами немає.")
+    await page.fill("Статус публікації", "all")
+    await page.click("Згорнути всі")
+    await page.wait("[...document.querySelectorAll('[data-journal-account]')].every(e => !e.open)")
+    await page.capture("account-journal")
+
+    # Видалення папки не видаляє акаунти.
+    await page.click("Акаунти")
+    await page.click("Резерв (3)")
+    await page.click("Видалити папку")
+    await page.contains("Без папки (101)")
+    await page.wait("!document.body.innerText.includes('Резерв (')")
+    async with fixture.sessions() as db:
+        from sqlalchemy import func, select
+        assert await db.scalar(select(func.count()).select_from(TelegramAccount)) == 101
+    assert not page.exceptions, page.exceptions
+    fixture.sender.assert_not_awaited()
+
+
 async def exercise_mailing_language(page, base, fixture, client):
     await fixture.approve(client)
     profile = await fixture.profile(
@@ -1657,9 +1781,15 @@ async def exercise_restart_copy(page, base, fixture):
         profile_id, options = db.execute("SELECT id, options FROM mailing_profiles WHERE name='RE:START'").fetchone()
         before = {table: db.execute(f"SELECT count(*) FROM {table}").fetchone()[0] for table in (
             "telegram_accounts", "telegram_chats", "mailing_profiles", "telegram_account_chats", "mailing_source_approvals")}
+        active_run = db.execute("SELECT id, status FROM mailing_runs WHERE profile_id=? AND status IN ('running','paused')",
+                                (profile_id,)).fetchone()
+        history_before = db.execute("SELECT group_concat(p.id||':'||p.status||':'||coalesce(p.telegram_message_id,'')||':'"
+                                    "||coalesce(s.failure_reason,''), ',') FROM publication_plans p "
+                                    "JOIN mailing_slots s ON s.plan_id=p.id").fetchone()[0]
     options = json.loads(options)
     assert len(options["library_materials"]) == 6 and not options["vacancy_id"] and not options["template_id"]
-    assert options["dry_run"] is True and options["enabled"] is False
+    if active_run is None:
+        assert options["dry_run"] is True and options["enabled"] is False
     await page.call("Page.enable")  # Підтвердження window.confirm приймає обробник діалогів.
     await page.call("Emulation.setDeviceMetricsOverride", width=1536, height=1000, deviceScaleFactor=1, mobile=False)
     await page.call("Page.navigate", url=base + "/index.html")
@@ -1692,8 +1822,10 @@ async def exercise_restart_copy(page, base, fixture):
 
     async def simulate(stage):
         await page.click("Симулювати кампанію")
-        await page.contains("Симуляцію завершено.")
-        result = await page.request(f"chat-mailings/profiles/{profile_id}/simulate", "POST")
+        # Результат дії: повідомлення або стан кнопки (повідомлення може зникнути до перевірки).
+        await page.wait("document.body.innerText.includes('Симуляцію завершено.') || [...document.querySelectorAll('button')]"
+                        ".some(button => button.innerText.includes('Симуляцію завершено ✓'))")
+        result = await page.request(f"chat-mailings/profiles/{profile_id}/simulate", "POST", timeout=180)
         assert "missing_fields" not in result, result.get("missing_fields")
         reserve = Counter(item["reason"] for item in result["reserve"])
         blocking = Counter(error for item in result["sources"] if not item.get("reserve") for error in item["errors"])
@@ -1757,7 +1889,25 @@ async def exercise_restart_copy(page, base, fixture):
     assert "account_minimum_interval" not in blocking, blocking
     if simulation.get("schedule_start") != simulation.get("schedule_end"):
         await page.contains("Публікації розподілено з ")
-    if simulation["eligible"]:
+    if active_run is not None:
+        # Призупинений запуск не відновлюється і не дублюється: новий запуск заблоковано з причиною.
+        label = 'Запланувати тестовий запуск' if options["dry_run"] else 'Запланувати підтверджену публікацію'
+        reason = await page.evaluate(f"""[...document.querySelectorAll('button')].find(button =>
+            button.innerText.trim() === {json.dumps(label)})?.dataset.disabledReason""")
+        assert reason == "Кампанія вже має активний запуск.", reason
+        await page.contains("Журнал за акаунтами")
+        journal = await page.request(f"chat-mailings/runs/{active_run[0]}/journal")
+        names = [item["name"] for item in journal if item["name"]]
+        shown = await page.evaluate("[...document.querySelectorAll('[data-journal-account]')].map(e => e.dataset.journalAccount)")
+        assert shown == [item["name"] or "" for item in journal], (shown, names)
+        await page.click("Розгорнути всі")
+        await page.wait("[...document.querySelectorAll('[data-journal-account]')].every(e => e.open)")
+        statuses = Counter(item["account_status"]["status"] for item in journal if item["account_status"])
+        totals = {key: sum(item[key] for item in journal) for key in ("published", "failed", "queued", "review")}
+        await page.capture("restart-journal")
+        print(f"RE:START: активний запуск №{active_run[0]} ({active_run[1]}) не змінено; журнал за акаунтами "
+              f"{names}; підсумок {totals}; статуси акаунтів {dict(statuses)}", flush=True)
+    elif simulation["eligible"]:
         await page.click("Запланувати тестовий запуск")
         await page.contains("Запуск додано до спільного календаря.")
         runs = await page.request(f"chat-mailings/runs?profile_id={profile_id}")
@@ -1789,7 +1939,15 @@ async def exercise_restart_copy(page, base, fixture):
         # Плани спираються на службові вакансії матеріалів, а не на записи каталогу.
         sources = {row[0] for row in db.execute(
             "SELECT v.source FROM publication_plans p JOIN vacancies v ON v.id = p.vacancy_id")}
+        history_after = db.execute("SELECT group_concat(p.id||':'||p.status||':'||coalesce(p.telegram_message_id,'')||':'"
+                                   "||coalesce(s.failure_reason,''), ',') FROM publication_plans p "
+                                   "JOIN mailing_slots s ON s.plan_id=p.id").fetchone()[0]
+        run_states = db.execute("SELECT id, status FROM mailing_runs WHERE profile_id=? AND status IN ('running','paused')",
+                                (profile_id,)).fetchone()
     assert all(source.startswith("gramgpt-library:") for source in sources), sources
+    if active_run is not None:
+        # Історія запусків, результати й записи для звірки не змінилися; запуск лишився призупиненим.
+        assert history_after == history_before and run_states == active_run, (run_states, active_run)
     assert after == {**before, "mailing_source_approvals": before["mailing_source_approvals"] + approved}, (before, after)
     fixture.sender.assert_not_awaited()
 
@@ -2141,6 +2299,10 @@ async def run(dist, fixture):
             with closing(sqlite3.connect(fixture.db_path)) as db, db:
                 columns = {row[1] for row in db.execute("PRAGMA table_info(mailing_group_languages)")}
                 assert {"method", "reason"} <= columns, columns
+                assert "telegram_error" in {row[1] for row in db.execute("PRAGMA table_info(mailing_slots)")}
+                assert {"telegram_account_antispam", "telegram_account_antispam_events", "telegram_account_folders",
+                        "telegram_account_folder_members"} <= {row[0] for row in db.execute(
+                            "SELECT name FROM sqlite_master WHERE type='table'")}
                 assert db.execute("PRAGMA quick_check").fetchone()[0] == "ok"
                 db.execute("UPDATE automation_control SET enabled=0 WHERE id=1 AND emergency_stopped=0")
                 db.execute("DELETE FROM coordinator_dispatch_lease")
@@ -2191,6 +2353,8 @@ async def run(dist, fixture):
                             await exercise_ui_audit(page, base, fixture, client)
                         elif "--mailing-preparation" in sys.argv:
                             await exercise_mailing_preparation(page, base, fixture, client)
+                        elif "--account-folders" in sys.argv:
+                            await exercise_account_folders(page, base, fixture, client)
                         elif "--mailing-language" in sys.argv:
                             await exercise_mailing_language(page, base, fixture, client)
                         elif "--mailing-stats" in sys.argv:

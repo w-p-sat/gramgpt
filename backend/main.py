@@ -42,7 +42,9 @@ from mailing_preparation import preparation_worker
 from parser_web_api import router as parser_web_router, worker as parser_web_worker
 from parser_web_search import WEB_DB as PARSER_WEB_DB
 from mailing_api import mailing_router
+from account_antispam import account_status_router
 from account_dashboard import account_dashboard_router, account_rows
+from account_folders import account_folders_router
 from parser_service import ParserService
 from classification_service import classify_and_store, message_text_hash
 from chat_sync_service import (
@@ -211,6 +213,7 @@ async def lifespan(app: FastAPI):
     finally:
         channel_monitor.enqueue_classification = None
         set_gemini_usage_tracker(None)
+        await account_status_api.shutdown()
         try:
             await close_parser_clients()
             await usage.close()
@@ -270,6 +273,9 @@ app.include_router(parser_web_router(sessions=lambda: AsyncSessionLocal(),
                                      dispatch_ready=lambda: account_coordinator.dispatch_running))
 app.include_router(mailing_router(get_db))
 app.include_router(account_dashboard_router(get_db, monitor=channel_monitor))
+account_status_api = account_status_router(get_db)
+app.include_router(account_status_api)
+app.include_router(account_folders_router(get_db))
 app.include_router(publication_templates_router(get_db))
 app.include_router(publication_drafts_router(get_db))
 app.include_router(publication_sources_router(get_db))

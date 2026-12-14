@@ -3,6 +3,9 @@ import ActionButton, { ActionForm } from './ActionButton'
 import { actionFetch as fetch, cancelledAction, failedAction } from './buttonActions'
 import AccountPicker from './AccountPicker'
 import AccountDashboard from './AccountDashboard'
+import { FolderManager, FolderMove, FolderTabs, StatusChecks, StatusDialog } from './AccountFolders'
+import { accountStatusLabels, inFolder, useAccountDirectory, useStoredState } from './accountStatus'
+import { AccountStatusBadge } from './AccountStatusBadge'
 
 import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react'
 import { DraftPlanner, SourcePolicyEditor, VacancyCatalog, VacancyImport, vacancyFormInput } from './VacancyWorkflows'
@@ -789,8 +792,12 @@ function AccountsPage() {
   const [accountErrors, setAccountErrors] = useState({})
   const [saving, setSaving] = useState(false)
   const [selectedIds, setSelectedIds] = useState([])
-  const [roleFilter, setRoleFilter] = useState('all')
-  const [activityFilter, setActivityFilter] = useState('all')
+  const [roleFilter, setRoleFilter] = useStoredState('accounts.role', 'all')
+  const [activityFilter, setActivityFilter] = useStoredState('accounts.activity', 'all')
+  const [statusFilter, setStatusFilter] = useStoredState('accounts.antispam', 'all')
+  const [folder, setFolder] = useStoredState('accounts.folder', 'all')
+  const [statusAccountId, setStatusAccountId] = useState(null)
+  const directory = useAccountDirectory()
   const [bulkRole, setBulkRole] = useState('')
   const [editingAccounts, setEditingAccounts] = useState(false)
   const [chatAccountId, setChatAccountId] = useState(null)
@@ -1081,8 +1088,17 @@ function AccountsPage() {
   ).length
   const visibleAccounts = accounts.filter(account =>
     (roleFilter === 'all' || (account.role ?? 'none') === roleFilter) &&
-    (activityFilter === 'all' || (account.enabled !== false) === (activityFilter === 'enabled')),
+    (activityFilter === 'all' || (account.enabled !== false) === (activityFilter === 'enabled')) &&
+    inFolder(directory.statuses.get(account.id), folder) &&
+    (statusFilter === 'all' || (directory.statuses.get(account.id)?.status ?? 'unchecked') === statusFilter),
   )
+  const statusAccount = accounts.find(account => account.id === statusAccountId)
+  const statusCounts = [...directory.statuses.values()].reduce((counts, row) => {
+    const key = ['spam_block', 'spam_block_until', 'banned'].includes(row.status) ? 'red'
+      : row.tone === 'orange' ? 'orange' : row.status === 'clear' ? 'green' : 'grey'
+    counts[key] += 1
+    return counts
+  }, { green: 0, red: 0, orange: 0, grey: 0 })
   const controlsDisabled = loading || editingAccounts
   const chatAccount = accounts.find(account => account.id === chatAccountId)
   const filterClass = 'rounded-xl border border-white/10 bg-[#111512] px-3 py-2 text-xs text-gray-200 disabled:opacity-50'
@@ -1115,6 +1131,10 @@ function AccountsPage() {
         {[
           ...accountRoleOptions.map(([role, label]) => [label, accounts.filter(account => (account.role ?? 'none') === role).length]),
           ['Вимкнені', accounts.filter(account => account.enabled === false).length],
+          ['SpamBlock або блокування', statusCounts.red],
+          ['Тимчасові обмеження', statusCounts.orange],
+          ['Без обмежень (підтверджено)', statusCounts.green],
+          ['Не перевірено або невідомо', statusCounts.grey],
         ].map(([label, count]) => (
           <div key={label} className="rounded-2xl border border-white/[0.07] bg-[#111512] px-4 py-3">
             <dt className="text-xs text-gray-400">{label}</dt>
@@ -1163,7 +1183,20 @@ function AccountsPage() {
           </div>
         )}
 
+        <div className="mt-5 space-y-3 rounded-xl border border-white/[0.07] p-3">
+          <FolderTabs directory={directory} folder={folder} setFolder={value => { setFolder(value); setSelectedIds([]) }} />
+          <FolderManager directory={directory} folder={folder} setFolder={setFolder} busy={controlsDisabled} />
+          {directory.error && <p role="alert" className="text-xs text-red-300">{directory.error}</p>}
+        </div>
+
         <div className="mt-5 flex flex-wrap items-end gap-3">
+          <label className="grid gap-1 text-xs text-gray-400">
+            Антиспам-статус
+            <select className={filterClass} value={statusFilter} onChange={event => setStatusFilter(event.target.value)}>
+              <option value="all">Усі статуси</option>
+              {Object.entries(accountStatusLabels).map(([key, label]) => <option key={key} value={key}>{label}</option>)}
+            </select>
+          </label>
           <label className="grid gap-1 text-xs text-gray-400">
             Роль
             <select className={filterClass} value={roleFilter} onChange={event => setRoleFilter(event.target.value)}>
@@ -1183,7 +1216,8 @@ function AccountsPage() {
 
         <div className="mt-4 flex flex-wrap items-center gap-2 rounded-xl border border-white/[0.07] p-3">
           <ActionButton type="button" className={selectionButton} disabled={controlsDisabled || !accounts.length}
-            onClick={() => setSelectedIds(accounts.map(account => account.id))}>Вибрати всі акаунти</ActionButton>
+            onClick={() => setSelectedIds(visibleAccounts.map(account => account.id))}>
+            {folder === 'all' ? 'Вибрати всі показані' : 'Вибрати всю папку'}</ActionButton>
           <ActionButton type="button" className={selectionButton} disabled={controlsDisabled || !selectedIds.length}
             onClick={() => setSelectedIds([])}>Скасувати вибір</ActionButton>
           <span className="mr-auto text-xs text-gray-400" aria-live="polite">Вибрано: {selectedIds.length}</span>
@@ -1195,6 +1229,10 @@ function AccountsPage() {
           <ActionButton type="button" className={selectionButton}
             disabled={controlsDisabled || !selectedIds.length || !bulkRole} disabledReason={why([[controlsDisabled, 'Недоступно: виконується інша операція, зачекайте.'], [!selectedIds.length, 'Недоступно: спочатку виберіть акаунти.'], [!bulkRole, 'Недоступно: виберіть роль для призначення.']])} onClick={applyBulkRole}>Застосувати роль</ActionButton>
         </div>
+        <div className="mt-2 flex flex-wrap items-start justify-between gap-3 rounded-xl border border-white/[0.07] p-3">
+          <FolderMove directory={directory} selectedIds={selectedIds} busy={controlsDisabled} />
+          <StatusChecks directory={directory} selectedIds={selectedIds} busy={controlsDisabled} />
+        </div>
 
         <div className="mt-4 overflow-x-auto">
           <table className="w-full min-w-[850px] text-left">
@@ -1204,6 +1242,7 @@ function AccountsPage() {
                 <th className="px-3 py-4 font-medium">Акаунт</th>
                 <th className="px-3 py-4 font-medium">Телефон</th>
                 <th className="px-3 py-4 font-medium">Стан</th>
+                <th className="px-3 py-4 font-medium">Антиспам-статус</th>
                 <th className="px-3 py-4 font-medium">Роль</th>
                 <th className="px-3 py-4 font-medium">Активність</th>
                 <th className="px-3 py-4 text-right font-medium">Дії</th>
@@ -1213,13 +1252,13 @@ function AccountsPage() {
             <tbody>
               {loading ? (
                 <tr>
-                  <td colSpan="7" className="py-12 text-center text-sm text-gray-500">
+                  <td colSpan="8" className="py-12 text-center text-sm text-gray-500">
                     Завантаження акаунтів…
                   </td>
                 </tr>
               ) : visibleAccounts.length === 0 ? (
                 <tr>
-                  <td colSpan="7" className="py-12 text-center text-sm text-gray-500">
+                  <td colSpan="8" className="py-12 text-center text-sm text-gray-500">
                     {accounts.length ? 'Немає акаунтів за цими фільтрами.' : 'Акаунтів поки немає. Додайте перший акаунт.'}
                   </td>
                 </tr>
@@ -1278,6 +1317,11 @@ function AccountsPage() {
                     </td>
 
                     <td className="px-3 py-4">
+                      <AccountStatusBadge status={directory.statuses.get(account.id)} />
+                      {directory.statuses.get(account.id)?.folder_id && <p className="mt-1 text-[10px] text-gray-500">
+                        Папка: {directory.folders.find(item => item.id === directory.statuses.get(account.id).folder_id)?.name}</p>}
+                    </td>
+                    <td className="px-3 py-4">
                       <select className={filterClass} aria-label={`Роль: ${account.name}`}
                         value={account.role ?? 'none'} disabled={controlsDisabled}
                         onChange={event => updateAccounts(`/${account.id}/role`, {
@@ -1301,6 +1345,11 @@ function AccountsPage() {
                         <ActionButton type="button" onClick={() => setChatAccountId(account.id)}
                           className="rounded-lg px-2 py-1 text-xs text-gray-300 hover:bg-white/10">
                           Чати
+                        </ActionButton>
+                        <ActionButton type="button" onClick={() => setStatusAccountId(account.id)}
+                          aria-label={`Статус Telegram: ${account.name}`}
+                          className="rounded-lg px-2 py-1 text-xs text-gray-300 hover:bg-white/10">
+                          Статус
                         </ActionButton>
                         <ActionButton type="button" onClick={() => checkAvailability(account.id)}
                           disabled={controlsDisabled || account.enabled === false}
@@ -1344,6 +1393,8 @@ function AccountsPage() {
       </div>
 
       {chatAccount && <AccountChatsPanel account={chatAccount} key={chatAccount.id} onClose={() => setChatAccountId(null)} />}
+      {statusAccount && <StatusDialog account={statusAccount} key={statusAccount.id}
+        status={directory.statuses.get(statusAccount.id)} onClose={() => setStatusAccountId(null)} />}
 
       {/* Add account modal */}
       {modalOpen && (
@@ -5028,6 +5079,7 @@ function TaskCalendar({ schedules, accountNames, offset, loading, changeOffset, 
 }
 
 function CoordinatorPage() {
+  const directory = useAccountDirectory()
   const [snapshot, setSnapshot] = useState(null)
   const [scheduleOffset, setScheduleOffset] = useState(0)
   const [busy, setBusy] = useState(false)
@@ -5177,7 +5229,8 @@ function CoordinatorPage() {
               {snapshot.tasks.map(task => <tr key={task.id}>
                 <td className="px-3 py-2">#{task.id} · {coordinatorTaskTypes[task.task_type]}</td>
                 <td className="px-3 py-2">{coordinatorTaskStates[task.status]}</td>
-                <td className="px-3 py-2">{accountNames.get(task.account_id) ?? '—'}</td>
+                <td className="px-3 py-2">{accountNames.get(task.account_id) ?? '—'}
+                  {task.account_id && <span className="ml-2"><AccountStatusBadge status={directory.statuses.get(task.account_id)} compact /></span>}</td>
                 <td className="px-3 py-2">{localDate(task.created_at)}</td>
               </tr>)}
             </tbody>
@@ -5195,8 +5248,9 @@ function CoordinatorPage() {
           <ul className="max-h-72 divide-y divide-white/10 overflow-auto">
             {snapshot?.accounts.map(account => <li key={account.id} className="flex justify-between gap-3 py-2 text-sm">
               <span>{account.name}</span>
-              <span className="text-right text-gray-400">
+              <span className="flex flex-wrap items-center justify-end gap-2 text-right text-gray-400">
                 {account.enabled === false ? 'Вимкнено' : availabilityLabels[account.availability?.state ?? 'unknown']}
+                <AccountStatusBadge status={directory.statuses.get(account.id)} compact />
               </span>
             </li>)}
           </ul>

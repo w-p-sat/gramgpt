@@ -9,6 +9,7 @@ from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
 from sqlalchemy import String, and_, case, cast, delete, func, or_, select, update
 from starlette.responses import StreamingResponse
 
+from account_antispam import RESTRICTION_ANTISPAM, account_statuses, record_antispam
 from mailing_groups import ACCOUNT_BLOCKS, CATEGORIES, GROUP_FORBIDDEN, MANUAL_RECOVERY, set_category
 from mailing_languages import GroupLanguage, PublicationLanguage, group_language_expression, material_language
 from mailing_models import (
@@ -366,9 +367,11 @@ async def account_states(db, now):
                                    TelegramAccount.enabled, TelegramAccountAvailability.state)
                             .outerjoin(TelegramAccountAvailability)
                             .order_by(TelegramAccount.id))
+    unified = await account_statuses(db, now=now)
     result = []
     for identity, name, status, enabled, availability in rows:
         restriction = restrictions.get(identity)
+        antispam = unified.get(identity, {})
         if not enabled:
             state, reason = "disabled", "disabled"
         elif status != "connected":
@@ -377,9 +380,15 @@ async def account_states(db, now):
             state, reason = "restricted", availability
         elif restriction:
             state, reason = "restricted", restriction.reason
+        elif antispam.get("publication_blocked"):
+            # SpamBlock або блокування з @SpamBot чи від оператора — той самий стан, що й у розділі «Акаунти».
+            blocked = antispam["antispam"]
+            state, reason = "restricted", ("spam_block" if blocked["state"] == "spam_block"
+                                           else "account_frozen" if blocked["reason"] == "account_frozen" else "blocked")
         else:
             state, reason = "active", None
         result.append({"account_id": identity, "name": name, "state": state, "reason": reason,
+                       "account_status": antispam or None,
                        "until": stamp(restriction.retry_at) if restriction else None,
                        "needs_confirmation": bool(restriction and restriction.reason in MANUAL_RECOVERY),
                        "published_today": today.get(identity, 0), "assigned_groups": assigned.get(identity, 0),
@@ -542,12 +551,15 @@ def add_stats_routes(router, DB):
             raise HTTPException(422, "Підтвердьте, що обмеження Telegram знято")
         await write_transaction(db)
         now = utc_now()
-        updated = await db.scalar(update(CoordinatorRestriction).where(
+        reasons = list(await db.scalars(update(CoordinatorRestriction).where(
             CoordinatorRestriction.scope == "account", CoordinatorRestriction.subject_id == account_id,
             CoordinatorRestriction.reason.in_(MANUAL_RECOVERY), CoordinatorRestriction.recovered_at.is_(None),
-        ).values(recovered_at=now).returning(CoordinatorRestriction.subject_id))
-        if updated is None:
+        ).values(recovered_at=now).returning(CoordinatorRestriction.reason)))
+        if not reasons:
             raise HTTPException(409, "Для акаунта немає обмеження, що потребує підтвердження")
+        if any(reason in RESTRICTION_ANTISPAM for reason in reasons):
+            # Підтвердження оператора — джерело антиспам-статусу; той самий стан бачать усі модулі.
+            await record_antispam(db, account_id, "clear", "manual", now=now)
         await db.commit()
         return {"account_id": account_id, "recovered_at": stamp(now)}
 

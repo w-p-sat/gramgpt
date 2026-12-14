@@ -7,6 +7,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from account_antispam import account_statuses
 from automation_control import coordinator_pause_condition
 from group_discovery_models import BOT_HISTORY, SEARCH_BOT, GroupSearchPreset, GroupSearchRun
 from group_discovery_service import group_search_module
@@ -45,6 +46,10 @@ def matches(row, state):
             return (row["status"] == "connected") == (state == "connected")
         case "authorization":
             return row["technical"] in ("unauthorized", "session_invalid")
+        case "spam_block":
+            return row["account_status"] in ("spam_block", "spam_block_until")
+        case "banned":
+            return row["account_status"] == "banned"
         case _:
             return state in (row["workload"], row["technical"])
 
@@ -98,6 +103,7 @@ async def account_rows(db, instant, selected_id=None):
     if selected_id is not None:
         statement = statement.where(TelegramAccount.id == selected_id)
     counts = dict.fromkeys(COUNTERS, 0)
+    unified = await account_statuses(db, None if selected_id is None else [selected_id], instant)
     output = []
     for account, availability in (await db.execute(statement.order_by(TelegramAccount.id))).all():
         total, restriction = totals.get(account.id), restrictions.get(account.id)
@@ -116,8 +122,12 @@ async def account_rows(db, instant, selected_id=None):
         if workload != "idle" or ready:
             counts[workload] += 1
         counts["restricted"] += int(bool(restriction))
-        for key in ("spam_block", "banned", "unknown"):
-            counts[key] += int(key == technical)
+        status = unified.get(account.id) or {}
+        # SpamBlock і блокування беруться з єдиного антиспам-статусу, а не зі стану підключення.
+        antispam = status.get("status")
+        counts["spam_block"] += int(antispam in ("spam_block", "spam_block_until"))
+        counts["banned"] += int(antispam == "banned")
+        counts["unknown"] += int(technical == "unknown")
         counts["authorization"] += int(technical in ("unauthorized", "session_invalid"))
         output.append({
             "id": account.id, "name": account.name, "phone": account.phone, "username": account.username,
@@ -131,6 +141,8 @@ async def account_rows(db, instant, selected_id=None):
             "latest": iso(total.latest) if total else None, "checked_at": iso(availability.checked_at) if availability else None,
             "reason": restriction.reason if restriction else None, "retry_at": iso(restriction.retry_at) if restriction else None,
             "paused": bool(pause), "ready": ready,
+            "account_status": status.get("status", "unchecked"), "status_tone": status.get("tone", "grey"),
+            "antispam": status.get("antispam"), "folder_id": status.get("folder_id"),
         })
     return output, counts
 

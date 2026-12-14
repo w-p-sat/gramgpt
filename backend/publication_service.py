@@ -9,7 +9,7 @@ from coordinator_service import account_coordinator
 from mailing_formats import MEDIA_RIGHTS, format_mailing_text
 from mailing_groups import (
     GROUP_AMBIGUOUS, GROUP_FORBIDDEN, MailingAccountBlocked, account_daily_allowed, assigned_account_allowed,
-    membership_hold, record_failure, rules_forbid_ads, schedule_check, telegram_failure,
+    membership_hold, record_failure, rules_forbid_ads, schedule_check, telegram_error_code, telegram_failure,
 )
 from mailing_media import available_media, media_path
 from mailing_models import (
@@ -250,6 +250,10 @@ async def run_publication_task(db: AsyncSession, task: CoordinatorTask) -> None:
             await db.commit()
         raise
     except Exception as error:
+        if slot:
+            # Код відповіді Telegram зберігається для діагностики в журналі запуску.
+            await db.execute(update(MailingSlot).where(MailingSlot.plan_id == plan_id).values(
+                telegram_error=telegram_error_code(error)))
         # Відмова Telegram означає, що повідомлення точно не надіслано; інакше результат невідомий.
         failure = telegram_failure(error) if run_id is not None else None
         if failure is None:
