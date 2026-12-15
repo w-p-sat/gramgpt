@@ -13,7 +13,7 @@ const size = 25
 const publicationStates = {
   published: 'Опубліковано й підтверджено', sent: 'Опубліковано, очікує перевірки', unverifiable: 'Не вдалося перевірити',
   moderation: 'Очікує модерації', absent: 'Не знайдено, потребує підтвердження', deleted: 'Видалено (підтверджено)', forbidden: 'Публікації заборонені', failed: 'Помилка',
-  review: 'Невідомий результат', planned: 'Заплановано', processing: 'В обробці', expired: 'Прострочено',
+  review: 'Невідомий результат', planned: 'Заплановано', processing: 'В обробці', expired: 'Прострочено', not_sent: 'Не надсилалося (пропущено без спроби)',
   cancelled: 'Скасовано', simulated: 'Симуляція', reserve: 'Резерв (не розподілено)',
 }
 const groupCategories = {

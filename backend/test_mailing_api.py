@@ -28,7 +28,7 @@ from models import (
 from publication_plans_api import publication_day_bounds
 from parser_models import ParserMessage, ParserProfile, ParserRun, ParserRunMessage
 from publication_service import run_publication_task
-from telegram_service import PublicationNotSent, publish_recruiting_announcement
+from telegram_service import DialogSyncError, PublicationNotSent, publish_recruiting_announcement
 
 
 ROOT = "/api/chat-mailings"
@@ -1253,6 +1253,119 @@ class MailingAPITests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((again["confirmed"], again["ready"]), (1, 0))
             profile = await self.profile(client)
             self.assertTrue((await self.request(client, "POST", f"/profiles/{profile['id']}/simulate"))["eligible"])
+            self.sender.assert_not_awaited()
+
+    async def expire(self, run_id, *, paused_hours=None):
+        """Час публікації минув дві години тому, вікно надсилання — півтори години тому."""
+        now = self.aware_now().replace(tzinfo=None)
+        async with self.sessions() as db:
+            plans = select(MailingSlot.plan_id).where(MailingSlot.run_id == run_id)
+            await db.execute(update(PublicationPlan).where(PublicationPlan.id.in_(plans)).values(
+                scheduled_at=now - timedelta(hours=2)))
+            await db.execute(update(MailingSlot).where(MailingSlot.run_id == run_id).values(
+                expires_at=now - timedelta(hours=1, minutes=30)))
+            if paused_hours is not None:
+                await db.execute(update(MailingRun).where(MailingRun.id == run_id).values(
+                    paused_at=now - timedelta(hours=paused_hours)))
+            await db.commit()
+
+    async def test_paused_run_keeps_unsent_publications_and_resume_shifts_schedule(self):
+        async with self.backend() as (client, _):
+            await self.seed(client)
+            self.sender.side_effect = None
+            self.sender.return_value = 77
+            _, run = await self.live(client)
+            path = f"/runs/{run['id']}"
+            await self.request(client, "POST", path + "/pause")
+            await self.expire(run["id"], paused_hours=3)
+            await self.request(client, "POST", "/coordinator/start", base="/api")
+            await asyncio.sleep(0.5)
+            # Під час паузи прострочена публікація не позначається невдалою, а запуск не завершується.
+            current = await self.request(client, "GET", path)
+            self.assertEqual((current["status"], current["counts"]), ("paused", {"planned": 1}))
+            self.sender.assert_not_awaited()
+            resumed = await self.request(client, "POST", path + "/resume")
+            check = resumed["resume_check"]
+            self.assertEqual((check["planned"], check["not_current"], check["account_blocked"]), (1, 0, 0))
+            self.assertAlmostEqual(check["shifted_seconds"], 3 * 3600, delta=60)
+            async with self.sessions() as db:
+                plan = await db.scalar(select(PublicationPlan).join(MailingSlot).where(MailingSlot.run_id == run["id"]))
+                slot = await db.get(MailingSlot, plan.id)
+                run_row = await db.get(MailingRun, run["id"])
+            now = self.aware_now().replace(tzinfo=None)
+            # Порядок і вікно надсилання збережено: публікація перенесена на годину вперед.
+            self.assertAlmostEqual((plan.scheduled_at - now).total_seconds(), 3600, delta=60)
+            self.assertEqual(slot.expires_at - plan.scheduled_at, timedelta(minutes=30))
+            self.assertIsNone(run_row.paused_at)
+            await self.make_due(run["id"])
+            await self.await_state(client, run, "published")
+            self.sender.assert_awaited_once()
+            await self.request(client, "POST", "/coordinator/emergency-stop", base="/api")
+
+    async def test_publication_expired_without_attempt_is_reported_as_skipped(self):
+        async with self.backend() as (client, _):
+            await self.seed(client)
+            _, run = await self.live(client)
+            await self.expire(run["id"])
+            await self.request(client, "POST", "/coordinator/start", base="/api")
+            await self.await_state(client, run, "failed")
+            await self.request(client, "POST", "/coordinator/emergency-stop", base="/api")
+            async with self.sessions() as db:
+                slot = await db.scalar(select(MailingSlot).where(MailingSlot.run_id == run["id"]))
+            self.assertEqual(slot.failure_reason, "not_sent_expired")
+            account = (await self.request(client, "GET", f"/runs/{run['id']}/journal"))[0]
+            self.assertEqual((account["failed"], account["skipped"], account["rows"][0]["attempted"]), (0, 1, False))
+            summary = await self.request(client, "GET", "/stats/summary")
+            self.assertEqual((summary["states"]["not_sent"], summary["states"]["failed"], summary["failed"],
+                              summary["attempted"]), (1, 0, 0, 0))
+            self.sender.assert_not_awaited()
+
+    async def review_plan(self, client):
+        _, run = await self.live(client)
+        now = self.aware_now().replace(tzinfo=None)
+        async with self.sessions() as db:
+            plan_id = await db.scalar(select(MailingSlot.plan_id).where(MailingSlot.run_id == run["id"]))
+            await db.execute(update(PublicationPlan).where(PublicationPlan.id == plan_id).values(
+                status="review", account_id=2, started_at=now - timedelta(minutes=5), finished_at=now - timedelta(minutes=4)))
+            await db.commit()
+        return run, plan_id
+
+    async def test_unknown_outcome_is_reconciled_from_group_history_without_resending(self):
+        async with self.backend() as (client, _):
+            await self.seed(client)
+            run, plan_id = await self.review_plan(client)
+            path = f"/runs/{run['id']}/review/reconcile"
+            await self.request(client, "POST", path, 422, json={})
+            with patch("mailing_api.find_own_publications", AsyncMock(return_value=[])) as history:
+                result = await self.request(client, "POST", path, json={"confirm": True})
+            self.assertEqual((result["not_found"], result["remaining"]), (1, 1))
+            phone, chat_id, text, since, until = history.await_args.args
+            self.assertEqual((phone, chat_id, text), ("0000002", CHAT, "Driver in Switzerland"))
+            self.assertLess(since, until)
+            row = (await self.request(client, "GET", f"/runs/{run['id']}/journal"))[0]["rows"][0]
+            self.assertEqual((row["status"], row["reconcile_result"]), ("review", "not_found"))
+            with patch("mailing_api.find_own_publications", AsyncMock(return_value=[51, 52])):
+                self.assertEqual((await self.request(client, "POST", path, json={"confirm": True}))["ambiguous"], 1)
+            with patch("mailing_api.find_own_publications", AsyncMock(side_effect=DialogSyncError("rate_limit", 30))):
+                self.assertEqual((await self.request(client, "POST", path, json={"confirm": True}))["unavailable"], 1)
+            with patch("mailing_api.find_own_publications", AsyncMock(return_value=[53])):
+                found = await self.request(client, "POST", path, json={"confirm": True})
+            self.assertEqual((found["found"], found["remaining"]), (1, 0))
+            async with self.sessions() as db:
+                plan = await db.get(PublicationPlan, plan_id)
+                slot = await db.get(MailingSlot, plan_id)
+            self.assertEqual((plan.status, plan.telegram_message_id, slot.reconcile_result, slot.check_state),
+                             ("published", 53, "found", "pending"))
+            # Акаунт без доступу до групи історію не читає: лише ручна звірка.
+            async with self.sessions() as db:
+                await db.execute(update(PublicationPlan).where(PublicationPlan.id == plan_id).values(
+                    status="review", telegram_message_id=None))
+                await db.execute(update(TelegramAccount).where(TelegramAccount.id == 2).values(status="not_connected"))
+                await db.commit()
+            with patch("mailing_api.find_own_publications", AsyncMock()) as history:
+                result = await self.request(client, "POST", path, json={"confirm": True})
+            history.assert_not_awaited()
+            self.assertEqual(result["unavailable"], 1)
             self.sender.assert_not_awaited()
 
     async def test_closed_topic_during_publication_keeps_group_and_blocks_next_runs(self):

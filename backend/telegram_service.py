@@ -516,6 +516,41 @@ async def recruiting_publication_is_missing(phone: str, chat_id: int, message_id
         await client.disconnect()
 
 
+def _plain(text):
+    return " ".join((text or "").split())
+
+
+@guarded_telegram_read
+async def find_own_publications(phone: str, chat_id: int, text: str, since: datetime, until: datetime) -> list[int]:
+    """Лише читання: ID власних повідомлень акаунта в групі за проміжок часу, текст яких збігається з публікацією.
+
+    Використовується для звірки публікацій із невідомим результатом. Нічого не надсилає.
+    """
+    client = TelegramClient(
+        str(get_session_path(phone)), TELEGRAM_API_ID, TELEGRAM_API_HASH,
+        receive_updates=False, flood_sleep_threshold=0, request_retries=0,
+    )
+    try:
+        await client.connect()
+        if not await client.is_user_authorized():
+            raise DialogSyncError("unauthorized")
+        entity = await client.get_entity(chat_id)
+        chat = account_dialog(entity)
+        if chat is None or chat.chat_id != chat_id or chat.chat_type not in ("group", "supergroup") or not chat.rights["can_read"]:
+            raise DialogSyncError("unavailable")
+        wanted, found = _plain(text), []
+        since = since.replace(tzinfo=timezone.utc) if since.tzinfo is None else since
+        until = until.replace(tzinfo=timezone.utc) if until.tzinfo is None else until
+        async for message in client.iter_messages(entity, from_user="me", offset_date=until, limit=50):
+            if message.date is None or message.date < since:
+                break
+            if _plain(getattr(message, "message", None)) == wanted:
+                found.append(message.id)
+        return found
+    finally:
+        await client.disconnect()
+
+
 @guarded_telegram_read
 async def read_inbound_inquiry(phone: str, telegram_user_id: int, message_id: int) -> InboundInquiryMessage:
     client = TelegramClient(

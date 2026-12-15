@@ -28,7 +28,7 @@ from vacancy_api import utc_now
 
 GROUPS = ("group", "supergroup")
 STATES = ("published", "sent", "unverifiable", "moderation", "absent", "deleted", "forbidden", "failed", "review",
-          "planned", "processing", "expired", "cancelled", "simulated", "reserve")
+          "planned", "processing", "expired", "not_sent", "cancelled", "simulated", "reserve")
 SUCCESS = ("published", "sent", "unverifiable")
 ATTEMPTED = (*SUCCESS, "moderation", "absent", "deleted", "forbidden", "failed", "review")
 PUBLICATION_FIELDS = ("plan_id", "run_id", "campaign", "chat_id", "title", "username", "link", "account_id",
@@ -57,6 +57,8 @@ def publication_state(now):
         (published, "sent"),
         (and_(PublicationPlan.status == "failed", MailingSlot.failure_reason.in_(GROUP_FORBIDDEN)), "forbidden"),
         (and_(PublicationPlan.status == "planned", MailingSlot.expires_at < now), "expired"),
+        # Спроби надсилання не було (час минув або умови змінилися): це не невдала спроба публікації.
+        (and_(PublicationPlan.status == "failed", PublicationPlan.started_at.is_(None)), "not_sent"),
         else_=PublicationPlan.status,
     )
 

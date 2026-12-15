@@ -29,7 +29,7 @@ from models import (
 from publication_rules import current_publication
 from mailing_rules import (
     MailingMaterialError, finish_mailing_runs, mailing_account_allowed, mailing_account_pace, mailing_dispatch_allowed,
-    mailing_plan_current, mailing_task_capacity,
+    mailing_plan_current, mailing_plan_paused, mailing_task_capacity,
 )
 from mailing_models import MailingRun, MailingSlot
 from mailing_groups import MANUAL_RECOVERY, MailingAccountBlocked
@@ -966,10 +966,18 @@ class AccountCoordinator:
         )
         invalid_plans = (
             PublicationPlan.status == "planned", PublicationPlan.scheduled_at <= now,
-            ~and_(current_publication(now), mailing_plan_current(now)), *assignment_enabled,
+            ~and_(current_publication(now), mailing_plan_current(now)),
+            # Призупинений запуск зберігає невиконані публікації до відновлення оператором.
+            ~mailing_plan_paused(), *assignment_enabled,
         )
-        if await db.scalar(select(PublicationPlan.id).where(*invalid_plans).limit(1)) is not None:
+        invalid_ids = list(await db.scalars(select(PublicationPlan.id).where(*invalid_plans)))
+        if invalid_ids:
             await db.execute(update(PublicationPlan).where(*invalid_plans).values(status="failed", finished_at=now))
+            # Спроби надсилання не було: причина відрізняє пропущену публікацію від невдалої спроби.
+            await db.execute(update(MailingSlot).where(
+                MailingSlot.plan_id.in_(invalid_ids), MailingSlot.failure_reason.is_(None),
+            ).values(failure_reason=case((MailingSlot.expires_at < now, "not_sent_expired"),
+                                         else_="not_sent_invalid")))
         matching_plan = select(PublicationPlan.id).where(
             PublicationPlan.id == CoordinatorTask.publication_id, PublicationPlan.status == "planned",
         ).exists()

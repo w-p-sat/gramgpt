@@ -72,6 +72,13 @@ def mailing_plan_current(now):
     return or_(~_is_mailing(), approved)
 
 
+def mailing_plan_paused():
+    """Публікація належить призупиненому запуску: вона чекає відновлення й не втрачає актуальності."""
+    return select(MailingSlot.plan_id).join(MailingRun).where(
+        MailingSlot.plan_id == PublicationPlan.id, MailingRun.status == "paused",
+    ).correlate(PublicationPlan).exists()
+
+
 def mailing_dispatch_allowed():
     active = select(MailingSlot.plan_id).join(MailingRun).where(
         MailingSlot.plan_id == PublicationPlan.id, MailingRun.status == "running",

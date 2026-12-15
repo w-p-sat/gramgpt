@@ -85,6 +85,8 @@ class MailingRun(Base):
     dry_run: Mapped[bool]
     created_at: Mapped[datetime]
     finished_at: Mapped[datetime | None]
+    # Початок поточної паузи: під час відновлення невиконані публікації зсуваються на тривалість паузи.
+    paused_at: Mapped[datetime | None]
 
 
 class MailingRunAccount(Base):
@@ -111,6 +113,9 @@ class MailingSlot(Base):
     telegram_error: Mapped[str | None]
     # Гілка форумної групи, у яку адресовано публікацію.
     topic_id: Mapped[int | None]
+    # Автоматична звірка невідомого результату з історією групи: found, not_found, ambiguous, unavailable.
+    reconcile_result: Mapped[str | None]
+    reconciled_at: Mapped[datetime | None]
     check_state: Mapped[str | None]
     check_after: Mapped[datetime | None] = mapped_column(index=True)
     checked_at: Mapped[datetime | None]

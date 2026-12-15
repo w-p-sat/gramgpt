@@ -143,6 +143,8 @@ async def init_db():
                 "CREATE INDEX IF NOT EXISTS ix_mailing_slots_check_after ON mailing_slots (check_after)"
             )
         for table, additions in (("telegram_chats", (("forum", "BOOLEAN"),)),
+                                 ("mailing_runs", (("paused_at", "DATETIME"),)),
+                                 ("mailing_slots", (("reconcile_result", "VARCHAR"), ("reconciled_at", "DATETIME"))),
                                  ("telegram_account_antispam", (("flood_until", "DATETIME"), ("operation", "VARCHAR(32)"),
                                                                 ("reply_text", "VARCHAR(1000)"))),
                                  ("telegram_account_antispam_events", (("previous_state", "VARCHAR(24)"),

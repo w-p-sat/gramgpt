@@ -410,6 +410,13 @@ async def exercise(page, fixture, base_url, downloads, video):
     await page.contains("Потребує звірки")
     recovered.assert_awaited_once()
     await page.contains("Вичерпано час очікування")
+    # Ручне введення ID доступне лише після автоматичної звірки, яка не дала достовірного результату.
+    await page.contains("Спершу виконайте автоматичну звірку з історією групи")
+    history = fixture.enterContext(patch("mailing_api.find_own_publications", AsyncMock(return_value=[])))
+    await page.click("Звірити з історією груп (1)")
+    await page.contains("Звірку завершено: знайдено й підтверджено — 0, не знайдено — 1")
+    assert history.await_count == 1
+    await page.contains("Автозвірка: у історії групи повідомлення не знайдено")
     await page.fill("ID знайденого повідомлення", "42")
     await page.click("Підтвердити публікацію")
     await page.contains("Результат звірки збережено.")

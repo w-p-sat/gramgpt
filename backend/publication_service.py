@@ -71,7 +71,7 @@ async def update_publication_outcome(
         await db.execute(update(MailingRun).where(
             MailingRun.id == pause_for_local_error, MailingRun.status == "running",
             MailingRun.snapshot["skip_noncritical_errors"].as_boolean().is_(False),
-        ).values(status="paused"))
+        ).values(status="paused", paused_at=now))
     await finish_mailing_runs(db, now, plan_id=plan_id)
     await db.commit()
 

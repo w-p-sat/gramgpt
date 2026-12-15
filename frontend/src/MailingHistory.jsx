@@ -34,7 +34,7 @@ export function TaskTable({ rows, chats, accounts, request, perform }) {
         <td className="p-2">{accounts.find(account => account.id === row.account_id)?.name ?? row.account_id ?? '—'}</td>
         <td className="whitespace-nowrap p-2">{dateLabel(row.scheduled_at)}</td>
         <td className="p-2">{statuses[row.status] ?? 'Невідомий стан'}{row.dry_run && <small className="block text-gray-400">Тестовий режим</small>}</td>
-        <td className="p-2">{row.status === 'review' ? <Reconcile row={row} request={request} perform={perform} />
+        <td className="p-2">{row.status === 'review' ? <small className="text-gray-400">Звірка — у журналі за акаунтами</small>
           : row.telegram_message_id || dateLabel(row.finished_at)}
           {!!row.deleted_confirmed_at && <small className="block text-amber-200">Видалення підтверджено {dateLabel(row.deleted_confirmed_at)}</small>}
           {row.status === 'published' && !row.dry_run && row.account_id && row.telegram_message_id && !row.deleted_confirmed_at &&
@@ -57,10 +57,19 @@ const checkStates = {
   missing: 'Повідомлення не знайдено, повторна перевірка', unverifiable: 'Наявність перевірити неможливо',
   deleted: 'Видалення підтверджено',
 }
-const journalFilters = [['all', 'Усі'], ['published', 'Опубліковано'], ['queued', 'У черзі'], ['failed', 'Невдалі'],
-  ['review', 'Потребують звірки'], ['simulated', 'Симуляції'], ['cancelled', 'Скасовано']]
+const journalFilters = [['all', 'Усі'], ['published', 'Опубліковано'], ['queued', 'У черзі'], ['failed', 'Невдалі спроби'],
+  ['skipped', 'Пропущено без спроби'], ['review', 'Потребують звірки'], ['simulated', 'Симуляції'], ['cancelled', 'Скасовано']]
+// Невдала публікація без спроби надсилання (attempted === false) — «пропущено», а не невдала спроба.
+const skipped = row => row.status === 'failed' && row.attempted === false
 const rowMatches = (row, filter) => filter === 'all' || (filter === 'queued'
-  ? ['planned', 'processing'].includes(row.status) : row.status === filter)
+  ? ['planned', 'processing'].includes(row.status) : filter === 'skipped' ? skipped(row)
+    : filter === 'failed' ? row.status === 'failed' && !skipped(row) : row.status === filter)
+
+const reconcileResults = {
+  not_found: 'Автозвірка: у історії групи повідомлення не знайдено (могло бути не надіслано або видалено)',
+  ambiguous: 'Автозвірка: кілька однакових повідомлень — потрібна ручна звірка',
+  unavailable: 'Автозвірка: історію групи прочитати не вдалося',
+}
 
 function DeletionCheck({ row, request, perform }) {
   return <ActionButton type="button" className={button + ' block mt-1'} onClick={() => {
@@ -87,6 +96,7 @@ export function AccountJournal({ runId, request, revision, perform }) {
       || [row.title, row.topic_title, row.username, row.chat_id].some(value => String(value ?? '').toLocaleLowerCase('uk').includes(term))))
     return { ...account, visible: rows }
   }).filter(account => account.visible.length || (filter === 'all' && !term)), [result.data, term, filter])
+  const reviewCount = (result.data ?? []).reduce((sum, account) => sum + account.rows.filter(row => row.status === 'review').length, 0)
   const key = account => String(account.account_id ?? 'none')
   const toggle = (id, value) => setOpen(current => {
     const next = new Set(current)
@@ -107,6 +117,14 @@ export function AccountJournal({ runId, request, revision, perform }) {
         onClick={() => setOpen(new Set(accounts.map(key)))}>Розгорнути всі</ActionButton>
       <ActionButton type="button" className={button} disabled={!open.size}
         onClick={() => setOpen(new Set())}>Згорнути всі</ActionButton>
+      {reviewCount > 0 && <ActionButton type="button" className={button} onClick={() => {
+        if (!window.confirm(`Звірити ${reviewCount} публікацій з невідомим результатом з історією груп?\n\nАкаунти лише читають свої повідомлення в групах за час спроби, з паузою між запитами. Повторного надсилання немає.`)) return
+        return perform(async () => {
+          const data = await request(`${root}/runs/${runId}/review/reconcile`, json('POST', { confirm: true }))
+          return `Звірку завершено: знайдено й підтверджено — ${data.found}, не знайдено — ${data.not_found}, кілька збігів — ${data.ambiguous}, `
+            + `не вдалося перевірити — ${data.unavailable}. Потребують ручної звірки — ${data.remaining}.`
+        })
+      }}>Звірити з історією груп ({reviewCount})</ActionButton>}
     </div>
     {result.data && !accounts.length && <p className="text-sm text-gray-400">Записів за цими умовами немає.</p>}
     {accounts.map(account => <details key={key(account)} className="ui-journal-account" open={open.has(key(account))}
@@ -114,7 +132,8 @@ export function AccountJournal({ runId, request, revision, perform }) {
       <summary>
         <strong>{account.name ?? (account.account_id ? `#${account.account_id}` : 'Ще не призначено')}</strong>
         {account.account_id && <AccountStatusBadge status={directory.statuses.get(account.account_id) ?? account.account_status} />}
-        <span className="text-xs text-gray-400">груп {account.groups} · опубліковано {account.published} · невдалих {account.failed}
+        <span className="text-xs text-gray-400">груп {account.groups} · опубліковано {account.published} · невдалих спроб {account.failed}
+          {account.skipped ? ` · пропущено без спроби ${account.skipped}` : ''}
           {' · '}у черзі {account.queued} · звірка {account.review}{account.simulated ? ` · симуляцій ${account.simulated}` : ''}</span>
       </summary>
       <div className="overflow-x-auto px-2 pb-2">
@@ -129,14 +148,18 @@ export function AccountJournal({ runId, request, revision, perform }) {
             <td className="p-2">{row.material ?? '—'}</td>
             <td className="whitespace-nowrap p-2">{dateLabel(row.scheduled_at)}</td>
             <td className="whitespace-nowrap p-2">{row.status === 'published' ? dateLabel(row.finished_at ?? row.started_at) : '—'}</td>
-            <td className="p-2">{statuses[row.status] ?? 'Невідомий стан'}{row.dry_run && <small className="block text-gray-400">Тестовий режим</small>}
+            <td className="p-2">{skipped(row) ? 'Пропущено без спроби' : statuses[row.status] ?? 'Невідомий стан'}{row.dry_run && <small className="block text-gray-400">Тестовий режим</small>}
               {row.check_state && row.status === 'published' && <small className="block text-gray-400">{checkStates[row.check_state] ?? row.check_state}</small>}</td>
             <td className="p-2">{row.failure_reason ? (errors[row.failure_reason] ?? row.failure_reason) : '—'}
               {row.telegram_error && <small className="block text-gray-500">Код Telegram: {row.telegram_error}</small>}</td>
             <td className="p-2">{row.telegram_message_id ? (row.message_link
               ? <a className="text-[#a3ff12] hover:underline" href={row.message_link} target="_blank" rel="noreferrer">{row.telegram_message_id}</a>
               : row.telegram_message_id) : '—'}</td>
-            <td className="p-2">{row.status === 'review' && <Reconcile row={row} request={request} perform={perform} />}
+            <td className="p-2">{row.status === 'review' && row.reconcile_result &&
+              <small className="block text-gray-400" data-reconcile={row.reconcile_result}>{reconcileResults[row.reconcile_result]}</small>}
+              {row.status === 'review' && (row.reconcile_result
+                ? <Reconcile row={row} request={request} perform={perform} />
+                : <small className="block text-gray-400">Спершу виконайте автоматичну звірку з історією групи</small>)}
               {!!row.deleted_confirmed_at && <small className="block text-amber-200">Видалення підтверджено {dateLabel(row.deleted_confirmed_at)}</small>}
               {row.status === 'published' && !row.dry_run && row.account_id && row.telegram_message_id && !row.deleted_confirmed_at &&
                 <DeletionCheck row={row} request={request} perform={perform} />}</td>

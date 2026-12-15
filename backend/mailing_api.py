@@ -8,12 +8,12 @@ from uuid import uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, StrictBool, model_validator
-from sqlalchemy import String, cast, delete, func, or_, select, text, union_all, update
+from sqlalchemy import String, and_, cast, delete, func, or_, select, text, union_all, update
 from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.responses import FileResponse, StreamingResponse
 
-from account_antispam import account_statuses
+from account_antispam import account_statuses, antispam_blocked
 from automation_control import account_restricted, automation_allowed, emergency_latched
 from chat_sync_service import SourceImportRequest, get_chat_catalog, import_source_references, normalize_source_reference
 from coordinator_service import account_coordinator
@@ -25,8 +25,9 @@ from mailing_models import (
     MailingMedia, MailingProfile, MailingPublicationMaterial,
     MailingRun, MailingSlot, MailingSourceApproval, MailingStorage,
 )
-from mailing_rules import exclude_mailing_sources, finish_mailing_runs
-from mailing_groups import set_category
+from mailing_rules import exclude_mailing_sources, finish_mailing_runs, mailing_plan_current
+from publication_rules import current_publication
+from mailing_groups import schedule_check, set_category
 from mailing_library import review_verifications, sync_library_vacancies
 from mailing_approvals import add_approval_routes
 from mailing_group_language import add_language_routes
@@ -37,7 +38,7 @@ from mailing_service import (
     prepare_material, utc_naive, validate_references,
 )
 from models import (
-    CoordinatorTask, CoordinatorTaskActivity, PublicationPlan, RecruitingSourcePolicy, TelegramAccount, TelegramAccountChat, TelegramChat,
+    CoordinatorTask, CoordinatorTaskActivity, PublicationDraft, PublicationPlan, RecruitingSourcePolicy, TelegramAccount, TelegramAccountChat, TelegramChat,
     TelegramChatTopic, TelegramSourcePermission, Vacancy,
 )
 from parser_api import stamp
@@ -45,7 +46,13 @@ from parser_exports import MEDIA_TYPES, csv_line, stream_xlsx
 from parser_service import allowed_source, write_transaction
 from publication_sources_api import require_approved_publication_source
 from publication_plans_api import PlanStatus
-from telegram_service import DialogSyncError, recruiting_publication_is_missing, telegram_read_retry_after
+from mailing_formats import format_mailing_text
+from telegram_service import (
+    DialogSyncError, find_own_publications, recruiting_publication_is_missing, telegram_read_retry_after,
+)
+
+RECONCILE_PAUSE = 1.5     # пауза між читаннями історії груп під час звірки
+RECONCILE_LIMIT = 20      # найбільше публікацій за один запуск звірки
 from vacancy_api import is_current_vacancy, utc_now
 
 
@@ -346,12 +353,45 @@ def telegram_links(chat_id, username, message_id):
     return None, f"https://t.me/c/{internal}/{message_id}" if internal and message_id else None
 
 
+async def resume_run(db, run, now):
+    """Відновлення після паузи: невиконані публікації зсуваються на тривалість паузи (порядок, інтервали й
+    вікно надсилання зберігаються), потім звіряються з чинними умовами.
+
+    Опубліковані й ті, що чекають звірки, не змінюються й не надсилаються повторно. Публікації, що не пройдуть
+    перевірку актуальності матеріалу чи погодження групи, координатор позначить «не надіслано» без спроби;
+    публікації обмеженого акаунта чекають і не передаються іншим акаунтам.
+    """
+    plans = select(MailingSlot.plan_id).where(MailingSlot.run_id == run.id).scalar_subquery()
+    planned = (PublicationPlan.id.in_(plans), PublicationPlan.status == "planned")
+    earliest = await db.scalar(select(func.min(PublicationPlan.scheduled_at)).where(*planned))
+    if earliest is None:
+        return {"shifted_seconds": 0, "planned": 0, "not_current": 0, "account_blocked": 0}
+    # Для паузи без зафіксованого початку (до міграції) — зсув лише прострочених на момент відновлення.
+    shift = now - run.paused_at if run.paused_at else max(timedelta(0), now - earliest)
+    shift = max(shift, timedelta(0))
+    if shift:
+        for plan, slot in (await db.execute(select(PublicationPlan, MailingSlot).join(
+                MailingSlot, MailingSlot.plan_id == PublicationPlan.id).where(*planned))).all():
+            plan.scheduled_at += shift
+            slot.expires_at += shift
+        await db.flush()
+    total = await db.scalar(select(func.count()).select_from(PublicationPlan).where(*planned))
+    not_current = await db.scalar(select(func.count()).select_from(PublicationPlan).where(
+        *planned, ~and_(current_publication(now), mailing_plan_current(now))))
+    blocked = await db.scalar(select(func.count()).select_from(PublicationPlan).join(
+        MailingAssignment, (MailingAssignment.run_id == run.id) & (MailingAssignment.chat_id == PublicationPlan.chat_id),
+    ).where(*planned, or_(antispam_blocked(MailingAssignment.account_id),
+                          account_restricted(MailingAssignment.account_id, now))))
+    return {"shifted_seconds": int(shift.total_seconds()), "planned": total, "not_current": not_current,
+            "account_blocked": blocked}
+
+
 async def run_journal(db, run_id):
     """Публікації запуску, згруповані за акаунтами в числовому порядку назв."""
     assigned = MailingAssignment.account_id
     rows = (await db.execute(select(
         PublicationPlan, MailingSlot.failure_reason, MailingSlot.telegram_error, MailingSlot.check_state,
-        MailingSlot.deleted_confirmed_at, func.coalesce(MailingSlot.topic_id, MailingGroupTopic.topic_id),
+        MailingSlot.deleted_confirmed_at, MailingSlot.reconcile_result, func.coalesce(MailingSlot.topic_id, MailingGroupTopic.topic_id),
         TelegramChat.title, TelegramChat.username, MailingPublicationMaterial.name, assigned,
     ).join(MailingSlot, MailingSlot.plan_id == PublicationPlan.id)
      .outerjoin(MailingGroupTopic, MailingGroupTopic.chat_id == PublicationPlan.chat_id)
@@ -370,13 +410,13 @@ async def run_journal(db, run_id):
     statuses = await account_statuses(db, ids) if ids else {}
     # Назва гілки форуму поруч із назвою групи; звичайні групи відображаються як раніше.
     topic_titles = {}
-    forum_chats = {row[0].chat_id for row in rows if row[5] is not None}
+    forum_chats = {row[0].chat_id for row in rows if row[6] is not None}
     if forum_chats:
         topic_titles = {(chat_id, topic_id): title for chat_id, topic_id, title in (await db.execute(select(
             TelegramChatTopic.chat_id, TelegramChatTopic.topic_id, TelegramChatTopic.title,
         ).where(TelegramChatTopic.chat_id.in_(forum_chats)))).all()}
     accounts = {}
-    for plan, failure, telegram_error, check, deleted, topic_id, title, username, material, account in rows:
+    for plan, failure, telegram_error, check, deleted, reconcile_result, topic_id, title, username, material, account in rows:
         owner = plan.account_id or account
         group_link, message_link = telegram_links(plan.chat_id, username, plan.telegram_message_id)
         entry = accounts.setdefault(owner, {"rows": []})
@@ -388,6 +428,8 @@ async def run_journal(db, run_id):
             "telegram_message_id": plan.telegram_message_id,
             "message_link": message_link if plan.status == "published" and not plan.dry_run else None,
             "check_state": check, "deleted_confirmed_at": stamp(deleted), "account_id": plan.account_id,
+            # Невдала публікація без спроби надсилання (час минув або умови змінилися) — «пропущено».
+            "attempted": plan.started_at is not None, "reconcile_result": reconcile_result,
             "topic_id": topic_id, "topic_title": topic_titles.get((plan.chat_id, topic_id)),
         })
     for owner in groups:
@@ -399,7 +441,9 @@ async def run_journal(db, run_id):
         result.append({
             "account_id": owner, "name": names.get(owner) if owner else None,
             "account_status": statuses.get(owner), "groups": groups.get(owner, 0),
-            "published": statuses_of.count("published"), "failed": statuses_of.count("failed"),
+            "published": statuses_of.count("published"),
+            "failed": sum(item["status"] == "failed" and item["attempted"] for item in entry["rows"]),
+            "skipped": sum(item["status"] == "failed" and not item["attempted"] for item in entry["rows"]),
             "queued": statuses_of.count("planned") + statuses_of.count("processing"),
             "review": statuses_of.count("review"), "simulated": statuses_of.count("simulated"),
             "rows": entry["rows"],
@@ -1076,13 +1120,15 @@ def mailing_router(get_db):
         await write_transaction(db)
         await finish_mailing_runs(db, utc_now())
         row = await required(db, MailingRun, run_id)
+        check = None
         if action == "pause" and row.status == "running":
-            row.status = "paused"
+            row.status, row.paused_at = "paused", utc_now()
         elif action == "resume" and row.status == "paused":
             allowed = select(~emergency_latched()) if row.dry_run else select(automation_allowed())
             if not await db.scalar(allowed):
                 raise HTTPException(409, "Діє глобальне блокування")
-            row.status = "running"
+            check = await resume_run(db, row, utc_now())
+            row.status, row.paused_at = "running", None
         elif action == "stop" and row.status in ACTIVE:
             row.status, row.finished_at = "stopped", utc_now()
             ids = select(MailingSlot.plan_id).where(MailingSlot.run_id == run_id)
@@ -1095,7 +1141,8 @@ def mailing_router(get_db):
         else:
             raise HTTPException(409, "Перехід стану недоступний")
         await db.commit()
-        return run_data(row, (await run_counts(db, [run_id])).get(run_id, {}))
+        result = run_data(row, (await run_counts(db, [run_id])).get(run_id, {}))
+        return {**result, "resume_check": check} if check is not None else result
 
     @router.post("/plans/{plan_id}/confirm-outcome")
     async def confirm_outcome(plan_id: int, data: OutcomeRequest, db: DB):
@@ -1108,6 +1155,87 @@ def mailing_router(get_db):
         plan.status, plan.finished_at = "published", utc_now()
         await db.commit()
         return {"plan_id": plan_id, "status": plan.status, "telegram_message_id": plan.telegram_message_id}
+
+    @router.post("/runs/{run_id}/review/reconcile")
+    async def reconcile(run_id: int, data: DeletionVerification, db: DB):
+        """Автоматична звірка «Потребує звірки» з доступною історією груп (лише читання, з паузою між запитами).
+
+        Публікація вважається надісланою лише тоді, коли в історії групи за час спроби знайдено рівно одне власне
+        повідомлення акаунта з тим самим текстом. Інакше результат лишається невідомим для ручної звірки.
+        Повторне надсилання не виконується.
+        """
+        if not data.confirm:
+            raise HTTPException(422, "Підтвердьте звірку з історією груп")
+        await required(db, MailingRun, run_id)
+        now = utc_now()
+        rows = (await db.execute(select(
+            PublicationPlan.id, PublicationPlan.chat_id, PublicationPlan.started_at, PublicationPlan.finished_at,
+            PublicationDraft.text, MailingSlot.text_format, TelegramAccount.phone,
+        ).join(MailingSlot, MailingSlot.plan_id == PublicationPlan.id)
+         .join(PublicationDraft, PublicationDraft.id == PublicationPlan.draft_id)
+         .join(TelegramAccount, TelegramAccount.id == PublicationPlan.account_id)
+         .join(TelegramAccountChat, (TelegramAccountChat.account_id == TelegramAccount.id)
+               & (TelegramAccountChat.telegram_chat_id == PublicationPlan.chat_id))
+         .where(MailingSlot.run_id == run_id, PublicationPlan.status == "review", PublicationPlan.dry_run.is_(False),
+                PublicationPlan.started_at.is_not(None), TelegramAccount.enabled.is_(True),
+                TelegramAccount.status == "connected", TelegramAccountChat.active.is_(True),
+                TelegramAccountChat.rights["can_read"].as_boolean().is_(True),
+                ~account_restricted(TelegramAccount.id, now))
+         .order_by(PublicationPlan.started_at, PublicationPlan.id))).all()
+        everything = list(await db.scalars(select(PublicationPlan.id).join(MailingSlot).where(
+            MailingSlot.run_id == run_id, PublicationPlan.status == "review", PublicationPlan.dry_run.is_(False))))
+        total = len(everything)
+        await db.rollback()
+        # Акаунт не може прочитати групу (не підключений, обмежений, без права читання): лише ручна звірка.
+        readable = {row[0] for row in rows}
+        results = {plan_id: "unavailable" for plan_id in everything if plan_id not in readable}
+        rows, limited = rows[:RECONCILE_LIMIT], set()
+        for index, (plan_id, chat_id, started, finished, text, text_format, phone) in enumerate(rows):
+            displayed, _ = format_mailing_text(text, text_format or "plain")
+            if phone in limited or telegram_read_retry_after(phone):
+                limited.add(phone)
+                results[plan_id] = "unavailable"
+                continue
+            if not displayed.strip():
+                results[plan_id] = "unavailable"  # публікація без тексту: збіг неможливо встановити достовірно
+                continue
+            if index:
+                await asyncio.sleep(RECONCILE_PAUSE)
+            try:
+                async with asyncio.timeout(20):
+                    found = await find_own_publications(phone, chat_id, displayed, started - timedelta(minutes=1),
+                                                        (finished or started) + timedelta(minutes=10))
+            except DialogSyncError as error:
+                if error.category in ("rate_limit", "unauthorized"):
+                    limited.add(phone)
+                results[plan_id] = "unavailable"
+                continue
+            except Exception:  # noqa: BLE001 - будь-яка відмова читання лишає результат невідомим
+                results[plan_id] = "unavailable"
+                continue
+            results[plan_id] = "found" if len(found) == 1 else "ambiguous" if found else "not_found"
+            if len(found) == 1:
+                results[plan_id] = ("found", found[0])
+        await write_transaction(db)
+        summary = {"found": 0, "not_found": 0, "ambiguous": 0, "unavailable": 0}
+        checked = utc_now()
+        for plan_id, outcome in results.items():
+            state = outcome[0] if isinstance(outcome, tuple) else outcome
+            if state == "found":
+                updated = await db.scalar(update(PublicationPlan).where(
+                    PublicationPlan.id == plan_id, PublicationPlan.status == "review",
+                ).values(status="published", telegram_message_id=outcome[1], finished_at=checked)
+                 .returning(PublicationPlan.id))
+                if updated is None:
+                    continue
+                # Знайдену публікацію далі перевіряє наявний контроль наявності повідомлення.
+                await db.execute(schedule_check(plan_id, checked))
+            await db.execute(update(MailingSlot).where(MailingSlot.plan_id == plan_id).values(
+                reconcile_result=state, reconciled_at=checked))
+            summary[state] += 1
+        await db.commit()
+        return {**summary, "checked": len(results), "review_total": total or 0,
+                "remaining": max(0, (total or 0) - summary["found"])}
 
     @router.post("/plans/{plan_id}/verify-deletion")
     async def verify_deletion(plan_id: int, data: DeletionVerification, db: DB):

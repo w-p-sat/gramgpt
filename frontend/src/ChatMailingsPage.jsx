@@ -730,7 +730,16 @@ function Control({ Section, profile, dirty, request, revision, perform, accounts
   }
   function control(command) {
     if (command === 'stop' && !window.confirm('Зупинити цей запуск і скасувати його заплановані завдання?')) return
-    return perform(async () => { await request(`${root}/runs/${current.id}/${command}`, { method: 'POST' }); return 'Стан запуску оновлено.' })
+    return perform(async () => {
+      const result = await request(`${root}/runs/${current.id}/${command}`, { method: 'POST' })
+      const check = result?.resume_check
+      if (!check) return 'Стан запуску оновлено.'
+      // Після паузи невиконані публікації зсунуто на тривалість паузи; умови перевірено повторно.
+      const minutes = Math.round(check.shifted_seconds / 60)
+      return `Кампанію відновлено. Невиконаних публікацій — ${check.planned}${minutes ? `, графік зсунуто на ${minutes} хв` : ''}.`
+        + (check.not_current ? ` Не пройдуть перевірку актуальності чи погодження — ${check.not_current}.` : '')
+        + (check.account_blocked ? ` Чекають через обмеження акаунта — ${check.account_blocked}.` : '')
+    })
   }
   return <div className="space-y-4">
     <Fold id="mailing-new-run" title="Новий запуск" defaultOpen>
