@@ -14,7 +14,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from fastapi import FastAPI
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 import account_operations
@@ -33,7 +33,10 @@ from models import (
 )
 from priming import priming_router
 from telegram_account_ops import OwnProfile, PeerUnavailable, ProfileRejected
-from telegram_service import DialogSyncError, ParserAuthorMessage, message_author, read_parser_authors_page
+from telegram_service import (
+    AuthorSource, DialogSyncError, ParserAuthorMessage, SourceUnavailable, author_source_entity, message_author,
+    read_parser_authors_page,
+)
 from test_classification_queue_api import ASGITransport, AsyncClient
 
 URL = "https://t.me/vocation_euu"
@@ -100,8 +103,15 @@ class FakeProfiles:
 
 
 class FakeAuthors:
+    SourceUnavailable = SourceUnavailable
+
     def __init__(self):
         self.histories, self.calls, self.admins, self.gate = {}, [], {}, None
+        self.sources, self.unavailable, self.resolved = {}, {}, []
+
+    async def resolve_author_source(self, phone, username):
+        self.resolved.append(username)
+        return self.sources.get(username, AuthorSource("not_found"))
 
     async def read_chat_admin_ids(self, phone, chat_id):
         return self.admins.get(chat_id)
@@ -110,7 +120,9 @@ class FakeAuthors:
         self.calls.append((chat_id, cursor, limit))
         if self.gate is not None:
             await self.gate.wait()
-        history = [row for row in self.histories[chat_id] if row.date < before]
+        if chat_id in self.unavailable:
+            raise SourceUnavailable(self.unavailable[chat_id])
+        history = [row for row in self.histories[chat_id] if before is None or row.date < before]
         history.sort(key=lambda row: row.message_id, reverse=True)
         if cursor:
             history = [row for row in history if row.message_id < cursor]
@@ -293,7 +305,11 @@ class ProfileTests(OperationsCase):
         changes = (await self.items(self.base, cleared["id"]))[1]["data"]["changes"]
         self.assertEqual(changes, {"first_name": {"before": "Ім'я 1", "after": "Марта"}})
         no_name = await self.preview([2], change_first_name=True, first_name="")
-        self.assertEqual((await self.items(self.base, no_name["id"]))[2]["reason"], "first_name_required")
+        self.assertEqual(no_name["counts"], {"skipped": 1}, "порожнє ім'я не стирає наявне")
+        only_override = await self.preview([2, 3], change_first_name=True, first_name="",
+                                           exceptions={"3": {"first_name": "Ірина"}})
+        rows = await self.items(self.base, only_override["id"])
+        self.assertEqual((rows[2]["status"], rows[3]["data"]["changes"]["first_name"]["after"]), ("skipped", "Ірина"))
 
     async def test_restore_keeps_later_edits_and_profile_change_requires_new_preview(self):
         job = await self.preview([1, 2, 3], change_about=True, about="Нова роль", channel_url=URL)
@@ -373,24 +389,130 @@ class ProfileTests(OperationsCase):
         self.assertEqual(states[1], "needs_preview")
 
 
+    async def test_twenty_of_hundred_direct_multiline_bio_languages_emoji_and_link(self):
+        async with self.sessions() as db:
+            for index in range(21, 101):
+                db.add(TelegramAccount(id=index, name=f"Chat-{index}", phone=f"38000000{index:04}",
+                                       username=f"local_{index}", status="connected", enabled=True))
+            await db.commit()
+        self.profiles = FakeProfiles([f"38000000{index:04}" for index in range(1, 101)])
+        app = FastAPI()
+        app.include_router(account_profiles_router(self.get_db, self.runner, adapter=self.profiles))
+        self.client = AsyncClient(transport=ASGITransport(app=app), base_url="http://fixture")
+        self.addAsyncCleanup(self.client.aclose)
+        before = {phone: dict(row) for phone, row in self.profiles.profiles.items()}
+        bio = "Робота в Європі 🇪🇺\nРабота в Европе"
+        selected = list(range(31, 51))
+        job = await self.preview(selected, change_about=True, about=bio, channel_url="@vocation_euu")
+        self.assertEqual(job["counts"], {"ready": 20})
+        row = (await self.items(self.base, job["id"]))[31]["data"]["changes"]["about"]
+        self.assertEqual(row["after"], f"{bio}\n{URL}", "посилання з @ нормалізується й додається окремим рядком")
+        self.assertEqual(account_profiles.utf16_len("🇪🇺"), 4, "емодзі рахуються як у Telegram (UTF-16)")
+        done = await self.apply(job["id"])
+        self.assertEqual(done["counts"], {"done": 20})
+        changed = [phone for phone, row in self.profiles.profiles.items() if row != before[phone]]
+        self.assertEqual(sorted(changed), [f"38000000{index:04}" for index in selected], "змінено рівно 20 із 100")
+        for phone in changed:
+            self.assertEqual(self.profiles.profiles[phone]["about"], f"{bio}\n{URL}")
+            self.assertEqual((self.profiles.profiles[phone]["first_name"], self.profiles.profiles[phone]["username"]),
+                             (before[phone]["first_name"], before[phone]["username"]), "інші поля не змінюються")
+        for raw in ("t.me/vocation_euu", "https://t.me/vocation_euu/", "http://t.me/vocation_euu"):
+            self.assertEqual(account_profiles.check_url(raw), URL)
+        for bad in ("https://evil.example/vocation_euu", "@+invite_hash1", "vocation euu"):
+            with self.assertRaises(ValueError):
+                account_profiles.check_url(bad)
+        no_link = await self.preview([1], change_about=True, about="Лише текст", channel_url=URL, link_append=False)
+        self.assertEqual((await self.items(self.base, no_link["id"]))[1]["data"]["changes"]["about"]["after"],
+                         "Лише текст", "без перемикача посилання в кінець не додається")
+
+    async def test_mixed_premium_limits_are_checked_per_account(self):
+        self.profiles.profiles["380000000002"]["premium"] = True
+        text = "а" * 100
+        job = await self.preview([1, 2], change_about=True, about=text)
+        rows = await self.items(self.base, job["id"])
+        self.assertEqual((rows[1]["status"], rows[1]["data"]["problems"][0]),
+                         ("failed", {"field": "about", "code": "about_too_long", "length": 100, "limit": 70}))
+        self.assertEqual(rows[2]["status"], "ready", "Premium-акаунт має ліміт 140")
+        self.assertEqual(rows[1]["data"]["changes"]["about"]["after"], text, "текст не обрізається")
+
+    async def test_individual_overrides_for_two_of_five(self):
+        job = await self.preview([1, 2, 3, 4, 5], change_about=True, about="Загальний опис",
+                                 exceptions={"2": {"about": "Власний опис 2"}, "4": {"about": "Власний опис 4"},
+                                             "5": {"skip": True}})
+        rows = await self.items(self.base, job["id"])
+        afters = {key: (row["data"].get("changes", {}).get("about") or {}).get("after") for key, row in rows.items()}
+        self.assertEqual(afters, {1: "Загальний опис", 2: "Власний опис 2", 3: "Загальний опис",
+                                  4: "Власний опис 4", 5: None})
+        self.assertEqual(rows[5]["status"], "skipped")
+
+    async def test_templates_save_load_update_and_survive_restart(self):
+        created = await self.client.post(f"{self.base}/templates", json={
+            "name": "Рекрутер ЄС", "about": "Допомагаю з роботою", "channel_url": "t.me/vocation_euu",
+            "first_name": "Олена", "last_name": "", "mode": "append", "link_append": False})
+        self.assertEqual(created.status_code, 201, created.text)
+        template = created.json()
+        self.assertEqual((template["channel_url"], template["first_name"], template["last_name"], template["mode"],
+                          template["link_append"]), (URL, "Олена", None, "append", False))
+        self.assertEqual((await self.client.post(f"{self.base}/templates", json={"name": "Рекрутер ЄС"})).status_code, 409)
+        updated = await self.client.put(f"{self.base}/templates/{template['id']}", json={
+            "name": "Рекрутер ЄС", "about": "Оновлений опис", "mode": "replace"})
+        self.assertEqual(updated.json()["about"], "Оновлений опис")
+        restarted = FastAPI()  # новий екземпляр застосунку на тій самій базі
+        restarted.include_router(account_profiles_router(self.get_db, OperationRunner(self.sessions), adapter=self.profiles))
+        async with AsyncClient(transport=ASGITransport(app=restarted), base_url="http://fixture") as client:
+            loaded = (await client.get(f"{self.base}/templates")).json()
+        self.assertEqual([(row["name"], row["about"]) for row in loaded], [("Рекрутер ЄС", "Оновлений опис")])
+        self.assertEqual((await self.client.delete(f"{self.base}/templates/{template['id']}")).status_code, 204)
+
+    async def test_read_cache_exclude_history_and_partial_restore(self):
+        self.profiles.profiles["380000000003"]["premium"] = True
+        read = await self.client.post(f"{self.base}/read", json={"account_ids": [1, 2, 3]})
+        self.assertEqual(read.status_code, 201, read.text)
+        await self.wait(self.base, read.json()["id"])
+        self.assertEqual(self.profiles.updates, [], "читання нічого не змінює")
+        cache = (await self.client.get(f"{self.base}/cache")).json()
+        self.assertEqual((cache["1"]["about"], cache["3"]["premium"]), ("Рекрутер 1", True))
+        job = await self.preview([1, 2, 3], change_about=True, about="Новий опис")
+        rows = await self.items(self.base, job["id"])
+        excluded = await self.client.post(f"{self.base}/jobs/{job['id']}/items/{rows[2]['id']}/exclude",
+                                          json={"excluded": True})
+        self.assertEqual(excluded.json()["counts"], {"ready": 2, "skipped": 1})
+        await self.apply(job["id"])
+        self.assertEqual(self.profiles.profiles["380000000002"]["about"], "Рекрутер 2", "виключений не змінюється")
+        history = (await self.client.get(f"{self.base}/history")).json()
+        self.assertEqual(history[0]["id"], job["id"])
+        entry = {row["account_id"]: row for row in history[0]["rows"]}
+        self.assertEqual((entry[1]["changes"]["about"], entry[1]["restorable"], entry[2]["restorable"]),
+                         ({"before": "Рекрутер 1", "after": "Новий опис"}, True, False))
+        self.assertEqual((await self.client.get(f"{self.base}/cache")).json()["1"]["about"], "Новий опис",
+                         "кеш оновлено повторним читанням після зміни")
+        restore = await self.client.post(f"{self.base}/jobs/{job['id']}/restore",
+                                         json={"confirm": True, "account_ids": [3]})
+        restore_job = await self.wait(self.base, restore.json()["id"])
+        self.assertEqual(restore_job["counts"], {"ready": 1})
+        await self.apply(restore_job["id"])
+        self.assertEqual((self.profiles.profiles["380000000001"]["about"], self.profiles.profiles["380000000003"]["about"]),
+                         ("Новий опис", "Рекрутер 3"), "відновлено лише вибраний акаунт")
+
+
 class AuthorTests(OperationsCase):
     base = "/api/message-authors"
 
     async def asyncSetUp(self):
         await super().asyncSetUp()
-        async with self.sessions() as db:
-            for chat_id, title in ((-1001, "Робота Варшава"), (-1002, "Праця Краків"), (-1003, "Чужий чат")):
-                db.add(TelegramChat(telegram_chat_id=chat_id, title=title, username=None, chat_type="supergroup",
-                                    observed_at=NOW))
-            for chat_id in (-1001, -1002):
-                db.add(TelegramAccountChat(account_id=1, telegram_chat_id=chat_id, active=True,
-                                           rights={"can_read": True}, last_seen_at=NOW))
-            await db.commit()
         start = NOW - timedelta(days=2)
-        self.since, self.until = start, NOW
+        self.start_at = start
+        self.authors.sources = {
+            "work_warsaw": AuthorSource("available", -1001, "Робота Варшава", "work_warsaw", "supergroup"),
+            "praca_krakow": AuthorSource("available", -1002, "Праця Краків", "praca_krakow", "supergroup"),
+            "jobs_gdansk": AuthorSource("available", -1005, "Робота Гданськ", "jobs_gdansk", "supergroup"),
+            "big_group": AuthorSource("available", -1004, "Велика група", "big_group", "supergroup"),
+            "closed_group": AuthorSource("not_member", -1003, "Закрита група", "closed_group", "supergroup"),
+            "news_channel": AuthorSource("channel", -1006, "Новини", "news_channel", "channel"),
+        }
         self.authors.histories = {
             -1001: [author(-1001, 1, start - timedelta(hours=1), 7, username="early"),  # до періоду
-                    author(-1001, 2, start, 7, username="anna"),  # межа початку входить
+                    author(-1001, 2, start, 7, username="anna_old"),  # межа початку входить; старе ім'я
                     author(-1001, 3, start + timedelta(hours=1), 8, username=None),
                     author(-1001, 4, start + timedelta(hours=2), None, kind="service"),
                     author(-1001, 5, start + timedelta(hours=3), None, kind="anonymous"),
@@ -398,7 +520,11 @@ class AuthorTests(OperationsCase):
                     author(-1001, 7, start + timedelta(hours=5), 9, kind="bot", username="helper_bot"),
                     author(-1001, 8, NOW + timedelta(minutes=5), 7, username="anna")],  # після кінця
             -1002: [author(-1002, 1, start + timedelta(hours=6), 7, username="anna"),
-                    author(-1002, 2, start + timedelta(hours=7), 7, username="anna")],
+                    author(-1002, 2, start + timedelta(hours=7), 7, username="anna"),
+                    author(-1002, 3, start + timedelta(hours=8), 11, username="bob")],
+            -1004: [author(-1004, number, start + timedelta(minutes=number), 100 + number % 7,
+                           username=f"member_{number % 7}") for number in range(1, 231)],
+            -1005: [],
         }
         self.authors.admins = {-1001: {8}, -1002: None}
 
@@ -406,97 +532,246 @@ class AuthorTests(OperationsCase):
         response = await self.client.put(f"{self.base}/sources/{chat_id}/permission", json={"level": level})
         self.assertEqual(response.status_code, 200, response.text)
 
-    async def start(self, chats=(-1001, -1002), **extra):
-        return await self.client.post(f"{self.base}/jobs", json={
-            "account_id": 1, "chat_ids": list(chats), "since": self.since.replace(tzinfo=timezone.utc).isoformat(),
-            "until": self.until.replace(tzinfo=timezone.utc).isoformat(), "timezone": "Europe/Warsaw", **extra})
-
-    async def test_one_author_in_two_chats_gives_one_row_and_counters(self):
-        await self.permit(-1001, "contacts")
-        await self.permit(-1002, "contacts")
-        response = await self.start()
+    async def check(self, lines, account_id=1):
+        response = await self.client.post(f"{self.base}/checks", json={"account_id": account_id, "sources": lines})
         self.assertEqual(response.status_code, 201, response.text)
-        job = await self.wait(self.base, response.json()["id"])
-        self.assertEqual((job["status"], job["counts"]), ("completed", {"done": 2}))
-        result = (await self.client.get(f"{self.base}/jobs/{job['id']}/authors")).json()
-        rows = {row["username"]: row for row in result["rows"]}
-        self.assertEqual((rows["anna"]["messages"], rows["anna"]["chats"], len(rows["anna"]["per_chat"])), (3, 2, 1 + 1))
-        self.assertNotIn("early", rows, "повідомлення до періоду не враховуються")
-        self.assertIn(None, rows, "автор без username лишається в статистиці")
-        self.assertTrue(rows["helper_bot"]["bot"])
-        self.assertIs(rows[None]["admin"], True)
+        for _ in range(500):
+            check = (await self.client.get(f"{self.base}/checks/{response.json()['id']}")).json()
+            if check["status"] in ("completed", "paused", "stopped") and not check["active"]:
+                return check
+            await asyncio.sleep(0.01)
+        self.fail("перевірка не завершилася")
+
+    async def start(self, lines=("work_warsaw", "praca_krakow"), **extra):
+        return await self.client.post(f"{self.base}/jobs", json={
+            "account_id": 1, "sources": list(lines), "name": "Тест", **extra})
+
+    def custom(self):
+        return {"period": "custom", "since": self.start_at.replace(tzinfo=timezone.utc).isoformat(),
+                "until": NOW.replace(tzinfo=timezone.utc).isoformat()}
+
+    async def run_job(self, lines=("work_warsaw", "praca_krakow"), level="contacts", **extra):
+        await self.check(list(lines))
+        for name in lines:
+            source = self.authors.sources.get(name)
+            if source and source.status == "available":
+                await self.permit(source.chat_id, level)
+        response = await self.start(lines, **extra)
+        self.assertEqual(response.status_code, 201, response.text)
+        return await self.wait(self.base, response.json()["id"])
+
+    async def rows(self, job_id, **params):
+        return (await self.client.get(f"{self.base}/jobs/{job_id}/authors", params=params)).json()
+
+    async def test_01_multiple_links_are_checked_by_account_without_joining(self):
+        check = await self.check(["@work_warsaw", "https://t.me/praca_krakow", "t.me/closed_group",
+                                  "news_channel", "http://t.me/missing_group"])
+        states = {row["source"]: row["status"] for row in check["rows"]}
+        self.assertEqual(states, {"work_warsaw": "available", "praca_krakow": "available",
+                                  "closed_group": "not_member", "news_channel": "channel",
+                                  "missing_group": "not_found"})
+        self.assertEqual(check["counts"], {"available": 2, "unavailable": 3, "pending": 0, "invalid": 0})
+        async with self.sessions() as db:
+            chat = await db.get(TelegramChat, -1001)
+        self.assertEqual(chat.title, "Робота Варшава", "група може бути відсутньою в каталозі до перевірки")
+
+    async def test_02_duplicate_sources_are_normalized(self):
+        parsed = (await self.client.post(f"{self.base}/sources/parse", json={"account_id": 1, "sources": [
+            "@Work_Warsaw", "https://t.me/work_warsaw", "  t.me/WORK_WARSAW/15  ", "work_warsaw", "",
+            "https://t.me/s/praca_krakow"]})).json()
+        self.assertEqual((parsed["total"], parsed["unique"], parsed["duplicates"], parsed["invalid"]), (5, 2, 3, 0))
+        check = await self.check(["@Work_Warsaw", "https://t.me/work_warsaw"])
+        self.assertEqual([row["source"] for row in check["rows"]], ["work_warsaw"])
+        self.assertEqual(self.authors.resolved, ["work_warsaw"], "дублікат не перевіряється вдруге")
+
+    async def test_03_invalid_sources_are_reported_not_sent(self):
+        parsed = (await self.client.post(f"{self.base}/sources/parse", json={"account_id": 1, "sources": [
+            "https://example.com/group", "t.me/+AbCdEfGhIjKl", "ab", "bad name", "https://t.me/joinchat/xyz"]})).json()
+        self.assertEqual([item["error"] for item in parsed["items"]],
+                         ["unsupported", "invite", "invalid", "invalid", "invite"])
+        only_invalid = await self.client.post(f"{self.base}/checks", json={"account_id": 1, "sources": ["ab"]})
+        self.assertEqual(only_invalid.status_code, 422)
+        check = await self.check(["work_warsaw", "t.me/+AbCdEfGhIjKl"])
+        self.assertEqual((check["counts"]["invalid"], check["invalid"][0]["error"]), (1, "invite"))
+        self.assertEqual(self.authors.resolved, ["work_warsaw"])
+
+    async def test_04_full_history_pages_without_hidden_limit(self):
+        job = await self.run_job(("big_group",))
         summary = (await self.client.get(f"{self.base}/jobs/{job['id']}/summary")).json()
-        self.assertEqual((summary["authors"], summary["messages"]), (3, 5))
+        self.assertEqual((summary["messages_read"], summary["authors"]), (230, 7))
+        self.assertEqual(summary["chats"][0]["history"], "complete")
+        self.assertEqual(len([call for call in self.authors.calls if call[0] == -1004]), 5, "5 сторінок по 50")
+        self.authors.histories[-1004] = [row for row in self.authors.histories[-1004] if row.message_id >= 40]
+        partial = await self.run_job(("big_group",))
+        chat = (await self.client.get(f"{self.base}/jobs/{partial['id']}/summary")).json()["chats"][0]
+        self.assertEqual(chat["history"], "partial", "неповну історію показано з причиною")
+        self.assertTrue(chat["oldest_at"])
+        limited = await self.run_job(("big_group",), max_messages=60)
+        self.assertEqual((await self.client.get(f"{self.base}/jobs/{limited['id']}/summary")).json()["messages_read"], 60)
+
+    async def test_05_date_filtering_bounds(self):
+        job = await self.run_job(("work_warsaw",), **self.custom())
+        names = {row["username"] for row in (await self.rows(job["id"], exclude_bots=False))["rows"]}
+        self.assertNotIn("early", names, "повідомлення до періоду не враховуються")
+        self.assertIn("anna_old", names, "межа початку входить у період")
+        summary = (await self.client.get(f"{self.base}/jobs/{job['id']}/summary")).json()
+        self.assertEqual(summary["messages_read"], 6, "повідомлення після кінця не читаються як частина періоду")
+        reversed_dates = await self.start(("work_warsaw",), period="custom",
+                                          since=NOW.replace(tzinfo=timezone.utc).isoformat(),
+                                          until=(NOW - timedelta(days=1)).replace(tzinfo=timezone.utc).isoformat())
+        self.assertEqual(reversed_dates.status_code, 422)
+        naive = await self.start(("work_warsaw",), period="custom", since="2026-12-01T00:00:00",
+                                 until="2026-12-02T00:00:00")
+        self.assertEqual(naive.status_code, 422, "дата без часового поясу не приймається")
+        week = await self.run_job(("work_warsaw",), period="7d")
+        week_summary = (await self.client.get(f"{self.base}/jobs/{week['id']}/summary")).json()
+        self.assertEqual(week_summary["messages_read"], 7, "за 7 днів входить і повідомлення до власного періоду")
+
+    async def test_06_only_senders_are_authors_and_skips_are_counted(self):
+        job = await self.run_job(("work_warsaw",), **self.custom())
+        summary = (await self.client.get(f"{self.base}/jobs/{job['id']}/summary")).json()
         self.assertEqual({key: summary["skipped"][key] for key in ("service", "anonymous", "channel")},
                          {"service": 1, "anonymous": 1, "channel": 1})
+        self.assertEqual(summary["authors"], 2, "службові, анонімні й канальні дописи та боти не є авторами")
+
+    async def test_07_same_author_in_three_groups_is_one_row(self):
+        day = NOW - timedelta(hours=10)
+        for chat_id, count in ((-1001, 15), (-1002, 8), (-1005, 3)):
+            self.authors.histories[chat_id] = [author(chat_id, number, day + timedelta(minutes=number), 555,
+                                                      username="author_x") for number in range(1, count + 1)]
+        job = await self.run_job(("work_warsaw", "praca_krakow", "jobs_gdansk"))
+        result = await self.rows(job["id"])
+        self.assertEqual(result["total"], 1)
+        row = result["rows"][0]
+        self.assertEqual((row["username"], row["chats"], row["messages"]), ("author_x", 3, 26))
+        self.assertEqual(sorted(entry["messages"] for entry in row["per_chat"]), [3, 8, 15])
+        summary = (await self.client.get(f"{self.base}/jobs/{job['id']}/summary")).json()
+        self.assertEqual((summary["authors"], summary["duplicates_removed"]), (1, 2))
+        split = await self.rows(job["id"], dedupe=False)
+        self.assertEqual(split["total"], 3, "без дедуплікації — рядок на кожен чат")
+
+    async def test_08_missing_username_and_username_change(self):
+        job = await self.run_job(("work_warsaw", "praca_krakow"), **self.custom())
+        rows = {row["username"]: row for row in (await self.rows(job["id"]))["rows"]}
+        self.assertIn(None, rows, "автор без username лишається в статистиці")
+        self.assertNotIn("anna_old", rows, "нове ім'я замінює старе для тієї самої особи")
+        self.assertEqual((rows["anna"]["messages"], rows["anna"]["chats"]), (3, 2))
+        summary = (await self.client.get(f"{self.base}/jobs/{job['id']}/summary")).json()
+        self.assertEqual((summary["with_username"], summary["without_username"]), (2, 1))
+        only = await self.rows(job["id"], only_username=True)
+        self.assertNotIn(None, {row["username"] for row in only["rows"]})
+
+    async def test_09_bot_filtering(self):
+        job = await self.run_job(("work_warsaw",), **self.custom())
+        self.assertNotIn("helper_bot", {row["username"] for row in (await self.rows(job["id"]))["rows"]},
+                         "боти типово виключені")
+        with_bots = await self.rows(job["id"], exclude_bots=False)
+        self.assertIn("helper_bot", {row["username"] for row in with_bots["rows"]})
+        summary = (await self.client.get(f"{self.base}/jobs/{job['id']}/summary")).json()
+        self.assertEqual((summary["bots"], summary["bots_excluded"]), (1, 1))
+
+    async def test_10_admin_filtering_keeps_unknown_status(self):
+        job = await self.run_job(("work_warsaw", "praca_krakow"), filters={"exclude_admins": True}, **self.custom())
+        rows = (await self.rows(job["id"]))["rows"]
+        self.assertNotIn(None, {row["username"] for row in rows}, "адміністратор (id 8) виключений")
+        self.assertIn("bob", {row["username"] for row in rows}, "невідомий статус не виключається")
+        summary = (await self.client.get(f"{self.base}/jobs/{job['id']}/summary")).json()
         self.assertEqual({row["chat_id"]: row["admin_status"] for row in summary["chats"]},
                          {-1001: "known", -1002: "unknown"})
-        no_bots = (await self.client.get(f"{self.base}/jobs/{job['id']}/authors", params={"bots": "exclude"})).json()
-        self.assertNotIn("helper_bot", {row["username"] for row in no_bots["rows"]})
-        unknown = (await self.client.get(f"{self.base}/jobs/{job['id']}/authors", params={"admins": "unknown"})).json()
-        self.assertEqual([row["username"] for row in unknown["rows"]], ["anna"])
-        exported = await self.client.get(f"{self.base}/jobs/{job['id']}/authors.csv")
-        self.assertEqual(exported.status_code, 200)
-        self.assertIn("anna,3,2", exported.text)
-        self.assertNotIn("helper_bot", exported.text, "боти типово не вивантажуються")
-        self.assertEqual((csv_cell("=HYPERLINK(1)"), csv_cell("+1"), csv_cell("anna")), ("'=HYPERLINK(1)", "'+1", "anna"))
 
-    async def test_repeated_page_does_not_double_and_restart_resumes_from_cursor(self):
-        await self.permit(-1002, "contacts")
-        response = await self.start(chats=(-1002,))
-        job = await self.wait(self.base, response.json()["id"])
-        async with self.sessions() as db:
-            item = await db.scalar(select(AccountOperationItem).where(AccountOperationItem.job_id == job["id"]))
-            item.status, item.data = "pending", {**item.data, "cursor": 0}  # та сама сторінка ще раз
-            row = await db.get(AccountOperationJob, job["id"])
-            row.status = "running"
-            await db.commit()
-        self.runner.spawn(job["id"], "authors")
-        await self.wait(self.base, job["id"])
-        async with self.sessions() as db:
-            records = list(await db.scalars(select(MessageAuthorRecord).where(MessageAuthorRecord.job_id == job["id"])))
-        self.assertEqual(len(records), 2)
-        rows = (await self.client.get(f"{self.base}/jobs/{job['id']}/authors")).json()["rows"]
-        self.assertEqual(rows[0]["messages"], 2)
-
-    async def test_access_permission_dates_and_stats_only(self):
-        await self.permit(-1001, "stats")
-        denied = await self.start(chats=(-1001, -1002))
-        self.assertEqual(denied.status_code, 403, "дозвіл перевіряється на сервері для прямого API")
-        self.assertIn("Праця Краків", denied.json()["detail"])
-        await self.permit(-1003, "contacts")
-        inaccessible = await self.start(chats=(-1003,))
-        self.assertEqual(inaccessible.status_code, 403, "доступ перевіряється окремо від дозволу")
-        reversed_dates = await self.client.post(f"{self.base}/jobs", json={
-            "account_id": 1, "chat_ids": [-1001], "since": NOW.replace(tzinfo=timezone.utc).isoformat(),
-            "until": (NOW - timedelta(days=1)).replace(tzinfo=timezone.utc).isoformat()})
-        self.assertEqual(reversed_dates.status_code, 422)
-        naive = await self.client.post(f"{self.base}/jobs", json={
-            "account_id": 1, "chat_ids": [-1001], "since": "2026-12-01T00:00:00", "until": "2026-12-02T00:00:00"})
-        self.assertEqual(naive.status_code, 422, "дата без часового поясу не приймається")
-        response = await self.start(chats=(-1001,))
-        job = await self.wait(self.base, response.json()["id"])
-        result = (await self.client.get(f"{self.base}/jobs/{job['id']}/authors")).json()
-        self.assertEqual((result["mode"], result["rows"]), ("stats", []))
-        summary = (await self.client.get(f"{self.base}/jobs/{job['id']}/summary")).json()
-        self.assertEqual((summary["mode"], summary["authors"]), ("stats", 3))
-        self.assertEqual((await self.client.get(f"{self.base}/jobs/{job['id']}/authors.csv")).status_code, 403)
-
-    async def test_pause_and_stop_keep_progress(self):
+    async def test_11_pause_and_resume(self):
+        await self.check(["work_warsaw", "praca_krakow"])
         await self.permit(-1001, "contacts")
         await self.permit(-1002, "contacts")
         self.authors.gate = asyncio.Event()
-        response = await self.start()
-        job_id = response.json()["id"]
+        job_id = (await self.start()).json()["id"]
         await asyncio.sleep(0.05)
         self.assertEqual((await self.client.post(f"{self.base}/jobs/{job_id}/pause")).status_code, 200)
         self.authors.gate.set()
-        paused = await self.wait(self.base, job_id)
-        self.assertEqual(paused["status"], "paused")
+        self.assertEqual((await self.wait(self.base, job_id))["status"], "paused")
+        self.assertEqual((await self.client.post(f"{self.base}/jobs/{job_id}/resume")).status_code, 200)
+        self.assertEqual((await self.wait(self.base, job_id))["status"], "completed")
+        self.assertEqual((await self.client.post(f"{self.base}/jobs/{job_id}/stop")).status_code, 409)
+
+    async def test_12_restart_recovery_continues_without_doubling(self):
+        await self.check(["big_group"])
+        await self.permit(-1004, "contacts")
+        self.authors.gate = asyncio.Event()
+        job_id = (await self.start(("big_group",))).json()["id"]
+        await asyncio.sleep(0.05)
+        await self.runner.close()  # аварійне завершення процесу посеред читання
+        self.assertEqual(await recover_operations(self.sessions), 1)
+        self.assertEqual((await self.client.get(f"{self.base}/jobs/{job_id}")).json()["status"], "interrupted")
+        self.authors.gate.set()
+        async with self.sessions() as db:  # одна сторінка вже була записана до збою
+            item = await db.scalar(select(AccountOperationItem).where(AccountOperationItem.job_id == job_id))
+            item.data = {**item.data, "cursor": 0}
+            await db.commit()
         self.assertEqual((await self.client.post(f"{self.base}/jobs/{job_id}/resume")).status_code, 200)
         done = await self.wait(self.base, job_id)
         self.assertEqual(done["status"], "completed")
-        self.assertEqual((await self.client.post(f"{self.base}/jobs/{job_id}/stop")).status_code, 409)
+        async with self.sessions() as db:
+            stored = await db.scalar(select(func.count()).select_from(MessageAuthorRecord).where(
+                MessageAuthorRecord.job_id == job_id))
+        self.assertEqual(stored, 230, "повторні сторінки не подвоюють повідомлення")
+
+    async def test_13_txt_export_format(self):
+        job = await self.run_job(("work_warsaw", "praca_krakow"), **self.custom())
+        response = await self.client.get(f"{self.base}/jobs/{job['id']}/authors.txt")
+        self.assertEqual(response.status_code, 200)
+        self.assertIn("charset=utf-8", response.headers["content-type"])
+        self.assertEqual(response.content.decode("utf-8"), "@anna\n@bob", "без нумерації, повторів і порожніх рядків")
+
+    async def test_14_csv_export_for_excel(self):
+        job = await self.run_job(("work_warsaw", "praca_krakow"), **self.custom())
+        response = await self.client.get(f"{self.base}/jobs/{job['id']}/authors.csv")
+        text = response.content.decode("utf-8")
+        self.assertTrue(text.startswith("\ufeff№;Username;Повідомлень;Кількість чатів;"), text[:80])
+        self.assertIn("\r\n1;anna;3;2;", text)
+        self.assertNotIn("helper_bot", text)
+        self.assertEqual((csv_cell("=HYPERLINK(1)"), csv_cell("+1"), csv_cell("anna")), ("'=HYPERLINK(1)", "'+1", "anna"))
+
+    async def test_15_authorization_is_enforced_on_server(self):
+        unchecked = await self.start(("work_warsaw",))
+        self.assertEqual(unchecked.status_code, 409, "без перевірки доступу завдання не створюється")
+        await self.check(["work_warsaw", "praca_krakow", "closed_group"])
+        await self.permit(-1001, "stats")
+        denied = await self.start(("work_warsaw", "praca_krakow"))
+        self.assertEqual(denied.status_code, 403, "дозвіл перевіряється на сервері для прямого API")
+        self.assertIn("Праця Краків", denied.json()["detail"])
+        not_member = await self.start(("closed_group",))
+        self.assertEqual(not_member.status_code, 422, "без членства в групі читання не виконується")
+        other_account = await self.client.post(f"{self.base}/jobs", json={"account_id": 2, "sources": ["work_warsaw"]})
+        self.assertEqual(other_account.status_code, 409, "перевірка одного акаунта не діє для іншого")
+        job = await self.wait(self.base, (await self.start(("work_warsaw",), **self.custom())).json()["id"])
+        self.assertEqual(((await self.rows(job["id"]))["mode"], (await self.rows(job["id"]))["rows"]), ("stats", []))
+        summary = (await self.client.get(f"{self.base}/jobs/{job['id']}/summary")).json()
+        self.assertEqual((summary["mode"], summary["authors"], summary["exportable"]), ("stats", 2, 0))
+        for suffix in ("txt", "csv"):
+            self.assertEqual((await self.client.get(f"{self.base}/jobs/{job['id']}/authors.{suffix}")).status_code, 403)
+        async with self.sessions() as db:
+            names = set(await db.scalars(select(MessageAuthorRecord.username).where(
+                MessageAuthorRecord.job_id == job["id"])))
+        self.assertEqual(names, {None}, "для «лише статистики» username не зберігається")
+
+    async def test_16_partial_source_failure_and_retry(self):
+        self.authors.unavailable = {-1002: "private"}
+        job = await self.run_job(("work_warsaw", "praca_krakow"), **self.custom())
+        self.assertEqual(job["counts"], {"done": 1, "failed": 1})
+        summary = (await self.client.get(f"{self.base}/jobs/{job['id']}/summary")).json()
+        failed = next(row for row in summary["chats"] if row["chat_id"] == -1002)
+        self.assertEqual((failed["status"], failed["reason"], summary["chats_failed"]), ("failed", "source_private", 1))
+        self.authors.unavailable = {}
+        retried = await self.client.post(f"{self.base}/jobs/{job['id']}/retry-failed")
+        self.assertEqual(retried.status_code, 200, retried.text)
+        final = await self.wait(self.base, job["id"])
+        self.assertEqual(final["counts"], {"done": 2})
+        self.assertEqual((await self.client.post(f"{self.base}/jobs/{job['id']}/retry-failed")).status_code, 409)
+        await self.check(["work_warsaw", "closed_group"])
+        partial = await self.start(("work_warsaw", "closed_group"), **self.custom())
+        self.assertEqual(partial.status_code, 201, "недоступне джерело виключається, решта працює")
+        self.assertEqual(partial.json()["payload"]["excluded"][0]["status"], "not_member")
+        await self.wait(self.base, partial.json()["id"])
 
 
 class AuthorProjectionTests(unittest.IsolatedAsyncioTestCase):
@@ -520,6 +795,17 @@ class AuthorProjectionTests(unittest.IsolatedAsyncioTestCase):
         bot = User(id=43, username="helper_bot", bot=True)
         self.assertEqual(message_author(-1001, self.message(from_id=PeerUser(43), sender=bot)).author_kind, "bot")
         self.assertFalse(hasattr(row, "content"), "текст повідомлення не входить до проєкції")
+
+    def test_source_resolution_never_treats_non_member_or_channel_as_available(self):
+        from telethon.tl.types import Channel, ChatPhotoEmpty, User
+        def channel(**flags):
+            return Channel(id=777, title="Група", photo=ChatPhotoEmpty(), date=NOW, access_hash=1,
+                           username="group_name", **flags)
+        self.assertEqual(author_source_entity(channel(megagroup=True)).status, "available")
+        self.assertEqual(author_source_entity(channel(megagroup=True, left=True)).status, "not_member")
+        self.assertEqual(author_source_entity(channel(broadcast=True)).status, "channel")
+        self.assertEqual(author_source_entity(User(id=5, username="person")).status, "not_group")
+        self.assertEqual(author_source_entity(channel(megagroup=True)).chat_id, -1000000000777)
 
     async def test_page_limit_is_kept(self):
         with self.assertRaises(ValueError):

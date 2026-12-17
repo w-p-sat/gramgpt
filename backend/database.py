@@ -65,6 +65,7 @@ def backup_pending_migration(path: Path):
             "ix_coordinator_tasks_account_load",
             "ix_coordinator_schedules_account_type",
             "ix_candidate_inquiries_key",
+            "ix_message_author_records_author_time",
         }.issubset(names)
     if pending:
         create_backup(path, path.parent / "backups")
@@ -102,6 +103,10 @@ async def init_db():
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='coordinator_restrictions'"
         )).scalar()
         await connection.run_sync(Base.metadata.create_all)
+        # Індекс авторів доповнено часом повідомлення (перша/остання активність); старий двоколонковий зайвий.
+        await connection.exec_driver_sql("DROP INDEX IF EXISTS ix_message_author_records_author")
+        await connection.exec_driver_sql("CREATE INDEX IF NOT EXISTS ix_message_author_records_author_time "
+                                         "ON message_author_records (job_id, author_id, sent_at)")
         for table in ("telegram_channels", "monitored_posts"):
             columns = await connection.exec_driver_sql(f"PRAGMA table_info({table})")
             if "telegram_chat_id" not in {row[1] for row in columns}:
@@ -148,7 +153,11 @@ async def init_db():
                                  ("telegram_account_antispam", (("flood_until", "DATETIME"), ("operation", "VARCHAR(32)"),
                                                                 ("reply_text", "VARCHAR(1000)"))),
                                  ("telegram_account_antispam_events", (("previous_state", "VARCHAR(24)"),
-                                                                        ("operation", "VARCHAR(32)")))):
+                                                                        ("operation", "VARCHAR(32)"))),
+                                 ("account_profile_templates", (("first_name", "VARCHAR(200)"),
+                                                                ("last_name", "VARCHAR(200)"),
+                                                                ("photo_id", "VARCHAR(64)"), ("mode", "VARCHAR(16)"),
+                                                                ("link_append", "BOOLEAN")))):
             present = {row[1] for row in await connection.exec_driver_sql(f"PRAGMA table_info({table})")}
             for name, kind in additions:
                 if present and name not in present:

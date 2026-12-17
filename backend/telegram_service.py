@@ -432,9 +432,67 @@ def message_author(chat_id: int, message) -> ParserAuthorMessage:
     return ParserAuthorMessage(chat_id, message.id, message.date, peer.user_id, "bot" if bot else "user", username)
 
 
+class SourceUnavailable(Exception):
+    """Джерело для «Авторів повідомлень» недоступне акаунту: причина — службовий код без тексту чату."""
+
+    def __init__(self, reason: str):
+        super().__init__(reason)
+        self.reason = reason
+
+
+@dataclass(frozen=True)
+class AuthorSource:
+    """Результат перевірки джерела за публічним ім'ям: лише метадані чату, без учасників."""
+    status: str  # available | not_member | not_group | channel | not_found | invalid | private
+    chat_id: int | None = None
+    title: str | None = None
+    username: str | None = None
+    chat_type: str | None = None
+
+
+def author_source_entity(entity) -> AuthorSource:
+    if isinstance(entity, User):
+        return AuthorSource("not_group", username=entity.username)
+    if not isinstance(entity, (Channel, Chat)):
+        return AuthorSource("not_group")
+    chat_id = get_peer_id(entity)
+    title, username = getattr(entity, "title", None), getattr(entity, "username", None)
+    if isinstance(entity, Channel) and entity.broadcast and not entity.megagroup:
+        return AuthorSource("channel", chat_id, title, username, "channel")
+    chat_type = "supergroup" if isinstance(entity, Channel) else "group"
+    if getattr(entity, "left", False) or getattr(entity, "deactivated", False):
+        return AuthorSource("not_member", chat_id, title, username, chat_type)
+    return AuthorSource("available", chat_id, title, username, chat_type)
+
+
+@guarded_telegram_read
+async def resolve_author_source(phone: str, username: str) -> AuthorSource:
+    """Знаходить публічну групу за ім'ям і перевіряє, чи акаунт уже її учасник. У групи не вступає."""
+    from telethon.errors import UsernameInvalidError, UsernameNotOccupiedError
+    from telethon.tl.functions.contacts import ResolveUsernameRequest
+    client = TelegramClient(
+        str(get_session_path(phone)), TELEGRAM_API_ID, TELEGRAM_API_HASH,
+        receive_updates=False, flood_sleep_threshold=0, request_retries=0,
+    )
+    try:
+        await client.connect()
+        if not await client.is_user_authorized():
+            raise DialogSyncError("unauthorized")
+        try:
+            result = await client(ResolveUsernameRequest(username))
+        except UsernameNotOccupiedError:
+            return AuthorSource("not_found")
+        except UsernameInvalidError:
+            return AuthorSource("invalid")
+        entity = next(iter(result.chats or result.users or ()), None)
+        return author_source_entity(entity) if entity is not None else AuthorSource("not_found")
+    finally:
+        await client.disconnect()
+
+
 @guarded_telegram_read
 async def read_parser_authors_page(
-    phone: str, chat_id: int, cursor: int, limit: int, *, before: datetime,
+    phone: str, chat_id: int, cursor: int, limit: int, *, before: datetime | None,
 ) -> list[ParserAuthorMessage]:
     """Сторінка метаданих авторів: та сама пагінація й межа 50 повідомлень, що в read_parser_page."""
     if not 1 <= limit <= 50 or cursor < 0:
@@ -448,12 +506,21 @@ async def read_parser_authors_page(
         await client.connect()
         if not await client.is_user_authorized():
             raise DialogSyncError("unauthorized")
-        entity = await client.get_entity(chat_id)
+        from telethon.errors import ChannelPrivateError, ChatAdminRequiredError
+        try:
+            entity = await client.get_entity(chat_id)
+        except (ChannelPrivateError, ValueError):
+            raise SourceUnavailable("private") from None
         if not isinstance(entity, (Channel, Chat)) or get_peer_id(entity) != chat_id:
             raise ValueError("Unexpected history source")
-        options = {"offset_id": cursor} if cursor else {"offset_date": before}
-        return [message_author(chat_id, message)
-                async for message in client.iter_messages(entity, limit=limit, **options)]
+        if getattr(entity, "left", False):
+            raise SourceUnavailable("not_member")  # у групи не вступаємо автоматично
+        options = {"offset_id": cursor} if cursor else ({"offset_date": before} if before else {})
+        try:
+            return [message_author(chat_id, message)
+                    async for message in client.iter_messages(entity, limit=limit, **options)]
+        except (ChannelPrivateError, ChatAdminRequiredError):
+            raise SourceUnavailable("private") from None
     finally:
         await client.disconnect()
 

@@ -17,7 +17,7 @@ import struct
 from pathlib import Path
 from typing import Annotated, Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Request, Response
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, field_validator
 from sqlalchemy import select
@@ -25,15 +25,18 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from account_operations import (
-    AccountOperationItem, AccountOperationJob, add_job_routes, create_job, record_event, set_item, utc_now,
+    AccountOperationItem, AccountOperationJob, add_job_routes, create_job, job_view, record_event, set_item, utc_now,
 )
-from account_operations_models import ProfileTemplate
+from account_operations_models import AccountProfileCache, ProfileTemplate
+from sqlalchemy.dialects.sqlite import insert
 from models import TelegramAccount
 
 ABOUT_LIMIT, PREMIUM_ABOUT_LIMIT, NAME_LIMIT = 70, 140, 64
 PHOTO_LIMIT, PHOTO_MIN_SIDE = 5 * 1024 * 1024, 160
 PHOTO_DIR = Path(__file__).resolve().parent.parent / "data" / "profile_photos"
 CHANNEL_URL = re.compile(r"https://t\.me/(?:[A-Za-z][A-Za-z0-9_]{3,31}|\+[A-Za-z0-9_-]{8,64})/?", re.ASCII)
+CHANNEL_INPUT = re.compile(r"(?:(?:https?://)?(?:www\.)?t\.me/|@)?([A-Za-z][A-Za-z0-9_]{3,31}|\+[A-Za-z0-9_-]{8,64})/?",
+                           re.ASCII | re.IGNORECASE)
 FIELDS = ("first_name", "last_name", "about")
 LABELS = {
     "about_too_long": "Опис довший за обмеження Telegram", "first_name_required": "Ім'я в Telegram не може бути порожнім",
@@ -61,10 +64,14 @@ def profile_dict(profile):
 
 
 def check_url(value):
+    """https://t.me/назва, t.me/назва або @назва -> https://t.me/назва; інше відхиляється."""
     value = (value or "").strip() or None
-    if value is not None and not CHANNEL_URL.fullmatch(value):
-        raise ValueError("Посилання має мати вигляд https://t.me/назва_каналу")
-    return value.rstrip("/") if value else None
+    if value is None:
+        return None
+    match = CHANNEL_INPUT.fullmatch(value)
+    if not match or (value.startswith("@") and match.group(1).startswith("+")):
+        raise ValueError("Посилання має мати вигляд https://t.me/назва_каналу, t.me/назва_каналу або @назва_каналу")
+    return f"https://t.me/{match.group(1)}"
 
 
 class Exception_(BaseModel):
@@ -82,6 +89,8 @@ class ProfileSpec(BaseModel):
     about: str = Field("", max_length=400)
     clear_about: StrictBool = False
     channel_url: str | None = Field(None, max_length=200)
+    # Додати посилання окремим рядком у кінці BIO (режими «Замінити» й «Додати»).
+    link_append: StrictBool = True
     old_url: str | None = Field(None, max_length=200)
     change_first_name: StrictBool = False
     first_name: str = Field("", max_length=200)
@@ -106,6 +115,8 @@ def compose_about(spec, before, override=None):
     """Новий опис або (None, причина). Ніколи не обрізає текст і не дублює посилання."""
     text = (override if override is not None else spec.about).strip()
     url = spec.channel_url
+    if spec.mode != "link_only" and not spec.link_append:
+        url = None
     if spec.mode == "link_only":
         if not url or not spec.old_url:
             return None, "no_changes"
@@ -147,10 +158,9 @@ def plan_changes(spec, profile, account_id):
             continue
         value = (getattr(exception, field) if getattr(exception, field) is not None else getattr(spec, field)).strip()
         if not value and not clear:
-            if field == "first_name":
-                problems.append({"field": field, "code": "first_name_required"})
-            else:
-                notes.append("Порожнє прізвище нічого не стирає: очищення вимкнено")
+            # Порожнє значення ніколи не стирає наявне (ім'я в Telegram і не може бути порожнім).
+            notes.append("Порожнє ім'я не змінюється" if field == "first_name"
+                         else "Порожнє прізвище нічого не стирає: очищення вимкнено")
             continue
         if utf16_len(value) > NAME_LIMIT:
             problems.append({"field": field, "code": "name_too_long", "length": utf16_len(value), "limit": NAME_LIMIT})
@@ -213,11 +223,49 @@ class TemplateInput(BaseModel):
     name: str = Field(min_length=1, max_length=100)
     about: str = Field("", max_length=400)
     channel_url: str | None = Field(None, max_length=200)
+    first_name: str | None = Field(None, max_length=200)
+    last_name: str | None = Field(None, max_length=200)
+    photo_id: str | None = Field(None, pattern=r"^[0-9a-f]{64}$")
+    mode: Literal["replace", "append", "link_only"] = "replace"
+    link_append: StrictBool = True
 
     @field_validator("channel_url")
     @classmethod
     def url(cls, value):
         return check_url(value)
+
+
+class AccountsInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    account_ids: list[Annotated[int, Field(gt=0)]] = Field(min_length=1, max_length=500)
+    request_key: str | None = Field(None, min_length=8, max_length=64)
+
+
+class RestoreInput(ApplyInput):
+    account_ids: list[Annotated[int, Field(gt=0)]] | None = Field(None, max_length=500)
+
+
+class ExcludeInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    excluded: StrictBool
+
+
+def template_view(row):
+    return {"id": row.id, "name": row.name, "about": row.about, "channel_url": row.channel_url,
+            "first_name": row.first_name, "last_name": row.last_name, "photo_id": row.photo_id,
+            "mode": row.mode or "replace", "link_append": True if row.link_append is None else row.link_append,
+            "updated_at": row.updated_at.isoformat() if row.updated_at else None}
+
+
+async def remember(sessions, account_id, profile):
+    """Кеш останнього прочитаного профілю для таблиці вибору й живого перегляду."""
+    values = {"first_name": profile["first_name"] or "", "last_name": profile["last_name"] or "",
+              "about": profile["about"] or "", "username": profile["username"], "premium": bool(profile["premium"]),
+              "photo_id": profile["photo_id"], "read_at": utc_now()}
+    async with sessions() as db:
+        await db.execute(insert(AccountProfileCache).values(account_id=account_id, **values)
+                         .on_conflict_do_update(index_elements=["account_id"], set_=values))
+        await db.commit()
 
 
 async def phone_of(db, account_id):
@@ -244,6 +292,7 @@ def profile_handlers(adapter):
             phone = await phone_of(db, item.account_id)
             spec = ProfileSpec.model_validate(job.payload["spec"])
         profile = profile_dict(await adapter.read_own_profile(phone))
+        await remember(sessions, item.account_id, profile)
         plan = plan_changes(spec, profile, item.account_id)
         async with sessions() as db:
             item = await db.get(AccountOperationItem, item_id)
@@ -296,6 +345,7 @@ def profile_handlers(adapter):
                 except adapter.ProfileRejected as error:
                     failure = error.reason
         after = profile_dict(await adapter.read_own_profile(phone))
+        await remember(sessions, item.account_id, after)
         mismatched = [field for field in text if field in result.get("text_applied", ()) and after[field] != text[field]]
         if "photo_id" in result and after["photo_id"] != result["photo_id"]:
             mismatched.append("photo")
@@ -319,6 +369,7 @@ def profile_handlers(adapter):
             source = await db.get(AccountOperationItem, item.data["source_item_id"])
             source_data = dict(source.data)
         current = profile_dict(await adapter.read_own_profile(phone))
+        await remember(sessions, item.account_id, current)
         snapshot, applied = source_data.get("snapshot", {}), source_data.get("changes", {})
         changes, conflicts, notes = {}, [], []
         for field in FIELDS:
@@ -369,6 +420,7 @@ def profile_handlers(adapter):
         if "photo" in changes and failure is None:
             result["photo_removed"] = await adapter.remove_added_photo(phone, changes["photo"]["before"])
         after = profile_dict(await adapter.read_own_profile(phone))
+        await remember(sessions, item.account_id, after)
         mismatched = [field for field in text if after[field] != text[field]]
         async with sessions() as db:
             item = await db.get(AccountOperationItem, item_id)
@@ -380,7 +432,19 @@ def profile_handlers(adapter):
     async def handle_restore(sessions, job_id, item_id, phase):
         await (restore_preview if phase == "previewing" else restore_apply)(sessions, job_id, item_id)
 
-    return handle, handle_restore
+    async def handle_read(sessions, job_id, item_id, phase):
+        """Лише читання профілю для таблиці вибору: нічого не змінює."""
+        async with sessions() as db:
+            item = await db.get(AccountOperationItem, item_id)
+            phone = await phone_of(db, item.account_id)
+        profile = profile_dict(await adapter.read_own_profile(phone))
+        await remember(sessions, item.account_id, profile)
+        async with sessions() as db:
+            item = await db.get(AccountOperationItem, item_id)
+            await set_item(db, item, "done", None, profile=profile)
+            await db.commit()
+
+    return handle, handle_restore, handle_read
 
 
 def account_profiles_router(get_db, runner, adapter=None):
@@ -388,10 +452,71 @@ def account_profiles_router(get_db, runner, adapter=None):
         import telegram_account_ops as adapter
     router = APIRouter(prefix="/api/account-profiles")
     DB = Annotated[AsyncSession, Depends(get_db)]
-    handle, handle_restore = profile_handlers(adapter)
+    handle, handle_restore, handle_read = profile_handlers(adapter)
     runner.register("profile", handle)
     runner.register("profile_restore", handle_restore)
-    required_job, view = add_job_routes(router, ("profile", "profile_restore"), runner, DB)
+    runner.register("profile_read", handle_read)
+    required_job, view = add_job_routes(router, ("profile", "profile_restore", "profile_read"), runner, DB)
+
+    @router.get("/cache")
+    async def cache(db: DB):
+        rows = await db.scalars(select(AccountProfileCache))
+        return {str(row.account_id): {"first_name": row.first_name, "last_name": row.last_name, "about": row.about,
+                                      "username": row.username, "premium": row.premium, "photo_id": row.photo_id,
+                                      "read_at": row.read_at.isoformat() + "Z"} for row in rows}
+
+    @router.post("/read", status_code=201)
+    async def read(data: AccountsInput, db: DB):
+        """Прочитати поточні профілі вибраних акаунтів з Telegram (лише читання, по черзі)."""
+        accounts = {row.id: row for row in await db.scalars(
+            select(TelegramAccount).where(TelegramAccount.id.in_(data.account_ids)))}
+        if missing := [account_id for account_id in data.account_ids if account_id not in accounts]:
+            raise HTTPException(422, f"Акаунти не знайдено: {', '.join(map(str, missing))}")
+        job, created = await create_job(
+            db, "profile_read", title=f"Читання профілів: {len(data.account_ids)} акаунтів", status="running",
+            payload={"account_ids": data.account_ids}, request_key=data.request_key,
+            items=[(account_id, account_id, {"name": accounts[account_id].name}) for account_id in data.account_ids])
+        if created:
+            runner.spawn(job.id, "profile_read")
+        return await view(db, job)
+
+    @router.post("/jobs/{job_id}/items/{item_id}/exclude")
+    async def exclude(job_id: int, item_id: int, data: ExcludeInput, db: DB):
+        """Виключити рядок перегляду із застосування (або повернути) до натискання «Застосувати»."""
+        job = await required_job(db, job_id)
+        item = await db.get(AccountOperationItem, item_id)
+        if item is None or item.job_id != job.id:
+            raise HTTPException(404, "Рядок не знайдено")
+        if job.status != "ready":
+            raise HTTPException(409, "Виключати можна лише до застосування")
+        if data.excluded and item.status == "ready":
+            await set_item(db, item, "skipped", "excluded")
+        elif not data.excluded and item.status == "skipped" and item.reason == "excluded":
+            await set_item(db, item, "ready", None)
+        else:
+            raise HTTPException(409, "Цей рядок не можна змінити")
+        await record_event(db, job.id, "excluded" if data.excluded else "included", item.id)
+        await db.commit()
+        return await view(db, job)
+
+    @router.get("/history")
+    async def history(db: DB, limit: Annotated[int, Query(ge=1, le=50)] = 20):
+        """Застосовані оформлення й відновлення: що було, що стало, стан кожного акаунта."""
+        jobs = list(await db.scalars(select(AccountOperationJob).where(
+            AccountOperationJob.module.in_(("profile", "profile_restore"))).order_by(AccountOperationJob.id.desc())
+            .limit(limit * 3)))
+        jobs = [job for job in jobs if job.module == "profile_restore" or job.payload.get("applied")][:limit]
+        result = []
+        for job in jobs:
+            items = list(await db.scalars(select(AccountOperationItem).where(
+                AccountOperationItem.job_id == job.id).order_by(AccountOperationItem.position)))
+            rows = [{"item_id": item.id, "account_id": item.account_id, "name": item.data.get("name"),
+                     "status": item.status, "reason": item.reason,
+                     "changes": item.data.get("changes") or {}, "applied": bool(item.data.get("result")),
+                     "restorable": job.module == "profile" and bool(item.data.get("snapshot"))
+                     and bool(item.data.get("result"))} for item in items]
+            result.append({**job_view(job), "rows": rows})
+        return result
 
     @router.get("/limits")
     async def limits():
@@ -448,7 +573,7 @@ def account_profiles_router(get_db, runner, adapter=None):
         return await view(db, job)
 
     @router.post("/jobs/{job_id}/restore", status_code=201)
-    async def restore(job_id: int, data: ApplyInput, db: DB):
+    async def restore(job_id: int, data: RestoreInput, db: DB):
         """Створює перегляд відновлення: показує «Було → Стане» і конфлікти з пізнішими правками."""
         source = await required_job(db, job_id)
         if source.module != "profile":
@@ -457,7 +582,8 @@ def account_profiles_router(get_db, runner, adapter=None):
             AccountOperationItem.job_id == source.id,
             AccountOperationItem.status.in_(("done", "failed")),
         ).order_by(AccountOperationItem.position)))
-        done = [item for item in done if item.data.get("snapshot") and item.data.get("result")]
+        done = [item for item in done if item.data.get("snapshot") and item.data.get("result")
+                and (data.account_ids is None or item.account_id in data.account_ids)]
         if not done:
             raise HTTPException(409, "Немає застосованих змін для відновлення")
         job, created = await create_job(
@@ -500,18 +626,35 @@ def account_profiles_router(get_db, runner, adapter=None):
     @router.get("/templates")
     async def templates(db: DB):
         rows = await db.scalars(select(ProfileTemplate).order_by(ProfileTemplate.name))
-        return [{"id": row.id, "name": row.name, "about": row.about, "channel_url": row.channel_url} for row in rows]
+        return [template_view(row) for row in rows]
+
+    def template_values(data):
+        return {"name": data.name.strip(), "about": data.about, "channel_url": data.channel_url,
+                "first_name": (data.first_name or "").strip() or None, "last_name": (data.last_name or "").strip() or None,
+                "photo_id": data.photo_id, "mode": data.mode, "link_append": data.link_append, "updated_at": utc_now()}
 
     @router.post("/templates", status_code=201)
     async def create_template(data: TemplateInput, db: DB):
-        row = ProfileTemplate(name=data.name.strip(), about=data.about, channel_url=data.channel_url,
-                              updated_at=utc_now())
+        row = ProfileTemplate(**template_values(data))
         db.add(row)
         try:
             await db.commit()
         except IntegrityError:
             raise HTTPException(409, "Шаблон з такою назвою вже є") from None
-        return {"id": row.id, "name": row.name, "about": row.about, "channel_url": row.channel_url}
+        return template_view(row)
+
+    @router.put("/templates/{template_id}")
+    async def update_template(template_id: int, data: TemplateInput, db: DB):
+        row = await db.get(ProfileTemplate, template_id)
+        if row is None:
+            raise HTTPException(404, "Шаблон не знайдено")
+        for key, value in template_values(data).items():
+            setattr(row, key, value)
+        try:
+            await db.commit()
+        except IntegrityError:
+            raise HTTPException(409, "Шаблон з такою назвою вже є") from None
+        return template_view(row)
 
     @router.delete("/templates/{template_id}", status_code=204)
     async def delete_template(template_id: int, db: DB):

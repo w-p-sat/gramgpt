@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { actionFetch } from './buttonActions'
 
 // Спільні частини операцій з акаунтами: стан завдання береться із сервера, тому прогрес, пауза
@@ -92,4 +92,44 @@ export function zonedToIso(local, zone) {
   let guess = naive - zoneOffset(new Date(naive), zone) * 60000
   guess = naive - zoneOffset(new Date(guess), zone) * 60000
   return new Date(guess).toISOString()
+}
+
+/** Періодичне оновлення даних із сервера; частіше, поки active(data) істинне. */
+export function usePolling(load, key, active = () => false) {
+  const [state, setState] = useState({ key: null, data: null, error: '' })
+  const activeRef = useRef(active)
+  useEffect(() => { activeRef.current = active })
+  const refresh = useCallback(async () => {
+    if (key === null || key === undefined) return null
+    try { const data = await load(); setState({ key, data, error: '' }); return data }
+    catch (error) { setState(previous => ({ ...previous, key, error: error.message })); return null }
+  }, [load, key])
+  useEffect(() => {
+    if (key === null || key === undefined) return undefined
+    const run = { stopped: false, timer: null }
+    const tick = async () => {
+      const data = await refresh()
+      if (!run.stopped) run.timer = setTimeout(tick, activeRef.current(data) ? 1500 : 8000)
+    }
+    tick()
+    return () => { run.stopped = true; clearTimeout(run.timer) }
+  }, [key, refresh])
+  return state.key === key ? { ...state, refresh } : { key, data: null, error: '', refresh }
+}
+
+/** Завантажити файл, який віддає сервер (з перевіркою відповіді). */
+export async function downloadFile(url, filename) {
+  const response = await actionFetch(url)
+  if (!response.ok) {
+    const data = await response.json().catch(() => null)
+    throw new Error(typeof data?.detail === 'string' ? data.detail : `Помилка запиту (HTTP ${response.status})`)
+  }
+  const href = URL.createObjectURL(await response.blob())
+  const link = document.createElement('a')
+  link.href = href
+  link.download = filename
+  document.body.appendChild(link)
+  link.click()
+  link.remove()
+  setTimeout(() => URL.revokeObjectURL(href), 1000)
 }

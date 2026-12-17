@@ -1,263 +1,374 @@
+import { lazy, Suspense, useEffect, useMemo, useRef, useState } from 'react'
 import ActionButton from './ActionButton'
-import { actionFetch, failedAction } from './buttonActions'
-import { useEffect, useMemo, useState } from 'react'
+import { failedAction } from './buttonActions'
 import { matchAccount } from './accountStates'
-import { inFolder, useAccountDirectory, useStoredState } from './accountStatus'
-import { FolderSelect } from './AccountStatusBadge'
+import { useAccountDirectory, useStoredState } from './accountStatus'
 import { useDraftState } from './uiHooks'
 import { SaveState } from './StatusBadge'
-import { JobControls, JobLog } from './AccountOperations'
-import { commonReasons, itemStatusLabels, opsRequest, requestKey, useJob } from './operationsData'
+import { Badge, Check, Empty, Progress, Spinner, Stat, Tabs } from './OpsUi'
+import { AvatarCircle } from './ProfilePreviewCard'
+import { commonReasons, jobStatusLabels, opsRequest, requestKey, useJob } from './operationsData'
+import { fieldFlags, planAccount, specFrom, utf16 } from './profileCompose'
+import { dateLabel } from './mailingData'
+import './profileEditor.css'
+
+const ProfileDesign = lazy(() => import('./ProfileDesign'))
 
 const base = 'account-profiles'
-const fieldLabels = { about: 'Про себе (BIO)', first_name: 'Ім\'я', last_name: 'Прізвище', photo: 'Аватар' }
-const modes = [['replace', 'Замінити опис'], ['append', 'Додати до наявного'], ['link_only', 'Змінити лише посилання']]
 const emptyForm = {
-  mode: 'replace', change_about: false, about: '', clear_about: false, channel_url: '', old_url: '',
-  change_first_name: false, first_name: '', change_last_name: false, last_name: '', clear_last_name: false,
-  change_photo: false, photo_id: null, exceptions: {},
+  mode: 'replace', about: '', clear_about: false, channel_url: '', link_append: true, old_url: '',
+  first_name: '', last_name: '', clear_last_name: false, photo_id: null, overrides: {},
 }
+const fieldNames = { about: 'BIO', first_name: "Ім'я", last_name: 'Прізвище', photo: 'Фото' }
 const byName = (a, b) => a.name.localeCompare(b.name, 'uk', { numeric: true }) || a.id - b.id
-const utf16 = text => [...text].reduce((sum, char) => sum + (char.codePointAt(0) > 0xffff ? 2 : 1), 0)
-const urlPattern = /^https:\/\/t\.me\/([A-Za-z][A-Za-z0-9_]{3,31}|\+[A-Za-z0-9_-]{8,64})\/?$/
+const eligible = account => account.status === 'connected' && account.enabled !== false
+const pageSize = 50
+const reasonLabels = {
+  about_too_long: 'Опис довший за ліміт Telegram', name_too_long: 'Ім’я довше за 64 символи', old_link_missing: 'Старого посилання немає в описі',
+  no_changes: 'Змін немає', invalid: 'Є помилки перевірки', profile_changed: 'Профіль змінився після перегляду',
+  verify_mismatch: 'Повторне читання не підтвердило зміну', photo_rejected: 'Telegram відхилив фото', photo_missing: 'Файл фото недоступний',
+  about_rejected: 'Telegram відхилив опис', first_name_invalid: 'Telegram відхилив ім’я', later_edit: 'Поле змінено пізніше — не відновлюється',
+  nothing_to_restore: 'Нічого відновлювати', excluded: 'Виключено вручну', first_name_required: 'Ім’я не може бути порожнім',
+}
+const reasonOf = item => reasonLabels[item.reason] ?? commonReasons[item.reason] ?? item.reason_label ?? item.reason
+const statusText = item => item.status === 'ready' ? 'Готово' : item.status === 'done' ? 'Успішно'
+  : item.status === 'skipped' ? (item.reason === 'excluded' ? 'Виключено' : 'Без змін') : item.status === 'pending' ? 'Очікує'
+    : item.status === 'running' ? 'Виконується' : 'Помилка'
 
 function Value({ value }) {
-  if (value === null || value === undefined || value === '') return <em className="account-muted">порожньо</em>
-  return <span style={{ whiteSpace: 'pre-wrap' }}>{String(value)}</span>
+  if (value === null || value === undefined || value === '') return <em className="pe-muted">порожньо</em>
+  return <span className="ops-pre">{String(value)}</span>
 }
 
-function Selection({ accounts, directory, selected, setSelected }) {
+function AccountsTab({ accounts, directory, cache, selected, setSelected, request, readJob, setReadJob }) {
   const [query, setQuery] = useState('')
-  const [folder, setFolder] = useStoredState('profileBulk.folder', 'all')
-  const [order, setOrder] = useState('name')
-  const [count, setCount] = useState('5')
-  const visible = useMemo(() => accounts.filter(account => matchAccount(account, query)
-    && inFolder(directory.statuses.get(account.id), folder))
-    .sort(order === 'name' ? byName : (a, b) => a.id - b.id), [accounts, query, folder, order, directory.statuses])
-  const names = new Map(accounts.map(account => [account.id, account.name]))
+  const [folder, setFolder] = useStoredState('profileEditor.folder', 'all')
+  const [status, setStatus] = useState('all')
+  const [count, setCount] = useState('20')
+  const [bulkFolder, setBulkFolder] = useState('')
+  const [page, setPage] = useState(0)
+  const folders = directory.folders ?? []
+  const statuses = directory.statuses
+  const visible = useMemo(() => {
+    const folderOf = id => statuses.get(id)?.folder_id ?? null
+    return accounts.filter(account => matchAccount(account, query)
+      && (folder === 'all' || (folder === 'none' ? folderOf(account.id) === null : folderOf(account.id) === Number(folder)))
+      && (status === 'all' || (status === 'connected' ? eligible(account) : status === 'disconnected' ? !eligible(account)
+        : status === 'premium' ? cache[account.id]?.premium === true : cache[account.id]?.premium === false)))
+  }, [accounts, query, folder, status, cache, statuses])
+  const folderOf = id => statuses.get(id)?.folder_id ?? null
+  const folderName = id => folders.find(item => item.id === folderOf(id))?.name ?? '—'
   const picked = new Set(selected)
+  const available = visible.filter(eligible)
   const number = Number(count)
-  const countValid = Number.isInteger(number) && number >= 1 && number <= visible.length
+  const countValid = Number.isInteger(number) && number >= 1 && number <= available.length
+  const last = Math.max(0, Math.ceil(visible.length / pageSize) - 1)
+  const current = Math.min(page, last)
+  const rows = visible.slice(current * pageSize, (current + 1) * pageSize)
   const toggle = id => setSelected(picked.has(id) ? selected.filter(value => value !== id) : [...selected, id])
-  return <fieldset className="account-dashboard"><legend>1. Акаунти</legend>
-    <div className="account-bar">
-      <label>Пошук<input value={query} maxLength={100} onChange={event => setQuery(event.target.value)} /></label>
-      <FolderSelect value={folder} directory={directory} onChange={setFolder} />
-      <label>Порядок<select value={order} onChange={event => setOrder(event.target.value)}>
-        <option value="name">За назвою</option><option value="id">За ID</option></select></label>
+  const pageIds = rows.filter(eligible).map(account => account.id)
+  const pageChecked = pageIds.length > 0 && pageIds.every(id => picked.has(id))
+  const read = useJob(request, base, readJob)
+  const reading = Boolean(read.job && ['running', 'stopping'].includes(read.job.status))
+  return <div className="ops-stack">
+    <div className="pe-toolbar">
+      <div className="ops-field pe-grow"><label className="ops-label" htmlFor="pe-search">Пошук акаунтів</label>
+        <input id="pe-search" className="ops-input" value={query} placeholder="Назва, username, номер або ID" onChange={event => { setQuery(event.target.value); setPage(0) }} /></div>
+      <div className="ops-field"><label className="ops-label" htmlFor="pe-folder">Папка</label>
+        <select id="pe-folder" className="ops-select" value={folder} onChange={event => { setFolder(event.target.value); setPage(0) }}>
+          <option value="all">Усі акаунти</option><option value="none">Без папки</option>
+          {folders.map(item => <option key={item.id} value={String(item.id)}>{item.name} ({item.count})</option>)}
+        </select></div>
+      <div className="ops-field"><label className="ops-label" htmlFor="pe-status">Статус</label>
+        <select id="pe-status" className="ops-select" value={status} onChange={event => { setStatus(event.target.value); setPage(0) }}>
+          <option value="all">Усі</option><option value="connected">Підключені</option><option value="disconnected">Не підключені</option>
+          <option value="premium">Premium</option><option value="regular">Без Premium</option>
+        </select></div>
     </div>
-    <div className="account-bar">
-      <ActionButton type="button" disabled={!visible.length} disabledReason="За фільтром акаунтів немає."
-        onClick={() => setSelected([...new Set([...selected, ...visible.map(account => account.id)])])}>Вибрати всі за фільтром ({visible.length})</ActionButton>
-      <label>N<input type="number" min={1} max={visible.length} value={count} aria-invalid={!countValid}
-        onChange={event => setCount(event.target.value)} style={{ width: '5em' }} /></label>
-      <ActionButton type="button" disabled={!countValid}
-        disabledReason={`Вкажіть ціле число від 1 до ${visible.length}.`}
-        onClick={() => setSelected(visible.slice(0, number).map(account => account.id))}>Вибрати перші N</ActionButton>
-      <ActionButton type="button" disabled={!selected.length} disabledReason="Нічого не вибрано." onClick={() => setSelected([])}>Зняти вибір</ActionButton>
-      <strong>Вибрано {selected.length}</strong>
+    <div className="pe-toolbar pe-toolbar-actions">
+      <button type="button" className="ops-btn" disabled={!available.length} onClick={() => setSelected([...new Set([...selected, ...available.map(account => account.id)])])}>Вибрати всі ({available.length})</button>
+      <button type="button" className="ops-btn" disabled={!selected.length} onClick={() => setSelected([])}>Зняти вибір</button>
+      <div className="pe-inline">
+        <select className="ops-select" aria-label="Папка для вибору" value={bulkFolder} onChange={event => setBulkFolder(event.target.value)}>
+          <option value="">Папка…</option>{folders.map(item => <option key={item.id} value={String(item.id)}>{item.name}</option>)}
+        </select>
+        <button type="button" className="ops-btn" disabled={!bulkFolder} onClick={() => setSelected([...new Set([...selected,
+          ...accounts.filter(account => eligible(account) && folderOf(account.id) === Number(bulkFolder)).map(account => account.id)])])}>Вибрати за папкою</button>
+      </div>
+      <div className="pe-inline">
+        <input className="ops-input pe-n" type="number" min={1} max={available.length} value={count} aria-label="Кількість акаунтів"
+          aria-invalid={!countValid} onChange={event => setCount(event.target.value)} />
+        <button type="button" className="ops-btn" disabled={!countValid} title={countValid ? '' : `Від 1 до ${available.length}`}
+          onClick={() => setSelected(available.slice(0, number).map(account => account.id))}>Вибрати {countValid ? number : 'N'} акаунтів</button>
+      </div>
+      <strong className="pe-selected" role="status">Вибрано {selected.length} із {accounts.length}</strong>
     </div>
-    <div className="account-options" style={{ maxHeight: '16rem', overflow: 'auto' }}>
-      {visible.map(account => <label key={account.id} className="account-option">
-        <input type="checkbox" checked={picked.has(account.id)} onChange={() => toggle(account.id)} />
-        <span>{account.name} · #{account.id}{account.username ? ` · @${account.username}` : ''}</span>
-      </label>)}
-      {!visible.length && <p>Акаунтів не знайдено.</p>}
+    {!countValid && <p className="ops-error-text">Кількість має бути від 1 до {available.length} (доступні підключені акаунти за фільтром).</p>}
+    <div className="pe-toolbar pe-toolbar-actions">
+      <ActionButton type="button" className="ops-btn" disabled={!selected.length || reading} disabledReason={reading ? 'Читання вже виконується.' : 'Виберіть акаунти.'}
+        onClick={async () => {
+          try { const job = await request(`${base}/read`, 'POST', { account_ids: selected, request_key: requestKey() }); setReadJob(job.id) }
+          catch (error) { return failedAction(error) }
+        }}>Оновити дані з Telegram ({selected.length})</ActionButton>
+      <span className="ops-help">Читає поточні BIO, ім'я та Premium вибраних акаунтів (лише читання, по черзі).</span>
+      {read.job && <Badge tone={reading ? 'warn' : 'ok'}>{reading ? <><Spinner /> Прочитано {read.job.counts?.done ?? 0} із {read.items.length}</> : `Прочитано ${read.job.counts?.done ?? 0}`}</Badge>}
     </div>
-    <p className="account-muted" aria-label="Вибрані акаунти">{selected.length
-      ? `Вибрано: ${[...selected].map(id => names.get(id) ?? `#${id}`).join(', ')}` : 'Акаунти не вибрано.'}</p>
-  </fieldset>
+    <div className="ops-table-wrap pe-accounts">
+      <table className="ops-table" aria-label="Акаунти для оформлення">
+        <thead><tr>
+          <th><Check aria-label="Вибрати сторінку" checked={pageChecked} onChange={value => setSelected(value
+            ? [...new Set([...selected, ...pageIds])] : selected.filter(id => !pageIds.includes(id)))} /></th>
+          <th>Фото</th><th>Акаунт</th><th>Username</th><th>Папка</th><th>Premium</th><th>Поточний BIO</th><th>Підключення</th>
+        </tr></thead>
+        <tbody>{rows.map(account => {
+          const profile = cache[account.id]
+          return <tr key={account.id} data-selected={picked.has(account.id) || undefined}>
+            <td><Check aria-label={`Вибрати ${account.name}`} checked={picked.has(account.id)} disabled={!eligible(account) && !picked.has(account.id)} onChange={() => toggle(account.id)} /></td>
+            <td><AvatarCircle name={account.name} seed={account.id} size={32} /></td>
+            <td><strong>{account.name}</strong><div className="pe-muted">#{account.id}</div></td>
+            <td>{account.username ? `@${account.username}` : <span className="pe-muted">—</span>}</td>
+            <td>{folderName(account.id)}</td>
+            <td>{profile ? (profile.premium ? <Badge tone="ok">Premium</Badge> : 'Ні') : <span className="pe-muted">невідомо</span>}</td>
+            <td className="pe-bio-cell">{profile ? (profile.about ? <span className="ops-pre">{profile.about}</span> : <span className="pe-muted">порожньо</span>) : <span className="pe-muted">не прочитано</span>}</td>
+            <td>{eligible(account) ? <Badge tone="ok" dot>Підключено</Badge> : <Badge tone="danger" dot>{account.enabled === false ? 'Вимкнено' : 'Не підключено'}</Badge>}</td>
+          </tr>
+        })}</tbody>
+      </table>
+      {!rows.length && <Empty title="Акаунтів не знайдено">Змініть пошук або фільтри.</Empty>}
+    </div>
+    <div className="ops-row ops-row-between">
+      <button type="button" className="ops-btn ops-btn-small" disabled={!current} onClick={() => setPage(current - 1)}>Попередня</button>
+      <span className="ops-help">{visible.length ? `${current * pageSize + 1}–${Math.min(visible.length, (current + 1) * pageSize)} із ${visible.length}` : '0'}</span>
+      <button type="button" className="ops-btn ops-btn-small" disabled={current >= last} onClick={() => setPage(current + 1)}>Наступна</button>
+    </div>
+  </div>
 }
 
-function Avatar({ apiUrl, form, update }) {
-  const [message, setMessage] = useState('')
-  const [preview, setPreview] = useState(null)
-  return <div>
-    <label><input type="checkbox" checked={form.change_photo} onChange={event => update({ change_photo: event.target.checked })} /> Додати аватар (попередні фото не видаляються)</label>
-    {form.change_photo && <div className="account-bar">
-      <label>Файл JPEG або PNG, до 5 МБ, щонайменше 160×160<input type="file" accept="image/jpeg,image/png" onChange={async event => {
-        const file = event.target.files?.[0]
-        setMessage('')
-        if (!file) return
-        if (!['image/jpeg', 'image/png'].includes(file.type)) { setMessage('Підтримуються лише JPEG і PNG.'); return }
-        if (file.size > 5 * 1024 * 1024) { setMessage('Фото більше за 5 МБ.'); return }
-        const response = await actionFetch(`${apiUrl}/api/${base}/photos`, { method: 'POST', headers: { 'Content-Type': file.type }, body: file })
-        const data = await response.json().catch(() => null)
-        if (!response.ok) { setMessage(data?.detail ?? 'Не вдалося завантажити фото.'); return }
-        setPreview(URL.createObjectURL(file))
-        update({ photo_id: data.id })
-        setMessage(`Фото перевірено: ${data.width}×${data.height}, ${Math.round(data.bytes / 1024)} КБ.`)
-      }} /></label>
-      {(preview || form.photo_id) && <img alt="Ескіз нового аватара" width={64} height={64} style={{ objectFit: 'cover', borderRadius: '50%' }}
-        src={preview ?? `${apiUrl}/api/${base}/photos/${form.photo_id}`} />}
-      {message && <span role="status">{message}</span>}
+function ReviewTab({ job, request, stale, onPreview, previewReason, selectedCount }) {
+  const current = job.job
+  const items = job.items
+  if (!current || current.module === 'profile_read') {
+    return <Empty title="Попередній перегляд ще не створено">
+      <span>Перегляд читає поточні профілі вибраних акаунтів у Telegram і показує «Було → Стане» для кожного.</span>
+      <ActionButton type="button" className="ops-btn ops-btn-primary" disabled={Boolean(previewReason)} disabledReason={previewReason} onClick={onPreview}>Перевірити профілі ({selectedCount})</ActionButton>
+    </Empty>
+  }
+  const isRestore = current.module === 'profile_restore'
+  const counts = current.counts ?? {}
+  const ready = counts.ready ?? 0
+  const unchanged = items.filter(item => item.status === 'skipped' && item.reason !== 'excluded').length
+  const errors = items.filter(item => ['failed', 'conflict', 'needs_preview'].includes(item.status)).length
+  const applying = Boolean(current.payload?.applied)
+  const done = counts.done ?? 0
+  const total = current.payload?.apply_count ?? ready
+  return <div className="ops-stack">
+    <div className="ops-row ops-row-between">
+      <div className="ops-row">
+        <h3>{isRestore ? 'Відновлення попереднього оформлення' : 'Перевірка перед оновленням'}</h3>
+        <Badge tone={current.status === 'completed' ? 'ok' : current.status === 'failed' ? 'danger' : 'warn'}>№{current.id} · {jobStatusLabels[current.status] ?? current.status}</Badge>
+        {current.reason && <Badge tone="warn">{commonReasons[current.reason] ?? current.reason}</Badge>}
+      </div>
+      {!isRestore && !applying && <ActionButton type="button" className="ops-btn" disabled={Boolean(previewReason)} disabledReason={previewReason} onClick={onPreview}>Перевірити ще раз</ActionButton>}
+    </div>
+    {stale && !applying && <div className="ops-alert" data-tone="warn">Оформлення або вибір акаунтів змінено після перевірки. Натисніть «Перевірити ще раз», щоб застосувати актуальні зміни.</div>}
+    {current.status === 'previewing' && <div className="ops-row"><Spinner /><span>Читаємо профілі з Telegram: {items.filter(item => !['pending', 'running'].includes(item.status)).length} із {items.length}…</span></div>}
+    {!applying ? <div className="ops-stats">
+      <Stat label="Готово до оновлення" value={ready} tone="accent" />
+      <Stat label="Без змін" value={unchanged} />
+      <Stat label="Помилки" value={errors} tone={errors ? 'danger' : undefined} />
+      <Stat label="Виключено вручну" value={items.filter(item => item.reason === 'excluded').length} />
+    </div> : <div className="ops-stack">
+      <div className="ops-stats">
+        <Stat label="Очікують" value={counts.pending ?? 0} />
+        <Stat label="Оновлюються" value={counts.running ?? 0} />
+        <Stat label="Успішно" value={done} tone="accent" />
+        <Stat label="Без змін" value={unchanged} />
+        <Stat label="Помилки" value={errors} tone={errors ? 'danger' : undefined} />
+      </div>
+      <Progress value={done + errors} total={total} label="Прогрес оновлення" />
     </div>}
-  </div>
-}
-
-function Templates({ request, form, update }) {
-  const [templates, setTemplates] = useState([])
-  const [revision, setRevision] = useState(0)
-  useEffect(() => { request(`${base}/templates`).then(setTemplates).catch(() => {}) }, [request, revision])
-  return <div className="account-bar">
-    <label>Шаблон<select value="" onChange={event => {
-      const template = templates.find(item => String(item.id) === event.target.value)
-      if (template) update({ about: template.about, ...(template.channel_url ? { channel_url: template.channel_url } : {}) })
-    }}><option value="">Вибрати шаблон…</option>{templates.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}</select></label>
-    <ActionButton type="button" disabled={!form.about.trim()} disabledReason="Спершу введіть опис." onClick={async () => {
-      const name = window.prompt('Назва шаблону')
-      if (!name?.trim()) return
-      try { await request(`${base}/templates`, 'POST', { name: name.trim(), about: form.about, channel_url: form.channel_url.trim() || null }); setRevision(value => value + 1) }
-      catch (error) { return failedAction(error) }
-    }}>Зберегти як шаблон</ActionButton>
-  </div>
-}
-
-function Form({ apiUrl, request, form, setForm, selected, names, limits }) {
-  const update = patch => setForm(previous => ({ ...previous, ...patch }))
-  const url = form.channel_url.trim()
-  const urlError = url && !urlPattern.test(url) ? 'Формат: https://t.me/назва_каналу' : ''
-  const draftLength = utf16([form.about.trim(), url].filter(Boolean).join('\n'))
-  const exceptions = form.exceptions ?? {}
-  const setException = (id, patch) => update({ exceptions: { ...exceptions, [id]: { ...(exceptions[id] ?? {}), ...patch } } })
-  return <fieldset className="account-dashboard"><legend>2. Що змінити</legend>
-    <p className="account-muted">Кожне поле змінюється лише з увімкненим прапорцем. Порожнє значення нічого не стирає; очищення вмикається окремо. Username, номер, приватність і наявні фото не змінюються.</p>
-    <label><input type="checkbox" checked={form.change_about} onChange={event => update({ change_about: event.target.checked })} /> Змінити «Про себе»</label>
-    {form.change_about && <>
-      <div className="account-bar" role="radiogroup" aria-label="Режим опису">{modes.map(([key, label]) => <label key={key}>
-        <input type="radio" name="profile-mode" checked={form.mode === key} onChange={() => update({ mode: key })} /> {label}</label>)}</div>
-      {form.mode !== 'link_only' && <><Templates request={request} form={form} update={update} />
-        <label>Про себе<textarea rows={3} maxLength={400} value={form.about} onChange={event => update({ about: event.target.value })} /></label>
-        <span className="account-muted">Разом із посиланням: {draftLength} симв. · обмеження Telegram {limits?.about ?? 70} (Premium — {limits?.about_premium ?? 140}); перевіряється для кожного акаунта, текст не обрізається.</span>
-        {form.mode === 'replace' && <label><input type="checkbox" checked={form.clear_about} onChange={event => update({ clear_about: event.target.checked })} /> Дозволити очищення опису, якщо поле порожнє</label>}
-      </>}
-      <label>Посилання на канал<input value={form.channel_url} placeholder={limits?.channel_url_example ?? 'https://t.me/vocation_euu'}
-        aria-invalid={Boolean(urlError)} onChange={event => update({ channel_url: event.target.value })} /></label>
-      {urlError && <span role="alert">{urlError}</span>}
-      <p className="account-muted">Посилання додається в BIO окремим рядком як URL і не повторюється. Прикріплення особистого каналу в профілі Telegram — окрема функція з окремими правами; цей запис її не виконує.</p>
-      {form.mode === 'link_only' && <label>Стара адреса, яку замінити<input value={form.old_url} onChange={event => update({ old_url: event.target.value })} /></label>}
-    </>}
-    <div className="account-bar">
-      <label><input type="checkbox" checked={form.change_first_name} onChange={event => update({ change_first_name: event.target.checked })} /> Змінити ім'я</label>
-      {form.change_first_name && <input aria-label="Ім'я" maxLength={64} value={form.first_name} onChange={event => update({ first_name: event.target.value })} />}
-      <label><input type="checkbox" checked={form.change_last_name} onChange={event => update({ change_last_name: event.target.checked })} /> Змінити прізвище</label>
-      {form.change_last_name && <><input aria-label="Прізвище" maxLength={64} value={form.last_name} onChange={event => update({ last_name: event.target.value })} />
-        <label><input type="checkbox" checked={form.clear_last_name} onChange={event => update({ clear_last_name: event.target.checked })} /> Очистити, якщо порожнє</label></>}
+    {['paused', 'interrupted'].includes(current.status) && <div className="ops-alert" data-tone="warn">
+      Завдання {current.status === 'paused' ? 'призупинено' : 'перервано перезапуском'}.{current.reason === 'flood_wait' ? ' Telegram попросив зачекати (FloodWait); акаунт не підміняється іншим.' : ''}
+    </div>}
+    <div className="ops-table-wrap">
+      <table className="ops-table" aria-label="Попередній перегляд профілів">
+        <thead><tr><th>Акаунт</th><th>Поточний профіль</th><th>Новий профіль</th><th>Змінені поля</th><th className="ops-num">Символів</th><th>Перевірка</th><th>Дія</th></tr></thead>
+        <tbody>{items.map(item => {
+          const data = item.data ?? {}
+          const changes = data.changes ?? {}
+          const profile = data.profile
+          const after = { ...profile, ...Object.fromEntries(Object.entries(changes).filter(([field]) => field !== 'photo').map(([field, change]) => [field, change.after])) }
+          const limit = profile?.premium ? 140 : 70
+          const length = utf16(after?.about ?? '')
+          const problems = data.problems ?? []
+          const tone = item.status === 'done' ? 'ok' : ['failed', 'conflict', 'needs_preview'].includes(item.status) ? 'danger' : item.status === 'ready' ? 'accent' : undefined
+          return <tr key={item.id}>
+            <td><strong>{data.name ?? `#${item.account_id}`}</strong>{profile?.username && <div className="pe-muted">@{profile.username}</div>}{profile?.premium && <Badge tone="ok">Premium</Badge>}</td>
+            <td className="pe-diff-cell">{profile ? <>
+              <div className="pe-diff-name">{[profile.first_name, profile.last_name].filter(Boolean).join(' ') || '—'}</div>
+              <div className={changes.about ? 'pe-diff-old' : ''}><Value value={profile.about} /></div></> : <span className="pe-muted">ще не прочитано</span>}</td>
+            <td className="pe-diff-cell">{profile ? <>
+              <div className={changes.first_name || changes.last_name ? 'pe-diff-new' : 'pe-diff-name'}>{[after.first_name, after.last_name].filter(Boolean).join(' ') || '—'}</div>
+              <div className={changes.about ? 'pe-diff-new' : ''}><Value value={after.about} /></div>
+              {changes.photo && <div className="pe-diff-new">{changes.photo.after ? '+ нове фото (старі зберігаються)' : '− видалити додане фото'}</div>}</> : '—'}</td>
+            <td>{Object.keys(changes).length ? <div className="ops-row">{Object.keys(changes).map(field => <Badge key={field} tone="accent">{fieldNames[field]}</Badge>)}</div> : <span className="pe-muted">—</span>}</td>
+            <td className="ops-num"><span className="pe-counter" data-over={length > limit || undefined}>{length} / {limit}</span></td>
+            <td><Badge tone={tone}>{statusText(item)}</Badge>
+              {item.reason && item.reason !== 'no_changes' && <div className="pe-muted">{reasonOf(item)}</div>}
+              {problems.map((problem, index) => <div key={index} className="ops-error-text">{fieldNames[problem.field] ?? problem.field}: {reasonLabels[problem.code] ?? problem.code}{problem.length ? ` (${problem.length} із ${problem.limit})` : ''}</div>)}
+              {(data.notes ?? []).map((note, index) => <div key={`n${index}`} className="pe-muted">{note}</div>)}
+              {data.partial && <div className="ops-error-text">Частково застосовано: {(data.result?.text_applied ?? []).map(key => fieldNames[key]).join(', ')}</div>}</td>
+            <td>{current.status === 'ready' && (item.status === 'ready' || item.reason === 'excluded')
+              ? <Check label={item.status === 'ready' ? 'Оновити' : 'Виключено'} checked={item.status === 'ready'} onChange={async value => {
+                try { await request(`${base}/jobs/${current.id}/items/${item.id}/exclude`, 'POST', { excluded: !value }); await job.reload() }
+                catch (error) { window.alert(error.message) }
+              }} /> : <span className="pe-muted">{item.status === 'ready' ? 'Оновити' : item.status === 'done' ? 'Оновлено' : 'Не змінюється'}</span>}</td>
+          </tr>
+        })}</tbody>
+      </table>
     </div>
-    <Avatar apiUrl={apiUrl} form={form} update={update} />
-    {selected.length > 0 && (form.change_about || form.change_first_name || form.change_last_name) && <details>
-      <summary>Індивідуальні винятки ({Object.values(exceptions).filter(item => item && (item.skip || item.about || item.first_name || item.last_name)).length})</summary>
-      <div className="account-table"><table><thead><tr><th>Акаунт</th><th>Пропустити</th>
-        {form.change_about && form.mode !== 'link_only' && <th>Власний опис</th>}{form.change_first_name && <th>Ім'я</th>}{form.change_last_name && <th>Прізвище</th>}</tr></thead>
-        <tbody>{selected.map(id => <tr key={id}><td>{names.get(id) ?? `#${id}`}</td>
-          <td><input type="checkbox" aria-label={`Пропустити ${names.get(id)}`} checked={Boolean(exceptions[id]?.skip)} onChange={event => setException(id, { skip: event.target.checked })} /></td>
-          {form.change_about && form.mode !== 'link_only' && <td><input value={exceptions[id]?.about ?? ''} placeholder="як у формі" onChange={event => setException(id, { about: event.target.value })} /></td>}
-          {form.change_first_name && <td><input value={exceptions[id]?.first_name ?? ''} placeholder="як у формі" onChange={event => setException(id, { first_name: event.target.value })} /></td>}
-          {form.change_last_name && <td><input value={exceptions[id]?.last_name ?? ''} placeholder="як у формі" onChange={event => setException(id, { last_name: event.target.value })} /></td>}
-        </tr>)}</tbody></table></div>
-    </details>}
-  </fieldset>
+    {items.some(item => item.status === 'needs_preview') && <div className="ops-alert" data-tone="warn">Деякі профілі змінилися після перегляду — вони не оновлювалися. Натисніть «Перевірити ще раз».</div>}
+  </div>
 }
 
-function specFrom(form, selected) {
-  const exceptions = {}
-  for (const id of selected) {
-    const item = form.exceptions?.[id]
-    if (!item) continue
-    const clean = Object.fromEntries(Object.entries(item).filter(([key, value]) => key === 'skip' ? value : value?.trim()))
-    if (Object.keys(clean).length) exceptions[id] = clean
-  }
-  return {
-    mode: form.mode, change_about: form.change_about, about: form.about, clear_about: form.clear_about,
-    channel_url: form.channel_url.trim() || null, old_url: form.old_url.trim() || null,
-    change_first_name: form.change_first_name, first_name: form.first_name, change_last_name: form.change_last_name,
-    last_name: form.last_name, clear_last_name: form.clear_last_name, change_photo: form.change_photo,
-    photo_id: form.change_photo ? form.photo_id : null, exceptions,
-  }
-}
-
-function PreviewTable({ items, labels }) {
-  if (!items.length) return null
-  return <div className="account-table"><table aria-label="Попередній перегляд профілів">
-    <thead><tr><th>Акаунт (назва в GramGPT)</th><th>Профіль Telegram</th><th>Поле</th><th>Було</th><th>Стане</th><th>Стан</th></tr></thead>
-    <tbody>{items.flatMap(item => {
-      const data = item.data ?? {}
-      const profile = data.profile
-      const changes = Object.entries(data.changes ?? {})
-      const state = <>{itemStatusLabels[item.status] ?? item.status}{item.reason ? ` · ${labels[item.reason] ?? commonReasons[item.reason] ?? item.reason}` : ''}
-        {(data.problems ?? []).map((problem, index) => <div key={index} role="alert">{fieldLabels[problem.field]}: {labels[problem.code] ?? problem.code}{problem.length ? ` (${problem.length} із ${problem.limit})` : ''}</div>)}
-        {(data.notes ?? []).map((note, index) => <div key={`n${index}`} className="account-muted">{note}</div>)}
-        {data.partial && <div role="alert">Частково застосовано: {(data.result?.text_applied ?? []).map(key => fieldLabels[key]).join(', ')}</div>}</>
-      const who = <td>{profile ? <>{[profile.first_name, profile.last_name].filter(Boolean).join(' ') || '—'}{profile.username ? ` · @${profile.username}` : ''}{profile.premium ? ' · Premium' : ''}</> : 'Ще не прочитано'}</td>
-      if (!changes.length) return [<tr key={item.id}><td>{data.name ?? `#${item.account_id}`}</td>{who}<td>—</td><td colSpan={2}>Змін немає</td><td>{state}</td></tr>]
-      return changes.map(([field, change], index) => <tr key={`${item.id}:${field}`}>
-        <td>{index ? '' : data.name ?? `#${item.account_id}`}</td>{index ? <td /> : who}<td>{fieldLabels[field]}</td>
-        <td>{field === 'photo' ? (change.before ? `фото ID ${change.before}` : 'немає') : <Value value={change.before} />}</td>
-        <td>{field === 'photo' ? (change.after ? 'нове фото' : 'видалити додане фото') : <Value value={change.after} />}</td>
-        <td>{index ? '' : state}</td></tr>)
-    })}</tbody></table></div>
+function HistoryTab({ request, onRestore, revision }) {
+  const [history, setHistory] = useState(null)
+  const [error, setError] = useState('')
+  useEffect(() => {
+    let live = true
+    request(`${base}/history?limit=20`).then(rows => { if (live) setHistory(rows) }).catch(failure => { if (live) setError(failure.message) })
+    return () => { live = false }
+  }, [request, revision])
+  if (error) return <div className="ops-alert" data-tone="danger">{error}</div>
+  if (!history) return <div className="ops-row"><Spinner /><span>Завантаження історії…</span></div>
+  if (!history.length) return <Empty title="Історії змін ще немає">Тут з’являться застосовані оформлення та відновлення.</Empty>
+  return <div className="ops-stack">{history.map(job => {
+    const restorable = job.rows.filter(row => row.restorable)
+    return <section key={job.id} className="pe-history">
+      <div className="ops-row ops-row-between">
+        <div className="ops-row"><strong>{job.module === 'profile_restore' ? 'Відновлення' : 'Оформлення'} №{job.id}</strong>
+          <span className="pe-muted">{dateLabel(job.created_at)}</span><Badge>{jobStatusLabels[job.status] ?? job.status}</Badge></div>
+        {restorable.length > 0 && <ActionButton type="button" className="ops-btn" onClick={() => onRestore(job.id, null)}>Відновити попереднє оформлення ({restorable.length})</ActionButton>}
+      </div>
+      <div className="ops-table-wrap">
+        <table className="ops-table" aria-label={`Історія змін №${job.id}`}>
+          <thead><tr><th>Акаунт</th><th>Дата операції</th><th>Попередній BIO</th><th>Новий BIO</th><th>Змінені поля</th><th>Стан</th><th>Дія</th></tr></thead>
+          <tbody>{job.rows.map(row => <tr key={row.item_id}>
+            <td>{row.name ?? `#${row.account_id}`}</td>
+            <td className="pe-muted">{dateLabel(job.finished_at ?? job.updated_at)}</td>
+            <td className="pe-diff-cell">{row.changes.about ? <Value value={row.changes.about.before} /> : <span className="pe-muted">—</span>}</td>
+            <td className="pe-diff-cell">{row.changes.about ? <Value value={row.changes.about.after} /> : <span className="pe-muted">—</span>}</td>
+            <td><div className="ops-row">{Object.keys(row.changes).map(field => <Badge key={field}>{fieldNames[field]}</Badge>)}</div></td>
+            <td><Badge tone={row.status === 'done' ? 'ok' : row.status === 'failed' ? 'danger' : undefined}>{statusText(row)}</Badge>
+              {row.reason && row.reason !== 'no_changes' && <div className="pe-muted">{reasonLabels[row.reason] ?? commonReasons[row.reason] ?? row.reason}</div>}</td>
+            <td>{row.restorable ? <ActionButton type="button" className="ops-btn ops-btn-small" onClick={() => onRestore(job.id, [row.account_id])}>Відновити</ActionButton> : <span className="pe-muted">—</span>}</td>
+          </tr>)}</tbody>
+        </table>
+      </div>
+      {job.rows.some(row => row.changes.photo) && <p className="ops-help">Відновлення фото видаляє лише фото, додане цим оформленням (якщо воно ще є); попередні фото не видалялися.</p>}
+    </section>
+  })}</div>
 }
 
 export default function AccountProfileBulk({ apiUrl, onClose }) {
   const request = useMemo(() => opsRequest(apiUrl), [apiUrl])
+  const dialog = useRef(null)
   const directory = useAccountDirectory()
   const [accounts, setAccounts] = useState([])
-  const [limits, setLimits] = useState(null)
+  const [cache, setCache] = useState({})
   const [error, setError] = useState('')
-  const [selected, setSelected] = useDraftState('profileBulk.selection', [])
-  const [form, setForm, draft] = useDraftState('profileBulk.form', emptyForm)
-  const [jobId, setJobId] = useStoredState('profileBulk.job', null)
+  const [selected, setSelected] = useDraftState('profileEditor.selection', [])
+  const [form, setForm, draft] = useDraftState('profileEditor.form', emptyForm)
+  const [tab, setTab] = useStoredState('profileEditor.tab', 'accounts')
+  const [jobId, setJobId] = useStoredState('profileEditor.job', null)
+  const [jobSpec, setJobSpec] = useStoredState('profileEditor.jobSpec', null)
+  const [readJob, setReadJob] = useStoredState('profileEditor.readJob', null)
+  const [photoPreview, setPhotoPreview] = useState(null)
+  const [historyRevision, setHistoryRevision] = useState(0)
   const job = useJob(request, base, jobId)
+  const read = useJob(request, base, readJob)
+  useEffect(() => { dialog.current?.showModal() }, [])
   useEffect(() => {
     request('accounts').then(rows => setAccounts([...rows].sort(byName))).catch(failure => setError(failure.message))
-    request(`${base}/limits`).then(setLimits).catch(() => {})
   }, [request])
-  const names = useMemo(() => new Map(accounts.map(account => [account.id, account.name])), [accounts])
+  const cacheRevision = `${read.job?.counts?.done ?? 0}:${job.job?.status}:${job.job?.counts?.done ?? 0}`
+  useEffect(() => { request(`${base}/cache`).then(setCache).catch(() => {}) }, [request, cacheRevision])
+  const names = useMemo(() => new Map(accounts.map(account => [account.id, account])), [accounts])
+  const cachedById = useMemo(() => Object.fromEntries(Object.entries(cache).map(([key, value]) => [Number(key), value])), [cache])
   const spec = specFrom(form, selected)
-  const anyField = spec.change_about || spec.change_first_name || spec.change_last_name || spec.change_photo
-  const urlInvalid = Boolean(spec.channel_url && !urlPattern.test(spec.channel_url))
-  const ready = job.items.filter(item => item.status === 'ready').length
+  const specKey = JSON.stringify({ spec, selected: [...selected].sort((a, b) => a - b) })
+  const flags = fieldFlags(form)
+  const plans = selected.map(id => planAccount(form, id, cachedById[id]))
+  const anyChange = spec.change_about || spec.change_first_name || spec.change_last_name || spec.change_photo
+  const invalidUrl = Boolean((form.channel_url.trim() && spec.channel_url === null) || (form.mode === 'link_only' && form.old_url.trim() && !spec.old_url))
+  const previewReason = [[!selected.length, 'Виберіть акаунти.'], [invalidUrl, 'Виправте посилання.'],
+    [!anyChange, form.mode === 'link_only' ? 'Вкажіть старе й нове посилання.' : 'Введіть BIO, посилання, ім’я, прізвище або фото.']].find(([on]) => on)?.[1]
   const current = job.job
+  const stale = Boolean(current && current.module === 'profile' && jobSpec !== specKey)
+  const ready = current?.counts?.ready ?? 0
   const isRestore = current?.module === 'profile_restore'
-  const restorable = current?.module === 'profile' && job.items.some(item => item.data?.snapshot && item.data?.result && Object.keys(item.data.result).length)
-  const labels = limits?.labels ?? {}
-  const previewReason = [[!selected.length, 'Виберіть акаунти.'], [!anyField, 'Увімкніть зміну хоча б одного поля.'],
-    [urlInvalid, 'Виправте посилання на канал.'], [spec.change_photo && !spec.photo_id, 'Завантажте фото.'],
-    [spec.change_about && spec.mode === 'link_only' && !(spec.old_url && spec.channel_url), 'Вкажіть стару й нову адресу.']].find(([on]) => on)?.[1]
-  return <section className="account-dashboard" aria-label="Масове оформлення профілів">
-    <div className="account-bar"><h3>Оформити профілі</h3><SaveState state={draft.state} savedAt={draft.savedAt} />
-      <ActionButton type="button" onClick={onClose}>Закрити оформлення</ActionButton></div>
-    {error && <p role="alert">{error}</p>}
-    <Selection accounts={accounts} directory={directory} selected={selected} setSelected={setSelected} />
-    <Form apiUrl={apiUrl} request={request} form={form} setForm={setForm} selected={selected} names={names} limits={limits} />
-    <fieldset className="account-dashboard"><legend>3. Перегляд і застосування</legend>
-      <p className="account-muted">Перегляд читає актуальний профіль кожного акаунта з Telegram через його сесію (лише читання, по черзі). Зміни виконуються тільки кнопкою «Застосувати».</p>
-      <div className="account-bar">
-        <ActionButton type="button" disabled={Boolean(previewReason)} disabledReason={previewReason} onClick={async () => {
-          try {
-            const created = await request(`${base}/preview`, 'POST', { account_ids: selected, spec, request_key: requestKey() })
-            setJobId(created.id)
-          } catch (failure) { return failedAction(failure) }
-        }}>Переглянути зміни ({selected.length})</ActionButton>
-        <ActionButton type="button" className="account-accent" disabled={current?.status !== 'ready' || !ready}
-          disabledReason={current?.status === 'previewing' ? 'Перегляд ще виконується.' : 'Немає акаунтів зі змінами без помилок.'} onClick={async () => {
-            if (!window.confirm(`${isRestore ? 'Відновити' : 'Застосувати зміни до'} ${ready} акаунтів? Перед зміною кожен профіль буде перечитано; змінений після перегляду профіль пропускається.`)) return
-            try { await request(`${base}/jobs/${current.id}/apply`, 'POST', { confirm: true, request_key: requestKey() }); await job.reload() }
-            catch (failure) { return failedAction(failure) }
-          }}>{isRestore ? `Відновити ${ready} акаунтів` : `Застосувати до ${ready} акаунтів`}</ActionButton>
-        {restorable && <ActionButton type="button" disabled={!['completed', 'stopped'].includes(current.status)}
-          disabledReason="Дочекайтеся завершення застосування." onClick={async () => {
-            try { const created = await request(`${base}/jobs/${current.id}/restore`, 'POST', { confirm: true, request_key: requestKey() }); setJobId(created.id) }
-            catch (failure) { return failedAction(failure) }
-          }}>Відновити попередні значення</ActionButton>}
-        {isRestore && current.source_job_id && <ActionButton type="button" onClick={() => setJobId(current.source_job_id)}>До завдання №{current.source_job_id}</ActionButton>}
+  const applyReason = !current || current.status !== 'ready' ? (current?.status === 'previewing' ? 'Перевірка ще виконується.' : 'Спершу виконайте перевірку профілів.')
+    : !ready ? 'Немає акаунтів зі змінами без помилок.' : stale ? 'Оформлення змінено після перевірки — перевірте ще раз.' : null
+  const problems = plans.filter(plan => plan.problems.length).length
+
+  async function createPreview() {
+    try {
+      const created = await request(`${base}/preview`, 'POST', { account_ids: selected, spec, request_key: requestKey() })
+      setJobId(created.id); setJobSpec(specKey); setTab('review')
+    } catch (failure) { return failedAction(failure) }
+  }
+  async function restore(sourceId, accountIds) {
+    try {
+      const created = await request(`${base}/jobs/${sourceId}/restore`, 'POST', { confirm: true, request_key: requestKey(), ...(accountIds ? { account_ids: accountIds } : {}) })
+      setJobId(created.id); setJobSpec(null); setTab('review')
+    } catch (failure) { return failedAction(failure) }
+  }
+  async function control(action) {
+    try { await request(`${base}/jobs/${current.id}/${action}`, 'POST'); await job.reload() }
+    catch (failure) { return failedAction(failure) }
+  }
+  const tabs = [['accounts', '1. Акаунти', selected.length, 'accent'], ['design', '2. Оформлення'],
+    ['review', '3. Попередній перегляд', current?.status === 'ready' ? ready : null], ['history', '4. Історія змін']]
+  return <dialog ref={dialog} className="ops pe-dialog" aria-label="Оформлення профілів" onClose={onClose}>
+    <header className="pe-header">
+      <div className="pe-title">
+        <h2>Оформлення профілів · Вибрано {selected.length} акаунт{selected.length === 1 ? '' : 'ів'}</h2>
+        <SaveState state={draft.state} savedAt={draft.savedAt} />
       </div>
-      {isRestore && <p className="account-muted">Відновлення повертає лише поля, які досі мають значення з оформлення; пізніші правки не перезаписуються. Додане фото видаляється лише, якщо воно ще є.</p>}
-      <JobControls request={request} base={base} job={current} reload={job.reload} />
-      {job.error && <p role="alert">{job.error}</p>}
-      {job.items.some(item => item.status === 'needs_preview') && <p role="alert">Деякі профілі змінилися після перегляду — створіть повторний перегляд для них.</p>}
-      <PreviewTable items={job.items} labels={labels} />
-      <details><summary>Журнал завдання</summary><JobLog events={job.events} /></details>
-    </fieldset>
-  </section>
+      <button type="button" className="ops-btn pe-close" onClick={() => dialog.current.close()}>✕ Закрити</button>
+      <div className="pe-tabs"><Tabs label="Розділи оформлення" tabs={tabs} value={tab} onChange={setTab} /></div>
+    </header>
+    <div className="pe-body">
+      {error && <div className="ops-alert" data-tone="danger">{error}</div>}
+      {tab === 'accounts' && <AccountsTab accounts={accounts} directory={directory} cache={cachedById} selected={selected} setSelected={setSelected}
+        request={request} readJob={readJob} setReadJob={setReadJob} />}
+      {tab === 'design' && <Suspense fallback={<div className="ops-row"><Spinner /><span>Завантаження редактора…</span></div>}>
+        <ProfileDesign apiUrl={apiUrl} request={request} form={form} setForm={setForm} selected={selected} accounts={names}
+          cache={cachedById} photoPreview={photoPreview} setPhotoPreview={setPhotoPreview} /></Suspense>}
+      {tab === 'review' && <ReviewTab job={job} request={request} stale={stale} onPreview={createPreview} previewReason={previewReason} selectedCount={selected.length} />}
+      {tab === 'history' && <HistoryTab request={request} onRestore={restore} revision={`${historyRevision}:${current?.id}:${current?.status}`} />}
+    </div>
+    <footer className="pe-footer">
+      <div className="pe-footer-info">
+        {tab === 'accounts' && <span className="ops-help">Змінюються лише вибрані акаунти. Вибір не змінюється під час оновлення списку.</span>}
+        {tab === 'design' && (problems ? <span className="ops-error-text">Помилки перевірки: {problems} акаунт{problems === 1 ? '' : 'ів'}</span>
+          : <span className="ops-help">Зміни: {Object.entries(flags).filter(([, on]) => on).map(([field]) => fieldNames[field]).join(', ') || 'ще немає'}</span>)}
+        {tab === 'history' && <span className="ops-help">Відновлення повертає попередні значення лише там, де профіль не змінювали після оформлення. Інші фото не видаляються.</span>}
+        {tab === 'review' && current && <span className="ops-help">{isRestore ? 'Відновлення не перезаписує пізніших змін.' : 'Оновлюються лише вибрані поля вибраних акаунтів.'}</span>}
+      </div>
+      <div className="ops-row">
+        {tab === 'accounts' && <button type="button" className="ops-btn ops-btn-primary" disabled={!selected.length} onClick={() => setTab('design')}>Далі: оформлення →</button>}
+        {tab === 'design' && <ActionButton type="button" className="ops-btn ops-btn-primary" disabled={Boolean(previewReason)} disabledReason={previewReason} onClick={createPreview}>Перевірити й переглянути ({selected.length})</ActionButton>}
+        {tab === 'review' && current && ['running', 'previewing'].includes(current.status) && <ActionButton type="button" className="ops-btn" onClick={() => control('pause')}>Пауза</ActionButton>}
+        {tab === 'review' && current && ['paused', 'interrupted'].includes(current.status) && !current.active && <ActionButton type="button" className="ops-btn" onClick={() => control('resume')}>Продовжити</ActionButton>}
+        {tab === 'review' && current && !['completed', 'stopped', 'failed', 'ready'].includes(current.status) && <ActionButton type="button" className="ops-btn ops-btn-danger" onClick={() => control('stop')}>Зупинити</ActionButton>}
+        {tab === 'review' && current?.status !== 'completed' && <ActionButton type="button" className="ops-btn ops-btn-primary" disabled={Boolean(applyReason)} disabledReason={applyReason} onClick={async () => {
+          if (!window.confirm(`${isRestore ? 'Відновити' : 'Застосувати зміни до'} ${ready} акаунтів? Перед зміною кожен профіль буде перечитано; змінений після перегляду профіль пропускається.`)) return
+          try { await request(`${base}/jobs/${current.id}/apply`, 'POST', { confirm: true, request_key: requestKey() }); await job.reload() }
+          catch (failure) { return failedAction(failure) }
+        }}>{isRestore ? `Відновити ${ready} акаунтів` : `Застосувати до ${ready} акаунтів`}</ActionButton>}
+        {tab === 'review' && current?.status === 'completed' && <button type="button" className="ops-btn" onClick={() => { setHistoryRevision(value => value + 1); setTab('history') }}>Відкрити історію змін</button>}
+      </div>
+    </footer>
+  </dialog>
 }

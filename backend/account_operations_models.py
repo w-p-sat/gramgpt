@@ -63,7 +63,7 @@ class AccountOperationEvent(Base):
 
 
 class ProfileTemplate(Base):
-    """Шаблон опису «Про себе» для масового оформлення."""
+    """Шаблон оформлення профілю: опис, посилання, ім'я, прізвище, фото й режими."""
 
     __tablename__ = "account_profile_templates"
 
@@ -72,6 +72,40 @@ class ProfileTemplate(Base):
     about: Mapped[str] = mapped_column(String(400))
     channel_url: Mapped[str | None] = mapped_column(String(200))
     updated_at: Mapped[datetime] = mapped_column(DateTime)
+    first_name: Mapped[str | None] = mapped_column(String(200))
+    last_name: Mapped[str | None] = mapped_column(String(200))
+    photo_id: Mapped[str | None] = mapped_column(String(64))
+    mode: Mapped[str | None] = mapped_column(String(16))
+    link_append: Mapped[bool | None] = mapped_column(Boolean)
+
+
+class AccountProfileCache(Base):
+    """Останній прочитаний з Telegram профіль акаунта (для таблиці вибору й живого перегляду)."""
+
+    __tablename__ = "account_profile_cache"
+
+    account_id: Mapped[int] = mapped_column(ForeignKey("telegram_accounts.id", ondelete="CASCADE"), primary_key=True)
+    first_name: Mapped[str] = mapped_column(String(200), default="")
+    last_name: Mapped[str] = mapped_column(String(200), default="")
+    about: Mapped[str] = mapped_column(String(400), default="")
+    username: Mapped[str | None] = mapped_column(String(64))
+    premium: Mapped[bool] = mapped_column(Boolean, default=False)
+    photo_id: Mapped[int | None] = mapped_column(BigInteger)
+    read_at: Mapped[datetime] = mapped_column(DateTime)
+
+
+class MessageAuthorSource(Base):
+    """Перевірене акаунтом джерело «Авторів повідомлень» за публічним ім'ям (без учасників і текстів)."""
+
+    __tablename__ = "message_author_sources"
+
+    account_id: Mapped[int] = mapped_column(ForeignKey("telegram_accounts.id", ondelete="CASCADE"), primary_key=True)
+    source: Mapped[str] = mapped_column(String(64), primary_key=True)  # нормалізоване ім'я в нижньому регістрі
+    status: Mapped[str] = mapped_column(String(16))
+    chat_id: Mapped[int | None] = mapped_column(BigInteger)
+    title: Mapped[str | None] = mapped_column(String(256))
+    chat_type: Mapped[str | None] = mapped_column(String(16))
+    checked_at: Mapped[datetime] = mapped_column(DateTime)
 
 
 class MessageAuthorRecord(Base):
@@ -81,7 +115,7 @@ class MessageAuthorRecord(Base):
     """
 
     __tablename__ = "message_author_records"
-    __table_args__ = (Index("ix_message_author_records_author", "job_id", "author_id"),)
+    __table_args__ = (Index("ix_message_author_records_author_time", "job_id", "author_id", "sent_at"),)
 
     job_id: Mapped[int] = mapped_column(ForeignKey("account_operation_jobs.id", ondelete="CASCADE"),
                                         primary_key=True)

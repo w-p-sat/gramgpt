@@ -1,0 +1,55 @@
+/* Парсер → Автори повідомлень. Базові елементи — у opsTheme.css (.ops). */
+.ma-page { display: grid; gap: 16px; }
+.ma-page h3 { margin: 0; font-size: 16px; font-weight: 650; color: var(--ops-text); }
+
+.ma-account { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+  padding: 12px 14px; border: 1px solid var(--ops-border); border-radius: var(--ops-radius); background: var(--ops-input); }
+.ma-account-info { display: grid; gap: 6px; min-width: 0; }
+.ma-account-info strong { color: var(--ops-text); font-size: 15px; }
+
+.ma-toolbar { gap: 8px; }
+.ops textarea.ma-sources { min-height: 260px; height: 280px; font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+  font-size: 14px; line-height: 1.6; }
+.ma-counters { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; }
+.ma-invalid summary { cursor: pointer; color: var(--ops-danger); font-size: 13px; }
+.ma-invalid ul { margin: 8px 0 0; padding-left: 18px; color: var(--ops-muted); font-size: 13px; display: grid; gap: 4px; }
+
+.ma-check { display: grid; gap: 10px; padding: 12px; border: 1px solid var(--ops-border); border-radius: var(--ops-radius);
+  background: rgba(255, 255, 255, 0.015); }
+.ma-check-table { max-height: 360px; overflow: auto; }
+.ma-check-table table { table-layout: fixed; }
+.ma-check-table th:nth-child(1) { width: 22%; } .ma-check-table th:nth-child(2) { width: 16%; }
+.ma-check-table th:nth-child(3) { width: 28%; } .ma-check-table th:nth-child(4) { width: 34%; }
+.ma-check-table td { overflow-wrap: anywhere; }
+.ma-check-table .ops-badge { white-space: normal; line-height: 1.35; }
+.ops select.ma-permission { min-height: 36px; height: 36px; font-size: 13px; width: 100%; min-width: 0; }
+
+.ma-dates { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
+.ma-side { position: sticky; top: 12px; }
+.ma-switches { display: grid; gap: 4px; }
+.ma-summary { display: grid; grid-template-columns: 1fr auto; gap: 8px 12px; font-size: 14px; color: var(--ops-muted); margin-bottom: 14px; }
+.ma-summary strong { color: var(--ops-text); text-align: right; font-weight: 600; }
+
+.ma-progress { display: grid; gap: 6px; }
+.ma-warn { color: var(--ops-warn); }
+.ma-results-head { display: flex; justify-content: space-between; gap: 16px; flex-wrap: wrap; align-items: flex-end; }
+.ma-results-head .ops-stats { flex: 1 1 520px; }
+.ma-filters { display: grid; grid-template-columns: minmax(180px, 1fr) 180px; gap: 12px; align-items: end; }
+.ma-filter-switches { grid-column: 1 / -1; display: flex; flex-wrap: wrap; gap: 4px 20px; }
+.ma-link { background: none; border: 0; padding: 0; color: var(--ops-accent); cursor: pointer; font: inherit; text-decoration: underline dotted; }
+.ma-per-chat { margin: 0; padding-left: 18px; color: var(--ops-muted); font-size: 13px; display: grid; gap: 2px; }
+.ops select.ma-job-select { max-width: 560px; }
+.ops .ops-table th button { background: none; border: 0; color: inherit; font: inherit; cursor: pointer; padding: 0; text-align: left; }
+
+.ma-journal { list-style: none; margin: 0; padding: 0; display: grid; gap: 0; }
+.ma-journal li { display: grid; grid-template-columns: 170px minmax(0, 220px) 1fr; gap: 12px; padding: 10px 4px;
+  border-bottom: 1px solid var(--ops-border); font-size: 14px; color: var(--ops-text); }
+
+@media (max-width: 1100px) {
+  .ma-side { position: static; }
+}
+@media (max-width: 720px) {
+  .ma-counters { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .ma-dates, .ma-filters { grid-template-columns: minmax(0, 1fr); }
+  .ma-journal li { grid-template-columns: 1fr; gap: 2px; }
+}
