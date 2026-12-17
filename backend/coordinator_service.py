@@ -20,6 +20,7 @@ from telethon.errors import FloodWaitError, SlowModeWaitError, UnauthorizedError
 
 from account_antispam import antispam_blocked, record_publication_block
 from automation_control import account_restricted, automation_allowed, operation_restricted
+from account_operations import operation_running
 from models import (
     CoordinatorControl, CoordinatorDispatchLease, CoordinatorRestriction, CoordinatorRoleWorkHours,
     CoordinatorSchedule, CoordinatorTask, CoordinatorTaskActivity, PublicationPlan,
@@ -321,6 +322,7 @@ class AccountCoordinator:
                 TelegramAccount.enabled.is_(True),
                 TelegramAccount.status == "connected",
                 ~active_task,
+                ~operation_running(TelegramAccount.id),
                 ~account_restricted(TelegramAccount.id, now),
                 ~operation_restricted(CoordinatorTask.chat_id, CoordinatorTask.task_type, now),
                 or_(CoordinatorTask.task_type != "publication", ~antispam_blocked(TelegramAccount.id)),

@@ -33,6 +33,9 @@ import {
 const DashboardChart = lazy(() => import('./DashboardChart'))
 const GroupSearchPage = lazy(() => import('./GroupSearchPage'))
 const ChatMailingsPage = lazy(() => import('./ChatMailingsPage'))
+const MessageAuthorsPage = lazy(() => import('./MessageAuthorsPage'))
+const PrimingPage = lazy(() => import('./PrimingPage'))
+const AccountProfileBulk = lazy(() => import('./AccountProfileBulk'))
 
 const API_URL = import.meta.env.VITE_API_URL ?? 'http://127.0.0.1:8000'
 
@@ -46,6 +49,7 @@ const navigation = [
     { name: 'Channels & Chats', icon: Radio },
     { name: 'Neuro Commenting', icon: MessageSquare },
     { name: 'Parser', icon: Search },
+    { name: 'Priming', icon: Zap },
     { name: 'Campaigns', icon: Send },
     { name: 'Neuro Chatting', icon: MessageSquare },
     { name: 'Neurodialogs', icon: Users },
@@ -69,7 +73,7 @@ const pageLabels = {
   'Task Manager': 'Менеджер завдань', 'Activity Monitor': 'Моніторинг активності',
   'Neuro Chatting': 'AI-спілкування в чатах', Neurodialogs: 'AI-діалоги',
   'DM Mailings': 'Особисті розсилки', 'Mass Reactions': 'Масові реакції',
-  'Mass Looking': 'Масові перегляди', Settings: 'Налаштування',
+  'Mass Looking': 'Масові перегляди', Settings: 'Налаштування', Priming: 'Праймінг',
 }
 // Розділи без реалізації: показуються як «Недоступно» з поясненням і переходом до наявних функцій.
 const unavailablePages = {
@@ -82,6 +86,32 @@ const unavailablePages = {
   'Activity Monitor': { text: 'Окремий моніторинг активності ще не реалізовано. Стан акаунтів, черги й завдань показують головна сторінка та менеджер завдань.', related: [['Dashboard', 'Головна'], ['Task Manager', 'Менеджер завдань']] },
   Settings: { text: 'Загальних налаштувань поки немає: налаштування зберігаються в кожному модулі окремо.', related: [['Accounts', 'Акаунти'], ['Task Manager', 'Менеджер завдань']] },
 }
+const parserTabs = [['groups', 'Пошук груп'], ['authors', 'Автори повідомлень']]
+
+// Вкладки розділу «Парсер»: обидві лишаються змонтованими, тому пошук, фільтри й результати не губляться.
+function ParserTabs() {
+  const [tab, setTab] = useState(() => localStorage.getItem('gramgpt_parser_tab') === 'authors' ? 'authors' : 'groups')
+  const [opened, setOpened] = useState(() => new Set([tab]))
+  useEffect(() => { localStorage.setItem('gramgpt_parser_tab', tab) }, [tab])
+  return <>
+    <div role="tablist" aria-label="Розділи парсера" className="mb-4 flex flex-wrap gap-2">
+      {parserTabs.map(([key, label]) => <ActionButton key={key} type="button" role="tab" aria-selected={tab === key}
+        onClick={() => { setTab(key); setOpened(previous => new Set([...previous, key])) }}
+        className={`rounded-lg border px-3 py-1.5 text-sm ${tab === key ? 'border-[#a3ff12]/50 bg-[#a3ff12]/10 text-[#a3ff12]' : 'border-white/15 text-white hover:bg-white/10'}`}>{label}</ActionButton>)}
+    </div>
+    <div role="tabpanel" hidden={tab !== 'groups'} aria-label="Пошук груп">
+      <Suspense fallback={<p role="status" className="text-sm text-gray-400">Завантаження парсера…</p>}>
+        <GroupSearchPage apiUrl={API_URL} />
+      </Suspense>
+    </div>
+    {opened.has('authors') && <div role="tabpanel" hidden={tab !== 'authors'} aria-label="Автори повідомлень">
+      <Suspense fallback={<p role="status" className="text-sm text-gray-400">Завантаження авторів повідомлень…</p>}>
+        <MessageAuthorsPage apiUrl={API_URL} />
+      </Suspense>
+    </div>}
+  </>
+}
+
 const legacyActivityLabels = { group_added: 'Додано групу', success: 'Успішно', error: 'Помилка', draft: 'Чернетка' }
 
 function Sidebar({ active, setActive, mobileOpen, setMobileOpen }) {
@@ -796,6 +826,8 @@ function AccountsPage() {
   const [activityFilter, setActivityFilter] = useStoredState('accounts.activity', 'all')
   const [statusFilter, setStatusFilter] = useStoredState('accounts.antispam', 'all')
   const [folder, setFolder] = useStoredState('accounts.folder', 'all')
+  // Масове оформлення має власний вибір акаунтів і не змінює вибір таблиці нижче.
+  const [profilesOpen, setProfilesOpen] = useState(false)
   const [statusAccountId, setStatusAccountId] = useState(null)
   const directory = useAccountDirectory()
   const [bulkRole, setBulkRole] = useState('')
@@ -1155,6 +1187,10 @@ function AccountsPage() {
           </div>
 
           <div className="flex gap-2">
+            <ActionButton type="button" aria-expanded={profilesOpen} onClick={() => setProfilesOpen(!profilesOpen)}
+              className="flex items-center gap-2 rounded-xl border border-white/[0.08] px-4 py-2.5 text-xs text-gray-300 hover:bg-white/[0.04]">
+              Оформити профілі
+            </ActionButton>
             <ActionButton
               onClick={async () => {
                 if (!await loadAccounts()) return failedAction('Не вдалося оновити список акаунтів.')
@@ -1182,6 +1218,10 @@ function AccountsPage() {
             <AlertCircle size={16} /> {error}
           </div>
         )}
+
+        {profilesOpen && <div className="mt-5"><Suspense fallback={<p role="status" className="text-xs text-gray-400">Завантаження оформлення…</p>}>
+          <AccountProfileBulk apiUrl={API_URL} onClose={() => setProfilesOpen(false)} />
+        </Suspense></div>}
 
         <div className="mt-5 space-y-3 rounded-xl border border-white/[0.07] p-3">
           <FolderTabs directory={directory} folder={folder} setFolder={value => { setFolder(value); setSelectedIds([]) }} />
@@ -5649,7 +5689,8 @@ export default function App() {
               <h1 className={active === 'Campaigns' ? 'text-xl font-bold tracking-tight text-sky-200' : 'mt-2 text-2xl font-bold tracking-tight text-white lg:text-3xl'}>{active === 'Parser' ? 'Парсер Telegram-груп' : pageLabels[active] ?? active}</h1>
               <p className="mt-2 text-xs text-gray-400">{active === 'Campaigns'
                 ? 'Плануйте публікації вакансій у погоджених групах.'
-                : active === 'Parser' ? 'Пошук публічних груп і перевірка прав звичайних учасників.'
+                : active === 'Parser' ? 'Пошук публічних груп, перевірка прав звичайних учасників і статистика авторів повідомлень.'
+                : active === 'Priming' ? 'Перевірка службового запису про таймер автовидалення між двома власними акаунтами. Типово — симуляція без мережі.'
                   : 'Керуйте робочим простором Telegram в одному місці.'}</p>
             </div>
             <div className="flex items-center gap-2 rounded-xl border border-white/[0.07] bg-[#111512] px-3 py-2 text-[11px] text-gray-400">
@@ -5668,8 +5709,10 @@ export default function App() {
             <NeuroCommentingPage setActive={setActive} focusedSource={focusedNeuroSource}
               clearFocus={() => setFocusedNeuroSource(null)} />
           ) : active === 'Parser' ? (
-            <Suspense fallback={<p role="status" className="text-sm text-gray-400">Завантаження парсера…</p>}>
-              <GroupSearchPage apiUrl={API_URL} />
+            <ParserTabs />
+          ) : active === 'Priming' ? (
+            <Suspense fallback={<p role="status" className="text-sm text-gray-400">Завантаження праймінгу…</p>}>
+              <PrimingPage apiUrl={API_URL} />
             </Suspense>
           ) : active === 'Campaigns' ? (
             <Suspense fallback={<p role="status" className="text-sm text-gray-400">Завантаження розсилок…</p>}>

@@ -1,0 +1,95 @@
+"""Таблиці операторських операцій з акаунтами: масове оформлення профілів, автори повідомлень, праймінг.
+
+Завдання, елементи й журнал зберігаються в SQLite, тому прогрес, пауза, зупинка й результати переживають
+оновлення сторінки та перезапуск. Тексти повідомлень, телефони й секрети сюди не записуються.
+"""
+from datetime import datetime
+
+from sqlalchemy import JSON, BigInteger, Boolean, DateTime, ForeignKey, Index, Integer, String, UniqueConstraint
+from sqlalchemy.orm import Mapped, mapped_column
+
+from database import Base
+
+
+class AccountOperationJob(Base):
+    __tablename__ = "account_operation_jobs"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    # profile | profile_restore | authors | priming
+    module: Mapped[str] = mapped_column(String(24), index=True)
+    # previewing | ready | running | paused | stopping | stopped | completed | failed | interrupted
+    status: Mapped[str] = mapped_column(String(16), index=True)
+    title: Mapped[str] = mapped_column(String(200), default="")
+    payload: Mapped[dict] = mapped_column(JSON, default=dict)
+    summary: Mapped[dict] = mapped_column(JSON, default=dict)
+    # Ключ запиту від інтерфейсу: подвійний клік або повтор після збою не створює друге завдання.
+    request_key: Mapped[str | None] = mapped_column(String(64), unique=True)
+    source_job_id: Mapped[int | None] = mapped_column(ForeignKey("account_operation_jobs.id"))
+    reason: Mapped[str | None] = mapped_column(String(64))
+    created_at: Mapped[datetime] = mapped_column(DateTime)
+    updated_at: Mapped[datetime] = mapped_column(DateTime)
+    started_at: Mapped[datetime | None] = mapped_column(DateTime)
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime)
+
+
+class AccountOperationItem(Base):
+    __tablename__ = "account_operation_items"
+    __table_args__ = (
+        UniqueConstraint("job_id", "key", name="uq_account_operation_item_key"),
+        Index("ix_account_operation_items_account_status", "account_id", "status"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    job_id: Mapped[int] = mapped_column(ForeignKey("account_operation_jobs.id", ondelete="CASCADE"), index=True)
+    position: Mapped[int] = mapped_column(Integer)
+    key: Mapped[str] = mapped_column(String(64))
+    account_id: Mapped[int | None] = mapped_column(Integer)
+    # pending | running | done | failed | skipped | needs_preview | conflict | restore_required | needs_reconcile
+    status: Mapped[str] = mapped_column(String(20))
+    reason: Mapped[str | None] = mapped_column(String(64))
+    data: Mapped[dict] = mapped_column(JSON, default=dict)
+    updated_at: Mapped[datetime] = mapped_column(DateTime)
+
+
+class AccountOperationEvent(Base):
+    __tablename__ = "account_operation_events"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    job_id: Mapped[int] = mapped_column(ForeignKey("account_operation_jobs.id", ondelete="CASCADE"), index=True)
+    item_id: Mapped[int | None] = mapped_column(Integer)
+    at: Mapped[datetime] = mapped_column(DateTime)
+    kind: Mapped[str] = mapped_column(String(40))
+    detail: Mapped[dict] = mapped_column(JSON, default=dict)
+
+
+class ProfileTemplate(Base):
+    """Шаблон опису «Про себе» для масового оформлення."""
+
+    __tablename__ = "account_profile_templates"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    name: Mapped[str] = mapped_column(String(100), unique=True)
+    about: Mapped[str] = mapped_column(String(400))
+    channel_url: Mapped[str | None] = mapped_column(String(200))
+    updated_at: Mapped[datetime] = mapped_column(DateTime)
+
+
+class MessageAuthorRecord(Base):
+    """Метадані одного повідомлення для режиму «Автори повідомлень». Тексту й телефонів немає.
+
+    Ключ (job_id, chat_id, message_id): повторне читання тієї самої сторінки не подвоює лічильники.
+    """
+
+    __tablename__ = "message_author_records"
+    __table_args__ = (Index("ix_message_author_records_author", "job_id", "author_id"),)
+
+    job_id: Mapped[int] = mapped_column(ForeignKey("account_operation_jobs.id", ondelete="CASCADE"),
+                                        primary_key=True)
+    chat_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    message_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    author_id: Mapped[int] = mapped_column(BigInteger)
+    author_kind: Mapped[str] = mapped_column(String(8))  # user | bot
+    username: Mapped[str | None] = mapped_column(String(64))
+    # True/False — підтверджено списком адміністраторів, None — статус невідомий.
+    is_admin: Mapped[bool | None] = mapped_column(Boolean)
+    sent_at: Mapped[datetime] = mapped_column(DateTime)

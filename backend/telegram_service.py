@@ -394,6 +394,95 @@ async def read_parser_page(
         await client.disconnect()
 
 
+@dataclass(frozen=True)
+class ParserAuthorMessage:
+    """Окрема проєкція для режиму «Автори повідомлень»: лише метадані, без тексту й телефонів.
+
+    author_kind: user | bot | channel (публікація від імені каналу) | anonymous (анонімний адміністратор)
+    | service (службова подія) | deleted (видалений акаунт). Автор — лише відправник повідомлення:
+    згадки, підпис пересланого повідомлення й цитований користувач автором не є.
+    """
+    chat_id: int
+    message_id: int
+    date: datetime
+    author_id: int | None
+    author_kind: str
+    username: str | None
+
+
+def message_author(chat_id: int, message) -> ParserAuthorMessage:
+    if getattr(message, "action", None) is not None:
+        return ParserAuthorMessage(chat_id, message.id, message.date, None, "service", None)
+    peer = getattr(message, "from_id", None)
+    kind = type(peer).__name__
+    if kind == "PeerChannel":
+        # Від імені каналу або групи (анонімний адміністратор пише від імені самої групи).
+        own_chat = get_peer_id(peer) == chat_id
+        return ParserAuthorMessage(chat_id, message.id, message.date, None, "anonymous" if own_chat else "channel", None)
+    if kind != "PeerUser":
+        return ParserAuthorMessage(chat_id, message.id, message.date, None, "anonymous", None)
+    sender = getattr(message, "sender", None)
+    if isinstance(sender, User) and sender.deleted:
+        return ParserAuthorMessage(chat_id, message.id, message.date, None, "deleted", None)
+    username = None
+    if isinstance(sender, User):
+        username = sender.username or next((item.username for item in (getattr(sender, "usernames", None) or ())
+                                            if getattr(item, "active", False)), None)
+    bot = isinstance(sender, User) and bool(sender.bot)
+    return ParserAuthorMessage(chat_id, message.id, message.date, peer.user_id, "bot" if bot else "user", username)
+
+
+@guarded_telegram_read
+async def read_parser_authors_page(
+    phone: str, chat_id: int, cursor: int, limit: int, *, before: datetime,
+) -> list[ParserAuthorMessage]:
+    """Сторінка метаданих авторів: та сама пагінація й межа 50 повідомлень, що в read_parser_page."""
+    if not 1 <= limit <= 50 or cursor < 0:
+        raise ValueError("Invalid history page")
+    await close_parser_client(phone)  # one connection per session at a time
+    client = parser_client(TelegramClient(
+        str(get_session_path(phone)), TELEGRAM_API_ID, TELEGRAM_API_HASH,
+        receive_updates=False, flood_sleep_threshold=0, request_retries=0,
+    ))
+    try:
+        await client.connect()
+        if not await client.is_user_authorized():
+            raise DialogSyncError("unauthorized")
+        entity = await client.get_entity(chat_id)
+        if not isinstance(entity, (Channel, Chat)) or get_peer_id(entity) != chat_id:
+            raise ValueError("Unexpected history source")
+        options = {"offset_id": cursor} if cursor else {"offset_date": before}
+        return [message_author(chat_id, message)
+                async for message in client.iter_messages(entity, limit=limit, **options)]
+    finally:
+        await client.disconnect()
+
+
+@guarded_telegram_read
+async def read_chat_admin_ids(phone: str, chat_id: int) -> set[int] | None:
+    """ID адміністраторів групи для фільтра. Учасників не вивантажує; None — статус невідомий."""
+    from telethon.tl.types import ChannelParticipantsAdmins
+    client = TelegramClient(
+        str(get_session_path(phone)), TELEGRAM_API_ID, TELEGRAM_API_HASH,
+        receive_updates=False, flood_sleep_threshold=0, request_retries=0,
+    )
+    try:
+        await client.connect()
+        if not await client.is_user_authorized():
+            raise DialogSyncError("unauthorized")
+        entity = await client.get_entity(chat_id)
+        if not isinstance(entity, Channel) or get_peer_id(entity) != chat_id:
+            return None  # для звичайної групи фільтр адміністраторів вивантажив би всіх учасників
+        try:
+            return {user.id async for user in client.iter_participants(entity, filter=ChannelParticipantsAdmins)}
+        except FloodWaitError:
+            raise
+        except Exception:  # noqa: BLE001 — без прав на перелік адміністраторів статус лишається невідомим
+            return None
+    finally:
+        await client.disconnect()
+
+
 def rights_loss_reason(entity, dialog):
     """Відрізняє заборону для всієї групи від обмеження конкретного акаунта."""
     if dialog.chat_type == "channel":

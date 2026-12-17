@@ -9,6 +9,9 @@ import { accountRequest, dateTime, useAccountDirectory } from './accountStatus'
 import { AccountStatusBadge } from './AccountStatusBadge'
 import { dateLabel, json, route, useData } from './mailingData'
 import { Hours } from './MailingControls'
+import { lazy, Suspense } from 'react'
+
+const AccountProfileBulk = lazy(() => import('./AccountProfileBulk'))
 
 const cards = [
   ['all', 'Усього акаунтів'], ['connected', 'Підключені'], ['running', 'У роботі'],
@@ -136,6 +139,8 @@ export default function AccountDashboard({ apiUrl, navigate }) {
   const [order, setOrder] = useState({ key: 'name', direction: 1 })
   const [page, setPage] = useState(0)
   const [selected, setSelected] = useState(null)
+  // Масове оформлення має власний вибір акаунтів; selected лишається для деталей одного акаунта.
+  const [profilesOpen, setProfilesOpen] = useState(false)
   const request = useCallback(async (path, options) => {
     const response = await fetch(`${apiUrl}/api/${path}`, options)
     if (!response.ok) {
@@ -169,7 +174,11 @@ export default function AccountDashboard({ apiUrl, navigate }) {
         disabledReason={checking ? 'Перевірка вже виконується.' : 'Акаунтів немає.'} onClick={async () => {
           if (!window.confirm(`Перевірити антиспам-статус усіх акаунтів (${directory.total}) через офіційний @SpamBot?\n\nКожен акаунт надішле боту /start і прочитає відповідь. Між акаунтами пауза 4 с, апеляції не надсилаються. Акаунти з FloodWait або без підключення буде пропущено з причиною.`)) return
           await accountRequest('account-status/check', 'POST', { all: true })
-        }}>Оновити статуси</ActionButton></div>
+        }}>Оновити статуси</ActionButton>
+      <ActionButton type="button" aria-expanded={profilesOpen} onClick={() => setProfilesOpen(!profilesOpen)}>Оформити профілі</ActionButton></div>
+    {profilesOpen && <Suspense fallback={<p role="status">Завантаження оформлення…</p>}>
+      <AccountProfileBulk apiUrl={apiUrl} onClose={() => setProfilesOpen(false)} />
+    </Suspense>}
     {directory.job && <p className="account-muted" role="status">
       {checking ? `Перевірка через @SpamBot: ${directory.job.done} із ${directory.job.total}`
         : `Остання перевірка через @SpamBot: ${directory.job.done} із ${directory.job.total}${directory.job.finished_at ? ` · завершено ${dateTime(directory.job.finished_at)}` : ''}`}

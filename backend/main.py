@@ -45,6 +45,10 @@ from mailing_api import mailing_router
 from account_antispam import account_status_router
 from account_dashboard import account_dashboard_router, account_rows
 from account_folders import account_folders_router
+from account_operations import OperationRunner, recover_operations
+from account_profiles import account_profiles_router
+from message_authors import message_authors_router
+from priming import priming_router
 from parser_service import ParserService
 from classification_service import classify_and_store, message_text_hash
 from chat_sync_service import (
@@ -103,6 +107,8 @@ async def lifespan(app: FastAPI):
         await initialize_candidates(db)
         await discovery.recover(db)
     await account_status_api.startup(AsyncSessionLocal)
+    # Перервані операції не відновлюються автоматично: їх звіряє та продовжує оператор.
+    await recover_operations(AsyncSessionLocal)
     control = QueueControl(ClassificationQueue(allowed_chat_ids=(), sessions=AsyncSessionLocal))
     parsers = ParserService(account_coordinator)
     app.state.classification_queue = control
@@ -215,6 +221,7 @@ async def lifespan(app: FastAPI):
         channel_monitor.enqueue_classification = None
         set_gemini_usage_tracker(None)
         await account_status_api.shutdown()
+        await operations_runner.close()
         try:
             await close_parser_clients()
             await usage.close()
@@ -277,6 +284,11 @@ app.include_router(account_dashboard_router(get_db, monitor=channel_monitor))
 account_status_api = account_status_router(get_db)
 app.include_router(account_status_api)
 app.include_router(account_folders_router(get_db))
+# Фабрика сесій шукається під час виклику: тести підміняють main.AsyncSessionLocal тимчасовою SQLite.
+operations_runner = OperationRunner(lambda: AsyncSessionLocal())
+app.include_router(account_profiles_router(get_db, operations_runner))
+app.include_router(message_authors_router(get_db, operations_runner))
+app.include_router(priming_router(get_db, operations_runner))
 app.include_router(publication_templates_router(get_db))
 app.include_router(publication_drafts_router(get_db))
 app.include_router(publication_sources_router(get_db))

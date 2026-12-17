@@ -1931,8 +1931,15 @@ async def exercise_restart_copy(page, base, fixture):
     current = [item["valid_until"] for item in options["library_materials"]
                if item.get("verified_at") and item.get("valid_until") and item["valid_until"] >= date.today().isoformat()]
     if len(current) < 6:
-        await page.contains("Підтвердьте актуальність матеріалів на дату публікації")
+        # Перелік бракуючого вимагає підтвердження, лише коли жоден увімкнений матеріал не актуальний
+        # на дату публікації (без дати — на сьогодні), як у ChatMailingsPage.
         await page.contains(f"Актуальні матеріали: {len(current)} із 6 увімкнених")
+        day = (options.get("scheduled_at") or date.today().isoformat())[:10]
+        current_on_day = [item for item in options["library_materials"] if item.get("enabled", True)
+                          and item.get("verified_at") and item.get("valid_until") and item["valid_until"] >= day]
+        stale_notice = await page.evaluate(
+            "document.body.innerText.includes('Підтвердьте актуальність матеріалів на дату публікації')")
+        assert stale_notice == (not current_on_day), (len(current), day, len(current_on_day), stale_notice)
         until = (date.today() + timedelta(days=30)).isoformat()
         await page.fill("Актуально до (для всіх увімкнених)", until)
         await page.click("Підтвердити актуальність усіх")
@@ -2345,14 +2352,15 @@ async def run(dist, fixture):
         restart_copy = "--restart-copy" in sys.argv
         action_feedback = "--action-feedback" in sys.argv or "--ui-audit" in sys.argv
         group_search = "--group-search" in sys.argv
-        if target_presets or parser_copy or action_feedback or group_search or {"--candidate-verification", "--bot-export"}.intersection(sys.argv):
+        operations = "--account-operations" in sys.argv
+        if target_presets or parser_copy or action_feedback or group_search or operations or {"--candidate-verification", "--bot-export"}.intersection(sys.argv):
             from parser_web_api import router as web_router
             web = fixture.db_path.with_name("web_search.db")
             catalog = fixture.db_path.with_name("source_catalog.db")
             original_routes = main.app.router.routes[:]
             main.app.include_router(web_router(web, fixture.sessions,
                                                dispatch_ready=lambda: main.account_coordinator.dispatch_running))
-            if target_presets or parser_copy or action_feedback or group_search:
+            if target_presets or parser_copy or action_feedback or group_search or operations:
                 from group_discovery_api import group_discovery_router
                 from parser_source_api import router as source_router
                 from unittest.mock import patch
@@ -2487,6 +2495,9 @@ async def run(dist, fixture):
                             await exercise_mailing_language(page, base, fixture, client)
                         elif "--mailing-stats" in sys.argv:
                             await exercise_mailing_stats(page, base, fixture, client)
+                        elif operations:
+                            from browser_operations_smoke import exercise_account_operations
+                            await exercise_account_operations(page, base, fixture, CHAT)
                         elif "--account-dashboard" in sys.argv:
                             await exercise_account_dashboard(page, base, fixture)
                         elif "--action-feedback" in sys.argv:
