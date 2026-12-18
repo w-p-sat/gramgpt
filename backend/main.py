@@ -51,6 +51,9 @@ from message_authors import message_authors_router
 from priming import priming_router
 from priming_batch import priming_batch_router
 from account_profile_sync import profile_sync_router
+import messenger_models  # noqa: F401 — таблиці модуля «Повідомлення» для init_db
+from messenger_api import messenger_router
+from runtime_version import runtime_status
 from parser_service import ParserService
 from classification_service import classify_and_store, message_text_hash
 from chat_sync_service import (
@@ -211,6 +214,8 @@ async def lifespan(app: FastAPI):
                     await account_coordinator.start_background_worker("coordinator")
                 except CoordinatorAlreadyRunning:
                     delayed_start = asyncio.create_task(start_after_stale_lease())
+            # «Повідомлення»: фоновий цикл лише перевіряє налаштування; автосинхронізація типово вимкнена.
+            messenger_api.sync.start_worker()
             try:
                 async with parser_health_worker(AsyncSessionLocal, account_coordinator, autostart_allowed,
                                                 PARSER_WEB_DB), publication_check_worker(AsyncSessionLocal), \
@@ -220,6 +225,7 @@ async def lifespan(app: FastAPI):
                 if delayed_start is not None:
                     delayed_start.cancel()
     finally:
+        await messenger_api.sync.stop_worker()
         channel_monitor.enqueue_classification = None
         set_gemini_usage_tracker(None)
         await account_status_api.shutdown()
@@ -293,6 +299,9 @@ app.include_router(message_authors_router(get_db, operations_runner))
 app.include_router(priming_router(get_db, operations_runner))
 app.include_router(priming_batch_router(get_db, operations_runner))
 app.include_router(profile_sync_router(lambda: AsyncSessionLocal()))
+# Фабрика сесій шукається під час виклику: тести підміняють main.AsyncSessionLocal тимчасовою SQLite.
+messenger_api = messenger_router(lambda: AsyncSessionLocal())
+app.include_router(messenger_api)
 app.include_router(publication_templates_router(get_db))
 app.include_router(publication_drafts_router(get_db))
 app.include_router(publication_sources_router(get_db))
@@ -336,7 +345,8 @@ async def root():
 
 @app.get("/api/health")
 async def health():
-    return {"status": "healthy"}
+    # code_stale: процес сервера виконує старіший код, ніж у робочій теці (потрібен перезапуск GramGPT).
+    return {"status": "healthy", **runtime_status()}
 
 
 def report_timezone(zone_name: str) -> ZoneInfo:
