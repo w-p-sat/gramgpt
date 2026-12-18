@@ -26,7 +26,7 @@ import {
   Activity, ArrowUpRight,
   ArrowDownRight, MessageSquare, Zap,
   Globe, Clock, Menu, X, ShieldCheck,
-  Server, Target, RefreshCw, Trash2, Eye, Heart,
+  Server, Target, RefreshCw, Trash2, Eye, Heart, MessagesSquare,
   Smartphone, AlertCircle
 } from 'lucide-react'
 
@@ -36,6 +36,7 @@ const ChatMailingsPage = lazy(() => import('./ChatMailingsPage'))
 const MessageAuthorsPage = lazy(() => import('./MessageAuthorsPage'))
 const PrimingPage = lazy(() => import('./PrimingPage'))
 const SettingsPage = lazy(() => import('./SettingsPage'))
+const MessengerPage = lazy(() => import('./MessengerPage'))
 const AccountProfileBulk = lazy(() => import('./AccountProfileBulk'))
 
 const API_URL = import.meta.env.VITE_API_URL ?? 'http://127.0.0.1:8000'
@@ -47,6 +48,7 @@ const navigation = [
   ]},
   { title: 'РОБОТА З TELEGRAM', items: [
     { name: 'Accounts', icon: Users },
+    { name: 'Messages', icon: MessagesSquare },
     { name: 'Channels & Chats', icon: Radio },
     { name: 'Neuro Commenting', icon: MessageSquare },
     { name: 'Parser', icon: Search },
@@ -74,7 +76,7 @@ const pageLabels = {
   'Task Manager': 'Менеджер завдань', 'Activity Monitor': 'Моніторинг активності',
   'Neuro Chatting': 'AI-спілкування в чатах', Neurodialogs: 'AI-діалоги',
   'DM Mailings': 'Особисті розсилки', 'Mass Reactions': 'Масові реакції',
-  'Mass Looking': 'Масові перегляди', Settings: 'Налаштування', Priming: 'Праймінг',
+  'Mass Looking': 'Масові перегляди', Settings: 'Налаштування', Priming: 'Праймінг', Messages: 'Повідомлення',
 }
 // Розділи без реалізації: показуються як «Недоступно» з поясненням і переходом до наявних функцій.
 const unavailablePages = {
@@ -5625,6 +5627,17 @@ export default function App() {
   const [apiData, setApiData] = useState(null)
   const [apiStatus, setApiStatus] = useState(false)
   const [loading, setLoading] = useState(true)
+  const [codeStale, setCodeStale] = useState(false)
+
+  // Сервер Python не перезавантажує змінений код сам: попередження, доки GramGPT не перезапущено.
+  useEffect(() => {
+    const run = { live: true }
+    const check = () => fetch(`${API_URL}/api/health`).then(response => response.json())
+      .then(data => { if (run.live) setCodeStale(Boolean(data?.code_stale)) }, () => {})
+    check()
+    const timer = setInterval(check, 60000)
+    return () => { run.live = false; clearInterval(timer) }
+  }, [])
 
   useEffect(() => {
     const controller = new AbortController()
@@ -5677,13 +5690,17 @@ export default function App() {
               <span className={`h-1.5 w-1.5 rounded-full ${apiStatus ? 'bg-[#a3ff12]' : 'bg-red-400'}`}/>
               {apiStatus ? 'API ПІДКЛЮЧЕНО' : 'API НЕДОСТУПНИЙ'}
             </div>
+            {codeStale && <div role="alert" title="Сервер виконує старіший код, ніж у робочій теці. Перезапустіть GramGPT: scripts/stop.ps1, потім scripts/start.ps1."
+              className="hidden items-center gap-2 rounded-full border border-amber-300/30 bg-amber-300/[0.08] px-3 py-2 text-[10px] text-amber-200 sm:flex">
+              <span className="h-1.5 w-1.5 rounded-full bg-amber-300"/>СЕРВЕР ЗАСТАРІВ — ПЕРЕЗАПУСТІТЬ
+            </div>}
             <NotificationBell/>
             <div className="hidden h-8 w-8 items-center justify-center rounded-full bg-[#a3ff12]/15 text-xs font-bold text-[#a3ff12] sm:flex">G</div>
           </div>
         </header>
 
-        <main className="mx-auto max-w-[1600px] p-5 lg:p-8">
-          <div className={`flex flex-wrap items-end justify-between gap-4 ${active === 'Campaigns' ? 'mx-auto mb-4 max-w-[76rem]' : 'mb-7'}`}>
+        <main className={active === 'Messages' ? 'px-3 py-5 lg:px-4 lg:py-6' : 'mx-auto max-w-[1600px] p-5 lg:p-8'}>
+          {active !== 'Messages' && <div className={`flex flex-wrap items-end justify-between gap-4 ${active === 'Campaigns' ? 'mx-auto mb-4 max-w-[76rem]' : 'mb-7'}`}>
             <div>
               {active !== 'Campaigns' && active !== 'Parser' && <div className="text-xs text-gray-500">Ваш робочий простір</div>}
               <h1 className={active === 'Campaigns' ? 'text-xl font-bold tracking-tight text-sky-200' : 'mt-2 text-2xl font-bold tracking-tight text-white lg:text-3xl'}>{active === 'Parser' ? 'Парсер Telegram-груп' : pageLabels[active] ?? active}</h1>
@@ -5697,7 +5714,7 @@ export default function App() {
               <Activity size={14} className="text-[#a3ff12]"/>
               {loading ? 'Підключення…' : apiStatus ? 'Система працює' : 'Помилка з’єднання з API'}
             </div>
-          </div>
+          </div>}
 
           {active === 'Dashboard' ? (
             <Dashboard apiData={apiData} apiStatus={apiStatus} setActive={setActive}/>
@@ -5713,6 +5730,10 @@ export default function App() {
           ) : active === 'Priming' ? (
             <Suspense fallback={<p role="status" className="text-sm text-gray-400">Завантаження праймінгу…</p>}>
               <PrimingPage apiUrl={API_URL} />
+            </Suspense>
+          ) : active === 'Messages' ? (
+            <Suspense fallback={<p role="status" className="text-sm text-gray-400">Завантаження повідомлень…</p>}>
+              <MessengerPage apiUrl={API_URL} openAccounts={() => setActive('Accounts')} />
             </Suspense>
           ) : active === 'Settings' ? (
             <Suspense fallback={<p role="status" className="text-sm text-gray-400">Завантаження налаштувань…</p>}>

@@ -245,6 +245,9 @@ class Synchronization(MessengerCase):
                                          params={"limit": 200, "before": sort_key})).json()
         self.assertEqual(len(earlier["rows"]), 70)
         self.assertEqual(earlier["rows"][0]["text"], "Повідомлення 1")
+        jump = (await self.client.get(f"/api/messenger/dialogs/{marta}/messages",
+                                      params={"after": earlier["rows"][10]["sort_key"]})).json()
+        self.assertEqual((len(jump["rows"]), jump["has_more"], jump["rows"][0]["text"]), (110, True, "Повідомлення 11"))
         detail = (await self.client.get(f"/api/messenger/dialogs/{marta}")).json()
         self.assertTrue(detail["history_complete"])
         self.assertTrue(detail["first_message_at"].startswith("2026-12-18T09:01"))
@@ -368,6 +371,9 @@ class DialogActions(MessengerCase):
 
     async def test_telegram_actions_and_local_flags(self):
         self.assertEqual((await self.dialogs(tab="unread"))["total"], 3)
+        counts = (await self.client.get("/api/messenger/dialogs/counts")).json()
+        self.assertEqual(counts, {"all": 4, "unread": 3, "unanswered": 2, "important": 0, "archive": 1, "drafts": 0})
+        self.assertEqual((await self.client.get("/api/messenger/dialogs/counts", params={"account_id": 2})).json()["all"], 1)
         read = (await self.act("read")).json()
         self.assertEqual((read["unread"], read["unread_mark"]), (0, False))
         self.assertIn(("read", "380000000001", 101, 2), self.fake.calls)

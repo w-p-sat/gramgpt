@@ -2343,7 +2343,7 @@ async def launch_chrome(profile, client):
 
 
 async def run(dist, fixture):
-    async with asyncio.timeout((2700 if os.environ.get("UI_AUDIT_ZOOMS") else 900) if "--ui-audit" in sys.argv else 600 if {"--restart-copy", "--priming"}.intersection(sys.argv) else 240):
+    async with asyncio.timeout((2700 if os.environ.get("UI_AUDIT_ZOOMS") else 900) if "--ui-audit" in sys.argv else 600 if {"--restart-copy", "--priming", "--messenger"}.intersection(sys.argv) else 240):
         base = "http://127.0.0.1:18783"
         if not any(base in asset.read_text(encoding="utf-8") for asset in (dist / "assets").glob("index-*.js")):
             raise RuntimeError(f"Build frontend with VITE_API_URL={base} for the isolated browser test")
@@ -2498,6 +2498,9 @@ async def run(dist, fixture):
                         elif "--priming-picker" in sys.argv:
                             from browser_priming_smoke import exercise_priming_picker
                             await exercise_priming_picker(page, base, fixture)
+                        elif "--messenger" in sys.argv:
+                            from browser_messenger_smoke import exercise_messenger
+                            await exercise_messenger(page, base, fixture, client)
                         elif "--priming" in sys.argv:
                             from browser_priming_smoke import exercise_priming
                             await exercise_priming(page, base, fixture)

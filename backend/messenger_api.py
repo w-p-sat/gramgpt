@@ -271,7 +271,7 @@ def message_view(message, dialog, replies):
         status = "read" if message.telegram_id and message.telegram_id <= (dialog.read_outbox_max_id or 0) else "sent"
     reply = replies.get(message.reply_to_id) if message.reply_to_id else None
     return {
-        "id": message.id, "telegram_id": message.telegram_id, "date": stamp(message.date),
+        "id": message.id, "telegram_id": message.telegram_id, "sort_key": message.sort_key, "date": stamp(message.date),
         "edit_date": stamp(message.edit_date), "out": message.out, "text": message.text,
         "reply_to": {"telegram_id": message.reply_to_id, "text": (reply.text or "")[:160] if reply else None,
                      "media_kind": reply.media_kind if reply else None, "out": reply.out if reply else None}
@@ -517,6 +517,22 @@ def messenger_router(sessions, adapter=None, assistant=None, media_dir=None, pau
         account_names = await names(db)
         return {"total": total, "rows": [dialog_view(row, account_names, tags.get(row.id, ())) for row in page]}
 
+    @router.get("/dialogs/counts")
+    async def dialog_counts(db: DB, account_id: int | None = None):
+        """Лічильники вкладок списку діалогів (за вибраним акаунтом або всіма)."""
+        def scoped(*conditions):
+            query = select(func.count()).select_from(MessengerDialog).where(*conditions)
+            return query.where(MessengerDialog.account_id == account_id) if account_id is not None else query
+        active = MessengerDialog.archived.is_(False)
+        return {
+            "all": await db.scalar(scoped(active)),
+            "unread": await db.scalar(scoped(active, unread_clause())),
+            "unanswered": await db.scalar(scoped(active, unanswered_clause())),
+            "important": await db.scalar(scoped(active, MessengerDialog.important.is_(True))),
+            "archive": await db.scalar(scoped(MessengerDialog.archived.is_(True))),
+            "drafts": await db.scalar(scoped(active, func.trim(MessengerDialog.draft_text) != "")),
+        }
+
     @router.get("/dialogs/{dialog_id}")
     async def dialog(dialog_id: int, db: DB):
         row = await required_dialog(db, dialog_id)
@@ -524,9 +540,10 @@ def messenger_router(sessions, adapter=None, assistant=None, media_dir=None, pau
         return dialog_view(row, await names(db), tags.get(row.id, ()), full=True)
 
     @router.get("/dialogs/{dialog_id}/messages")
-    async def messages(dialog_id: int, db: DB, before: int | None = None, limit: int = Query(50, ge=1, le=200),
-                       search: str = ""):
-        """Лише локальна база. before — sort_key найстаршого показаного повідомлення."""
+    async def messages(dialog_id: int, db: DB, before: int | None = None, after: int | None = None,
+                       limit: int = Query(50, ge=1, le=200), search: str = ""):
+        """Лише локальна база. before — sort_key найстаршого показаного повідомлення; after — показати все від
+        знайденого повідомлення до найновішого (перехід до результату пошуку, не більше 2000)."""
         dialog = await required_dialog(db, dialog_id)
         query = select(MessengerMessage).where(MessengerMessage.dialog_id == dialog_id)
         if search.strip():
@@ -535,10 +552,19 @@ def messenger_router(sessions, adapter=None, assistant=None, media_dir=None, pau
             replies = {}
             return {"rows": [message_view(row, dialog, replies) for row in rows[-200:]], "has_more": False,
                     "history_complete": dialog.history_complete, "matches": len(rows)}
-        if before is not None:
-            query = query.where(MessengerMessage.sort_key < before)
-        rows = list(await db.scalars(query.order_by(MessengerMessage.sort_key.desc()).limit(limit + 1)))
-        has_more = len(rows) > limit
+        if after is not None:
+            rows = list(await db.scalars(query.where(MessengerMessage.sort_key >= after).order_by(
+                MessengerMessage.sort_key).limit(2000)))
+            older = await db.scalar(select(func.count()).select_from(MessengerMessage).where(
+                MessengerMessage.dialog_id == dialog_id, MessengerMessage.sort_key < after))
+            rows.reverse()
+            limit = len(rows)
+            has_more = bool(older)
+        else:
+            if before is not None:
+                query = query.where(MessengerMessage.sort_key < before)
+            rows = list(await db.scalars(query.order_by(MessengerMessage.sort_key.desc()).limit(limit + 1)))
+            has_more = len(rows) > limit
         rows = list(reversed(rows[:limit]))
         reply_ids = {row.reply_to_id for row in rows if row.reply_to_id}
         replies = {row.telegram_id: row for row in await db.scalars(select(MessengerMessage).where(
