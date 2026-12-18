@@ -4,8 +4,8 @@ import { failedAction } from './buttonActions'
 import { Badge, Card, Check, Empty, Field, Spinner, Stat, Switch } from './OpsUi'
 import { ClockInput, HmsInput, Modal, ProfileSync } from './PrimingUi'
 import {
-  MAX_RECIPIENTS, RECIPIENT_ERRORS, WEEKDAYS, availabilityText, cleanConfig, gapSeconds, gapValid, humanDuration,
-  initials, normalizeUsername, parseRecipients, removeDuplicates, restrictionText, smartTime, zoneChoices,
+  MAX_RECIPIENTS, PRIMING_CONTRACT, RECIPIENT_ERRORS, STALE_SERVER, WEEKDAYS, availabilityText, gapSeconds, gapValid, humanDuration,
+  initials, launchConfig, normalizeUsername, parseRecipients, removeDuplicates, restrictionText, smartTime, staleServer, zoneChoices,
 } from './primingData'
 import { requestKey } from './operationsData'
 
@@ -340,7 +340,7 @@ export default function PrimingNewTask({ request, info, config, update, onStarte
   const [revision, setRevision] = useState(0)
   const pendingKey = useRef(null)
   const names = useMemo(() => Object.fromEntries((accounts ?? []).map(row => [row.id, row.name])), [accounts])
-  const body = useMemo(() => cleanConfig(config), [config])
+  const body = useMemo(() => launchConfig(config), [config])
   const serialized = JSON.stringify(body)
 
   // Розклад і перевірка перераховуються сервером після паузи у введенні (без звернень до Telegram).
@@ -361,8 +361,8 @@ export default function PrimingNewTask({ request, info, config, update, onStarte
 
   const local = localBlockers(config, parsed)
   const server = (plan?.errors ?? []).map(error => error.text)
-  const reasons = [...new Set([...local, ...server, ...(planError ? [planError] : [])])]
-  const blocked = reasons.length > 0 || planState !== 'ready'
+  const reasons = [...new Set([...(staleServer(info) ? [STALE_SERVER] : []), ...local, ...server, ...(planError ? [planError] : [])])]
+  const blocked = reasons.length > 0 || planState !== 'ready' || !info
   const blockedReason = reasons[0] ?? (planState === 'loading' ? 'Зачекайте: розклад перераховується.' : 'Розклад ще не перевірено.')
   const preview = plan?.preview
 
@@ -370,7 +370,7 @@ export default function PrimingNewTask({ request, info, config, update, onStarte
   const launch = async () => {
     pendingKey.current ??= requestKey()
     try {
-      const task = await request('priming/tasks', 'POST', { config: body, request_key: pendingKey.current })
+      const task = await request('priming/tasks', 'POST', { config: body, request_key: pendingKey.current, contract: PRIMING_CONTRACT })
       pendingKey.current = null
       onStarted(task)
       return null

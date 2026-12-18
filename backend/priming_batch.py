@@ -47,6 +47,9 @@ from priming_schedule import (
 logger = logging.getLogger(__name__)
 
 MODULE = "priming_batch"
+# Версія контракту між інтерфейсом і сервером праймінгу. Змінюється, коли змінюються типові значення чи поля
+# запуску. 3 — режим лише явний, симуляція тільки в тестах.
+CONTRACT = 3
 POLL = 30  # секунд: найдовша пауза планувальника між перевірками стану
 TOKEN_TTL = timedelta(minutes=30)
 ACTIVE = ("queued", "running", "waiting", "stopping")
@@ -73,6 +76,8 @@ MESSAGES = {
     "senders_unavailable": "Деякі відправники вимкнені, не підключені або мають антиспам-обмеження.",
     "unverified": "Деякі отримувачі не є підключеними акаунтами GramGPT і не мають підтвердження власності.",
     "simulation_disabled": "Симуляція доступна лише в автоматичних тестах.",
+    "mode_missing": "Запит не вказує режим виконання. Завдання не створено: режим ніколи не підставляється мовчки.",
+    "contract_mismatch": "Інтерфейс і сервер GramGPT різних версій. Перезапустіть GramGPT (scripts/stop.ps1, потім scripts/start.ps1) і повторіть запуск.",
     "conflict": "Деякі відправники вже виконують інше завдання праймінгу.",
     "ttl_unsupported": "Поточна версія клієнта Telegram не підтримує зміну таймера.",
 }
@@ -156,6 +161,9 @@ class TaskConfig(BaseModel):
 class StartInput(BaseModel):
     model_config = ConfigDict(extra="forbid")
     config: TaskConfig
+    # Версія контракту інтерфейсу. Сервер старішої версії відхиляє невідоме поле (extra="forbid"), тож новий
+    # інтерфейс ніколи не запускає завдання через застарілий процес із іншими типовими значеннями.
+    contract: StrictInt | None = None
     request_key: str | None = Field(None, min_length=8, max_length=64)
 
 
@@ -846,12 +854,14 @@ STATUS_TEXT = {"done": "Виконано", "failed": "Помилка", "skipped"
 
 
 def task_config_from(job):
+    """Налаштування завдання для чернетки-копії. Режим не копіюється: чернетка лише описує налаштування, а режим
+    задається явно в момент запуску, тож копія старої симуляції не відновлює симуляцію."""
     config = dict(job.payload["config"])
     start, action = config.pop("start_gap_seconds", 60), config.pop("action_gap_seconds", 300)
     from priming_schedule import seconds_hms
     return {**{key: config.get(key) for key in ("timezone", "all_day", "work_start", "work_end", "days",
                                                  "concurrency")},
-            "name": job.title, "mode": job.payload["mode"], "sender_ids": job.payload.get("senders", []),
+            "name": job.title, "sender_ids": job.payload.get("senders", []),
             "recipients_text": "\n".join(f"@{name}" for name in job.payload.get("recipients", [])),
             "start_gap": seconds_hms(start), "action_gap": seconds_hms(action)}
 
@@ -888,7 +898,7 @@ def priming_batch_router(get_db, runner, adapter=None, bot=None, clock=None, all
                 "max_real_concurrency": MAX_REAL_CONCURRENCY, "real_min_action_gap": REAL_MIN_ACTION_GAP,
                 "bot_configured": settings is not None, "bot_username": settings["username"] if settings else None,
                 "ttl_supported": adapter.ttl_supported(), "next_name": await next_name(db),
-                "simulation_enabled": allow_simulation,
+                "simulation_enabled": allow_simulation, "contract": CONTRACT,
                 "reasons": REASONS, "errors": RECIPIENT_ERRORS, "steps": priming.STEP_LABELS,
                 "restore_action": priming.RESTORE_ACTION}
 
@@ -1088,7 +1098,9 @@ def priming_batch_router(get_db, runner, adapter=None, bot=None, clock=None, all
     def draft_view(row, full=True):
         view = {"id": row.id, "name": row.name, "created_at": iso(row.created_at), "updated_at": iso(row.updated_at),
                 "has_previous": row.previous is not None}
-        return {**view, "config": row.config} if full else view
+        # Старі чернетки могли зберегти `mode`; режим не відновлюється з чернетки ніколи.
+        config = {key: value for key, value in (row.config or {}).items() if key != "mode"}
+        return {**view, "config": config} if full else view
 
     @router.get("/drafts")
     async def drafts(db: DB):
@@ -1168,6 +1180,13 @@ def priming_batch_router(get_db, runner, adapter=None, bot=None, clock=None, all
     @router.post("/tasks", status_code=201)
     async def start(data: StartInput, db: DB):
         config = data.config
+        if data.contract is not None and data.contract != CONTRACT:
+            raise HTTPException(409, {"errors": [{"code": "contract_mismatch", "text": MESSAGES["contract_mismatch"]}],
+                                      "unverified": []})
+        if "mode" not in config.model_fields_set:
+            # Без явного режиму завдання не створюється: жодних мовчазних підстановок ні симуляції, ні реального режиму.
+            raise HTTPException(422, {"errors": [{"code": "mode_missing", "text": MESSAGES["mode_missing"]}],
+                                      "unverified": []})
         if config.mode == "simulation" and not allow_simulation:
             raise HTTPException(422, {"errors": [{"code": "simulation_disabled",
                                                   "text": MESSAGES["simulation_disabled"]}], "unverified": []})

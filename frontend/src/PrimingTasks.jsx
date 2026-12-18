@@ -4,7 +4,7 @@ import { failedAction } from './buttonActions'
 import { Badge, Card, Empty, Progress, Spinner, Stat } from './OpsUi'
 import { Modal, Tone } from './PrimingUi'
 import { downloadFile, usePolling } from './operationsData'
-import { accountStatus, clockText, humanDuration, modeText, smartTime, taskStatus } from './primingData'
+import { accountStatus, clockText, humanDuration, modeText, smartTime, taskStatusPair } from './primingData'
 
 const LIVE = ['queued', 'running', 'waiting', 'stopping']
 const CONTROLLABLE = ['queued', 'running', 'waiting', 'paused']
@@ -82,7 +82,7 @@ function TaskMonitor({ request, taskId, info, onResults, onDuplicate, onChanged 
   const elapsed = live && task.started_at ? Math.max(0, (now - new Date(task.started_at).getTime()) / 1000) : task.elapsed_seconds
   const counts = task.counts
   return <Card title={task.title} actions={<div className="ops-row">
-    <Tone pair={taskStatus[task.status]} fallback={task.status} />
+    <Tone pair={taskStatusPair(task)} fallback={task.status} />
     <Badge tone={task.mode === 'real' ? 'accent' : 'info'}>{modeText[task.mode]}</Badge>
   </div>}>
     <div className="pr-meta">
@@ -94,7 +94,7 @@ function TaskMonitor({ request, taskId, info, onResults, onDuplicate, onChanged 
     </div>
     <div className="pr-stats-5">
       <Stat label="Отримувачі" value={counts.total} />
-      <Stat label="Виконано" value={counts.done} tone="accent" />
+      <Stat label={task.mode === 'simulation' ? 'Імітовано' : 'Виконано'} value={counts.done} tone="accent" />
       <Stat label="Залишилось" value={counts.remaining} tone="info" />
       <Stat label="Помилки" value={counts.errors} tone={counts.errors ? 'danger' : undefined} />
       <Stat label="Прогрес" value={`${task.progress}%`} />
@@ -148,10 +148,10 @@ function History({ request, apiUrl, tasks, current, onOpen, onResults, onDuplica
           <td>{modeText[task.mode]}</td>
           <td className="ops-num">{task.senders}</td>
           <td className="ops-num">{task.counts.total}</td>
-          <td className="ops-num">{task.counts.done}</td>
+          <td className="ops-num">{task.mode === 'simulation' ? `${task.counts.done} (імітовано)` : task.counts.done}</td>
           <td className="ops-num">{task.counts.errors}</td>
           <td>{humanDuration(task.elapsed_seconds)}</td>
-          <td><Tone pair={taskStatus[task.status]} fallback={task.status} /></td>
+          <td><Tone pair={taskStatusPair(task)} fallback={task.status} /></td>
           <td><div className="ops-row">
             <button type="button" className="ops-btn ops-btn-small" onClick={() => onOpen(task.id)}>Переглянути</button>
             <ActionButton type="button" className="ops-btn ops-btn-small" onClick={async () => {

@@ -4,7 +4,7 @@ import { failedAction } from './buttonActions'
 import { Card, Empty, Field, Segmented, Spinner } from './OpsUi'
 import { Tone } from './PrimingUi'
 import { downloadFile, usePolling } from './operationsData'
-import { confirmationText, modeText, resultStatus, restoredText, smartTime, stepText } from './primingData'
+import { confirmationText, modeText, resultStatusPair, restoredText, smartTime, stepText } from './primingData'
 
 const FILTERS = [['all', 'Усі'], ['success', 'Успішні операції'], ['confirmed', 'Підтверджені події'], ['unconfirmed', 'Непідтверджені'],
   ['errors', 'Помилки'], ['skipped', 'Пропущені'], ['pending', 'Очікують'], ['simulation', 'Симуляція']]
@@ -69,7 +69,7 @@ export default function PrimingResults({ request, apiUrl, info, taskId, setTaskI
             <td>{row.sender}</td>
             <td className="pr-time">{smartTime(row.planned_at, zones[row.job_id])}</td>
             <td className="pr-time">{smartTime(row.actual_at, zones[row.job_id])}</td>
-            <td><Tone pair={resultStatus[row.status]} fallback={row.status} /></td>
+            <td><Tone pair={resultStatusPair(row)} fallback={row.status} /></td>
             <td><Tone pair={confirmationText[row.confirmation]} /></td>
             <td><Tone pair={restoredText[row.restored]} /></td>
             <td className="ops-clip" title={row.reason_text ?? ''}>{row.reason_text ?? '—'}</td>

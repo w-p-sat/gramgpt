@@ -145,6 +145,15 @@ async def exercise_priming(page, base, fixture):
         assert present in page_text, present
     assert await page.evaluate("[...document.querySelectorAll('.pr-launch')].map(b => b.textContent)") == ["Запустити"]
     layouts["new-empty"] = await shots(page, "01-new-empty")
+    # 2a. Застарілий процес сервера (інша версія контракту): явне попередження, запуск заблоковано.
+    with patch.object(priming_batch, "CONTRACT", 2):
+        await page.call("Page.reload")
+        await page.contains("працює на застарілій версії")
+        assert await page.evaluate("document.querySelector('.pr-launch').disabled"), "запуск заблоковано"
+        await shots(page, "01b-stale-server")
+    await page.call("Page.reload")
+    await page.wait("[...document.querySelectorAll('.pr-page input')].some(e => e.value === 'Праймінг №1')")
+    assert "застарілій версії" not in await page.evaluate("document.querySelector('.pr-page').innerText")
 
     # 3. Відправники: пошук, «Лише доступні», рівно перші 10, чипи «+ ще 2».
     await page.click("Вибрати акаунти")
@@ -188,10 +197,14 @@ async def exercise_priming(page, base, fixture):
     await wait_stat(page, "Не підтверджені", 100)
     await page.contains("Не підтверджено (100):")
     await page.wait("document.querySelector('.pr-launch')?.disabled")
-    refused = await page.evaluate(f"""fetch('{base}/api/priming/tasks', {{method: 'POST', headers: {{'Content-Type': 'application/json'}},
-      body: JSON.stringify({{config: {{name: 'Обхід', sender_ids: {json.dumps(senders[:1])}, recipients_text: '@stranger_person',
-      action_gap: {{hours: 0, minutes: 1, seconds: 0}}}}}})}}).then(r => r.status)""")
+    def bypass(mode):
+        extra = f", mode: '{mode}'" if mode else ""
+        return page.evaluate(f"""fetch('{base}/api/priming/tasks', {{method: 'POST', headers: {{'Content-Type': 'application/json'}},
+          body: JSON.stringify({{contract: 3, config: {{name: 'Обхід', sender_ids: {json.dumps(senders[:1])}, recipients_text: '@stranger_person',
+          action_gap: {{hours: 0, minutes: 1, seconds: 0}}{extra}}}}})}}).then(r => r.status)""")
+    refused = await bypass("real")
     assert refused == 403, refused
+    assert await bypass(None) == 422, "без явного режиму завдання не створюється"
     layouts["unverified"] = await shots(page, "03-unverified", lambda: scroll_text(page, "Отримувачі"))
     # 6. Синхронізація username з власних сесій: власні акаунти розпізнаються автоматично.
     await page.evaluate("[...document.querySelectorAll('.pr-unverified button')].find(b => b.textContent === 'Оновити username з Telegram').click(), true")
@@ -354,6 +367,11 @@ async def exercise_priming(page, base, fixture):
     # 24. Історія: дублювання створює неактивну чернетку.
     await tab(page, "Завдання")
     await page.wait("document.querySelectorAll('table[aria-label=\"Історія завдань\"] tbody tr').length === 1")
+    # Режим перевірено від бази до відображення: реальне завдання, жодних позначок симуляції.
+    stored = json.loads(await page.evaluate(f"fetch('{base}/api/priming/tasks').then(r => r.text())"))
+    assert [row["mode"] for row in stored] == ["real"], stored
+    history_text = await page.evaluate("document.querySelector('table[aria-label=\"Історія завдань\"]').innerText")
+    assert "Перевірка власних акаунтів" in history_text and "Симуляц" not in history_text and "імітовано" not in history_text, history_text
     layouts["history"] = await shots(page, "12-history", lambda: scroll_text(page, "Історія завдань"))
     await page.evaluate("[...document.querySelectorAll('table[aria-label=\"Історія завдань\"] button')].find(b => b.textContent === 'Дублювати').click(), true")
     await page.wait("document.querySelector('.pr-page [role=tab][aria-selected=true]')?.firstChild.textContent === 'Новий тест'")

@@ -137,6 +137,22 @@ export function cleanConfig(config) {
   return Object.fromEntries(configKeys.map(key => [key, config?.[key] ?? base[key]]))
 }
 
+/** Версія контракту з сервером праймінгу (див. CONTRACT у backend/priming_batch.py). */
+export const PRIMING_CONTRACT = 3
+/** Налаштування для розкладу й запуску: режим завжди явний. Сервер не підставляє режим мовчки, а застарілий сервер
+ * відхилить запит, замість того щоб виконати його іншим режимом. */
+export const launchConfig = config => ({ ...cleanConfig(config), mode: 'real' })
+export const STALE_SERVER = 'Сервер GramGPT працює на застарілій версії й не відповідає інтерфейсу. Запуск заблоковано. '
+  + 'Перезапустіть GramGPT (scripts/stop.ps1, потім scripts/start.ps1).'
+export const staleServer = info => Boolean(info) && info.contract !== PRIMING_CONTRACT
+
+/** Статус завдання з урахуванням режиму: симуляція ніколи не показується як реальний успіх. */
+export function taskStatusPair(task) {
+  if (task?.mode === 'simulation' && ['completed', 'partially_completed'].includes(task.status)) return ['Симуляцію завершено', 'info']
+  return taskStatus[task?.status]
+}
+export const resultStatusPair = row => row?.mode === 'simulation' && row.status === 'done' ? ['Імітовано', 'info'] : resultStatus[row?.status]
+
 // ---------------- підписи
 
 export const taskStatus = {

@@ -19,7 +19,7 @@ import account_operations
 import priming
 import priming_verify
 from account_operations import OperationRunner, recover_operations
-from account_operations_models import AccountOperationItem, PrimingRecipient
+from account_operations_models import AccountOperationItem, AccountOperationJob, PrimingRecipient
 from database import Base
 from models import CoordinatorTask, TelegramAccount, TelegramAccountFolder, TelegramAccountFolderMember
 from priming_batch import priming_batch_router
@@ -710,6 +710,69 @@ class SimulationOnlyInTests(PrimingCase):
             k: v for k, v in config(sender_ids=[1], recipients_text="@own_002", action_gap={"minutes": 1},
                                     concurrency=1).items() if k != "mode"})).json()
         self.assertEqual(default["errors"], [], "типовий режим — перевірка власних акаунтів")
+
+
+class ExplicitModeAndContract(PrimingCase):
+    """Регресія: новий інтерфейс зі старим процесом сервера мовчки створив симуляцію («Праймінг №2»).
+    Режим ніколи не підставляється мовчки, а невідповідність версій відхиляється явною помилкою."""
+
+    async def jobs(self):
+        async with self.sessions() as db:
+            return list(await db.scalars(select(AccountOperationJob).where(AccountOperationJob.module == "priming_batch")))
+
+    def body(self, **values):
+        return config(sender_ids=[1], recipients_text="@own_005", action_gap={"minutes": 1}, concurrency=1, **values)
+
+    async def test_missing_mode_is_rejected_not_substituted(self):
+        settings = {key: value for key, value in self.body().items() if key != "mode"}
+        refused = await self.client.post("/api/priming/tasks", json={"config": settings, "contract": 3})
+        self.assertEqual((refused.status_code, refused.json()["detail"]["errors"][0]["code"]), (422, "mode_missing"))
+        self.assertEqual(await self.jobs(), [], "завдання не створено ні в симуляції, ні в реальному режимі")
+        self.assertEqual(self.fake.calls, [], "жодних звернень до Telegram")
+
+    async def test_contract_mismatch_is_rejected(self):
+        self.assertEqual((await self.client.get("/api/priming/batch/info")).json()["contract"], 3)
+        refused = await self.client.post("/api/priming/tasks", json={"config": self.body(mode="real"), "contract": 2})
+        self.assertEqual((refused.status_code, refused.json()["detail"]["errors"][0]["code"]), (409, "contract_mismatch"))
+        self.assertEqual(await self.jobs(), [])
+        self.assertEqual(self.fake.calls, [])
+
+    async def test_real_task_persisted_executed_and_rendered_as_real(self):
+        created = await self.client.post("/api/priming/tasks", json={
+            "config": self.body(mode="real"), "contract": 3, "request_key": "regression-real-1"})
+        self.assertEqual(created.status_code, 201)
+        self.assertEqual(created.json()["mode"], "real")
+        [job] = await self.jobs()
+        self.assertEqual(job.payload["mode"], "real", "у базі збережено реальний режим")
+        view = await self.wait(job.id)
+        self.assertEqual((view["mode"], view["status"], view["counts"]["done"], view["counts"]["confirmed"]),
+                         ("real", "completed", 1, 1))
+        self.assertTrue([call for call in self.fake.calls if call[0] == "set"], "дію виконано через підмінний Telegram")
+        [row] = (await self.results(job.id))["rows"]
+        self.assertEqual((row["mode"], row["confirmation"], row["restored"]), ("real", "yes", "yes"))
+        history = (await self.client.get("/api/priming/tasks")).json()
+        self.assertEqual([task["mode"] for task in history], ["real"])
+        started = (await self.client.get("/api/priming/events", params={"task_id": job.id, "kind": "started"})).json()
+        self.assertEqual(started["rows"][0]["detail"]["mode"], "real")
+        text = (await self.client.get("/api/priming/results.csv", params={"task_id": job.id})).content.decode("utf-8-sig")
+        self.assertIn("Перевірка власних акаунтів", text)
+        self.assertNotIn("Симуляція", text)
+
+    async def test_simulation_history_kept_and_never_restored_into_drafts(self):
+        simulated = await self.client.post("/api/priming/tasks", json={"config": self.body(mode="simulation")})
+        self.assertEqual(simulated.status_code, 201)
+        view = await self.wait(simulated.json()["id"])
+        self.assertEqual(view["mode"], "simulation", "історичний запис симуляції зберігає мітку")
+        [row] = (await self.results(view["id"]))["rows"]
+        self.assertEqual((row["mode"], row["confirmation"]), ("simulation", "simulated"))
+        self.assertFalse([call for call in self.fake.calls if call[0] == "set"], "симуляція не звертається до Telegram")
+        copy = (await self.client.post(f"/api/priming/tasks/{view['id']}/duplicate")).json()
+        self.assertNotIn("mode", copy["config"], "копія симуляції не переносить режим")
+        legacy = (await self.client.post("/api/priming/drafts", json={
+            "name": "Стара чернетка", "config": {**self.body(), "mode": "simulation"}})).json()
+        opened = (await self.client.get(f"/api/priming/drafts/{legacy['id']}")).json()
+        self.assertNotIn("mode", opened["config"], "стара чернетка не відновлює симуляцію")
+        self.assertEqual(len(await self.jobs()), 1, "відкриття чернеток нічого не запускає")
 
 
 class ReportsAndLog(PrimingCase):

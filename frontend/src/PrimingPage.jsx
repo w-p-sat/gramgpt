@@ -11,7 +11,7 @@ import PrimingResults from './PrimingResults'
 import PrimingJournal from './PrimingJournal'
 import { useDraftState } from './uiHooks'
 import { opsRequest, usePolling } from './operationsData'
-import { cleanConfig, defaultConfig, smartTime } from './primingData'
+import { STALE_SERVER, cleanConfig, defaultConfig, smartTime, staleServer } from './primingData'
 import './priming.css'
 
 const TABS = ['new', 'tasks', 'results', 'log']
@@ -189,6 +189,7 @@ export default function PrimingPage({ apiUrl }) {
       </div>
     </header>
     <Tabs label="Розділи праймінгу" tabs={tabs} value={tab} onChange={setTab} />
+    {staleServer(info) && <div className="ops-alert" data-tone="danger" role="alert">{STALE_SERVER}</div>}
     {tab === 'new' && <>
       {draftId && <p className="ops-help">Відкрито серверну чернетку — зміни зберігаються автоматично.
         {' '}<button type="button" className="ops-btn ops-btn-small ops-btn-ghost" onClick={resetForm}>Нова форма</button></p>}
