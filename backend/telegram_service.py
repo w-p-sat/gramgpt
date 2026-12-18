@@ -266,6 +266,16 @@ async def complete_password_login(phone: str, password: str):
     return await finish_login(phone, client)
 
 
+def public_username(user) -> str | None:
+    """Публічний username: основний або перший активний колекційний (у такого акаунта username = None)."""
+    if user is None:
+        return None
+    if getattr(user, "username", None):
+        return user.username
+    return next((item.username for item in (getattr(user, "usernames", None) or ())
+                 if getattr(item, "active", False) and item.username), None)
+
+
 async def finish_login(phone: str, client: TelegramClient):
     me = await client.get_me()
 
@@ -277,7 +287,7 @@ async def finish_login(phone: str, client: TelegramClient):
     return {
         "status": "authorized",
         "telegram_id": me.id,
-        "username": me.username,
+        "username": public_username(me),
         "first_name": me.first_name
     }
 
@@ -760,7 +770,7 @@ async def check_telegram_account(phone: str):
         return {
             "connected": True,
             "telegram_id": me.id,
-            "username": me.username,
+            "username": public_username(me),
             "first_name": me.first_name
         }
 

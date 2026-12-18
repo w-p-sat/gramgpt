@@ -50,6 +50,7 @@ from account_profiles import account_profiles_router
 from message_authors import message_authors_router
 from priming import priming_router
 from priming_batch import priming_batch_router
+from account_profile_sync import profile_sync_router
 from parser_service import ParserService
 from classification_service import classify_and_store, message_text_hash
 from chat_sync_service import (
@@ -291,6 +292,7 @@ app.include_router(account_profiles_router(get_db, operations_runner))
 app.include_router(message_authors_router(get_db, operations_runner))
 app.include_router(priming_router(get_db, operations_runner))
 app.include_router(priming_batch_router(get_db, operations_runner))
+app.include_router(profile_sync_router(lambda: AsyncSessionLocal()))
 app.include_router(publication_templates_router(get_db))
 app.include_router(publication_drafts_router(get_db))
 app.include_router(publication_sources_router(get_db))
@@ -419,9 +421,12 @@ def account_availability(record: TelegramAccountAvailability | None) -> AccountA
     )
 
 
-async def record_successful_login(account: TelegramAccount, db: AsyncSession) -> None:
+async def record_successful_login(account: TelegramAccount, db: AsyncSession, result: dict | None = None) -> None:
     now = datetime.now(timezone.utc).replace(tzinfo=None)
     account.status = "connected"
+    # Раніше username з get_me() під час входу відкидався, і поле лишалося порожнім до ручної перевірки.
+    if result and "username" in result:
+        account.username = result["username"]
     await db.merge(TelegramAccountAvailability(
         account_id=account.id, state="available", checked_at=now, last_success_at=now,
     ))
@@ -762,7 +767,7 @@ async def verify_telegram_code(
         result = await complete_login(account.phone, data.code)
 
         if result["status"] == "authorized":
-            await record_successful_login(account, db)
+            await record_successful_login(account, db, result)
 
         return result
 
@@ -786,7 +791,7 @@ async def verify_telegram_password(
         )
 
         if result["status"] == "authorized":
-            await record_successful_login(account, db)
+            await record_successful_login(account, db, result)
 
         return result
 

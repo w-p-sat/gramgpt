@@ -1,9 +1,12 @@
-"""Праймінг: пакетні завдання з розкладом (симуляція й перевірка власних акаунтів).
+"""Праймінг: пакетні завдання з розкладом (перевірка власних акаунтів).
 
-- Симуляція: довільні коректні username, жодного звернення до Telegram; кожен результат позначено «Симуляція».
-- Перевірка власних акаунтів: відправники — підключені акаунти GramGPT; кожен отримувач має чинне підтвердження
-  власності, прив'язане до Telegram ID (власний акаунт GramGPT або разове підтвердження через бота перевірки).
-  Підтвердження перевіряється сервером під час створення завдання й повторно перед кожною дією.
+- Відправники — підключені акаунти GramGPT; кожен отримувач має чинне підтвердження власності, прив'язане до
+  Telegram ID: власний підключений акаунт GramGPT (розпізнається автоматично — його username і Telegram ID
+  читаються з його ж авторизованої сесії) або разове підтвердження через бота перевірки (керується в «Налаштуваннях»).
+  Введений довільний username ніколи не вважається підтвердженим. Підтвердження перевіряється сервером під час
+  створення завдання й повторно перед кожною дією.
+- Симуляція (без Telegram) лишилася лише для автоматичних тестів: інтерфейс її не пропонує, а сервер приймає її
+  тільки з PRIMING_ALLOW_SIMULATION=1. Історичні результати симуляції зберігаються з позначкою «Симуляція».
 - Один планувальник на завдання (не на отримувача). Стан завдання, акаунтів і дій — у SQLite; браузер не потрібен.
 - Пауза завдання чи окремого акаунта не зачіпає інших. FloodWait і PeerFlood зупиняють дії акаунта без передачі
   його отримувачів іншим акаунтам. Після перезапуску дія з невідомим результатом не повторюється: спершу звірка.
@@ -13,6 +16,7 @@ import csv
 import hashlib
 import io
 import logging
+import os
 import secrets
 from datetime import datetime, timedelta, timezone
 from typing import Annotated, Literal
@@ -67,7 +71,8 @@ MESSAGES = {
     "window": "Перевірте робочі години, дні та часовий пояс.",
     "too_long": "Розклад триває понад 14 днів — зменште паузи або кількість отримувачів.",
     "senders_unavailable": "Деякі відправники вимкнені, не підключені або мають антиспам-обмеження.",
-    "unverified": "Для перевірки потрібне чинне підтвердження власності кожного отримувача.",
+    "unverified": "Деякі отримувачі не є підключеними акаунтами GramGPT і не мають підтвердження власності.",
+    "simulation_disabled": "Симуляція доступна лише в автоматичних тестах.",
     "conflict": "Деякі відправники вже виконують інше завдання праймінгу.",
     "ttl_unsupported": "Поточна версія клієнта Telegram не підтримує зміну таймера.",
 }
@@ -132,7 +137,7 @@ class TaskConfig(BaseModel):
     work_end: str = Field("18:00", pattern=r"^(?:[01][0-9]|2[0-3]):[0-5][0-9]$")
     days: list[StrictInt] = Field(default_factory=lambda: list(range(7)), max_length=7)
     concurrency: StrictInt = Field(1, ge=1, le=MAX_CONCURRENCY)
-    mode: Literal["simulation", "real"] = "simulation"
+    mode: Literal["simulation", "real"] = "real"  # симуляція — лише для автоматичних тестів
     start_at: datetime | None = None  # необов'язковий запланований старт (типово — зараз)
 
     @field_validator("sender_ids")
@@ -151,8 +156,6 @@ class TaskConfig(BaseModel):
 class StartInput(BaseModel):
     model_config = ConfigDict(extra="forbid")
     config: TaskConfig
-    confirm: StrictBool = False
-    acknowledge_service_records: StrictBool = False
     request_key: str | None = Field(None, min_length=8, max_length=64)
 
 
@@ -216,6 +219,41 @@ async def recipient_records(db, usernames):
     return {row.username: row for row in rows}
 
 
+async def owned_accounts(db, usernames):
+    """Підключені власні акаунти GramGPT, чий username (прочитаний з їхньої сесії) збігається з отримувачем.
+    Акаунт, підтвердження якого оператор відкликав, автоматично не розпізнається."""
+    if not usernames:
+        return {}
+    revoked = select(PrimingRecipient.account_id).where(
+        PrimingRecipient.account_id.is_not(None), PrimingRecipient.revoked_at.is_not(None))
+    rows = await db.scalars(select(TelegramAccount).where(
+        func.lower(TelegramAccount.username).in_(usernames), TelegramAccount.enabled.is_(True),
+        TelegramAccount.status == "connected", TelegramAccount.id.not_in(revoked)).order_by(TelegramAccount.id))
+    owned = {}
+    for row in rows:
+        owned.setdefault(row.username.lower(), row)
+    return owned
+
+
+async def remember_recipient(db, user_id, username, method, label, account_id=None, *, reactivate=True):
+    """Запис підтвердження, прив'язаний до Telegram ID. Без reactivate відкликаний оператором запис не оживає."""
+    username = (username or "").lower() or None
+    row = await db.scalar(select(PrimingRecipient).where(PrimingRecipient.telegram_user_id == user_id))
+    if row is not None and row.revoked_at is not None and not reactivate:
+        return row
+    if username:
+        # Username міг перейти до іншої людини: старий запис втрачає його, підтвердження не переноситься.
+        await db.execute(update(PrimingRecipient).where(
+            PrimingRecipient.username == username, PrimingRecipient.telegram_user_id != user_id).values(
+            username=None))
+    if row is None:
+        row = PrimingRecipient(telegram_user_id=user_id)
+        db.add(row)
+    row.username, row.method, row.label, row.account_id = username, method, label, account_id
+    row.verified_at, row.revoked_at = utc_now(), None
+    return row
+
+
 async def sender_state(db, account_ids, now):
     """Доступність акаунтів для реальних дій: (недоступні, зайняті іншим праймінгом)."""
     unavailable = []
@@ -266,7 +304,8 @@ async def evaluate(db, config: TaskConfig, now, adapter=None):
         window = None
         errors.append("window")
     verified = await recipient_records(db, parsed["usernames"]) if parsed["usernames"] else {}
-    unverified = [name for name in parsed["usernames"] if name not in verified]
+    owned = await owned_accounts(db, [name for name in parsed["usernames"] if name not in verified]) if real else {}
+    unverified = [name for name in parsed["usernames"] if name not in verified and name not in owned]
     unavailable, busy = [], []
     if real and senders:
         unavailable, busy = await sender_state(db, senders, now)
@@ -289,8 +328,8 @@ async def evaluate(db, config: TaskConfig, now, adapter=None):
             errors.append("too_long")
         preview = {**plan_view(plan, names), "plan": plan}
     return {"errors": errors, "parsed": parsed, "senders": senders, "names": names, "window": window,
-            "start_gap": start_gap, "action_gap": action_gap, "verified": verified, "unverified": unverified,
-            "unavailable": unavailable, "busy": busy, "preview": preview}
+            "start_gap": start_gap, "action_gap": action_gap, "verified": verified, "owned": owned,
+            "unverified": unverified, "unavailable": unavailable, "busy": busy, "preview": preview}
 
 
 def evaluation_view(result):
@@ -302,6 +341,7 @@ def evaluation_view(result):
         "errors": [{"code": code, "text": MESSAGES[code]} for code in result["errors"]],
         "recipients": {key: parsed[key] for key in ("total", "unique", "duplicates", "invalid", "over_limit")},
         "verified": len(parsed["usernames"]) - len(result["unverified"]), "unverified": result["unverified"][:200],
+        "own_accounts": len(result["owned"]) + sum(row.method == "account" for row in result["verified"].values()),
         "unavailable": result["unavailable"], "busy": result["busy"],
         "start_gap": {"seconds": result["start_gap"], "text": human_duration(result["start_gap"])},
         "action_gap": {"seconds": result["action_gap"], "text": human_duration(result["action_gap"])},
@@ -818,9 +858,11 @@ def task_config_from(job):
 
 # ---------------------------------------------------------------- маршрути
 
-def priming_batch_router(get_db, runner, adapter=None, bot=None, clock=None):
+def priming_batch_router(get_db, runner, adapter=None, bot=None, clock=None, allow_simulation=None):
     if adapter is None:
         import telegram_account_ops as adapter
+    if allow_simulation is None:
+        allow_simulation = os.getenv("PRIMING_ALLOW_SIMULATION") == "1"
     bot = bot or priming_verify
     router = APIRouter(prefix="/api/priming")
     DB = Annotated[AsyncSession, Depends(get_db)]
@@ -846,6 +888,7 @@ def priming_batch_router(get_db, runner, adapter=None, bot=None, clock=None):
                 "max_real_concurrency": MAX_REAL_CONCURRENCY, "real_min_action_gap": REAL_MIN_ACTION_GAP,
                 "bot_configured": settings is not None, "bot_username": settings["username"] if settings else None,
                 "ttl_supported": adapter.ttl_supported(), "next_name": await next_name(db),
+                "simulation_enabled": allow_simulation,
                 "reasons": REASONS, "errors": RECIPIENT_ERRORS, "steps": priming.STEP_LABELS,
                 "restore_action": priming.RESTORE_ACTION}
 
@@ -925,20 +968,27 @@ def priming_batch_router(get_db, runner, adapter=None, bot=None, clock=None):
         rows = await db.scalars(select(PrimingRecipient).order_by(PrimingRecipient.verified_at.desc()))
         return [recipient_view(row) for row in rows]
 
-    async def remember(db, user_id, username, method, label, account_id=None):
-        username = (username or "").lower() or None
-        if username:
-            # Username міг перейти до іншої людини: старий запис втрачає його, підтвердження не переноситься.
-            await db.execute(update(PrimingRecipient).where(
-                PrimingRecipient.username == username, PrimingRecipient.telegram_user_id != user_id).values(
-                username=None))
-        row = await db.scalar(select(PrimingRecipient).where(PrimingRecipient.telegram_user_id == user_id))
-        if row is None:
-            row = PrimingRecipient(telegram_user_id=user_id)
-            db.add(row)
-        row.username, row.method, row.label, row.account_id = username, method, label, account_id
-        row.verified_at, row.revoked_at = utc_now(), None
-        return row
+    remember = remember_recipient
+
+    async def adopt_owned(db, owned):
+        """Автоматичне підтвердження власних підключених акаунтів-отримувачів перед запуском: Telegram ID і
+        username читаються з авторизованої сесії самого акаунта (лише читання). Якщо username у Telegram інший,
+        отримувач лишається непідтвердженим, а збережений username акаунта оновлюється."""
+        targets = [(name, row.id, row.phone, row.name) for name, row in owned.items()]
+        await db.rollback()  # без відкритої транзакції SQLite під час звернень до Telegram
+        for name, account_id, phone, label in targets:
+            try:
+                profile = await adapter.read_own_profile(phone)
+            except Exception:  # noqa: BLE001 — недоступна сесія: отримувач лишається непідтвердженим
+                continue
+            account = await db.get(TelegramAccount, account_id)
+            if account is None or account.phone != phone:
+                continue
+            account.username = profile.username
+            if (profile.username or "").lower() == name:
+                await remember_recipient(db, profile.user_id, profile.username, "account", label, account_id,
+                                         reactivate=False)
+            await db.commit()
 
     @router.post("/batch/recipients/accounts")
     async def verify_accounts(data: AccountsInput, db: DB):
@@ -1110,20 +1160,31 @@ def priming_batch_router(get_db, runner, adapter=None, bot=None, clock=None):
     @router.post("/plan")
     async def plan(config: TaskConfig, db: DB):
         """Попередній розклад і перевірка. Жодних звернень до Telegram."""
-        return evaluation_view(await evaluate(db, config, scheduler.clock.now(), adapter))
+        view = evaluation_view(await evaluate(db, config, scheduler.clock.now(), adapter))
+        if config.mode == "simulation" and not allow_simulation:
+            view["errors"].insert(0, {"code": "simulation_disabled", "text": MESSAGES["simulation_disabled"]})
+        return view
 
     @router.post("/tasks", status_code=201)
     async def start(data: StartInput, db: DB):
         config = data.config
+        if config.mode == "simulation" and not allow_simulation:
+            raise HTTPException(422, {"errors": [{"code": "simulation_disabled",
+                                                  "text": MESSAGES["simulation_disabled"]}], "unverified": []})
         result = await evaluate(db, config, scheduler.clock.now(), adapter)
+        if result["owned"] and not result["errors"]:
+            # Один клік «Запустити»: власні акаунти-отримувачі підтверджуються автоматично, без окремого вікна.
+            await adopt_owned(db, result["owned"])
+            result = await evaluate(db, config, scheduler.clock.now(), adapter)
         if result["errors"]:
             status = 403 if "unverified" in result["errors"] else 409 if "conflict" in result["errors"] else 422
             raise HTTPException(status, {"errors": [{"code": code, "text": MESSAGES[code]}
                                                     for code in result["errors"]],
                                          "unverified": result["unverified"][:50]})
         real = config.mode == "real"
-        if real and not (data.confirm and data.acknowledge_service_records):
-            raise HTTPException(422, "Підтвердьте запуск перевірки й попередження про службові записи")
+        if real and result["owned"]:
+            raise HTTPException(403, {"errors": [{"code": "unverified", "text": MESSAGES["unverified"]}],
+                                      "unverified": sorted(result["owned"])[:50]})
         plan = result["preview"]["plan"]
         records = result["verified"]
         normalized = {**config.model_dump(exclude={"start_gap", "action_gap", "name", "sender_ids",

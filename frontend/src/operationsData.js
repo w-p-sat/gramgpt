@@ -40,6 +40,7 @@ export function opsRequest(apiUrl) {
       const detail = data?.detail
       const text = typeof detail === 'string' ? detail
         : Array.isArray(detail) ? detail.map(item => item.msg?.replace(/^Value error, /, '')).join('; ')
+          : Array.isArray(detail?.errors) ? detail.errors.map(item => item.text).join(' ')
           : `Помилка запиту (HTTP ${response.status})`
       throw new Error(text)
     }

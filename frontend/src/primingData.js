@@ -122,7 +122,7 @@ export const zoneChoices = ['Europe/Kyiv', 'UTC', 'Europe/Warsaw', 'Europe/Berli
 
 export function defaultConfig(name = 'Праймінг №1') {
   return {
-    name, mode: 'simulation', sender_ids: [], recipients_text: '',
+    name, sender_ids: [], recipients_text: '',
     start_gap: { hours: 0, minutes: 1, seconds: 0 }, action_gap: { hours: 0, minutes: 5, seconds: 0 },
     timezone: 'Europe/Kyiv', all_day: true, work_start: '09:00', work_end: '18:00', days: [0, 1, 2, 3, 4, 5, 6],
     concurrency: 1,
@@ -130,7 +130,8 @@ export function defaultConfig(name = 'Праймінг №1') {
 }
 
 const configKeys = Object.keys(defaultConfig())
-/** Лише поля, які приймає backend (зайві ключі зі старих чернеток відкидаються). */
+/** Лише поля, які приймає backend. Зайві ключі старих чернеток відкидаються, зокрема `mode`: інтерфейс більше не
+ * пропонує симуляцію, тож стара чернетка чи копія симуляції відкривається як звичайне завдання. */
 export function cleanConfig(config) {
   const base = defaultConfig(config?.name)
   return Object.fromEntries(configKeys.map(key => [key, config?.[key] ?? base[key]]))

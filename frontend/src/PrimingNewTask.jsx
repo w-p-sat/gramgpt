@@ -1,11 +1,11 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import ActionButton from './ActionButton'
 import { failedAction } from './buttonActions'
-import { Badge, Card, Check, Empty, Field, Segmented, Spinner, Stat, Switch } from './OpsUi'
-import { ClockInput, HmsInput, Modal } from './PrimingUi'
+import { Badge, Card, Check, Empty, Field, Spinner, Stat, Switch } from './OpsUi'
+import { ClockInput, HmsInput, Modal, ProfileSync } from './PrimingUi'
 import {
   MAX_RECIPIENTS, RECIPIENT_ERRORS, WEEKDAYS, availabilityText, cleanConfig, gapSeconds, gapValid, humanDuration,
-  initials, modeText, parseRecipients, removeDuplicates, restrictionText, smartTime, zoneChoices,
+  initials, normalizeUsername, parseRecipients, removeDuplicates, restrictionText, smartTime, zoneChoices,
 } from './primingData'
 import { requestKey } from './operationsData'
 
@@ -14,22 +14,24 @@ const PLACEHOLDER = '@username_one\n@username_two\n@username_three'
 
 // ---------------------------------------------------------------- відправники
 
-function AccountPicker({ request, mode, selected, onSave, onClose }) {
+function AccountPicker({ request, selected, onSave, onClose, onSynced }) {
   const [rows, setRows] = useState(null)
   const [error, setError] = useState('')
   const [picked, setPicked] = useState(() => new Set(selected))
   const [query, setQuery] = useState('')
-  const [onlyAvailable, setOnlyAvailable] = useState(mode === 'real')
+  const [onlyAvailable, setOnlyAvailable] = useState(true)
   const [count, setCount] = useState('10')
   const [folder, setFolder] = useState('')
+  const [version, setVersion] = useState(0)
   useEffect(() => {
     request('priming/batch/accounts').then(setRows).catch(failure => setError(failure.message))
-  }, [request])
+  }, [request, version])
   const folders = useMemo(() => [...new Map((rows ?? []).filter(row => row.folder_id)
     .map(row => [row.folder_id, row.folder])).entries()], [rows])
   const needle = query.trim().toLowerCase()
-  // Для реальної перевірки недоступні акаунти (антиспам, FloodWait, не підключені) не вибираються.
-  const selectable = row => mode !== 'real' || row.eligible
+  // Недоступні акаунти (антиспам, FloodWait, не підключені) не вибираються.
+  const selectable = row => row.eligible
+  const noUsername = (rows ?? []).filter(row => row.connected && row.enabled && !row.username).length
   const visible = (rows ?? []).filter(row => (!onlyAvailable || row.eligible)
     && (!needle || `${row.name} ${row.username ?? ''} ${row.id}`.toLowerCase().includes(needle)))
   const toggle = (id, on) => setPicked(previous => {
@@ -46,7 +48,7 @@ function AccountPicker({ request, mode, selected, onSave, onClose }) {
   }
   const allVisible = visible.some(selectable) && visible.filter(selectable).every(row => picked.has(row.id))
   const footer = <>
-    <span className="ops-help">Вибрано: <strong>{picked.size}</strong>{mode === 'real' ? ' · для перевірки потрібні підключені акаунти без обмежень' : ' · симуляція не звертається до Telegram'}</span>
+    <span className="ops-help">Вибрано: <strong>{picked.size}</strong> · потрібні підключені акаунти без обмежень</span>
     <div className="ops-row">
       <button type="button" className="ops-btn ops-btn-ghost" onClick={onClose}>Скасувати</button>
       <button type="button" className="ops-btn ops-btn-primary" onClick={() => {
@@ -86,6 +88,10 @@ function AccountPicker({ request, mode, selected, onSave, onClose }) {
       </div>
       <div style={{ minWidth: 220 }}><Switch label="Лише доступні" checked={onlyAvailable} onChange={setOnlyAvailable} /></div>
     </div>
+    {noUsername > 0 && <div className="pr-note">
+      <span className="ops-help">Без username: {noUsername}. Акаунти без публічного username теж можна вибрати — вони показані за назвою та ID.</span>
+      <ProfileSync request={request} small onDone={() => { setVersion(value => value + 1); onSynced?.() }} />
+    </div>}
     {rows === null && !error ? <Spinner /> : <div className="ops-table-wrap pr-picker-table">
       <table className="ops-table" aria-label="Акаунти">
         <thead><tr>
@@ -102,7 +108,7 @@ function AccountPicker({ request, mode, selected, onSave, onClose }) {
           {visible.map(row => <tr key={row.id} data-off={!row.eligible || undefined} data-selected={picked.has(row.id) || undefined}>
             <td><Check label="" aria-label={`Вибрати ${row.name}`} checked={picked.has(row.id)} onChange={on => toggle(row.id, on)}
               disabled={!selectable(row) && !picked.has(row.id)}
-              title={selectable(row) ? undefined : 'Недоступний для перевірки власних акаунтів: акаунт обмежений або не підключений.'} /></td>
+              title={selectable(row) ? undefined : 'Недоступний: акаунт обмежений або не підключений.'} /></td>
             <td><span className="ops-row" style={{ flexWrap: 'nowrap' }}><span className="pr-avatar" data-off={!row.eligible}>{initials(row.name)}</span>
               <span className="ops-clip">{row.name}</span></span></td>
             <td className="ops-num">{row.id}</td>
@@ -120,7 +126,7 @@ function AccountPicker({ request, mode, selected, onSave, onClose }) {
   </Modal>
 }
 
-function SenderCard({ request, config, update, names }) {
+function SenderCard({ request, config, update, names, onSynced }) {
   const [open, setOpen] = useState(false)
   const [expanded, setExpanded] = useState(false)
   const ids = config.sender_ids
@@ -137,31 +143,34 @@ function SenderCard({ request, config, update, names }) {
       <span className="ops-help">Вибрано акаунтів: <strong>{ids.length}</strong></span>
       <button type="button" className="ops-btn ops-btn-small ops-btn-ghost" onClick={() => update({ sender_ids: [] })}>Очистити вибір</button>
     </div>}
-    {open && <AccountPicker request={request} mode={config.mode} selected={ids} onClose={() => setOpen(false)}
+    {open && <AccountPicker request={request} selected={ids} onClose={() => setOpen(false)} onSynced={onSynced}
       onSave={next => { update({ sender_ids: next }); setOpen(false) }} />}
   </Card>
 }
 
 // ---------------------------------------------------------------- отримувачі
 
-function RecipientsCard({ config, update, parsed, plan }) {
+/** Прибрати рядки з указаними username (інші рядки, зокрема некоректні, лишаються для виправлення). */
+function withoutUsernames(text, names) {
+  const drop = new Set(names)
+  return (text ?? '').split(/\r\n|\r|\n/).filter(line => !drop.has(normalizeUsername(line)[0])).join('\n')
+}
+
+function RecipientsCard({ request, config, update, parsed, plan, accounts, onSynced }) {
   const file = useRef(null)
   const [note, setNote] = useState('')
   const text = config.recipients_text
   const append = extra => update({ recipients_text: (text.trim() ? `${text.replace(/\s+$/, '')}\n` : '') + extra.replace(/\ufeff/g, '') })
   const invalid = parsed.items.filter(item => item.error)
-  const verified = config.mode === 'real' ? plan?.verified ?? '—' : '—'
-  const waiting = config.mode === 'real' ? (plan ? plan.unverified.length : '—') : '—'
-  return <Card title="Отримувачі" subtitle="Вставте username по одному в рядку."
+  const unverified = plan?.unverified ?? []
+  const noUsername = (accounts ?? []).filter(row => row.connected && row.enabled && !row.username).length
+  return <Card title="Отримувачі" subtitle="Username по одному в рядку. Власні підключені акаунти GramGPT розпізнаються автоматично."
     actions={<span className="pr-counter" data-over={parsed.unique > MAX_RECIPIENTS || undefined} aria-label="Унікальних отримувачів">{parsed.unique} / {MAX_RECIPIENTS}</span>}>
     <textarea className="ops-textarea pr-recipients" aria-label="Отримувачі" spellCheck={false} placeholder={PLACEHOLDER}
-      value={text} maxLength={MAX_TEXT} aria-invalid={parsed.invalid > 0 || parsed.overLimit || undefined}
+      value={text} maxLength={MAX_TEXT} aria-invalid={parsed.invalid > 0 || parsed.overLimit || unverified.length > 0 || undefined}
+      aria-describedby={unverified.length ? 'pr-unverified' : undefined}
       onChange={event => update({ recipients_text: event.target.value })} />
     <div className="ops-row">
-      <button type="button" className="ops-btn ops-btn-small" onClick={async () => {
-        try { append(await navigator.clipboard.readText()); setNote('') }
-        catch { setNote('Браузер не дозволив прочитати буфер обміну: вставте список у поле клавішами Ctrl+V.') }
-      }}>Вставити</button>
       <button type="button" className="ops-btn ops-btn-small" onClick={() => file.current?.click()}>Імпорт TXT</button>
       <input ref={file} type="file" accept=".txt,text/plain" hidden aria-label="Файл TXT з отримувачами" onChange={event => {
         const chosen = event.target.files?.[0]
@@ -181,12 +190,12 @@ function RecipientsCard({ config, update, parsed, plan }) {
     </div>
     {note && <p className="ops-help" role="status">{note}</p>}
     <div className="pr-stats" aria-label="Статистика отримувачів">
-      <Stat label="Всього рядків" value={parsed.total} />
       <Stat label="Унікальних" value={parsed.unique} tone="accent" />
       <Stat label="Дублікатів" value={parsed.duplicates} tone={parsed.duplicates ? 'warn' : undefined} />
       <Stat label="Некоректних" value={parsed.invalid} tone={parsed.invalid ? 'danger' : undefined} />
-      <Stat label="Підтверджених" value={verified} tone="info" />
-      <Stat label="Очікують підтвердження" value={waiting} tone={config.mode === 'real' && plan?.unverified.length ? 'warn' : undefined} />
+      <Stat label="Власні акаунти" value={plan ? plan.own_accounts ?? 0 : '—'} tone="info" />
+      <Stat label="Підтверджені" value={plan ? plan.verified : '—'} tone="info" />
+      <Stat label="Не підтверджені" value={plan ? unverified.length : '—'} tone={unverified.length ? 'danger' : undefined} />
     </div>
     {parsed.overLimit && <div className="ops-alert" data-tone="danger">Не більше {MAX_RECIPIENTS} унікальних отримувачів: зараз {parsed.unique}.</div>}
     {invalid.length > 0 && <div className="ops-field">
@@ -194,104 +203,17 @@ function RecipientsCard({ config, update, parsed, plan }) {
       <ul className="pr-invalid">{invalid.slice(0, 50).map(item => <li key={item.number}>
         <span>Рядок {item.number}:</span><code>{item.line.slice(0, 60)}</code><span>— {RECIPIENT_ERRORS[item.error]}</span></li>)}</ul>
     </div>}
-    {config.mode === 'simulation' && <p className="ops-help">У симуляції username не перевіряються в Telegram і не вважаються підтвердженими.</p>}
-  </Card>
-}
-
-// ---------------------------------------------------------------- підтвердження власності
-
-function VerificationCard({ request, info, plan, accounts, onChanged }) {
-  const [rows, setRows] = useState(null)
-  const [username, setUsername] = useState('')
-  const [link, setLink] = useState(null)
-  const [picking, setPicking] = useState(false)
-  const [chosen, setChosen] = useState(() => new Set())
-  const [checkResult, setCheckResult] = useState('')
-  const [version, setVersion] = useState(0)
-  useEffect(() => {
-    const run = { live: true }
-    request('priming/batch/recipients').then(next => { if (run.live) setRows(next) }, () => { if (run.live) setRows([]) })
-    return () => { run.live = false }
-  }, [request, version])
-  const refresh = async () => { setVersion(value => value + 1); onChanged() }
-  const active = (rows ?? []).filter(row => row.active)
-  const owned = (accounts ?? []).filter(row => row.connected && row.enabled)
-  return <Card title="Підтвердження власності отримувачів"
-    subtitle="Реальна перевірка можлива лише для отримувачів із чинним підтвердженням: Telegram ID прив’язується до запису й перевіряється перед кожною дією.">
-    <div className="ops-row">
-      <button type="button" className="ops-btn" onClick={() => setPicking(true)}>Додати власні акаунти GramGPT</button>
-    </div>
-    {info?.bot_configured ? <div className="ops-field">
-      <span className="ops-label">Підтвердження через бота @{info.bot_username}</span>
-      <div className="ops-row" style={{ flexWrap: 'nowrap' }}>
-        <input className="ops-input" aria-label="Username для підтвердження" placeholder="@username" value={username}
-          onChange={event => setUsername(event.target.value)} />
-        <ActionButton type="button" className="ops-btn" disabled={!username.trim()} disabledReason="Вкажіть username."
-          onClick={async () => {
-            try { setLink(await request('priming/batch/recipients/tokens', 'POST', { username })); setUsername('') }
-            catch (failure) { return failedAction(failure) }
-          }}>Створити посилання</ActionButton>
-      </div>
-      {link && <div className="ops-alert" data-tone="ok"><p>
-        Надішліть власнику @{link.username} посилання — він має відкрити його у своєму Telegram і натиснути «Start»:
-        <br /><a className="pr-link" href={link.link} target="_blank" rel="noreferrer">{link.link}</a>
-        <br /><span className="ops-help">Посилання одноразове й діє до {smartTime(link.expires_at)}.</span>
-      </p></div>}
+    {unverified.length > 0 && <div id="pr-unverified" className="pr-unverified" role="alert">
+      <p><strong>Не підтверджено ({unverified.length}):</strong> {unverified.slice(0, 20).map(name => `@${name}`).join(', ')}{unverified.length > 20 ? '…' : ''}</p>
+      <p className="ops-help">Ці username не належать підключеним акаунтам GramGPT і не мають підтвердження власності, тому дії з ними не виконуються.
+        {noUsername > 0 && ` У ${noUsername} підключених акаунтів ще не завантажено username — оновіть дані профілів.`}
+        {' '}Підтвердження сторонніх отримувачів — у «Налаштуваннях».</p>
       <div className="ops-row">
-        <ActionButton type="button" className="ops-btn ops-btn-small" onClick={async () => {
-          try {
-            const result = await request('priming/batch/recipients/tokens/check', 'POST')
-            const labels = { verified: 'підтверджено', expired: 'посилання прострочене', username_mismatch: 'username не збігається' }
-            setCheckResult(result.results.length ? result.results.map(row => `@${row.username}: ${labels[row.result] ?? row.result}`).join('; ')
-              : 'Нових звернень до бота немає.')
-            await refresh()
-          } catch (failure) { return failedAction(failure) }
-        }}>Перевірити звернення до бота</ActionButton>
-        {checkResult && <span className="ops-help" role="status">{checkResult}</span>}
+        <button type="button" className="ops-btn ops-btn-small" onClick={() => update({ recipients_text: withoutUsernames(text, unverified) })}>
+          Прибрати непідтверджені ({unverified.length})</button>
+        {noUsername > 0 && <ProfileSync request={request} small onDone={onSynced} />}
       </div>
-    </div> : <div className="ops-alert" data-tone="warn"><p>
-      Підтвердження через бота недоступне: не налаштовано бота перевірки. Щоб увімкнути його, задайте змінні середовища
-      {' '}<code>PRIMING_VERIFY_BOT_TOKEN</code> і <code>PRIMING_VERIFY_BOT_USERNAME</code> перед запуском GramGPT.
-      Без бота підтверджувати можна лише власні підключені акаунти GramGPT.
-    </p></div>}
-    {plan?.unverified?.length > 0 && <p className="ops-help" role="status">
-      Без підтвердження ({plan.unverified.length}): {plan.unverified.slice(0, 12).map(name => `@${name}`).join(', ')}{plan.unverified.length > 12 ? '…' : ''}
-    </p>}
-    {rows === null ? <Spinner /> : active.length ? <div className="ops-table-wrap" style={{ maxHeight: 260 }}>
-      <table className="ops-table" aria-label="Підтверджені отримувачі">
-        <thead><tr><th>Username</th><th>Telegram ID</th><th>Спосіб</th><th>Підтверджено</th><th /></tr></thead>
-        <tbody>{active.map(row => <tr key={row.id}>
-          <td>@{row.username}</td><td className="ops-mono">{row.telegram_user_id}</td>
-          <td>{row.method === 'account' ? `Власний акаунт${row.label ? ` · ${row.label}` : ''}` : 'Бот перевірки'}</td>
-          <td>{smartTime(row.verified_at)}</td>
-          <td><div className="ops-row">
-            <ActionButton type="button" className="ops-btn ops-btn-small" onClick={async () => {
-              try { await request(`priming/batch/recipients/${row.id}/revoke`, 'POST'); await refresh() } catch (failure) { return failedAction(failure) }
-            }}>Відкликати</ActionButton>
-            <ActionButton type="button" className="ops-btn ops-btn-small ops-btn-danger" onClick={async () => {
-              if (!window.confirm(`Видалити підтвердження @${row.username}?`)) return null
-              try { await request(`priming/batch/recipients/${row.id}`, 'DELETE'); await refresh() } catch (failure) { return failedAction(failure) }
-            }}>Видалити</ActionButton>
-          </div></td>
-        </tr>)}</tbody>
-      </table>
-    </div> : <Empty title="Підтверджених отримувачів ще немає" />}
-    {picking && <Modal title="Власні акаунти як отримувачі" size="small" onClose={() => setPicking(false)} footer={<>
-      <span className="ops-help">Telegram ID і username читаються з сесії акаунта (лише читання).</span>
-      <ActionButton type="button" className="ops-btn ops-btn-primary" disabled={!chosen.size} disabledReason="Виберіть акаунти."
-        onClick={async () => {
-          try {
-            await request('priming/batch/recipients/accounts', 'POST', { account_ids: [...chosen] })
-            setPicking(false); setChosen(new Set()); await refresh()
-            return null
-          } catch (failure) { return failedAction(failure) }
-        }}>Підтвердити ({chosen.size})</ActionButton>
-    </>}>
-      {owned.length ? <div className="ops-stack">{owned.map(row => <Check key={row.id}
-        label={`${row.name}${row.username ? ` · @${row.username}` : ' · без username'}`} checked={chosen.has(row.id)}
-        onChange={on => setChosen(previous => { const next = new Set(previous); if (on) next.add(row.id); else next.delete(row.id); return next })} />)}
-      </div> : <Empty title="Немає підключених акаунтів" />}
-    </Modal>}
+    </div>}
   </Card>
 }
 
@@ -300,24 +222,35 @@ function VerificationCard({ request, info, plan, accounts, onChanged }) {
 function IntervalsCard({ config, update, info }) {
   const start = gapSeconds(config.start_gap)
   const action = gapSeconds(config.action_gap)
-  const startText = humanDuration(start)
-  const actionText = humanDuration(action)
   const realMin = info?.real_min_action_gap ?? 60
-  const maxConcurrency = config.mode === 'real' ? info?.max_real_concurrency ?? 3 : info?.max_concurrency ?? 10
-  return <Card title="Інтервали роботи" subtitle="Два незалежні інтервали: між стартами різних акаунтів і між діями одного акаунта.">
+  const maxConcurrency = info?.max_real_concurrency ?? 3
+  return <Card title="Інтервали" subtitle="Між стартами різних акаунтів і між діями одного акаунта.">
     <div className="pr-interval">
-      <div className="pr-interval-head"><span className="pr-num">1</span>Пауза між стартами акаунтів</div>
-      <HmsInput label="Пауза між стартами акаунтів" value={config.start_gap} onChange={value => update({ start_gap: value })} />
-      <p className="pr-explain">{start ? <>Акаунт №1 стартує одразу, №2 — через <strong>{startText}</strong>, №3 — через <strong>{humanDuration(start * 2)}</strong> і так далі.</>
-        : <span className="ops-error-text">Пауза не може бути нульовою: акаунти стартували б одночасно.</span>}</p>
+      <div className="pr-interval-head"><span className="pr-num">1</span>Інтервал між стартами акаунтів</div>
+      <HmsInput label="Інтервал між стартами акаунтів" value={config.start_gap} onChange={value => update({ start_gap: value })} />
+      <p className="pr-explain">{start ? <>Акаунт №1 стартує одразу, №2 — через <strong>{humanDuration(start)}</strong>, №3 — через <strong>{humanDuration(start * 2)}</strong> і так далі.</>
+        : <span className="ops-error-text">Інтервал не може бути нульовим: акаунти стартували б одночасно.</span>}</p>
     </div>
     <div className="pr-interval">
-      <div className="pr-interval-head"><span className="pr-num" data-tone="blue">2</span>Пауза між діями одного акаунта</div>
-      <HmsInput label="Пауза між діями одного акаунта" value={config.action_gap} onChange={value => update({ action_gap: value })} />
-      <p className="pr-explain">{action ? <>Кожен акаунт виконує наступну дію не раніше ніж через <strong>{actionText}</strong> після початку попередньої.
-        {config.mode === 'real' && action < realMin && <span className="ops-error-text"> Для перевірки власних акаунтів — щонайменше {humanDuration(realMin)}.</span>}</>
-        : <span className="ops-error-text">Пауза не може бути нульовою.</span>}</p>
+      <div className="pr-interval-head"><span className="pr-num" data-tone="blue">2</span>Інтервал між діями одного акаунта</div>
+      <HmsInput label="Інтервал між діями одного акаунта" value={config.action_gap} onChange={value => update({ action_gap: value })} />
+      <p className="pr-explain">{action ? <>Кожен акаунт виконує наступну дію не раніше ніж через <strong>{humanDuration(action)}</strong> після початку попередньої.
+        {action < realMin && <span className="ops-error-text"> Щонайменше {humanDuration(realMin)}.</span>}</>
+        : <span className="ops-error-text">Інтервал не може бути нульовим.</span>}</p>
     </div>
+    <details className="pr-more">
+      <summary>Одночасні операції: {config.concurrency}</summary>
+      <Field label="Максимум одночасних операцій" help={`Від 1 до ${maxConcurrency}.`}
+        error={config.concurrency > maxConcurrency ? `Не більше ${maxConcurrency}.` : null}>
+        <input aria-label="Максимум одночасних операцій" className="ops-input" type="number" min={1} max={maxConcurrency} value={config.concurrency}
+          onChange={event => update({ concurrency: Math.max(1, Math.min(maxConcurrency, Math.round(Number(event.target.value) || 1))) })} />
+      </Field>
+    </details>
+  </Card>
+}
+
+function HoursCard({ config, update }) {
+  return <Card title="Робочі години">
     <Switch label="Цілодобово" hint="Без обмеження робочими годинами й днями." checked={config.all_day} onChange={value => update({ all_day: value })} />
     {!config.all_day && <>
       <div className="ops-grid-2">
@@ -335,18 +268,11 @@ function IntervalsCard({ config, update, info }) {
       </Field>
       {!config.days.length && <p className="ops-error-text">Виберіть хоча б один робочий день.</p>}
     </>}
-    <div className="ops-grid-2">
-      <Field label="Часовий пояс">
-        <select aria-label="Часовий пояс" className="ops-select" value={config.timezone} onChange={event => update({ timezone: event.target.value })}>
-          {[...new Set([config.timezone, ...zoneChoices])].map(zone => <option key={zone} value={zone}>{zone}</option>)}
-        </select>
-      </Field>
-      <Field label="Максимум одночасних операцій" help={`Від 1 до ${maxConcurrency}${config.mode === 'real' ? ' для перевірки власних акаунтів' : ''}.`}
-        error={config.concurrency > maxConcurrency ? `Не більше ${maxConcurrency}.` : null}>
-        <input aria-label="Максимум одночасних операцій" className="ops-input" type="number" min={1} max={maxConcurrency} value={config.concurrency}
-          onChange={event => update({ concurrency: Math.max(1, Math.min(10, Math.round(Number(event.target.value) || 1))) })} />
-      </Field>
-    </div>
+    <Field label="Часовий пояс">
+      <select aria-label="Часовий пояс" className="ops-select" value={config.timezone} onChange={event => update({ timezone: event.target.value })}>
+        {[...new Set([config.timezone, ...zoneChoices])].map(zone => <option key={zone} value={zone}>{zone}</option>)}
+      </select>
+    </Field>
   </Card>
 }
 
@@ -400,26 +326,24 @@ function localBlockers(config, parsed) {
   if (!parsed.unique) reasons.push('Додайте хоча б одного отримувача.')
   if (parsed.invalid) reasons.push(`Виправте некоректні рядки отримувачів (${parsed.invalid}).`)
   if (parsed.overLimit) reasons.push(`Не більше ${MAX_RECIPIENTS} унікальних отримувачів.`)
-  if (!gapValid(config.start_gap) || !gapSeconds(config.start_gap)) reasons.push('Пауза між стартами акаунтів не може бути нульовою.')
-  if (!gapValid(config.action_gap) || !gapSeconds(config.action_gap)) reasons.push('Пауза між діями одного акаунта не може бути нульовою.')
+  if (!gapValid(config.start_gap) || !gapSeconds(config.start_gap)) reasons.push('Інтервал між стартами акаунтів не може бути нульовим.')
+  if (!gapValid(config.action_gap) || !gapSeconds(config.action_gap)) reasons.push('Інтервал між діями одного акаунта не може бути нульовим.')
   if (!config.all_day && (config.work_start === config.work_end || !config.days.length)) reasons.push('Перевірте робочі години та дні.')
   return reasons
 }
 
-export default function PrimingNewTask({ request, info, config, update, onStarted, accounts }) {
+export default function PrimingNewTask({ request, info, config, update, onStarted, accounts, onAccountsChanged }) {
   const parsed = useMemo(() => parseRecipients(config.recipients_text), [config.recipients_text])
   const [plan, setPlan] = useState(null)
   const [planState, setPlanState] = useState('idle')
   const [planError, setPlanError] = useState('')
   const [revision, setRevision] = useState(0)
-  const [review, setReview] = useState(false)
-  const [confirm, setConfirm] = useState({ run: false, records: false })
   const pendingKey = useRef(null)
   const names = useMemo(() => Object.fromEntries((accounts ?? []).map(row => [row.id, row.name])), [accounts])
   const body = useMemo(() => cleanConfig(config), [config])
   const serialized = JSON.stringify(body)
 
-  // Розклад перераховується сервером після паузи у введенні (без звернень до Telegram).
+  // Розклад і перевірка перераховуються сервером після паузи у введенні (без звернень до Telegram).
   useEffect(() => {
     const run = { live: true }
     const timer = setTimeout(async () => {
@@ -433,8 +357,8 @@ export default function PrimingNewTask({ request, info, config, update, onStarte
     }, 450)
     return () => { run.live = false; clearTimeout(timer) }
   }, [request, serialized, revision])
+  const replan = () => { setRevision(value => value + 1); onAccountsChanged?.() }
 
-  const real = config.mode === 'real'
   const local = localBlockers(config, parsed)
   const server = (plan?.errors ?? []).map(error => error.text)
   const reasons = [...new Set([...local, ...server, ...(planError ? [planError] : [])])]
@@ -442,21 +366,17 @@ export default function PrimingNewTask({ request, info, config, update, onStarte
   const blockedReason = reasons[0] ?? (planState === 'loading' ? 'Зачекайте: розклад перераховується.' : 'Розклад ще не перевірено.')
   const preview = plan?.preview
 
+  // Один явний клік: сервер сам перевіряє налаштування, відправників, власність отримувачів і розклад.
   const launch = async () => {
     pendingKey.current ??= requestKey()
     try {
-      const task = await request('priming/tasks', 'POST', {
-        config: body, confirm: real ? confirm.run : false, acknowledge_service_records: real ? confirm.records : false,
-        request_key: pendingKey.current,
-      })
+      const task = await request('priming/tasks', 'POST', { config: body, request_key: pendingKey.current })
       pendingKey.current = null
-      setReview(false)
-      setConfirm({ run: false, records: false })
       onStarted(task)
       return null
     } catch (failure) {
       pendingKey.current = null
-      setRevision(value => value + 1)
+      replan()
       return failedAction(failure)
     }
   }
@@ -464,23 +384,17 @@ export default function PrimingNewTask({ request, info, config, update, onStarte
   return <>
     <div className="pr-columns">
       <div className="ops-stack">
-        <Card title="Завдання">
+        <Card title="Назва завдання">
           <Field label="Назва завдання" error={!config.name.trim() ? 'Вкажіть назву.' : null}>
             <input aria-label="Назва завдання" className="ops-input" value={config.name} maxLength={120} onChange={event => update({ name: event.target.value })} />
           </Field>
-          <Field label="Режим виконання" help={real
-            ? 'Реальні дії лише між підключеними власними акаунтами й отримувачами з підтвердженою власністю. Текст не надсилається, історія не видаляється.'
-            : 'Локальна симуляція: довільні username, жодних звернень до Telegram. Результати позначаються як симуляція.'}>
-            <Segmented label="Режим виконання" full value={config.mode} onChange={mode => update({ mode })}
-              options={[['simulation', 'Симуляція'], ['real', 'Перевірка власних акаунтів']]} />
-          </Field>
         </Card>
-        <SenderCard request={request} config={config} update={update} names={names} />
-        {real && <VerificationCard request={request} info={info} plan={plan} accounts={accounts} onChanged={() => setRevision(value => value + 1)} />}
+        <SenderCard request={request} config={config} update={update} names={names} onSynced={replan} />
+        <IntervalsCard config={config} update={update} info={info} />
       </div>
       <div className="ops-stack">
-        <RecipientsCard config={config} update={update} parsed={parsed} plan={plan} />
-        <IntervalsCard config={config} update={update} info={info} />
+        <RecipientsCard request={request} config={config} update={update} parsed={parsed} plan={plan} accounts={accounts} onSynced={replan} />
+        <HoursCard config={config} update={update} />
       </div>
     </div>
     <PreviewCard plan={plan} planState={planState} config={config} parsed={parsed} />
@@ -488,33 +402,11 @@ export default function PrimingNewTask({ request, info, config, update, onStarte
       <div className="pr-actionbar-info">
         <strong>{config.sender_ids.length} акаунт(ів) · {parsed.unique} отримувач(ів) · {preview?.operations ?? 0} операцій
           {preview?.start ? ` · ≈ ${preview.duration}` : ''}</strong>
-        <p>Режим: {modeText[config.mode]}{real ? ' · реальні службові записи в діалогах' : ' · без Telegram'}</p>
-        {reasons.length > 0 && <p data-tone="danger" role="status">{reasons[0]}{reasons.length > 1 ? ` (ще ${reasons.length - 1})` : ''}</p>}
+        {reasons.length > 0 ? <p data-tone="danger" role="status">{reasons[0]}{reasons.length > 1 ? ` (ще ${reasons.length - 1})` : ''}</p>
+          : <p>Для кожного отримувача таймер автовидалення вмикається й одразу вимикається: у діалогах з’являться службові записи, текст не надсилається.</p>}
       </div>
-      {real ? <button type="button" className="ops-btn ops-btn-primary pr-launch" disabled={blocked} title={blocked ? blockedReason : undefined}
-        onClick={() => setReview(true)}>Запустити перевірку</button>
-        : <ActionButton type="button" className="ops-btn ops-btn-primary pr-launch" disabled={blocked} disabledReason={blockedReason}
-          onClick={launch}>Запустити симуляцію</ActionButton>}
+      <ActionButton type="button" className="ops-btn ops-btn-primary pr-launch" disabled={blocked} disabledReason={blockedReason}
+        onClick={launch}>Запустити</ActionButton>
     </div>
-    {review && <Modal title="Остаточна перевірка запуску" size="small" onClose={() => setReview(false)} footer={<>
-      <button type="button" className="ops-btn ops-btn-ghost" onClick={() => setReview(false)}>Скасувати</button>
-      <ActionButton type="button" className="ops-btn ops-btn-primary" disabled={!confirm.run || !confirm.records || blocked}
-        disabledReason={blocked ? blockedReason : 'Підтвердьте обидва пункти.'} onClick={launch}>Запустити перевірку</ActionButton>
-    </>}>
-      <dl className="pr-review">
-        <dt>Завдання</dt><dd>{config.name}</dd>
-        <dt>Режим</dt><dd>{modeText.real}</dd>
-        <dt>Відправників</dt><dd>{config.sender_ids.length}</dd>
-        <dt>Отримувачів</dt><dd>{parsed.unique} (усі підтверджені)</dd>
-        <dt>Інтервали</dt><dd>старти: {humanDuration(gapSeconds(config.start_gap))} · дії: {humanDuration(gapSeconds(config.action_gap))}</dd>
-        <dt>Робочий час</dt><dd>{config.all_day ? 'цілодобово' : `${config.work_start}–${config.work_end}, ${config.days.map(day => WEEKDAYS[day]).join(', ')}`} · {config.timezone}</dd>
-        <dt>Початок / завершення</dt><dd>{smartTime(preview?.start, config.timezone)} → {smartTime(preview?.end, config.timezone)}</dd>
-      </dl>
-      <div className="ops-alert" data-tone="warn">Для кожного отримувача таймер автовидалення в особистому діалозі буде ввімкнено й одразу вимкнено.
-        У діалозі обох сторін з’являться службові записи. Текст не надсилається, історія не видаляється, загальні налаштування Telegram не змінюються.
-        Отримання push-сповіщення програмно не перевіряється.</div>
-      <Check label="Розумію, що в діалогах з’являться службові записи" checked={confirm.records} onChange={value => setConfirm({ ...confirm, records: value })} />
-      <Check label="Підтверджую запуск перевірки власних акаунтів" checked={confirm.run} onChange={value => setConfirm({ ...confirm, run: value })} />
-    </Modal>}
   </>
 }

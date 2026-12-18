@@ -16,7 +16,8 @@ from telethon.tl.types import InputPhoto, InputUserSelf, MessageActionSetMessage
 
 import telegram_service
 from config import TELEGRAM_API_HASH, TELEGRAM_API_ID
-from telegram_service import DialogSyncError, get_session_path, guarded_telegram_read, serialized_telegram_session
+from telegram_service import DialogSyncError, get_session_path, guarded_telegram_read, public_username, \
+    serialized_telegram_session
 
 
 class ProfileRejected(ValueError):
@@ -79,7 +80,7 @@ async def read_own_profile(phone: str) -> OwnProfile:
         if user is None:
             raise DialogSyncError("unavailable")
         return OwnProfile(user.id, user.first_name or "", user.last_name or "", full.full_user.about or "",
-                          user.username, bool(getattr(user, "premium", False)),
+                          public_username(user), bool(getattr(user, "premium", False)),
                           getattr(user.photo, "photo_id", None))
     finally:
         await client.disconnect()

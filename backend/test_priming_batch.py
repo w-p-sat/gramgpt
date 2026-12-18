@@ -138,6 +138,7 @@ def names(count, prefix="user"):
 
 class PrimingCase(unittest.IsolatedAsyncioTestCase):
     accounts = 20
+    simulation = True
 
     async def asyncSetUp(self):
         self.directory = Path(self.enterContext(TemporaryDirectory()))
@@ -174,7 +175,9 @@ class PrimingCase(unittest.IsolatedAsyncioTestCase):
                 yield db
 
         app = FastAPI()
-        self.router = priming_batch_router(get_db, self.runner, adapter=self.fake, bot=self.bot, clock=self.clock)
+        # Симуляція (без Telegram) дозволена лише тут — в автоматичних тестах.
+        self.router = priming_batch_router(get_db, self.runner, adapter=self.fake, bot=self.bot, clock=self.clock,
+                                           allow_simulation=self.simulation)
         app.include_router(self.router)
         self.client = AsyncClient(transport=ASGITransport(app=app), base_url="http://fixture")
         self.addAsyncCleanup(self.client.aclose)
@@ -187,8 +190,6 @@ class PrimingCase(unittest.IsolatedAsyncioTestCase):
 
     async def start(self, key=None, **values):
         body = {"config": config(**values)}
-        if values.get("mode") == "real":
-            body.update(confirm=True, acknowledge_service_records=True)
         if key:
             body["request_key"] = key
         return await self.client.post("/api/priming/tasks", json=body)
@@ -510,9 +511,10 @@ class RealTesting(PrimingCase):
         refused = await self.start(mode="real", recipients_text="@owner_one\n@stranger_x",
                                    action_gap={"minutes": 1}, concurrency=1)
         self.assertEqual(refused.status_code, 403, "введений username не є доказом власності")
-        unconfirmed = await self.client.post("/api/priming/tasks", json={"config": config(
-            mode="real", recipients_text="@owner_one", action_gap={"minutes": 1}, concurrency=1)})
-        self.assertEqual(unconfirmed.status_code, 422, "реальна дія лише з підтвердженням оператора")
+        legacy = await self.client.post("/api/priming/tasks", json={"config": config(
+            mode="real", recipients_text="@owner_one", action_gap={"minutes": 1}, concurrency=1),
+            "confirm": True, "acknowledge_service_records": True})
+        self.assertEqual(legacy.status_code, 422, "прапорців підтвердження більше немає: зайве поле відхиляється")
         recipients = {row["username"]: row["id"] for row in (await self.client.get(
             "/api/priming/batch/recipients")).json()}
         await self.client.post(f"/api/priming/batch/recipients/{recipients['owner_two']}/revoke")
@@ -631,6 +633,83 @@ class RealTesting(PrimingCase):
         self.clock.jump(60)
         view = await self.wait(task_id)
         self.assertEqual(view["counts"]["done"], 1)
+
+
+class OwnedRecipients(PrimingCase):
+    """Власні підключені акаунти розпізнаються автоматично; довільний username — ніколи."""
+
+    async def real_start(self, recipients, **values):
+        return await self.start(mode="real", sender_ids=values.pop("sender_ids", [1]), action_gap={"minutes": 1},
+                                concurrency=1, recipients_text="\n".join(f"@{name}" for name in recipients), **values)
+
+    async def test_owned_accounts_recognized_and_started_with_one_request(self):
+        plan = (await self.client.post("/api/priming/plan", json=config(
+            mode="real", sender_ids=[1], recipients_text="@OWN_005\n@own_006", action_gap={"minutes": 1},
+            concurrency=1))).json()
+        self.assertEqual((plan["errors"], plan["unverified"], plan["verified"], plan["own_accounts"]), ([], [], 2, 2))
+        self.assertEqual(self.fake.calls, [], "попередній розклад не звертається до Telegram")
+        created = await self.real_start(["own_005", "own_006"])
+        self.assertEqual(created.status_code, 201, "один запит без вікон підтвердження")
+        self.assertEqual([call for call in self.fake.calls if call[0] == "profile"][:2],
+                         [("profile", "380000000005"), ("profile", "380000000006")],
+                         "власність перевірено через сесії самих акаунтів-отримувачів")
+        listed = {row["username"]: row for row in (await self.client.get("/api/priming/batch/recipients")).json()}
+        self.assertEqual((listed["own_005"]["method"], listed["own_005"]["telegram_user_id"], listed["own_005"]["account_id"]),
+                         ("account", 5005, 5))
+        view = await self.wait(created.json()["id"])
+        self.assertEqual(view["counts"]["done"], 2)
+
+    async def test_arbitrary_username_is_never_approved(self):
+        plan = (await self.client.post("/api/priming/plan", json=config(
+            mode="real", sender_ids=[1], recipients_text="@own_005\n@stranger_x", action_gap={"minutes": 1},
+            concurrency=1))).json()
+        self.assertEqual((plan["unverified"], [row["code"] for row in plan["errors"]]), (["stranger_x"], ["unverified"]))
+        refused = await self.real_start(["own_005", "stranger_x"])
+        self.assertEqual(refused.status_code, 403)
+        self.assertEqual(refused.json()["detail"]["unverified"], ["stranger_x"])
+        self.assertEqual(self.fake.calls, [], "відмова до будь-яких звернень до Telegram")
+        async with self.sessions() as db:
+            self.assertEqual(await db.scalar(select(func.count()).select_from(PrimingRecipient)), 0)
+
+    async def test_stale_username_is_not_trusted(self):
+        self.fake.usernames["380000000007"] = "renamed_007"  # у Telegram username акаунта вже інший
+        refused = await self.real_start(["own_007"])
+        self.assertEqual((refused.status_code, refused.json()["detail"]["unverified"]), (403, ["own_007"]))
+        async with self.sessions() as db:
+            self.assertEqual((await db.get(TelegramAccount, 7)).username, "renamed_007", "username оновлено з сесії")
+        self.assertFalse([call for call in self.fake.calls if call[0] == "set"])
+
+    async def test_disconnected_or_revoked_account_is_not_recognized(self):
+        async with self.sessions() as db:
+            (await db.get(TelegramAccount, 8)).status = "not_connected"
+            await db.commit()
+        self.assertEqual((await self.real_start(["own_008"])).status_code, 403, "невідключений акаунт — не доказ")
+        started = await self.real_start(["own_009"])
+        self.assertEqual(started.status_code, 201)
+        await self.wait(started.json()["id"])
+        recipient = next(row for row in (await self.client.get("/api/priming/batch/recipients")).json()
+                         if row["username"] == "own_009")
+        await self.client.post(f"/api/priming/batch/recipients/{recipient['id']}/revoke")
+        plan = (await self.client.post("/api/priming/plan", json=config(
+            mode="real", sender_ids=[2], recipients_text="@own_009", action_gap={"minutes": 1}, concurrency=1))).json()
+        self.assertEqual(plan["unverified"], ["own_009"], "відкликане оператором підтвердження не оживає само")
+
+
+class SimulationOnlyInTests(PrimingCase):
+    simulation = False
+
+    async def test_simulation_refused_outside_tests(self):
+        info = (await self.client.get("/api/priming/batch/info")).json()
+        self.assertFalse(info["simulation_enabled"])
+        plan = (await self.client.post("/api/priming/plan", json=config())).json()
+        self.assertEqual(plan["errors"][0]["code"], "simulation_disabled")
+        refused = await self.start()
+        self.assertEqual((refused.status_code, refused.json()["detail"]["errors"][0]["code"]),
+                         (422, "simulation_disabled"))
+        default = (await self.client.post("/api/priming/plan", json={
+            k: v for k, v in config(sender_ids=[1], recipients_text="@own_002", action_gap={"minutes": 1},
+                                    concurrency=1).items() if k != "mode"})).json()
+        self.assertEqual(default["errors"], [], "типовий режим — перевірка власних акаунтів")
 
 
 class ReportsAndLog(PrimingCase):

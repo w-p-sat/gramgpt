@@ -9,10 +9,9 @@ import PrimingNewTask from './PrimingNewTask'
 import PrimingTasks from './PrimingTasks'
 import PrimingResults from './PrimingResults'
 import PrimingJournal from './PrimingJournal'
-import PrimingPairTest from './PrimingPairTest'
 import { useDraftState } from './uiHooks'
 import { opsRequest, usePolling } from './operationsData'
-import { cleanConfig, defaultConfig, modeText, smartTime } from './primingData'
+import { cleanConfig, defaultConfig, smartTime } from './primingData'
 import './priming.css'
 
 const TABS = ['new', 'tasks', 'results', 'log']
@@ -77,7 +76,6 @@ export default function PrimingPage({ apiUrl }) {
   const [accounts, setAccounts] = useState(null)
   const [revision, setRevision] = useState(0)
   const [drafts, setDrafts] = useState(false)
-  const [pairTest, setPairTest] = useState(false)
   const [server, setServer] = useState({ state: null, savedAt: null })
   const form = useMemo(() => cleanConfig(config), [config])
   const update = useCallback(patch => setConfig(previous => ({ ...cleanConfig(previous), ...patch })), [setConfig])
@@ -97,12 +95,13 @@ export default function PrimingPage({ apiUrl }) {
       if (fresh.current) setConfig(previous => ({ ...previous, name: next.next_name }))
     }, () => {})
   }, [request, setConfig])
+  const loadAccounts = useCallback(() => request('priming/batch/accounts').then(setAccounts)
+    .catch(() => setAccounts(previous => previous ?? [])), [request])
   useEffect(() => {
-    const load = () => request('priming/batch/accounts').then(setAccounts).catch(() => setAccounts(previous => previous ?? []))
-    load()
-    const timer = setInterval(load, 30000)
+    loadAccounts()
+    const timer = setInterval(loadAccounts, 30000)
     return () => clearInterval(timer)
-  }, [request])
+  }, [loadAccounts])
   const loadTasks = useCallback(async () => {
     const [count, list] = await Promise.all([request('priming/tasks/active-count'), request('priming/tasks?limit=100')])
     return { active: count.active, list }
@@ -181,11 +180,9 @@ export default function PrimingPage({ apiUrl }) {
   return <section className="ops pr pr-page" aria-label="Праймінг">
     <header className="pr-header">
       <div className="pr-title">
-        <Badge tone={form.mode === 'real' ? 'accent' : 'info'} dot>{modeText[form.mode]}</Badge>
         {tab === 'new' && <SaveState state={saveState.state} savedAt={saveState.savedAt} error={saveState.error} />}
       </div>
       <div className="pr-header-actions">
-        <button type="button" className="ops-btn ops-btn-ghost" onClick={() => setPairTest(true)}>Тест пари акаунтів</button>
         <button type="button" className="ops-btn" onClick={() => setDrafts(true)}>Відкрити чернетку</button>
         <ActionButton type="button" className="ops-btn ops-btn-primary" disabled={!form.name.trim()} disabledReason="Вкажіть назву завдання."
           onClick={saveDraft}>Зберегти чернетку</ActionButton>
@@ -195,7 +192,8 @@ export default function PrimingPage({ apiUrl }) {
     {tab === 'new' && <>
       {draftId && <p className="ops-help">Відкрито серверну чернетку — зміни зберігаються автоматично.
         {' '}<button type="button" className="ops-btn ops-btn-small ops-btn-ghost" onClick={resetForm}>Нова форма</button></p>}
-      <PrimingNewTask request={request} info={info} config={form} update={update} onStarted={started} accounts={accounts} />
+      <PrimingNewTask request={request} info={info} config={form} update={update} onStarted={started} accounts={accounts}
+        onAccountsChanged={loadAccounts} />
     </>}
     {tab === 'tasks' && <PrimingTasks request={request} apiUrl={apiUrl} info={info} taskId={taskId} setTaskId={setTaskId} revision={revision}
       onChanged={() => setRevision(value => value + 1)}
@@ -204,6 +202,5 @@ export default function PrimingPage({ apiUrl }) {
     {tab === 'log' && <PrimingJournal request={request} apiUrl={apiUrl} info={info} tasks={tasks} taskId={taskId} accounts={accounts} />}
     {drafts && <DraftsModal request={request} currentId={draftId} onOpen={openDraft} onClose={() => setDrafts(false)}
       onDeleted={id => { if (id === draftId) { setDraftId(null); setServer({ state: null, savedAt: null }) } }} />}
-    {pairTest && <PrimingPairTest request={request} onClose={() => setPairTest(false)} />}
   </section>
 }

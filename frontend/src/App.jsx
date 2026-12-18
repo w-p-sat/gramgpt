@@ -35,6 +35,7 @@ const GroupSearchPage = lazy(() => import('./GroupSearchPage'))
 const ChatMailingsPage = lazy(() => import('./ChatMailingsPage'))
 const MessageAuthorsPage = lazy(() => import('./MessageAuthorsPage'))
 const PrimingPage = lazy(() => import('./PrimingPage'))
+const SettingsPage = lazy(() => import('./SettingsPage'))
 const AccountProfileBulk = lazy(() => import('./AccountProfileBulk'))
 
 const API_URL = import.meta.env.VITE_API_URL ?? 'http://127.0.0.1:8000'
@@ -84,7 +85,6 @@ const unavailablePages = {
   'Mass Looking': { text: 'Масові перегляди не реалізовано. Жодних переглядів від імені акаунтів не виконується.', related: [] },
   'AI Assistant': { text: 'AI-помічник ще не реалізовано. AI-функції доступні в коментуванні та підготовці вакансій.', related: [['Neuro Commenting', 'AI-коментування'], ['Вакансії', 'Вакансії']] },
   'Activity Monitor': { text: 'Окремий моніторинг активності ще не реалізовано. Стан акаунтів, черги й завдань показують головна сторінка та менеджер завдань.', related: [['Dashboard', 'Головна'], ['Task Manager', 'Менеджер завдань']] },
-  Settings: { text: 'Загальних налаштувань поки немає: налаштування зберігаються в кожному модулі окремо.', related: [['Accounts', 'Акаунти'], ['Task Manager', 'Менеджер завдань']] },
 }
 const parserTabs = [['groups', 'Пошук груп'], ['authors', 'Автори повідомлень']]
 
@@ -5690,7 +5690,7 @@ export default function App() {
               <p className="mt-2 text-xs text-gray-400">{active === 'Campaigns'
                 ? 'Плануйте публікації вакансій у погоджених групах.'
                 : active === 'Parser' ? 'Пошук публічних груп, перевірка прав звичайних учасників і статистика авторів повідомлень.'
-                : active === 'Priming' ? 'Пакетні тести службового запису про таймер автовидалення: розклад, керування й результати. Типово — симуляція без мережі.'
+                : active === 'Priming' ? 'Пакетна перевірка службового запису про таймер автовидалення між власними акаунтами: розклад, керування й результати.'
                   : 'Керуйте робочим простором Telegram в одному місці.'}</p>
             </div>
             <div className="flex items-center gap-2 rounded-xl border border-white/[0.07] bg-[#111512] px-3 py-2 text-[11px] text-gray-400">
@@ -5713,6 +5713,10 @@ export default function App() {
           ) : active === 'Priming' ? (
             <Suspense fallback={<p role="status" className="text-sm text-gray-400">Завантаження праймінгу…</p>}>
               <PrimingPage apiUrl={API_URL} />
+            </Suspense>
+          ) : active === 'Settings' ? (
+            <Suspense fallback={<p role="status" className="text-sm text-gray-400">Завантаження налаштувань…</p>}>
+              <SettingsPage apiUrl={API_URL} />
             </Suspense>
           ) : active === 'Campaigns' ? (
             <Suspense fallback={<p role="status" className="text-sm text-gray-400">Завантаження розсилок…</p>}>

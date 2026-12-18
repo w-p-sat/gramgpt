@@ -1,4 +1,6 @@
 import { useEffect, useId, useRef, useState } from 'react'
+import ActionButton from './ActionButton'
+import { failedAction } from './buttonActions'
 import { Badge } from './OpsUi'
 import { gapLimits } from './primingData'
 
@@ -24,6 +26,43 @@ export function Modal({ title, onClose, children, footer, size, label }) {
     <div className="pr-dialog-body">{children}</div>
     {footer && <footer className="pr-dialog-foot">{footer}</footer>}
   </dialog>
+}
+
+const syncStops = { rate_limit: 'Telegram попросив зачекати (FloodWait) — решту акаунтів буде оновлено пізніше.', error: 'Синхронізацію перервано помилкою.' }
+
+/** Оновлення username підключених акаунтів з їхніх власних сесій (лише читання профілю, по одному акаунту). */
+export function ProfileSync({ request, onDone, label = 'Оновити username з Telegram', small = false }) {
+  const [state, setState] = useState(null)
+  const done = useRef(onDone)
+  useEffect(() => { done.current = onDone })
+  useEffect(() => {
+    const run = { live: true }
+    request('accounts/profiles/sync').then(next => { if (run.live) setState(next) }, () => {})
+    return () => { run.live = false }
+  }, [request])
+  const running = Boolean(state?.running)
+  useEffect(() => {
+    if (!running) return undefined
+    const timer = setTimeout(async () => {
+      try {
+        const next = await request('accounts/profiles/sync')
+        setState(next)
+        if (!next.running) done.current?.(next)
+      } catch { /* наступне опитування повторить запит */ }
+    }, 1000)
+    return () => clearTimeout(timer)
+  }, [running, state, request])
+  return <div className="pr-sync" role="group" aria-label="Синхронізація профілів">
+    <ActionButton type="button" className={`ops-btn${small ? ' ops-btn-small' : ''}`} disabled={running}
+      disabledReason="Синхронізація вже виконується." onClick={async () => {
+        try { setState(await request('accounts/profiles/sync', 'POST')); return null } catch (failure) { return failedAction(failure) }
+      }}>{label}</ActionButton>
+    {state?.started_at && <span className="ops-help" role="status">{running
+      ? `Оновлення профілів: ${state.done} з ${state.total}…`
+      : `Оновлено: ${state.done} з ${state.total} · з username: ${state.with_username} · без username: ${state.without_username}`
+        + (state.failed ? ` · помилок: ${state.failed}` : '') + (state.skipped ? ` · пропущено через обмеження: ${state.skipped}` : '')}
+      {state.stopped && !running && <> {syncStops[state.stopped] ?? ''}</>}</span>}
+  </div>
 }
 
 export const Tone = ({ pair, fallback }) => pair ? <Badge tone={pair[1]}>{pair[0]}</Badge> : <Badge tone="muted">{fallback ?? '—'}</Badge>
