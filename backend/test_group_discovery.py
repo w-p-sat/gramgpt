@@ -127,6 +127,61 @@ class GroupDiscoveryTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(progress["status"], "running")
                 self.assertEqual(self.search.await_count, 4)
 
+    async def test_parser_table_and_coordinator_use_only_chosen_native_accounts(self):
+        web = self.db_path.with_name("web_search.db")
+        app = FastAPI()
+        app.include_router(web_router(web, self.sessions))
+        coordinator = fixtures.main.account_coordinator
+        async with self.backend() as (client, _), fixtures.AsyncClient(
+            transport=fixtures.ASGITransport(app=app), base_url="http://test",
+        ) as web_client:
+            await self.seed()
+            async with self.sessions() as db:
+                db.add_all([TelegramAccount(id=2, name="Chosen", phone="000002", status="connected"),
+                            TelegramAccount(id=3, name="Spare", phone="000003", status="connected"),
+                            TelegramAccount(id=4, name="Offline", phone="000004", status="not_connected")])
+                await db.commit()
+            preset = (await self.api(client, "POST", "/presets", 201, json={
+                "name": "Pool fixture", "account_id": 1, "queries": ["alpha", "beta"],
+                "target": {"keywords": ["alpha", "beta"]},
+            })).json()["id"]
+            await self.api(web_client, "POST", f"/web/preset/{preset}")
+            await self.api(web_client, "PUT", "/web/settings", json={"native_accounts": [2, 4], "verification_accounts": [1]})
+
+            async def table(**query):
+                rows = (await self.api(web_client, "GET", "/web/verification/accounts", params=query)).json()
+                return [row["id"] for row in rows]
+
+            # A chosen but disconnected account stays in the table with its status; others are hidden.
+            self.assertEqual(await table(pool="native"), [2, 4])
+            self.assertEqual(await table(all_accounts=True), [1, 2, 3])
+            self.assertEqual(await table(), [1])
+
+            route = f"/presets/{preset}/run?coordinated=true&continuous=true"
+            await self.api(client, "POST", route, 201)
+            async with self.sessions() as db:
+                runs = list(await db.scalars(select(GroupSearchRun)))
+            self.assertEqual({run.account_id for run in runs}, {2})
+            first = runs[0].id
+
+            await self.api(web_client, "PUT", "/web/settings", json={"native_accounts": [3]})
+            self.assertEqual(await table(pool="native"), [3])
+            async with self.sessions() as db:
+                await GroupDiscovery(coordinator).prepare(db, coordinator.get_settings(), 2)
+                old = await db.get(GroupSearchRun, first)
+                # The deselected account gets no new task; its run and statistics remain in history.
+                self.assertEqual((old.status, old.task_id, old.counters["waiting_reason"]),
+                                 ("completed", None, "account_deselected"))
+                self.assertFalse(await db.scalar(select(func.count()).select_from(CoordinatorTask)
+                                                 .where(CoordinatorTask.account_id == 2)))
+            await self.api(client, "POST", route, 201)
+            async with self.sessions() as db:
+                active = list(await db.scalars(select(GroupSearchRun).where(GroupSearchRun.status == "running")))
+                self.assertEqual({run.account_id for run in active}, {3})
+                # Phrases the deselected account never searched return to the plan for the chosen one.
+                self.assertLessEqual({"alpha", "beta"}, {query for run in active for query in run.queries})
+                self.assertIsNotNone(await db.get(GroupSearchRun, first))
+
     async def test_native_history_survives_reload_skips_claims_and_expands(self):
         from group_discovery_models import AUTOMATIC_PRESET, NATIVE_BATCH, NativeSearchHistory
         from parser_native_plan import backfill_native_history, native_plan, store_phrase

@@ -154,7 +154,7 @@ const labels = {
   closed: 'Публікацію обмежено', review: 'Потребує перевірки', unavailable: 'Недоступний', running: 'Виконується',
   paused: 'На паузі', stopped: 'Зупинено', disabled: 'Вимкнено', completed: 'Завершено', started: 'Пошук створено',
   ready: 'Готовий', waiting: 'Очікує виконання',
-  query_completed: 'Запит завершено', queries_dropped: 'Нерезультативні фрази прибрано з черги', account_unavailable: 'Акаунт недоступний', rate_limit: 'Telegram обмежив запити',
+  query_completed: 'Запит завершено', queries_dropped: 'Нерезультативні фрази прибрано з черги', account_unavailable: 'Акаунт недоступний', account_deselected: 'Акаунт прибрано з вибору парсера', rate_limit: 'Telegram обмежив запити',
   web_resolved: 'Перевірено через веб',
   catalog_not_found: 'Публічне ім’я групи не знайдено',
   failed: 'Помилка', timeout: 'Час очікування вичерпано', unauthorized: 'Потрібна авторизація',
@@ -270,14 +270,18 @@ export default function GroupSearchPage({ apiUrl }) {
   const sourceSettings = useData(request, root + '/sources/settings', revision, 15000)
   const verificationStatus = useData(request, root + '/web/verification', revision, 15000)
   const [statisticsPeriod, setStatisticsPeriod] = useState('24h')
-  const accountStats = useData(request, route(root + '/web/verification/accounts', {
-    period: statisticsPeriod, all_accounts: true,
-  }), revision, 5000)
-  const [accountStatsOffset, setAccountStatsOffset] = useState(0)
-  const accountPage = Math.min(accountStatsOffset, Math.max(0, Math.ceil((accountStats.data?.length ?? 0) / pageSize) - 1) * pageSize)
+  // За замовчуванням таблиця показує лише акаунти, вибрані для внутрішнього пошуку.
+  const [accountScope, setAccountScope] = useState('selected')
+  const accountStats = useData(request, route(root + '/web/verification/accounts', accountScope === 'all'
+    ? { period: statisticsPeriod, all_accounts: true } : { period: statisticsPeriod, pool: 'native' }), revision, 5000)
   const fallbackAccount = legacyAccount || webSettings.data?.options?.verification_account
   const selectedAccounts = webSettings.data?.options?.verification_accounts ?? (fallbackAccount ? [fallbackAccount] : [])
   const nativeAccounts = webSettings.data?.options?.native_accounts ?? selectedAccounts
+  // Фільтр на клієнті прибирає зняті акаунти одразу, ще до наступної відповіді статистики.
+  const accountRows = accountStats.data && (accountScope === 'all' ? accountStats.data
+    : accountStats.data.filter(row => nativeAccounts.includes(row.id)))
+  const [accountStatsOffset, setAccountStatsOffset] = useState(0)
+  const accountPage = Math.min(accountStatsOffset, Math.max(0, Math.ceil((accountRows?.length ?? 0) / pageSize) - 1) * pageSize)
   const botAccount = webSettings.data?.options?.bot_account ?? webSettings.data?.options?.verification_account
   const botAccounts = webSettings.data?.options?.bot_accounts ?? (botAccount ? [botAccount] : [])
   const botDetail = botAccounts.includes(botDetailsAccount) ? botDetailsAccount : botAccounts[0]
@@ -628,7 +632,7 @@ export default function GroupSearchPage({ apiUrl }) {
       {message?.text && <p role={message.error ? 'alert' : 'status'}>{message.text}</p>}
       <dl className="group-search-metrics">
         <div><dt>Внутрішній пошук</dt><dd>{progress ? `${({
-          no_new_queries: 'Очікує нових допустимих запитів', coordinator_paused: 'Очікує координатора',
+          no_new_queries: 'Очікує нових допустимих запитів', account_deselected: 'Акаунт прибрано з вибору парсера', coordinator_paused: 'Очікує координатора',
           connection_retry: 'Очікує повтору після помилки з’єднання', account_cooldown: 'Очікує завершення обмеження Telegram',
         }[progress.waiting_reason] ?? displayStatus(progress.status))} · ${progress.completed}/${progress.total}` : 'Очікує запуску'}</dd></div>
         {progress && <div><dt>Історія пошуку</dt><dd>{progress.history_queries} виконано · {progress.remaining_queries} у черзі · {progress.skipped_queries} повторів пропущено</dd></div>}
@@ -773,7 +777,7 @@ export default function GroupSearchPage({ apiUrl }) {
       <div className="group-search-row">
         <ActionButton type="button" disabled={!webSettings.data} onClick={() => setShowAccounts('native_accounts')}>Вибрати акаунти</ActionButton>
         <span>Вибрано {nativeAccounts.length} · Підключено {accounts.data?.filter(item => item.status === 'connected').length ?? 0}</span>
-        {accountStats.data && <span>Виконують завдання {accountStats.data.filter(row => row.state === 'running').length}</span>}
+        {accountRows && <span>Виконують завдання {accountRows.filter(row => row.state === 'running').length}</span>}
         <span>{serverReady ? 'Координатор працює' : coordinator.data?.running && coordinator.data?.automation?.enabled
           ? 'Координатор на паузі' : 'Для виконання потрібен увімкнений координатор'}</span>
         {coordinator.data && !coordinator.data.automation.emergency_stopped
@@ -781,12 +785,19 @@ export default function GroupSearchPage({ apiUrl }) {
           && <ActionButton type="button" disabled={busy} onClick={enableCoordinator}>Увімкнути координатор</ActionButton>}
         {coordinator.data?.paused_until && <span>Обмеження до {dateLabel(coordinator.data.paused_until)}</span>}
       </div>
+      <div className="group-search-row" role="group" aria-label="Акаунти в таблиці">
+        {[['selected', 'Вибрані акаунти'], ['all', 'Усі акаунти']].map(([key, label]) =>
+          <ActionButton key={key} type="button" aria-pressed={accountScope === key}
+            onClick={() => { setAccountScope(key); setAccountStatsOffset(0) }}>{label}</ActionButton>)}
+      </div>
       {accountStats.error && <p role="alert">{accountStats.error}</p>}
-      {!!accountStats.data?.length && <div className="group-search-table"><table>
+      {accountRows && !accountRows.length && <p>{accountScope === 'all' ? 'Немає підключених акаунтів.'
+        : 'Для внутрішнього пошуку не вибрано жодного акаунта. Натисніть «Вибрати акаунти».'}</p>}
+      {!!accountRows?.length && <div className="group-search-table"><table>
         <thead><tr><th>Акаунт</th><th>Стан</th><th>Призначено</th><th>Виконано</th>
           <th>Навантаження координатора</th><th>Групи за збереженими вимірами</th><th>Помилки</th>
           <th>Обмеження</th><th>Автоматичне відновлення</th></tr></thead>
-        <tbody>{accountStats.data.slice(accountPage, accountPage + pageSize).map(row => <tr key={row.id}>
+        <tbody>{accountRows.slice(accountPage, accountPage + pageSize).map(row => <tr key={row.id}>
           <td>{row.name || accounts.data?.find(item => item.id === row.id)?.name || `#${row.id}`}</td>
           <td>{displayStatus(row.state)}{row.idle_reason && <small className="block">
             {row.idle_reason}{row.last_event_at && ` · ${dateLabel(row.last_event_at)}`}
@@ -809,7 +820,7 @@ export default function GroupSearchPage({ apiUrl }) {
             {row.last_limited_at && <small className="block">Останній FloodWait · {dateLabel(row.last_limited_at)}</small>}</td>
         </tr>)}</tbody>
       </table></div>}
-      <Pager offset={accountPage} total={accountStats.data?.length ?? 0} setOffset={setAccountStatsOffset} />
+      <Pager offset={accountPage} total={accountRows?.length ?? 0} setOffset={setAccountStatsOffset} />
     </Card>
     {showAccounts && showAccounts !== 'bot_accounts' && <AccountPicker accounts={accounts.data ?? []}
       selected={showAccounts === 'native_accounts' ? nativeAccounts : selectedAccounts}

@@ -241,6 +241,27 @@ def resume_after_data(run):
                     if key not in {"waiting_reason", "retry_not_before"}}
 
 
+def native_pool(preset):
+    """Accounts chosen for the preset's native search, or None when no explicit choice was saved."""
+    pool = ((preset.options or {}).get("account_assignments") or {}).get("native") if preset else None
+    return pool if isinstance(pool, list) else None
+
+
+async def deselected(db, run):
+    """True when a preset's native search run belongs to an account the user removed from the parser pool."""
+    if run.filters.get(SEARCH_BOT) or run.filters.get(WEB_VERIFICATION) or not run.filters.get(AUTOMATIC_PRESET):
+        return False
+    pool = native_pool(await db.get(GroupSearchPreset, run.filters[AUTOMATIC_PRESET]))
+    return pool is not None and run.account_id not in pool
+
+
+def finish_deselected(db, run, timestamp):
+    # Unsearched phrases stay out of the history, so the next batch hands them to a chosen account.
+    run.status, run.finished_at, run.task_id = "completed", timestamp.isoformat(), None
+    run.counters = {**run.counters, "waiting_reason": "account_deselected"}
+    add_event(db, run, "account_deselected")
+
+
 async def refill_continuous(db, run):
     """Append the next adaptive batch to a continuous native run; False when none is left."""
     preset = await db.get(GroupSearchPreset, run.filters[AUTOMATIC_PRESET]) if run.filters.get(NATIVE_CONTINUOUS) else None
@@ -337,6 +358,8 @@ class GroupDiscovery:
             if preset and preset.interval_minutes and preset.next_at and preset.next_at <= timestamp.isoformat():
                 preset.next_at = (timestamp + timedelta(minutes=preset.interval_minutes)).isoformat()
                 identifier = preset.options.get("account_id")
+                if (pool := native_pool(preset)) is not None:
+                    identifier = next(iter(await rank_parser_accounts(db, pool, ())), None)
                 if identifier and (preset.options.get("target") or {}).get("telegram_search") != "disabled":
                     existing = await db.scalar(select(GroupSearchRun.id).where(GroupSearchRun.status.in_(ACTIVE),
                         or_(GroupSearchRun.status != "paused", GroupSearchRun.task_id.is_not(None),
@@ -357,7 +380,9 @@ class GroupDiscovery:
         ).limit(slots))
         for run in runs:
             task = await db.get(CoordinatorTask, run.task_id) if run.task_id is not None else None
-            if not await eligible_account(db, run.account_id):
+            if await deselected(db, run):
+                finish_deselected(db, run, timestamp)
+            elif not await eligible_account(db, run.account_id):
                 run.status = "paused"
                 add_event(db, run, "account_unavailable")
             elif task and task.status in ("failed", "completed"):
@@ -685,7 +710,9 @@ class GroupDiscovery:
         if coordinated:
             await store_phrase(db, run.filters[AUTOMATIC_PRESET], mode_for(run.filters), keyword,
                                counts["query_metrics"][str(position)]["at"], counts["query_metrics"][str(position)])
-        if run.position == len(run.queries) and not (coordinated and await refill_continuous(db, run)):
+        if coordinated and await deselected(db, run):
+            finish_deselected(db, run, now())
+        elif run.position == len(run.queries) and not (coordinated and await refill_continuous(db, run)):
             if coordinated and run.filters.get(NATIVE_CONTINUOUS):
                 wait_for_data(run, now())
             else:

@@ -680,6 +680,17 @@ async def exercise_group_search(page, base):
     await page.pick_account(2)
     await page.click("Зберегти акаунти")
     await page.wait("fetch('/api/group-search/web/settings').then(r=>r.json()).then(x=>x.options.native_accounts.includes(2))")
+    # The parser account table lists only the chosen accounts until «Усі акаунти» is pressed.
+    card = "[...document.querySelectorAll('section')].find(s => s.querySelector('h2')?.textContent === 'Акаунти парсера')"
+    rows = f"[...({card}).querySelectorAll('tbody tr')].map(r => r.cells[0].textContent)"
+    chosen = "fetch('/api/group-search/web/settings').then(r=>r.json()).then(x=>x.options.native_accounts)"
+    connected = "fetch('/api/accounts').then(r=>r.json()).then(x=>x.filter(a=>a.status==='connected').length)"
+    await page.wait(f"{chosen}.then(ids => {rows}.length === Math.min(ids.length, 25) && ids.length > 0)")
+    await page.click("Усі акаунти")
+    await page.wait(f"{connected}.then(n => {rows}.length === Math.min(n, 25))")
+    assert await page.evaluate(f"[...({card}).querySelectorAll('button')].find(b => b.textContent === 'Усі акаунти').getAttribute('aria-pressed') === 'true'")
+    await page.click("Вибрані акаунти")
+    await page.wait(f"{chosen}.then(ids => {rows}.length === Math.min(ids.length, 25))")
     await page.fill("Один запит на рядок", "Вакансії\nРобота")
     if not (await page.request("coordinator/status"))["running"]:
         await page.click("Увімкнути координатор")

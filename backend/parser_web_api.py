@@ -1181,9 +1181,13 @@ def router(path=WEB_DB, sessions=None, *, dispatch_ready=None):
         return await read_verification_stats(period=period)
 
     @api.get("/verification/accounts")
-    async def verification_account_stats(period: StatisticsPeriod = "24h", all_accounts: bool = False):
+    async def verification_account_stats(period: StatisticsPeriod = "24h", all_accounts: bool = False,
+                                         pool: Literal["verification", "native"] = "verification"):
         config = await asyncio.to_thread(verification_state, path)
-        identifiers = verification_accounts(json.loads(config["options"]))
+        options = json.loads(config["options"])
+        # The parser table shows the accounts chosen for native Telegram search; verification keeps its own pool.
+        identifiers = (options["native_accounts"] if pool == "native" and options.get("native_accounts") is not None
+                       else verification_accounts(options))
         if not sessions:
             return []
         at = now().replace(tzinfo=None)
