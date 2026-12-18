@@ -28,6 +28,8 @@ function AccountPicker({ request, mode, selected, onSave, onClose }) {
   const folders = useMemo(() => [...new Map((rows ?? []).filter(row => row.folder_id)
     .map(row => [row.folder_id, row.folder])).entries()], [rows])
   const needle = query.trim().toLowerCase()
+  // Для реальної перевірки недоступні акаунти (антиспам, FloodWait, не підключені) не вибираються.
+  const selectable = row => mode !== 'real' || row.eligible
   const visible = (rows ?? []).filter(row => (!onlyAvailable || row.eligible)
     && (!needle || `${row.name} ${row.username ?? ''} ${row.id}`.toLowerCase().includes(needle)))
   const toggle = (id, on) => setPicked(previous => {
@@ -42,7 +44,7 @@ function AccountPicker({ request, mode, selected, onSave, onClose }) {
       return null
     } catch (failure) { return failedAction(failure) }
   }
-  const allVisible = visible.length > 0 && visible.every(row => picked.has(row.id))
+  const allVisible = visible.some(selectable) && visible.filter(selectable).every(row => picked.has(row.id))
   const footer = <>
     <span className="ops-help">Вибрано: <strong>{picked.size}</strong>{mode === 'real' ? ' · для перевірки потрібні підключені акаунти без обмежень' : ' · симуляція не звертається до Telegram'}</span>
     <div className="ops-row">
@@ -79,7 +81,7 @@ function AccountPicker({ request, mode, selected, onSave, onClose }) {
     <div className="ops-row ops-row-between">
       <div className="ops-row">
         <button type="button" className="ops-btn ops-btn-small" disabled={!visible.length}
-          onClick={() => setPicked(previous => new Set([...previous, ...visible.map(row => row.id)]))}>Вибрати всі ({visible.length})</button>
+          onClick={() => setPicked(previous => new Set([...previous, ...visible.filter(selectable).map(row => row.id)]))}>Вибрати всі ({visible.filter(selectable).length})</button>
         <button type="button" className="ops-btn ops-btn-small ops-btn-ghost" disabled={!picked.size} onClick={() => setPicked(new Set())}>Зняти вибір</button>
       </div>
       <div style={{ minWidth: 220 }}><Switch label="Лише доступні" checked={onlyAvailable} onChange={setOnlyAvailable} /></div>
@@ -90,7 +92,7 @@ function AccountPicker({ request, mode, selected, onSave, onClose }) {
           <th><Check label="" aria-label="Вибрати всі видимі" checked={allVisible} indeterminate={!allVisible && visible.some(row => picked.has(row.id))}
             onChange={on => setPicked(previous => {
               const next = new Set(previous)
-              visible.forEach(row => { if (on) next.add(row.id); else next.delete(row.id) })
+              visible.forEach(row => { if (on && selectable(row)) next.add(row.id); else if (!on) next.delete(row.id) })
               return next
             })} /></th>
           <th>Акаунт</th><th className="ops-num">ID</th><th>Username</th><th>Папка</th><th>Підключення</th>
@@ -98,11 +100,13 @@ function AccountPicker({ request, mode, selected, onSave, onClose }) {
         </tr></thead>
         <tbody>
           {visible.map(row => <tr key={row.id} data-off={!row.eligible || undefined} data-selected={picked.has(row.id) || undefined}>
-            <td><Check label="" aria-label={`Вибрати ${row.name}`} checked={picked.has(row.id)} onChange={on => toggle(row.id, on)} /></td>
+            <td><Check label="" aria-label={`Вибрати ${row.name}`} checked={picked.has(row.id)} onChange={on => toggle(row.id, on)}
+              disabled={!selectable(row) && !picked.has(row.id)}
+              title={selectable(row) ? undefined : 'Недоступний для перевірки власних акаунтів: акаунт обмежений або не підключений.'} /></td>
             <td><span className="ops-row" style={{ flexWrap: 'nowrap' }}><span className="pr-avatar" data-off={!row.eligible}>{initials(row.name)}</span>
               <span className="ops-clip">{row.name}</span></span></td>
             <td className="ops-num">{row.id}</td>
-            <td>{row.username ? `@${row.username}` : '—'}</td>
+            <td>{row.username ? `@${row.username}` : <span className="ops-help">—</span>}</td>
             <td>{row.folder ?? '—'}</td>
             <td>{row.connected && row.enabled ? <Badge tone="ok">Підключений</Badge> : <Badge tone="danger">{row.enabled ? 'Не підключений' : 'Вимкнений'}</Badge>}</td>
             <td className="ops-num">{row.workload}</td>

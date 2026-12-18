@@ -8,13 +8,15 @@ export function Modal({ title, onClose, children, footer, size, label }) {
   const ref = useRef(null)
   const closing = useRef(onClose)
   useEffect(() => { closing.current = onClose })
+  // Без закриття в очищенні ефекту: у StrictMode (сервер розробки) ефект виконується двічі,
+  // і close() з очищення ставив у чергу подію close, яка одразу знімала щойно відкрите вікно.
+  // Після розмонтування елемент dialog видаляється з DOM і верхнього шару сам.
   useEffect(() => {
     const node = ref.current
     if (node && !node.open) node.showModal()
-    return () => { if (node?.open) node.close() }
   }, [])
   return <dialog ref={ref} className="ops pr pr-dialog" data-size={size} aria-label={label ?? title}
-    onClose={() => closing.current?.()}>
+    onClose={event => { if (!event.currentTarget.open) closing.current?.() }}>
     <header className="pr-dialog-head">
       <h3>{title}</h3>
       <button type="button" className="ops-btn ops-btn-ghost ops-btn-small" onClick={() => ref.current?.close()}>✕ Закрити</button>

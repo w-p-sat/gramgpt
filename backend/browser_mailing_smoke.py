@@ -2352,7 +2352,7 @@ async def run(dist, fixture):
         restart_copy = "--restart-copy" in sys.argv
         action_feedback = "--action-feedback" in sys.argv or "--ui-audit" in sys.argv
         group_search = "--group-search" in sys.argv
-        operations = "--account-operations" in sys.argv or "--priming" in sys.argv
+        operations = bool({"--account-operations", "--priming", "--priming-picker"}.intersection(sys.argv))
         if target_presets or parser_copy or action_feedback or group_search or operations or {"--candidate-verification", "--bot-export"}.intersection(sys.argv):
             from parser_web_api import router as web_router
             web = fixture.db_path.with_name("web_search.db")
@@ -2495,6 +2495,9 @@ async def run(dist, fixture):
                             await exercise_mailing_language(page, base, fixture, client)
                         elif "--mailing-stats" in sys.argv:
                             await exercise_mailing_stats(page, base, fixture, client)
+                        elif "--priming-picker" in sys.argv:
+                            from browser_priming_smoke import exercise_priming_picker
+                            await exercise_priming_picker(page, base, fixture)
                         elif "--priming" in sys.argv:
                             from browser_priming_smoke import exercise_priming
                             await exercise_priming(page, base, fixture)

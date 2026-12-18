@@ -327,3 +327,113 @@ async def exercise_priming(page, base, fixture):
             json.dumps(layouts, ensure_ascii=False, indent=1), encoding="utf-8")
     print("Chrome priming: 26 steps — senders, 100 recipients, intervals, preview, drafts, simulation "
           "with pause/resume, results CSV/TXT, journal, history, pair test passed.", flush=True)
+
+
+async def seed_picker_accounts(fixture):
+    """Як у робочих даних: 38 підключених акаунтів, 37 без username, 12 з антиспам-обмеженням,
+    папка лише в частини акаунтів, доступність невідома."""
+    import sqlite3
+    from contextlib import closing
+    moment = fixture.aware_now().replace(tzinfo=None).isoformat(sep=" ")
+    with closing(sqlite3.connect(fixture.db_path)) as db, db:
+        db.execute("PRAGMA foreign_keys=OFF")
+        db.execute("DELETE FROM telegram_accounts WHERE id > 38")
+        db.execute("UPDATE telegram_accounts SET name='Account ' || id, username=NULL, status='connected', enabled=1")
+        db.execute("UPDATE telegram_accounts SET username='only_user' WHERE id=1")
+        db.execute("DELETE FROM telegram_account_availability")
+        db.execute("DELETE FROM telegram_account_folder_members")
+        db.execute("INSERT INTO telegram_account_folders(name, created_at) VALUES ('Основні', ?)", (moment,))
+        folder = db.execute("SELECT id FROM telegram_account_folders WHERE name='Основні'").fetchone()[0]
+        db.executemany("INSERT INTO telegram_account_folder_members(account_id, folder_id) VALUES (?, ?)",
+                       [(index, folder) for index in range(5, 15)])
+        db.executemany("INSERT OR REPLACE INTO telegram_account_antispam(account_id, state, source, checked_at, changed_at) "
+                       "VALUES (?, 'spam_block', 'spambot', ?, ?)", [(index, moment, moment) for index in range(27, 39)])
+
+
+PICKER_ROWS = "document.querySelectorAll('dialog[open] table[aria-label=\"Акаунти\"] tbody tr').length"
+
+
+async def picker_rows(page, count):
+    await page.wait(f"{PICKER_ROWS} === {count}")
+
+
+async def exercise_priming_picker(page, base, fixture):
+    """Відкриття вікна «Вибрати акаунти» в обох режимах на даних із null-полями."""
+    import os
+    from pathlib import Path
+    await seed_picker_accounts(fixture)
+    await page.call("Page.enable")
+    await page.call("Page.addScriptToEvaluateOnNewDocument", source="""window.smokeErrors = [];
+      window.addEventListener('error', event => window.smokeErrors.push(String(event.error?.stack ?? event.message)));
+      window.addEventListener('unhandledrejection', event => window.smokeErrors.push(String(event.reason)));
+      const original = console.error;
+      console.error = (...args) => { window.smokeErrors.push(args.map(String).join(' ')); original(...args) };""")
+    await resize(page, 1536, 864)
+    await page.call("Page.navigate", url=base + "/index.html")
+    await page.click("Праймінг")
+    await page.contains("Акаунти-відправники")
+    accounts = json.loads(await page.evaluate(f"fetch('{base}/api/priming/batch/accounts').then(r => r.text())"))
+    assert len(accounts) == 38 and sum(row["eligible"] for row in accounts) == 26, len(accounts)
+    assert sum(row["username"] is None for row in accounts) == 37
+    assert await page.evaluate("document.querySelector('.pr-recipients').value") == "", "поле отримувачів порожнє"
+
+    for mode, label in (("simulation", "Симуляція"), ("real", "Перевірка власних акаунтів")):
+        await page.click(label)
+        await page.click("Вибрати акаунти")
+        await page.wait("Boolean(document.querySelector('dialog[open].pr-dialog'))")
+        # Регресія: вікно не має закриватися одразу після відкриття.
+        await asyncio.sleep(1.2)
+        assert await page.evaluate("Boolean(document.querySelector('dialog[open].pr-dialog'))"), f"{mode}: вікно закрилося"
+        await picker_rows(page, 26 if mode == "real" else 38)
+        await switch(page, "Лише доступні", False)
+        await picker_rows(page, 38)
+        # Акаунти без username показано за назвою й ID.
+        row = await page.evaluate("""[...document.querySelectorAll('dialog[open] table[aria-label="Акаунти"] tbody tr')]
+            .find(r => r.children[2].textContent === '3')?.innerText""")
+        assert row and "Account 3" in row and "—" in row, row
+        restricted = await page.evaluate("""[...document.querySelectorAll('dialog[open] table[aria-label="Акаунти"] tbody tr')]
+            .filter(r => r.innerText.includes('Антиспам-обмеження')).length""")
+        assert restricted == 12, restricted
+        if mode == "real":
+            disabled = await page.evaluate("""[...document.querySelectorAll('dialog[open] table[aria-label="Акаунти"] tbody tr')]
+                .filter(r => r.querySelector('input[type=checkbox]').disabled).length""")
+            assert disabled == 12, f"недоступні акаунти не можна вибрати для реальної перевірки: {disabled}"
+        await page.capture(f"priming-picker-{mode}-all")
+        # Пошук за назвою, ID і username.
+        await set_value(page, "input[type=search]", "Account 3")
+        await picker_rows(page, 10)
+        await set_value(page, "input[type=search]", "only_user")
+        await picker_rows(page, 1)
+        await set_value(page, "input[type=search]", "")
+        await picker_rows(page, 38)
+        # Папка «Основні» (10 акаунтів), потім ще два вручну.
+        folder = await page.evaluate("[...document.querySelectorAll('dialog[open] select[aria-label=\"Папка\"] option')].find(o => o.textContent === 'Основні')?.value")
+        await set_value(page, "select[aria-label='Папка']", folder)
+        await page.click("Вибрати")
+        await page.contains("Зберегти вибір (10)")
+        checked = await page.evaluate("""[...document.querySelectorAll('dialog[open] table[aria-label="Акаунти"] tbody tr')]
+            .filter(r => r.querySelector('input[type=checkbox]').checked).map(r => Number(r.children[2].textContent))""")
+        assert checked == list(range(5, 15)), checked
+        for account in (20, 21):
+            await page.evaluate(f"document.querySelector('dialog[open] input[aria-label=\"Вибрати Account {account}\"]').click(), true")
+        await page.contains("Зберегти вибір (12)")
+        for width, height in SIZES:
+            await resize(page, width, height)
+            await page.capture(f"priming-picker-{mode}-selected-{width}x{height}")
+        await resize(page, 1536, 864)
+        await page.click("Зберегти вибір (12)")
+        await page.wait("!document.querySelector('dialog[open]')")
+        await page.contains("+ ще 4")
+        assert await page.evaluate("document.querySelector('.ops-help strong')?.textContent") == "12"
+        # Повторне відкриття показує збережений вибір.
+        await page.click("Вибрати акаунти")
+        await page.contains("Зберегти вибір (12)")
+        await page.click("Скасувати")
+        await page.wait("!document.querySelector('dialog[open]')")
+        await page.click("Очистити вибір")
+        await page.contains("Відправників не вибрано")
+    errors = await page.evaluate("window.smokeErrors")
+    assert not errors, errors
+    if os.environ.get("MAILING_SCREENSHOTS"):
+        Path(os.environ["MAILING_SCREENSHOTS"]).mkdir(parents=True, exist_ok=True)
+    print("Chrome priming picker: 38 accounts with null fields, both modes, search, folder, selection passed.", flush=True)
