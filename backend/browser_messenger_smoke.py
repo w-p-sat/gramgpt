@@ -55,9 +55,6 @@ def build_fake():
             # Як у Telegram: стан зберігається й повертається наступною синхронізацією.
             self.accounts[phone]["dialogs"][peer_id][{"unread": "unread_mark"}.get(flag, flag)] = value
 
-        async def mark_read(self, phone, peer_id, max_id=0):
-            await super().mark_read(phone, peer_id, max_id)
-            self.accounts[phone]["dialogs"][peer_id].update(unread_count=0, unread_mark=False, read_inbox_max_id=max_id)
 
         async def download_media(self, phone, peer_id, message_id, destination, *, thumb=False):
             self.calls.append(("download", phone, peer_id, message_id, thumb))
@@ -396,7 +393,16 @@ async def exercise_messenger(page, base, fixture, client):
     await page.contains("Діалог не вибрано")
     await open_dialog(page, "Олена Коваль")
     await page.wait("document.querySelectorAll('.msg-history [data-message]').length === 13")
-    assert not [call for call in fake.calls if call[0] == "read"], "відкриття діалогу не позначає прочитаним у Telegram (типово вимкнено)"
+    # Відкритий і показаний діалог позначається прочитаним автоматично: readHistory у Telegram до показаного
+    # повідомлення, зелений лічильник зникає, лічильники вкладки, акаунта й верхньої панелі перераховуються.
+    await page.wait(f"!({dialog_row('Олена Коваль')})?.querySelector('.msg-count[aria-label=\"Непрочитані\"]')")
+    async with asyncio.timeout(15):
+        while ("read", PHONE, 501, 13) not in fake.calls:
+            await asyncio.sleep(.1)
+    assert fake.accounts[PHONE]["dialogs"][501]["unread_count"] == 0
+    await page.wait("[...document.querySelectorAll('.msg-metric')].find(e => e.innerText.startsWith('Непрочитані'))?.querySelector('strong')?.textContent === '5'")
+    olena_view = [row for row in (await api(page, "dialogs?tab=all&limit=500"))["body"]["rows"] if row["title"] == "Олена Коваль"][0]
+    assert olena_view["unread"] == 0 and olena_view["reply_state"] == "unanswered", olena_view
     checks = json.loads(await page.evaluate("""JSON.stringify((() => {
       const h = document.querySelector('.msg-history');
       return { days: h.querySelectorAll('.msg-day').length, service: h.querySelectorAll('.msg-service').length,
@@ -868,6 +874,21 @@ async def exercise_messenger(page, base, fixture, client):
     await page.evaluate("[...document.querySelectorAll('.msg-toast')].find(e => e.innerText.includes('jutro na rozmowę')).click()")
     await page.wait("document.querySelector('.msg-chat-title strong')?.textContent === 'Piotr Nowak'")
     await page.wait("[...document.querySelectorAll('.msg-row')].some(e => e.innerText.includes('jutro na rozmowę'))")
+    # Відкритий зі сповіщення діалог прочитано автоматично.
+    async with asyncio.timeout(15):
+        while not [call for call in fake.calls if call[:3] == ("read", THIRD, 701)]:
+            await asyncio.sleep(.1)
+    # Нове повідомлення в активний відкритий діалог: показане користувачу — одразу прочитане в Telegram.
+    live = fake.append(THIRD, 701, "Dziękuję, będę o 10:00", minutes=now)
+    fake.accounts[THIRD]["dialogs"][701]["unread_count"] = 1
+    fake.push(THIRD, {"type": "message", "peer_id": 701, "message": live, "user": None})
+    await page.wait("[...document.querySelectorAll('.msg-row')].some(e => e.innerText.includes('będę o 10:00'))")
+    async with asyncio.timeout(15):
+        while ("read", THIRD, 701, live["telegram_id"]) not in fake.calls:
+            await asyncio.sleep(.1)
+    await page.wait(f"!({dialog_row('Piotr Nowak')})?.querySelector('.msg-count[aria-label=\"Непрочитані\"]')")
+    piotr = [row for row in (await api(page, "dialogs?tab=unread&limit=500"))["body"]["rows"] if row["title"] == "Piotr Nowak"]
+    assert not piotr, "прочитаний діалог зник із «Непрочитаних»"
     await receiver.stop()  # далі — детерміновані сценарії без живих подій
 
     # 17. Довга історія: поступове завантаження старіших повідомлень під час прокручування вгору й кнопка «вниз».

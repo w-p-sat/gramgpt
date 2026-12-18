@@ -135,7 +135,6 @@ export default function MessengerSettings({ apiUrl, request, onClose, onSaved, a
             </Row>
             <Toggle label="Відображати аватари" checked={data.general.avatars} onChange={value => update('general', { avatars: value })} />
             <Toggle label="Зберігати чернетки" hint="Окремо для кожного діалогу, автоматично під час введення." checked={data.general.save_drafts} onChange={value => update('general', { save_drafts: value })} />
-            <Toggle label="Позначати прочитаним у Telegram під час відкриття" hint="Типово вимкнено: співрозмовник побачить, що повідомлення прочитано." checked={data.general.mark_read_on_open} onChange={value => update('general', { mark_read_on_open: value })} />
             <ActionButton type="button" className="ops-btn ops-btn-primary" onClick={save('general')}>Зберегти загальні налаштування</ActionButton>
           </>}
           {section === 'notifications' && <>

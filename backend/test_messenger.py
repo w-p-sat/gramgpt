@@ -104,9 +104,17 @@ class FakeTelegram:
         self.maybe_fail("send_file")
         return self.append(phone, peer_id, caption, out=True, media_kind=kind, media={"name": file_name, "size": 3})
 
-    async def mark_read(self, phone, peer_id, max_id=0):
+    async def mark_read(self, phone, peer_id, max_id=0, *, clear_mark=False):
+        """Як messages.readHistory: межа прочитання зростає, непрочитані перераховуються."""
         self.calls.append(("read", phone, peer_id, max_id))
         self.maybe_fail("mark_read")
+        if clear_mark:
+            self.calls.append(("flag", phone, peer_id, "unread", False))
+        dialog = self.accounts[phone]["dialogs"][peer_id]
+        dialog["read_inbox_max_id"] = max(dialog["read_inbox_max_id"], max_id)
+        dialog["unread_count"] = len([row for row in dialog["messages"]
+                                      if not row["out"] and row["telegram_id"] > dialog["read_inbox_max_id"]])
+        dialog["unread_mark"] = dialog["unread_mark"] and not clear_mark
 
     async def set_dialog_flag(self, phone, peer_id, flag, value):
         self.calls.append(("flag", phone, peer_id, flag, value))
@@ -698,6 +706,118 @@ class ContractAndRuntime(MessengerCase):
             (git / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
             (git / "refs" / "heads" / "main").write_text("abc123\n", encoding="utf-8")
             self.assertEqual(runtime_version.git_head(backend), "abc123")
+
+
+
+class ReadState(MessengerCase):
+    """Двостороння синхронізація прочитання: GramGPT → Telegram і Telegram → GramGPT, без повернення «непрочитано»."""
+
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        await self.sync()
+        self.olena = await self.dialog_id(101)
+        self.telegram = self.fake.accounts["380000000001"]["dialogs"][101]
+
+    async def read(self, dialog_id=None, max_id=None):
+        body = {"action": "read"} | ({"max_id": max_id} if max_id is not None else {})
+        return await self.client.post(f"/api/messenger/dialogs/{dialog_id or self.olena}/actions", json=body)
+
+    async def view(self):
+        return (await self.client.get(f"/api/messenger/dialogs/{self.olena}")).json()
+
+    async def state(self):
+        info = (await self.client.get("/api/messenger/info")).json()
+        counts = (await self.client.get("/api/messenger/dialogs/counts")).json()
+        accounts = {row["id"]: row["unread"] for row in (await self.client.get("/api/messenger/accounts")).json()}
+        unread_tab = [row["id"] for row in (await self.dialogs(tab="unread"))["rows"]]
+        return info["totals"], counts, accounts, unread_tab
+
+    async def test_reading_marks_telegram_and_every_counter_independent_of_unanswered(self):
+        totals, counts, accounts, unread_tab = await self.state()
+        self.assertEqual((totals["unread"], counts["unread"], accounts[1]), (6, 3, 3))
+        self.assertIn(self.olena, unread_tab)
+        unanswered = totals["unanswered"]
+        response = await self.read(max_id=2)
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual((response.json()["unread"], response.json()["unread_mark"]), (0, False))
+        self.assertIn(("read", "380000000001", 101, 2), self.fake.calls, "readHistory у Telegram до показаного")
+        self.assertEqual((self.telegram["read_inbox_max_id"], self.telegram["unread_count"]), (2, 0))
+        totals, counts, accounts, unread_tab = await self.state()
+        self.assertEqual((totals["unread"], counts["unread"], accounts[1]), (4, 2, 1), "лічильники перераховано")
+        self.assertNotIn(self.olena, unread_tab, "прочитаний діалог зник із «Непрочитаних»")
+        self.assertEqual(totals["unanswered"], unanswered, "«Без відповіді» не залежить від прочитання")
+        self.assertEqual((await self.view())["reply_state"], "unanswered")
+        calls = len(self.fake.calls)
+        self.assertEqual((await self.read(max_id=2)).status_code, 200)
+        self.assertEqual(self.fake.calls[calls:], [], "уже прочитаний діалог не смикає Telegram повторно")
+
+    async def test_only_shown_messages_are_read(self):
+        response = await self.read(max_id=1)
+        self.assertEqual(response.json()["unread"], 1, "повідомлення 2 не показане — лишається непрочитаним")
+        self.assertIn(self.olena, [row["id"] for row in (await self.dialogs(tab="unread"))["rows"]])
+
+    async def test_stale_sync_snapshot_and_restart_do_not_resurrect_unread(self):
+        await self.read(max_id=2)
+        # Знімок Telegram, отриманий до прочитання (звірка запущена раніше), не повертає «непрочитано».
+        self.telegram.update(read_inbox_max_id=0, unread_count=2)
+        await self.sync()
+        self.assertEqual((await self.view())["unread"], 0)
+        self.telegram.update(read_inbox_max_id=2, unread_count=0)
+        await self.build()  # перезапуск застосунку: та сама база
+        await self.sync()
+        view = await self.view()
+        self.assertEqual((view["unread"], view["unread_mark"]), (0, False))
+        # Нове вхідне після прочитаного — знову непрочитане (межа прочитання не «з'їдає» нові).
+        self.fake.append("380000000001", 101, "Ще питання")
+        self.telegram["unread_count"] = 1
+        await self.sync()
+        self.assertEqual((await self.view())["unread"], 1)
+
+    async def test_manual_unread_mark_is_cleared_in_telegram_on_read(self):
+        await self.read(max_id=2)
+        flagged = await self.client.post(f"/api/messenger/dialogs/{self.olena}/actions", json={"action": "unread"})
+        self.assertTrue(flagged.json()["unread_mark"])
+        self.telegram["unread_mark"] = True
+        self.assertIn(self.olena, [row["id"] for row in (await self.dialogs(tab="unread"))["rows"]])
+        response = await self.read(max_id=2)
+        self.assertFalse(response.json()["unread_mark"])
+        self.assertIn(("flag", "380000000001", 101, "unread", False), self.fake.calls, "позначку знято й у Telegram")
+        await self.sync()
+        self.assertFalse((await self.view())["unread_mark"])
+
+    async def test_telegram_error_is_reported_and_state_kept_for_retry(self):
+        self.fake.fail("mark_read", DialogSyncError("network"))
+        failed = await self.read(max_id=2)
+        self.assertGreaterEqual(failed.status_code, 400)
+        self.assertIn("detail", failed.json())
+        self.assertEqual((await self.view())["unread"], 2, "без підтвердження Telegram — не прочитано")
+        self.assertEqual((await self.read(max_id=2)).json()["unread"], 0, "повторна спроба вдається")
+        self.fake.fail("mark_read", DialogSyncError("rate_limit", 300, scope="account"))
+        self.fake.append("380000000001", 101, "Нове")
+        await self.sync()
+        limited = await self.read(max_id=3)
+        self.assertEqual(limited.status_code, 429, limited.text)
+        async with self.sessions() as db:
+            self.assertTrue(await db.scalar(select(account_restricted(1, utc_now()))), "FloodWait поважається")
+
+    async def test_read_in_telegram_and_late_events_through_receiver(self):
+        receiver = self.router.receiver
+        handle = receiver.handle
+        # Прочитано в Telegram (телефон / Telegram Desktop).
+        await handle(1, {"type": "read_inbox", "peer_id": 101, "max_id": 2, "still_unread": 0})
+        self.assertEqual((await self.view())["unread"], 0)
+        # Запізніла подія з меншою межею не повертає «непрочитано».
+        await handle(1, {"type": "read_inbox", "peer_id": 101, "max_id": 1, "still_unread": 1})
+        self.assertEqual((await self.view())["unread"], 0)
+        # Уже прочитане повідомлення, що прийшло подією повторно (звірка/перепідключення), не рахується.
+        old = dict(self.telegram["messages"][1], text="Є вакансії? (дубль)")
+        await handle(1, {"type": "message", "peer_id": 101, "message": old, "user": None})
+        self.assertEqual((await self.view())["unread"], 0)
+        fresh = self.fake.append("380000000001", 101, "Нове вхідне")
+        await handle(1, {"type": "message", "peer_id": 101, "message": fresh, "user": None})
+        self.assertEqual((await self.view())["unread"], 1, "нове вхідне — непрочитане")
+        await self.read(max_id=fresh["telegram_id"])
+        self.assertEqual((await self.view())["unread"], 0, "показане в активному діалозі — прочитане")
 
 
 if __name__ == "__main__":

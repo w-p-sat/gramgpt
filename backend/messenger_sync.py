@@ -99,6 +99,25 @@ def apply_top(dialog, top):
         dialog.last_media = top.get("media_kind")
 
 
+async def unread_after(db, dialog_id, max_id):
+    """Вхідні повідомлення діалогу в базі, новіші за межу прочитання."""
+    return await db.scalar(select(func.count()).select_from(MessengerMessage).where(
+        MessengerMessage.dialog_id == dialog_id, MessengerMessage.out.is_(False),
+        MessengerMessage.telegram_id > (max_id or 0))) or 0
+
+
+async def merge_read_state(db, dialog, row):
+    """Стан прочитання зі знімка Telegram. Межі прочитання лише зростають: знімок, отриманий до того, як діалог
+    прочитали (у GramGPT чи в Telegram), не повертає прочитані повідомлення в непрочитані."""
+    local = dialog.read_inbox_max_id or 0
+    dialog.read_outbox_max_id = max(dialog.read_outbox_max_id or 0, row["read_outbox_max_id"] or 0)
+    if (row["read_inbox_max_id"] or 0) >= local or dialog.id is None:
+        dialog.read_inbox_max_id = row["read_inbox_max_id"] or 0
+        dialog.unread_count, dialog.unread_mark = row["unread_count"], row["unread_mark"]
+    else:
+        dialog.unread_count = await unread_after(db, dialog.id, local)
+
+
 class MessengerSync:
     def __init__(self, sessions, adapter, media_dir: Path, pause=None):
         self.sessions, self.adapter, self.media_dir = sessions, adapter, Path(media_dir)
@@ -196,9 +215,9 @@ class MessengerSync:
                         current[row["peer_id"]] = dialog
                     previous_top = dialog.last_message_id or 0
                     for key in ("title", "first_name", "last_name", "username", "phone", "is_bot", "peer_status",
-                                "unread_count", "unread_mark", "read_inbox_max_id", "read_outbox_max_id", "pinned",
-                                "archived", "muted"):
+                                "pinned", "archived", "muted"):
                         setattr(dialog, key, row[key])
+                    await merge_read_state(db, dialog, row)
                     dialog.photo_id = row["photo_id"]
                     if row["peer_id"] in result.get("avatars", {}):
                         dialog.avatar_file = result["avatars"][row["peer_id"]]

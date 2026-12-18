@@ -200,14 +200,19 @@ class MessengerReceiver:
                     row = event["message"]
                     added = await store_messages(db, dialog, [row])
                     apply_top(dialog, row)
-                    if kind == "message" and added and not row["out"]:
+                    # Уже прочитане (межа прочитання вища) не стає непрочитаним повторно.
+                    if kind == "message" and added and not row["out"] and row["telegram_id"] > (dialog.read_inbox_max_id or 0):
                         dialog.unread_count = (dialog.unread_count or 0) + 1
                         dialog.archived = dialog.archived and dialog.muted  # Telegram повертає з архіву, якщо не вимкнено
                 elif dialog is None:
                     return
                 elif kind == "read_inbox":
-                    dialog.read_inbox_max_id = max(dialog.read_inbox_max_id or 0, event["max_id"])
+                    # Прочитано в Telegram (телефон, Telegram Desktop). Застаріла подія не повертає «непрочитано».
+                    if event["max_id"] < (dialog.read_inbox_max_id or 0):
+                        return
+                    dialog.read_inbox_max_id = event["max_id"]
                     dialog.unread_count = event["still_unread"]
+                    dialog.unread_mark = False
                 elif kind == "read_outbox":
                     dialog.read_outbox_max_id = max(dialog.read_outbox_max_id or 0, event["max_id"])
                 elif kind == "unread_mark":

@@ -35,7 +35,7 @@ from messenger_models import (
     MessengerTag, MessengerTemplate, MessengerTemplateCategory,
 )
 from messenger_receiver import MessengerReceiver
-from messenger_sync import DEFAULT_SYNC, MIN_INTERVAL, PENDING_BASE, MessengerSync, apply_top, read_setting, \
+from messenger_sync import DEFAULT_SYNC, MIN_INTERVAL, PENDING_BASE, MessengerSync, apply_top, read_setting, unread_after, \
     store_messages, utc_now
 from models import TelegramAccount
 from telegram_service import DialogSyncError
@@ -50,7 +50,7 @@ TEMPLATE_VARIABLES = {"name": "Ім'я співрозмовника", "first_nam
                       "username": "Username співрозмовника", "account": "Назва акаунта", "date": "Сьогоднішня дата",
                       "time": "Поточний час"}
 DEFAULT_GENERAL = {"font_size": 14, "density": "comfortable", "avatars": True, "enter_sends": True,
-                   "save_drafts": True, "mark_read_on_open": False}
+                   "save_drafts": True, "mark_read_on_open": True}
 DEFAULT_NOTIFY = {"sound": True, "visual": True, "system": False}
 ERROR_TEXT = {
     "account_unavailable": "Акаунт відключено або вимкнено. Підключіть його в розділі «Акаунти».",
@@ -103,6 +103,7 @@ class SendInput(Strict):
 class ActionInput(Strict):
     action: Literal["read", "unread", "pin", "unpin", "archive", "unarchive", "mute", "unmute", "important",
                     "unimportant"]
+    max_id: StrictInt | None = Field(default=None, ge=0)  # для read: найновіше повідомлення, показане користувачу
 
 
 class DraftInput(Strict):
@@ -152,7 +153,7 @@ class GeneralSettings(Strict):
     avatars: StrictBool = True
     enter_sends: StrictBool = True
     save_drafts: StrictBool = True
-    mark_read_on_open: StrictBool = False
+    mark_read_on_open: StrictBool = True  # застаріле: прочитання завжди автоматичне
 
 
 class NotifySettings(Strict):
@@ -639,9 +640,7 @@ def messenger_router(sessions, adapter=None, assistant=None, media_dir=None, pau
         else:
             peer = dialog.peer_id
             if action == "read":
-                await telegram_call(db, dialog, lambda phone: adapter.mark_read(phone, peer, dialog.last_message_id))
-                dialog.unread_count, dialog.unread_mark = 0, False
-                dialog.read_inbox_max_id = max(dialog.read_inbox_max_id or 0, dialog.last_message_id or 0)
+                return await mark_dialog_read(db, dialog, data.max_id)
             else:
                 flag, value = {"unread": ("unread", True), "pin": ("pinned", True), "unpin": ("pinned", False),
                                "archive": ("archived", True), "unarchive": ("archived", False),
@@ -649,6 +648,28 @@ def messenger_router(sessions, adapter=None, assistant=None, media_dir=None, pau
                 await telegram_call(db, dialog, lambda phone: adapter.set_dialog_flag(phone, peer, flag, value))
                 setattr(dialog, "unread_mark" if flag == "unread" else flag, value)
         await db.commit()
+        sync.bump()
+        return await dialog_detail(db, dialog)
+
+    async def mark_dialog_read(db, dialog, max_id):
+        """Прочитання як у Telegram Desktop: спершу readHistory у Telegram, потім локальна база.
+
+        Повідомлення, що прийшли після показаного користувачу (max_id), лишаються непрочитаними. Помилка Telegram
+        не приховується: локальний стан не змінюється, а інтерфейс повторить спробу.
+        """
+        target = max(max_id or 0, 0) or dialog.last_message_id or 0
+        clear_mark = bool(dialog.unread_mark)
+        if not clear_mark and (dialog.read_inbox_max_id or 0) >= target and not dialog.unread_count:
+            return await dialog_detail(db, dialog)  # уже прочитано: повторний запит у Telegram не потрібен
+        peer = dialog.peer_id
+        await telegram_call(db, dialog, lambda phone: adapter.mark_read(phone, peer, target, clear_mark=clear_mark))
+        async with sync.write_lock(dialog.account_id):
+            await db.refresh(dialog)
+            dialog.read_inbox_max_id = max(dialog.read_inbox_max_id or 0, target)
+            dialog.unread_count = await unread_after(db, dialog.id, dialog.read_inbox_max_id) \
+                if target < (dialog.last_message_id or 0) else 0
+            dialog.unread_mark = False
+            await db.commit()
         sync.bump()
         return await dialog_detail(db, dialog)
 

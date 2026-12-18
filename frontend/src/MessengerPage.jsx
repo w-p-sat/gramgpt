@@ -53,6 +53,8 @@ export default function MessengerPage({ apiUrl, openAccounts }) {
   const revision = info?.revision ?? 0
   const locked = Boolean(info) && info.contract !== MESSENGER_CONTRACT
   const seen = useRef(null)
+  const reading = useRef(new Set())
+  const withoutUnread = useCallback(rows => rows.map(row => reading.current.has(row.id) ? { ...row, unread: 0, unread_mark: false } : row), [])
   const accountsRef = useRef([])
   useEffect(() => { accountsRef.current = accounts ?? [] }, [accounts])
 
@@ -90,10 +92,10 @@ export default function MessengerPage({ apiUrl, openAccounts }) {
     setLoading(true)
     try {
       const [list, tabCounts] = await Promise.all([request(`dialogs?${params}`), request(`dialogs/counts${account !== null ? `?account_id=${account}` : ''}`)])
-      setDialogs(list); setCounts(tabCounts)
+      setDialogs({ ...list, rows: withoutUnread(list.rows) }); setCounts(tabCounts)
     } catch (failure) { setError(failure.message) }
     finally { setLoading(false) }
-  }, [request, tab, account, query, tagFilter])
+  }, [request, tab, account, query, tagFilter, withoutUnread])
   const loadActive = useCallback(async () => {
     if (!activeId) { setActive(null); return }
     try { setActive(await request(`dialogs/${activeId}`)) }
@@ -156,6 +158,23 @@ export default function MessengerPage({ apiUrl, openAccounts }) {
     } catch (failure) { setError(failure.message) }
   }, [request, locked, refreshAll, loadTags])
 
+  // Прочитання: лічильники зникають одразу, сервер позначає в Telegram і базі; після відповіді — перерахунок із сервера.
+  const markRead = useCallback(async (dialog, maxId) => {
+    const drop = dialog.unread || (dialog.unread_mark ? 1 : 0)
+    reading.current.add(dialog.id)
+    setDialogs(current => current && { ...current, rows: withoutUnread(current.rows) })
+    setActive(current => current?.id === dialog.id ? { ...current, unread: 0, unread_mark: false } : current)
+    setCounts(current => current && { ...current, unread: Math.max(0, (current.unread ?? 0) - 1) })
+    setAccounts(current => current && current.map(row => row.id === dialog.account_id ? { ...row, unread: Math.max(0, (row.unread ?? 0) - drop) } : row))
+    setInfo(current => current && { ...current, totals: { ...current.totals, unread: Math.max(0, current.totals.unread - drop) } })
+    try { await request(`dialogs/${dialog.id}/actions`, 'POST', { action: 'read', max_id: maxId }) }
+    finally {
+      reading.current.delete(dialog.id)
+      refreshAll()
+      request('info').then(setInfo, () => {})
+    }
+  }, [request, refreshAll, withoutUnread])
+
   const startSync = async () => {
     setSyncError('')
     try { await request('sync', 'POST'); setInfo(await request('info')) }
@@ -217,7 +236,7 @@ export default function MessengerPage({ apiUrl, openAccounts }) {
           counts={counts} rowHeight={settings?.density === 'compact' ? 54 : 68} showAvatar={settings?.avatars !== false} accountName={accountName} />
         <MessengerChat key={active?.id ?? 'none'} apiUrl={apiUrl} request={request} dialog={active} revision={revision} settings={settings} locked={locked}
           text={text} setText={setText} onAction={onAction} onToggleSide={toggleSide} side={side} info={info} templates={templates}
-          onOpenTemplates={() => setModal({ kind: 'templates' })} onError={setError} onDialogChanged={refreshAll}
+          onOpenTemplates={() => setModal({ kind: 'templates' })} onError={setError} onDialogChanged={refreshAll} onRead={markRead}
           onTranslateText={value => { setTranslateSeed(value); setAiTab('translate'); setSide('ai') }} />
         <MessengerSide apiUrl={apiUrl} request={request} mode={side ?? 'info'} setMode={setSide} dialog={active} revision={revision} tags={tags}
           onTagsChanged={loadTags} onDialogChanged={refreshAll} info={info} text={text} setText={setText} translateSeed={translateSeed}

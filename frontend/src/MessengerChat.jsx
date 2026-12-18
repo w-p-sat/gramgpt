@@ -105,7 +105,7 @@ function mergeRows(previous, incoming) {
 }
 
 export default function MessengerChat({ apiUrl, request, dialog, revision, settings, locked, text, setText, onAction, onToggleSide, side,
-  onOpenTemplates, onError, onDialogChanged, onTranslateText, templates, info }) {
+  onOpenTemplates, onError, onDialogChanged, onTranslateText, templates, info, onRead }) {
   const [rows, setRows] = useState(null)
   const [hasMore, setHasMore] = useState(false)
   const [complete, setComplete] = useState(false)
@@ -127,6 +127,12 @@ export default function MessengerChat({ apiUrl, request, dialog, revision, setti
   const anchor = useRef(null)
   const stick = useRef(true)
   const dialogId = dialog?.id
+  // Прочитання як у Telegram Desktop: показане користувачу вхідне позначається прочитаним у Telegram автоматично.
+  const readState = useRef({ upTo: 0, mark: Boolean(dialog?.unread_mark), busy: false, retryAt: 0, delay: 0 })
+  const [readError, setReadError] = useState('')
+  const [readTick, setReadTick] = useState(0)
+  const [inView, setInView] = useState(true)
+  const [visible, setVisible] = useState(() => typeof document === 'undefined' || document.visibilityState === 'visible')
 
   const load = useCallback(async (params = {}) => {
     const search = new URLSearchParams({ limit: String(PAGE), ...params })
@@ -154,9 +160,6 @@ export default function MessengerChat({ apiUrl, request, dialog, revision, setti
           page = await load()
           if (!run.live) return
           setRows(page.rows); setHasMore(page.has_more); setComplete(page.history_complete)
-        }
-        if (!locked && settings?.mark_read_on_open && (dialog.unread > 0 || dialog.unread_mark)) {
-          onAction(dialog, 'read').catch(() => {})
         }
       } catch (failure) { if (run.live) { setRows([]); setError(failure.message) } }
     })()
@@ -232,6 +235,7 @@ export default function MessengerChat({ apiUrl, request, dialog, revision, setti
     if (!node) return
     const distance = node.scrollHeight - node.scrollTop - node.clientHeight
     stick.current = distance < 80
+    setInView(distance < 80)
     setAtBottom(distance < 300)
     if (distance < 80) setUnseen(0)
     if (node.scrollTop < 120) loadOlder()
@@ -241,8 +245,42 @@ export default function MessengerChat({ apiUrl, request, dialog, revision, setti
     const node = scroller.current
     if (node) node.scrollTo({ top: node.scrollHeight, behavior: 'smooth' })
     stick.current = true
+    setInView(true)
     setUnseen(0)
   }
+
+  useEffect(() => {
+    const update = () => setVisible(document.visibilityState === 'visible')
+    document.addEventListener('visibilitychange', update)
+    return () => document.removeEventListener('visibilitychange', update)
+  }, [])
+
+  // Найновіше повідомлення, яке користувач бачить: усе до нього позначається прочитаним (readHistory у Telegram).
+  const newest = useMemo(() => Math.max(0, ...(rows ?? []).map(row => row.telegram_id || 0)), [rows])
+  useEffect(() => {
+    const state = readState.current
+    if (!dialog || rows === null || locked || !onRead || !newest || state.busy) return undefined
+    const markPending = state.mark && dialog.unread_mark
+    if (!(dialog.unread > 0 || markPending) || !visible || !inView) return undefined
+    if (state.upTo >= newest && !markPending) return undefined // показане вже позначено; решту ще не завантажено
+    const wait = state.retryAt - Date.now()
+    if (wait > 0) {
+      const timer = setTimeout(() => setReadTick(value => value + 1), wait)
+      return () => clearTimeout(timer)
+    }
+    state.busy = true
+    onRead(dialog, newest).then(() => {
+      Object.assign(state, { upTo: Math.max(state.upTo, newest), mark: false, retryAt: 0, delay: 0 })
+      setReadError('')
+    }, failure => {
+      // Помилку Telegram не приховуємо: стан лишається непрочитаним, спроба повторюється з паузою.
+      state.delay = Math.min(120000, state.delay ? state.delay * 2 : 5000)
+      state.retryAt = Date.now() + state.delay
+      setReadError(`Не вдалося позначити прочитаним у Telegram: ${failure.message} Повторна спроба через ${Math.round(state.delay / 1000)} с.`)
+    }).finally(() => { state.busy = false; setReadTick(value => value + 1) })
+    return undefined
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [dialog?.unread, dialog?.unread_mark, newest, visible, inView, locked, readTick, rows === null])
 
   const visual = useMemo(() => (rows ?? []).filter(row => ['photo', 'video', 'round'].includes(row.media_kind) && row.url), [rows])
   const view = message => setViewer(Math.max(0, visual.findIndex(row => row.id === message.id)))
@@ -327,6 +365,7 @@ export default function MessengerChat({ apiUrl, request, dialog, revision, setti
         <small>{dayLabel(row.date)} · {timeText(row.date)} · {row.out ? 'Ви' : dialog.title}</small><span>{row.text.slice(0, 140)}</span>
       </button>) : <span className="msg-file-sub">Нічого не знайдено в завантаженій історії.</span>}
     </div>}
+    {readError && <div style={{ padding: '6px 12px 0' }}><Banner tone="warn">{readError}</Banner></div>}
     {error && <div style={{ padding: '6px 12px 0' }}><Banner tone="danger" action={<button type="button" className="ops-btn ops-btn-small" onClick={() => setError('')}>Закрити</button>}>{error}</Banner></div>}
     <div ref={scroller} className="msg-history" onScroll={onScroll} data-drop={drop || undefined} aria-label="Історія переписки" aria-busy={rows === null || undefined}
       onDragOver={event => { if (drop) event.preventDefault() }} onDragLeave={event => { if (event.currentTarget === event.target) setDrop(false) }}

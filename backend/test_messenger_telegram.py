@@ -82,6 +82,11 @@ class FakeClient:
     async def __call__(self, request):
         self.requests.append(request)
 
+    # Справжня реалізація Telethon: перевіряється, який запит іде в Telegram.
+    from telethon import TelegramClient as _Real
+    send_read_acknowledge = _Real.send_read_acknowledge
+    del _Real
+
 
 class Normalization(unittest.TestCase):
     def test_links_reactions_forward_reply(self):
@@ -143,6 +148,20 @@ class AdapterCalls(unittest.IsolatedAsyncioTestCase):
         names = [type(request).__name__ for client in FakeClient.instances for request in client.requests]
         self.assertEqual(names, ["MarkDialogUnreadRequest", "ToggleDialogPinRequest", "EditPeerFoldersRequest",
                                  "UpdateNotifySettingsRequest"])
+
+
+class Reading(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        FakeClient.instances = []
+        self.enterContext(patch("telegram_service.TelegramClient", FakeClient))
+
+    async def test_mark_read_sends_read_history_and_clears_unread_mark(self):
+        await adapter.mark_read("380000000001", 5, 7)
+        await adapter.mark_read("380000000001", 5, 9, clear_mark=True)
+        requests = [request for client in FakeClient.instances for request in client.requests]
+        self.assertEqual([(type(request).__name__, getattr(request, "max_id", None)) for request in requests],
+                         [("ReadHistoryRequest", 7), ("ReadHistoryRequest", 9), ("MarkDialogUnreadRequest", None)])
+        self.assertFalse(requests[-1].unread)
 
 
 if __name__ == "__main__":

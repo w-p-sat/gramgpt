@@ -339,12 +339,15 @@ async def send_file(phone: str, peer_id: int, path: str, *, kind: str, caption: 
 
 @serialized_telegram_session
 @_rejections
-async def mark_read(phone: str, peer_id: int, max_id: int = 0) -> None:
+async def mark_read(phone: str, peer_id: int, max_id: int = 0, *, clear_mark: bool = False) -> None:
+    """messages.readHistory до max_id; clear_mark — також знімає позначку «непрочитаний» діалогу."""
     client = _client(phone)
     try:
         await _connect(client)
         peer = await _peer(client, peer_id)
         await client.send_read_acknowledge(peer, max_id=max_id or None, clear_mentions=False)
+        if clear_mark:
+            await client(MarkDialogUnreadRequest(peer=InputDialogPeer(peer), unread=False))
     finally:
         await client.disconnect()
 
