@@ -55,6 +55,12 @@ export const accountStatusText = {
   restricted: ['Обмеження Telegram', 'warn'], unauthorized: ['Потрібен вхід', 'danger'], error: ['Помилка синхронізації', 'danger'],
 }
 
+// Постійне з'єднання для отримання нових повідомлень (приймач на сервері).
+export const liveStateText = {
+  online: ['На зв\'язку', 'ok'], connecting: ['Підключення…', 'muted'], retrying: ['Відновлення з\'єднання', 'warn'],
+  restricted: ['Пауза: обмеження Telegram', 'warn'], unauthorized: ['Потрібен вхід', 'danger'],
+}
+
 export const mediaLabels = {
   photo: 'Фото', video: 'Відео', voice: 'Голосове', round: 'Відеоповідомлення', document: 'Документ', audio: 'Аудіо',
   sticker: 'Стікер', link: 'Посилання', service: 'Службова подія', other: 'Вкладення',

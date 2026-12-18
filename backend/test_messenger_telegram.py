@@ -147,3 +147,94 @@ class AdapterCalls(unittest.IsolatedAsyncioTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ListenClient:
+    """Підмінний постійний клієнт: обробники подій реєструються, а «з'єднання» закривається тестом."""
+    last = None
+
+    def __init__(self, session, *args, **kwargs):
+        self.session, self.kwargs, self.handlers = session, kwargs, []
+        self.closed = None
+        ListenClient.last = self
+
+    async def connect(self):
+        import asyncio
+        self.closed = asyncio.get_running_loop().create_future()
+
+    async def disconnect(self):
+        if self.closed is not None and not self.closed.done():
+            self.closed.set_result(None)
+
+    async def is_user_authorized(self):
+        return True
+
+    async def get_me(self, input_peer=False):
+        from telethon.tl.types import InputPeerUser
+        return InputPeerUser(user_id=1, access_hash=0)
+
+    def add_event_handler(self, callback, event):
+        self.handlers.append((callback, event))
+
+    @property
+    def disconnected(self):
+        return self.closed
+
+
+class Listening(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        import sqlite3
+        import tempfile
+        from contextlib import closing
+        from pathlib import Path
+        self.directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(patch("messenger_telegram.get_session_path", lambda phone: self.directory / phone))
+        with closing(sqlite3.connect(self.directory / "380001.session")) as db, db:
+            db.execute("CREATE TABLE sessions (dc_id INTEGER, server_address TEXT, port INTEGER, auth_key BLOB, takeout_id INTEGER)")
+            db.execute("INSERT INTO sessions VALUES (2, '149.154.167.51', 443, ?, NULL)", (bytes(range(256)),))
+        self.enterContext(patch("telegram_service.TelegramClient", ListenClient))
+
+    async def test_missing_session_is_unauthorized_and_not_created(self):
+        with self.assertRaises(DialogSyncError) as caught:
+            await adapter.listen("380002", None, None)
+        self.assertEqual(caught.exception.category, "unauthorized")
+        self.assertFalse((self.directory / "380002.session").exists(), "файл сесії не створюється")
+
+    async def test_events_from_in_memory_copy_of_session(self):
+        import asyncio
+        from telethon.sessions import MemorySession
+        from telethon.tl.types import UpdateReadHistoryInbox, UpdateReadHistoryOutbox, UpdateDialogUnreadMark, DialogPeer
+        received, ready = [], asyncio.Event()
+
+        async def on_event(event):
+            received.append(event)
+
+        async def on_ready():
+            ready.set()
+
+        task = asyncio.create_task(adapter.listen("380001", on_event, on_ready))
+        await ready.wait()
+        client = ListenClient.last
+        self.assertIsInstance(client.session, MemorySession, "постійний клієнт не відкриває файл сесії")
+        self.assertEqual((client.session.dc_id, client.session.port), (2, 443))
+        self.assertTrue(client.kwargs["receive_updates"])
+        self.assertEqual(client.kwargs["flood_sleep_threshold"], 0)
+        new_message, edited, raw = (handler for handler, _ in client.handlers)
+
+        def event(chat_id, chat, message, private=True):
+            return SimpleNamespace(is_private=private, chat_id=chat_id, chat=chat, message=message)
+
+        await new_message(event(5, user(5, "Олена", username="olena"), text_message(7, "Нове вхідне")))
+        await new_message(event(5, None, text_message(8, "Надіслано з телефона", out=True)))
+        await new_message(event(1, user(1, "Я", is_self=True), text_message(9, "Збережене")))
+        await new_message(event(-100, None, text_message(10, "Група"), private=False))
+        await edited(event(5, None, text_message(7, "Нове вхідне (змінено)")))
+        await raw(UpdateReadHistoryInbox(peer=PeerUser(5), max_id=7, still_unread_count=0, pts=1, pts_count=1))
+        await raw(UpdateReadHistoryOutbox(peer=PeerUser(5), max_id=8, pts=2, pts_count=1))
+        await raw(UpdateDialogUnreadMark(peer=DialogPeer(peer=PeerUser(5)), unread=True))
+        self.assertEqual([row["type"] for row in received], ["message", "message", "edit", "read_inbox", "read_outbox", "unread_mark"])
+        self.assertEqual((received[0]["peer_id"], received[0]["message"]["text"], received[0]["user"]["username"]), (5, "Нове вхідне", "olena"))
+        self.assertTrue(received[1]["message"]["out"] and received[1]["user"] is None)
+        self.assertEqual(received[3]["still_unread"], 0)
+        await client.disconnect()
+        await task  # втрата з'єднання завершує listen, а приймач підключається знову

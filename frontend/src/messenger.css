@@ -43,6 +43,7 @@
 .msg-sync[data-state="running"] .msg-sync-dot { background: var(--ops-accent); animation: msg-pulse 1s ease-in-out infinite; }
 .msg-sync[data-state="ok"] .msg-sync-dot { background: var(--ops-ok); }
 .msg-sync[data-state="error"] .msg-sync-dot { background: var(--ops-danger); }
+.msg-sync[data-state="warn"] .msg-sync-dot { background: var(--ops-warn); }
 @keyframes msg-pulse { 50% { opacity: .35; transform: scale(.8); } }
 
 .msg-icon {

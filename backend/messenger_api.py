@@ -34,6 +34,7 @@ from messenger_models import (
     MessengerAccountState, MessengerDialog, MessengerDialogTag, MessengerMessage, MessengerNote, MessengerSetting,
     MessengerTag, MessengerTemplate, MessengerTemplateCategory,
 )
+from messenger_receiver import MessengerReceiver
 from messenger_sync import DEFAULT_SYNC, MIN_INTERVAL, PENDING_BASE, MessengerSync, apply_top, read_setting, \
     store_messages, utc_now
 from models import TelegramAccount
@@ -285,8 +286,9 @@ def message_view(message, dialog, replies):
 
 # ---------------------------------------------------------------- маршрути
 
-def messenger_router(sessions, adapter=None, assistant=None, media_dir=None, pause=None):
-    """sessions — фабрика асинхронних сесій SQLAlchemy; adapter — Telegram-адаптер (у тестах підмінний)."""
+def messenger_router(sessions, adapter=None, assistant=None, media_dir=None, pause=None, stagger=None):
+    """sessions — фабрика асинхронних сесій SQLAlchemy; adapter — Telegram-адаптер (у тестах підмінний).
+    Приймач нових повідомлень запускається разом із фоновим циклом (router.sync.start_worker)."""
     if adapter is None:
         import messenger_telegram as adapter
     media_dir = Path(media_dir or DATA_DIR)
@@ -294,6 +296,7 @@ def messenger_router(sessions, adapter=None, assistant=None, media_dir=None, pau
     assistant = assistant or Assistant()
     router = APIRouter(prefix="/api/messenger")
     router.sync = sync
+    sync.receiver = router.receiver = MessengerReceiver(sessions, sync, stagger=stagger)
     guard = [Depends(contract_guard)]
 
     async def get_db():
@@ -393,6 +396,7 @@ def messenger_router(sessions, adapter=None, assistant=None, media_dir=None, pau
             "sync": {**sync.state, "started_at": stamp(sync.state["started_at"]),
                      "finished_at": stamp(sync.state["finished_at"]), "auto": sync_settings["auto"],
                      "interval": sync_settings["interval"], "errors": errors},
+            "receiver": sync.receiver.summary(),
             "ai": {"provider": settings["provider"], "configured": settings["provider"] != "off"},
             "general": await settings_section(db, "general", DEFAULT_GENERAL),
             "notifications": await settings_section(db, "notifications", DEFAULT_NOTIFY),
@@ -431,6 +435,7 @@ def messenger_router(sessions, adapter=None, assistant=None, media_dir=None, pau
                 "error_text": ERROR_TEXT.get(state.error) if state and state.error else None,
                 "retry_at": stamp(state.retry_at) if state else None,
                 "notify": state.notify if state else True,
+                "live": live_view(account.id),
             })
         return result
 
@@ -469,6 +474,13 @@ def messenger_router(sessions, adapter=None, assistant=None, media_dir=None, pau
         if not sync.start(data.account_ids if data else None):
             raise HTTPException(409, "Оновлення вже виконується")
         return await sync_state()
+
+    def live_view(account_id):
+        row = sync.receiver.status.get(account_id)
+        if row is None:
+            return None
+        return {"state": row["state"], "error": row["error"], "error_text": ERROR_TEXT.get(row["error"]) if row["error"] else None,
+                "retry_at": stamp(row["retry_at"]), "since": stamp(row["since"])}
 
     @router.get("/diagnostics")
     async def diagnostics(db: DB):
@@ -673,22 +685,26 @@ def messenger_router(sessions, adapter=None, assistant=None, media_dir=None, pau
             sync.bump()
             raise HTTPException(status_for(code), error_detail(
                 code, retry_after=retry_after, message=message_view(message, dialog, {}))) from None
-        duplicate = await db.scalar(select(MessengerMessage).where(
-            MessengerMessage.dialog_id == dialog.id, MessengerMessage.telegram_id == row["telegram_id"]))
-        if duplicate is not None and duplicate.id != message.id:
-            # Синхронізація вже записала це повідомлення: залишається один рядок.
-            duplicate.client_key = message.client_key
-            await db.delete(message)
-            await db.flush()
-            message = duplicate
-        for key in ("telegram_id", "date", "edit_date", "out", "text", "reply_to_id", "forward_from", "media_kind",
-                    "media", "links", "reactions"):
-            setattr(message, key, row.get(key))
-        message.sort_key = row["telegram_id"]
-        message.state, message.error, message.retry_after = "sent", None, None
-        apply_top(dialog, row)
-        dialog.draft_text = ""
-        await db.commit()
+        # Приймач може отримати те саме вихідне повідомлення одночасно: запис серіалізується з ним.
+        async with sync.write_lock(dialog.account_id):
+            await db.refresh(dialog)
+            duplicate = await db.scalar(select(MessengerMessage).where(
+                MessengerMessage.dialog_id == dialog.id, MessengerMessage.telegram_id == row["telegram_id"]))
+            if duplicate is not None and duplicate.id != message.id:
+                # Синхронізація або приймач уже записали це повідомлення: залишається один рядок.
+                client_key = message.client_key
+                await db.delete(message)
+                await db.flush()
+                duplicate.client_key = client_key
+                message = duplicate
+            for key in ("telegram_id", "date", "edit_date", "out", "text", "reply_to_id", "forward_from", "media_kind",
+                        "media", "links", "reactions"):
+                setattr(message, key, row.get(key))
+            message.sort_key = row["telegram_id"]
+            message.state, message.error, message.retry_after = "sent", None, None
+            apply_top(dialog, row)
+            dialog.draft_text = ""
+            await db.commit()
         sync.bump()
         return message
 

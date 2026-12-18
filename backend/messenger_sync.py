@@ -3,7 +3,11 @@
 - Один прохід акаунта = один короткий сеанс читання діалогів (основний список і архів) плюс сторінки нових
   повідомлень для діалогів, де змінилося верхнє повідомлення. Таких сторінок не більше HISTORY_PER_PASS за
   прохід, решта діалогів оновиться наступним проходом. Акаунти обробляються по черзі з паузою PAUSE.
-- Автоматична синхронізація за замовчуванням вимкнена. Ручне «Оновити» працює завжди.
+- Автоматичне отримання типово ввімкнене (на прохання користувача): нові повідомлення надходять через постійні
+  з'єднання (messenger_receiver), а повна звірка всіх акаунтів виконується раз на interval секунд. Ручне
+  «Оновити» працює завжди.
+- Записи в базу для одного акаунта (звірка, приймач, надсилання) серіалізуються write_lock, тож одне повідомлення
+  не записується двічі одночасно.
 - Аварійна зупинка GramGPT зупиняє автоматичний режим.
 - FloodWait стає обмеженням координатора (record_flood): акаунт не використовується до завершення паузи, і цю
   паузу бачать усі модулі.
@@ -30,7 +34,7 @@ FIRST_PAGE = 30
 NEW_PAGE = 100
 OLDER_PAGE = 50
 TIMEOUT = 90
-DEFAULT_SYNC = {"auto": False, "interval": 120}
+DEFAULT_SYNC = {"auto": True, "interval": 600}
 MIN_INTERVAL = 30
 PENDING_BASE = 10 ** 12
 
@@ -105,6 +109,9 @@ class MessengerSync:
         self.state = {"running": False, "account_id": None, "done": 0, "total": 0, "started_at": None,
                       "finished_at": None, "trigger": None}
         self.locks = {}
+        self.write_locks = {}
+        self.receiver = None
+        self.worker_started = None
 
     # ---------------- стан
 
@@ -113,6 +120,9 @@ class MessengerSync:
 
     def lock(self, account_id):
         return self.locks.setdefault(account_id, asyncio.Lock())
+
+    def write_lock(self, account_id):
+        return self.write_locks.setdefault(account_id, asyncio.Lock())
 
     @property
     def avatar_dir(self):
@@ -174,7 +184,7 @@ class MessengerSync:
                 async with self.sessions() as db:
                     return await self.fail(db, account_id, error)
             stale = []
-            async with self.sessions() as db:
+            async with self.write_lock(account_id), self.sessions() as db:
                 current = {dialog.peer_id: dialog for dialog in await db.scalars(select(MessengerDialog).where(
                     MessengerDialog.account_id == account_id))}
                 now = utc_now()
@@ -226,7 +236,7 @@ class MessengerSync:
         except Exception as error:  # noqa: BLE001
             async with self.sessions() as db:
                 return await self.fail(db, account_id, error)
-        async with self.sessions() as db:
+        async with self.write_lock(account_id), self.sessions() as db:
             dialog = await db.get(MessengerDialog, dialog_id)
             if dialog is None:
                 return None
@@ -258,7 +268,7 @@ class MessengerSync:
         async with self.lock(account_id):
             rows = await self.adapter.read_history(phone, peer_id, max_id=oldest, limit=OLDER_PAGE) if oldest else \
                 await self.adapter.read_history(phone, peer_id, limit=FIRST_PAGE)
-        async with self.sessions() as db:
+        async with self.write_lock(account_id), self.sessions() as db:
             dialog = await db.get(MessengerDialog, dialog_id)
             added = await store_messages(db, dialog, rows)
             if rows:
@@ -319,7 +329,8 @@ class MessengerSync:
                 return False
         if self.running():
             return False
-        last = self.state.get("finished_at")
+        # Перша повна звірка — через interval після запуску: одразу після запуску кожен акаунт звіряє приймач.
+        last = self.state.get("finished_at") or self.worker_started
         interval = max(MIN_INTERVAL, int(settings.get("interval") or DEFAULT_SYNC["interval"]))
         if last is not None and utc_now() - last < timedelta(seconds=interval):
             return False
@@ -335,9 +346,14 @@ class MessengerSync:
 
     def start_worker(self):
         if self.worker is None or self.worker.done():
+            self.worker_started = utc_now()
             self.worker = asyncio.create_task(self.loop())
+        if self.receiver is not None:
+            self.receiver.start()
 
     async def stop_worker(self):
+        if self.receiver is not None:
+            await self.receiver.stop()
         for task in (self.worker, self.run_task):
             if task is not None and not task.done():
                 task.cancel()

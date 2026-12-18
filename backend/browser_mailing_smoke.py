@@ -2444,6 +2444,10 @@ async def run(dist, fixture):
                 db.execute("DELETE FROM coordinator_dispatch_lease")
                 db.execute("INSERT INTO coordinator_control(id,pause_reason,paused_until) VALUES(1,'manual',NULL) "
                            "ON CONFLICT(id) DO UPDATE SET pause_reason='manual',paused_until=NULL")
+        # Приймач «Повідомлень» тримає постійні з'єднання з Telegram; у перевірці (і на копії робочої бази) — заборонено.
+        from unittest import mock
+        fixture.enterContext(mock.patch.object(main.messenger_api.receiver, "start", lambda: None))
+        fixture.enterContext(mock.patch("messenger_telegram.listen", side_effect=AssertionError("External client forbidden")))
         main.app.mount("/", StaticFiles(directory=dist, html=True))
         server = uvicorn.Server(uvicorn.Config(main.app, host="127.0.0.1", port=18783, log_level="warning"))
         task = asyncio.create_task(server.serve())

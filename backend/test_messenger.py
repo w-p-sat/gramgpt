@@ -47,6 +47,7 @@ class FakeTelegram:
         self.accounts = {}
         self.calls = []
         self.errors = {}
+        self.queues = {}
 
     def add(self, phone, user_id, username=None):
         self.accounts[phone] = {"me": {"user_id": user_id, "username": username, "name": phone, "photo_id": None},
@@ -111,6 +112,23 @@ class FakeTelegram:
         self.calls.append(("flag", phone, peer_id, flag, value))
         self.maybe_fail("set_dialog_flag")
 
+    async def listen(self, phone, on_event, on_ready):
+        """Постійне з'єднання: події з черги тесту; None — втрата з'єднання, виняток — помилка Telegram."""
+        self.calls.append(("listen", phone))
+        self.maybe_fail("listen")
+        queue = self.queues.setdefault(phone, asyncio.Queue())
+        await on_ready()
+        while True:
+            item = await queue.get()
+            if item is None:
+                return
+            if isinstance(item, BaseException):
+                raise item
+            await on_event(item)
+
+    def push(self, phone, item):
+        self.queues.setdefault(phone, asyncio.Queue()).put_nowait(item)
+
     async def download_media(self, phone, peer_id, message_id, destination, *, thumb=False):
         self.calls.append(("download", phone, peer_id, message_id, thumb))
         path = Path(destination + ".jpg")
@@ -164,7 +182,8 @@ class MessengerCase(unittest.IsolatedAsyncioTestCase):
     async def build(self):
         app = FastAPI()
         self.router = messenger_router(self.sessions, adapter=self.fake, assistant=Assistant(self.ai),
-                                       media_dir=self.directory / "media", pause=0)
+                                       media_dir=self.directory / "media", pause=0, stagger=0)
+        self.addAsyncCleanup(self.router.sync.stop_worker)
         app.include_router(self.router)
         self.client = AsyncClient(transport=ASGITransport(app=app), base_url="http://fixture",
                                   headers={"X-Messenger-Contract": str(CONTRACT)})
@@ -192,7 +211,9 @@ class Synchronization(MessengerCase):
     async def test_sync_all_accounts_counts_and_no_duplicates(self):
         info = (await self.client.get("/api/messenger/info")).json()
         self.assertEqual(info["contract"], CONTRACT)
-        self.assertFalse(info["sync"]["auto"], "автоматична синхронізація типово вимкнена")
+        self.assertTrue(info["sync"]["auto"], "автоматичне отримання типово ввімкнене (вимога користувача)")
+        self.assertEqual(info["sync"]["interval"], 600)
+        self.assertEqual(info["receiver"], {"enabled": False, "online": 0, "total": 0}, "приймач ще не запущено")
         self.assertEqual(info["ai"]["provider"], "off", "AI типово не підключено")
         await self.sync()
         self.assertNotIn(("dialogs", "380000000003"), self.fake.calls, "відключений акаунт не використовується")
@@ -253,9 +274,12 @@ class Synchronization(MessengerCase):
         self.assertTrue(detail["first_message_at"].startswith("2026-12-18T09:01"))
         self.assertEqual((await self.client.post(f"/api/messenger/dialogs/{marta}/older")).json()["added"], 0)
 
-    async def test_auto_sync_off_by_default_and_respects_emergency_stop(self):
-        self.assertFalse(await self.router.sync.tick(), "типово нічого не запускається")
+    async def test_periodic_full_pass_waits_interval_and_respects_emergency_stop(self):
+        sync = self.router.sync
+        sync.worker_started = utc_now()
+        self.assertFalse(await sync.tick(), "повна звірка — не одразу після запуску: акаунти звіряє приймач")
         self.assertEqual(self.fake.calls, [])
+        sync.worker_started = utc_now() - timedelta(seconds=601)
         await self.client.put("/api/messenger/settings/sync", json={"auto": True, "interval": 30})
         async with self.sessions() as db:
             db.add(AutomationControl(id=1, enabled=False, emergency_stopped=True))
@@ -267,6 +291,167 @@ class Synchronization(MessengerCase):
         self.assertTrue(await self.router.sync.tick())
         await self.router.sync.wait()
         self.assertFalse(await self.router.sync.tick(), "інтервал між проходами дотримано")
+        await self.client.put("/api/messenger/settings/sync", json={"auto": False, "interval": 30})
+        sync.state["finished_at"] = utc_now() - timedelta(hours=1)
+        self.assertFalse(await sync.tick(), "вимкнене отримання не запускає звірку")
+
+
+async def until(check, timeout=5.0):
+    async with asyncio.timeout(timeout):
+        while not await check():
+            await asyncio.sleep(0.01)
+
+
+class Receiving(MessengerCase):
+    """Отримання без натискання «Оновити»: первинна звірка, живі події, перепідключення, обмеження Telegram."""
+
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        self.receiver = self.router.receiver
+        self.enterContext(patch("messenger_receiver.FIRST_RETRY", 0.05))
+        self.enterContext(patch("messenger_receiver.RESTRICTED_CHECK", 0.05))
+        self.enterContext(patch("messenger_receiver.UNAUTHORIZED_RETRY", 0.05))
+
+    async def online(self, *account_ids):
+        await self.receiver.reconcile()
+        await until(lambda: self.all_ready(account_ids))
+
+    async def all_ready(self, account_ids):
+        return all(self.receiver.status.get(i, {}).get("state") == "online" and self.receiver.ready.get(i)
+                   and self.receiver.ready[i].is_set() for i in account_ids)
+
+    async def dialog(self, peer_id):
+        async with self.sessions() as db:
+            return await db.scalar(select(MessengerDialog).where(MessengerDialog.peer_id == peer_id))
+
+    async def test_initial_sync_and_live_messages_without_refresh(self):
+        await self.online(1, 2)
+        self.assertEqual(set(self.receiver.tasks), {1, 2}, "відключений акаунт без з'єднання")
+        self.assertNotIn(("listen", "380000000003"), self.fake.calls)
+        # Первинна звірка відбулася сама: діалоги й історія вже в базі.
+        olena = await self.dialog(101)
+        self.assertEqual((olena.unread_count, await self.count_messages(olena.id)), (2, 2))
+        info = (await self.client.get("/api/messenger/info")).json()
+        self.assertEqual(info["receiver"], {"enabled": True, "online": 2, "total": 2})
+        revision, unread_before = info["revision"], info["totals"]["unread"]
+        # Нове вхідне від нового співрозмовника: діалог, повідомлення й лічильник — без «Оновити».
+        row = self.fake.append("380000000001", 101, "Тест від Олени")
+        self.fake.accounts["380000000001"]["dialogs"][101]["unread_count"] = 3  # так само бачить і Telegram
+        self.fake.dialog("380000000001", 104, "Новий Кандидат", [message(1, "Добрий день, я щодо вакансії", minutes=9999)], unread=1)
+        new_row = self.fake.accounts["380000000001"]["dialogs"][104]["messages"][0]
+        self.fake.push("380000000001", {"type": "message", "peer_id": 101, "message": row, "user": None})
+        self.fake.push("380000000001", {"type": "message", "peer_id": 104, "message": new_row,
+                                        "user": {"peer_id": 104, "title": "Новий Кандидат", "first_name": "Новий",
+                                                 "last_name": None, "username": "new_c", "phone": None, "is_bot": False,
+                                                 "peer_status": "online", "photo_id": None}})
+
+        async def arrived():
+            dialog = await self.dialog(104)
+            return dialog is not None and (await self.dialog(101)).unread_count == 3
+        await until(arrived)
+        await asyncio.gather(*self.receiver.catch_up_tasks)
+        fresh = await self.dialog(104)
+        self.assertEqual((fresh.title, fresh.unread_count, fresh.last_preview),
+                         ("Новий Кандидат", 1, "Добрий день, я щодо вакансії"))
+        listed = (await self.client.get("/api/messenger/dialogs", params={"tab": "unread"})).json()
+        self.assertEqual(listed["rows"][0]["title"], "Новий Кандидат")
+        self.assertGreater((await self.client.get("/api/messenger/info")).json()["revision"], revision)
+        totals = (await self.client.get("/api/messenger/info")).json()["totals"]
+        self.assertEqual(totals["unread"], unread_before + 2, "лічильник непрочитаних оновився сам")
+        # Відповідь, надіслана з телефона: вихідне повідомлення в історії, діалог «Відповідь надіслано».
+        sent = self.fake.append("380000000001", 101, "Відповідь з телефона", out=True)
+        self.fake.push("380000000001", {"type": "message", "peer_id": 101, "message": sent, "user": None})
+        self.fake.push("380000000001", {"type": "read_inbox", "peer_id": 101, "max_id": sent["telegram_id"], "still_unread": 0})
+        self.fake.push("380000000001", {"type": "read_outbox", "peer_id": 101, "max_id": sent["telegram_id"]})
+
+        async def answered():
+            dialog = await self.dialog(101)
+            return dialog.last_out and dialog.unread_count == 0 and dialog.read_outbox_max_id == sent["telegram_id"]
+        await until(answered)
+        view = (await self.client.get(f"/api/messenger/dialogs/{olena.id}")).json()
+        self.assertEqual((view["reply_state"], view["unread"]), ("answered", 0))
+        history = (await self.client.get(f"/api/messenger/dialogs/{olena.id}/messages")).json()["rows"]
+        self.assertEqual([row["text"] for row in history[-2:]], ["Тест від Олени", "Відповідь з телефона"])
+        self.assertEqual(history[-1]["status"], "read", "прочитання вихідного синхронізоване")
+        # Редагування оновлює наявний рядок; повторна звірка не створює дублікатів.
+        self.fake.push("380000000001", {"type": "edit", "peer_id": 101, "message": {**row, "text": "Тест від Олени (змінено)"},
+                                        "user": None})
+        await until(lambda: self.text_of(olena.id, row["telegram_id"], "Тест від Олени (змінено)"))
+        await self.sync()
+        self.assertEqual(await self.count_messages(olena.id), 4)
+
+    async def text_of(self, dialog_id, telegram_id, text):
+        async with self.sessions() as db:
+            return await db.scalar(select(MessengerMessage.text).where(
+                MessengerMessage.dialog_id == dialog_id, MessengerMessage.telegram_id == telegram_id)) == text
+
+    async def test_reconnects_after_connection_loss_and_fills_gap(self):
+        await self.online(1)
+        olena = await self.dialog(101)
+        self.fake.push("380000000001", None)  # з'єднання втрачено
+        await until(lambda: self.state(1, "retrying"))
+        missed = self.fake.append("380000000001", 101, "Прийшло, поки не було з'єднання")
+        await until(lambda: self.all_ready([1]))
+        self.assertEqual(self.fake.calls.count(("listen", "380000000001")), 2, "з'єднання відновлено автоматично")
+        await until(lambda: self.text_of(olena.id, missed["telegram_id"], "Прийшло, поки не було з'єднання"))
+
+    async def state(self, account_id, value):
+        return self.receiver.status.get(account_id, {}).get("state") == value
+
+    async def test_flood_wait_and_invalid_session_are_respected(self):
+        self.fake.fail("listen", DialogSyncError("rate_limit", 600, scope="account"))
+        await self.receiver.reconcile()
+        await until(lambda: self.state(1, "restricted") or self.state(2, "restricted"))
+        restricted = 1 if await self.state(1, "restricted") else 2
+        async with self.sessions() as db:
+            self.assertTrue(await db.scalar(select(account_restricted(restricted, utc_now()))),
+                            "FloodWait — обмеження координатора, його бачать усі модулі")
+        attempts = self.fake.calls.count(("listen", f"38000000000{restricted}"))
+        await asyncio.sleep(0.3)
+        self.assertEqual(self.fake.calls.count(("listen", f"38000000000{restricted}")), attempts,
+                         "під час паузи Telegram з'єднання не відкривається")
+        accounts = {row["id"]: row for row in (await self.client.get("/api/messenger/accounts")).json()}
+        self.assertEqual(accounts[restricted]["live"]["state"], "restricted")
+        await self.receiver.stop()
+        self.fake.fail("listen", DialogSyncError("unauthorized"))
+        async with self.sessions() as db:
+            await db.execute(CoordinatorRestriction.__table__.delete())
+            await db.commit()
+        await self.receiver.reconcile()
+        await until(lambda: self.state(1, "unauthorized") or self.state(2, "unauthorized"))
+
+    async def test_disabled_or_emergency_stop_closes_connections(self):
+        await self.online(1, 2)
+        await self.client.put("/api/messenger/settings/sync", json={"auto": False, "interval": 600})
+        await self.receiver.reconcile()
+        self.assertEqual((self.receiver.tasks, self.receiver.summary()["enabled"]), ({}, False))
+        await self.client.put("/api/messenger/settings/sync", json={"auto": True, "interval": 600})
+        async with self.sessions() as db:
+            db.add(AutomationControl(id=1, enabled=False, emergency_stopped=True))
+            await db.commit()
+        await self.receiver.reconcile()
+        self.assertEqual(self.receiver.tasks, {}, "аварійна зупинка закриває з'єднання")
+
+    async def test_send_and_live_echo_store_one_message(self):
+        await self.online(1)
+        olena = await self.dialog(101)
+        original = self.fake.send_text
+
+        async def send_with_echo(phone, peer_id, text, *, reply_to=None):
+            row = await original(phone, peer_id, text, reply_to=reply_to)
+            self.fake.push(phone, {"type": "message", "peer_id": peer_id, "message": row, "user": None})
+            await asyncio.sleep(0.05)
+            return row
+        self.fake.send_text = send_with_echo
+        response = await self.client.post(f"/api/messenger/dialogs/{olena.id}/messages",
+                                          json={"text": "Надіслано з GramGPT", "client_key": "echo-key-0001"})
+        self.assertEqual(response.status_code, 201, response.text)
+        self.assertEqual(response.json()["status"], "sent")
+        await asyncio.sleep(0.1)
+        async with self.sessions() as db:
+            rows = list(await db.scalars(select(MessengerMessage).where(
+                MessengerMessage.dialog_id == olena.id, MessengerMessage.text == "Надіслано з GramGPT")))
+        self.assertEqual([(row.state, row.client_key) for row in rows], [("sent", "echo-key-0001")], "один рядок")
 
 
 class Sending(MessengerCase):

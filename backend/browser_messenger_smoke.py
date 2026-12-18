@@ -3,7 +3,9 @@
 Тимчасова SQLite фікстури, підмінний Telegram (test_messenger.FakeTelegram) і підмінний AI: реальних звернень
 до Telegram чи AI немає, нічого не надсилається. Знімки екрана — у MAILING_SCREENSHOTS.
 """
+import asyncio
 import json
+from datetime import datetime
 import struct
 import zlib
 from pathlib import Path
@@ -257,7 +259,7 @@ async def exercise_messenger(page, base, fixture, client):
 
     def mount():
         """Новий екземпляр маршрутизатора з тією самою базою — як після перезапуску сервера."""
-        router = messenger_router(fixture.sessions, adapter=fake, assistant=Assistant(ai), media_dir=media, pause=0)
+        router = messenger_router(fixture.sessions, adapter=fake, assistant=Assistant(ai), media_dir=media, pause=0, stagger=0)
         original = main.app.router.routes[:]
         main.app.include_router(router)
         main.app.router.routes[:] = main.app.router.routes[len(original):] + original
@@ -310,10 +312,11 @@ async def exercise_messenger(page, base, fixture, client):
     # 1. Вхід у модуль: до першої синхронізації — чесний порожній стан, показники з сервера.
     await page.click("Повідомлення")
     await page.wait("Boolean(document.querySelector('section.msg'))")
-    await page.contains("Натисніть «Оновити», щоб завантажити особисті діалоги з Telegram.")
+    await page.contains("Особисті діалоги підключених акаунтів завантажуються автоматично.")
     info = (await api(page, "info"))["body"]
     assert info["contract"] == 1 and info["totals"]["accounts_connected"] == 101, info["totals"]
-    assert not info["sync"]["auto"] and info["ai"]["provider"] == "off", info
+    # Автоматичне отримання типово ввімкнене, але приймач фікстури ще не запущено; AI типово вимкнений.
+    assert info["sync"]["auto"] and not info["receiver"]["enabled"] and info["ai"]["provider"] == "off", info
     await page.wait("document.querySelector('.msg-metric strong')?.textContent === '101'")
     await page.contains("Не синхронізовано")
     assert not fake.calls, "до натискання «Оновити» Telegram не викликається"
@@ -808,41 +811,64 @@ async def exercise_messenger(page, base, fixture, client):
     disconnected = "[...document.querySelectorAll('dialog[open] [aria-label=\"Статуси синхронізації акаунтів\"] .msg-list-item')].find(e => e.innerText.includes('Відключений акаунт'))"
     assert await page.evaluate(f"[...({disconnected}).querySelectorAll('button')].every(e => e.disabled || e.getAttribute('aria-disabled') === 'true')")
     await page.evaluate(f"[...({first}).querySelectorAll('button')].find(e => e.innerText.trim() === 'Оновити історію').click()")
-    await page.evaluate("document.querySelector('dialog[open] input[aria-label=\"Автоматична синхронізація\"]').click()")
+    # Автоматичне отримання типово ввімкнене; стан з'єднання кожного акаунта видно в списку.
+    assert await page.evaluate("document.querySelector('dialog[open] input[aria-label=\"Автоматичне отримання повідомлень\"]').checked")
+    await page.wait(f"({first}).innerText.includes('отримання не запущено')")
+    await page.evaluate("document.querySelector('dialog[open] input[aria-label=\"Автоматичне отримання повідомлень\"]').click()")
     await set_field(page, "dialog[open] #msg-interval", "300")
     await shot(page, "28-settings-sync")
     await click_text(page, "Зберегти синхронізацію", "button", "document.querySelector('dialog[open]')")
     await page.wait("Boolean(document.querySelector('dialog[open]'))")
-    sync_settings = (await api(page, "settings"))["body"]["sync"]
-    assert sync_settings == {"auto": True, "interval": 300}, sync_settings
-    await page.evaluate("document.querySelector('dialog[open] input[aria-label=\"Автоматична синхронізація\"]').click()")
-    await click_text(page, "Зберегти синхронізацію", "button", "document.querySelector('dialog[open]')")
     for _ in range(40):
-        if not (await api(page, "settings"))["body"]["sync"]["auto"]:
+        if (await api(page, "settings"))["body"]["sync"] == {"auto": False, "interval": 300}:
             break
         await page.evaluate("new Promise(resolve => setTimeout(() => resolve(true), 100))")
-    assert not (await api(page, "settings"))["body"]["sync"]["auto"]
+    sync_settings = (await api(page, "settings"))["body"]["sync"]
+    assert sync_settings == {"auto": False, "interval": 300}, sync_settings
+    await page.wait("document.querySelector('.msg-sync').title.includes('вимкнено')")
+    await page.evaluate("document.querySelector('dialog[open] input[aria-label=\"Автоматичне отримання повідомлень\"]').click()")
+    await click_text(page, "Зберегти синхронізацію", "button", "document.querySelector('dialog[open]')")
+    for _ in range(40):
+        if (await api(page, "settings"))["body"]["sync"]["auto"]:
+            break
+        await page.evaluate("new Promise(resolve => setTimeout(() => resolve(true), 100))")
+    assert (await api(page, "settings"))["body"]["sync"]["auto"], "отримання знову ввімкнено"
     await tab(page, "AI", "document.querySelector('dialog[open]')")
     await page.wait("document.querySelector('dialog[open] #msg-provider')?.value === 'openai'")
     await click_label(page, "Закрити", "document.querySelector('dialog[open]')")
     await page.wait("!document.querySelector('dialog[open]')")
 
-    # 16. Нове вхідне повідомлення: сповіщення, лічильники, вкладка «Непрочитані».
+    # 16. Нове вхідне повідомлення приходить саме — через постійне з'єднання (приймач), без натискання «Оновити»:
+    # сповіщення, лічильники, вкладка «Непрочитані».
+    from test_messenger import START
     await router.sync.wait()
-    fake.append(THIRD, 701, "Czy mogę przyjść jutro na rozmowę?")
+    receiver = router.receiver
+    receiver.start()
+    async with asyncio.timeout(60):
+        while not (receiver.summary()["total"] and receiver.summary()["online"] == receiver.summary()["total"]
+                   and all(gate.is_set() for gate in receiver.ready.values())):
+            await asyncio.sleep(.1)
+    assert ("listen", THIRD) in fake.calls and ("listen", "0000500") not in fake.calls, "відключений акаунт без з'єднання"
+    await page.wait("/На зв'язку \\d+\\/\\d+/.test(document.querySelector('.msg-sync').innerText)")
+    refreshes = len(await calls(fake, "dialogs"))
+    now = (datetime.utcnow() - START).total_seconds() / 60 or .01
+    row = fake.append(THIRD, 701, "Czy mogę przyjść jutro na rozmowę?", minutes=now)
     fake.accounts[THIRD]["dialogs"][701]["unread_count"] = 2
+    fake.push(THIRD, {"type": "message", "peer_id": 701, "message": row, "user": None})
     # Вимкнений діалог (Ігор) не сповіщає, навіть коли приходить нове повідомлення.
-    fake.append(PHONE, 502, "Повідомлення у вимкненому діалозі")
+    row = fake.append(PHONE, 502, "Повідомлення у вимкненому діалозі", minutes=now)
     fake.accounts[PHONE]["dialogs"][502]["unread_count"] = 1
-    await click_label(page, "Оновити")
+    fake.push(PHONE, {"type": "message", "peer_id": 502, "message": row, "user": None})
     await page.wait("[...document.querySelectorAll('.msg-toast')].some(e => e.innerText.includes('jutro na rozmowę'))")
     await page.wait(f"({dialog_row('Piotr Nowak')})?.querySelector('.msg-count')?.textContent === '2'")
     await page.wait(f"({dialog_row('Ігор Петренко')})?.querySelector('.msg-count')?.textContent === '1'")
     assert not await page.evaluate("[...document.querySelectorAll('.msg-toast')].some(e => e.innerText.includes('вимкненому'))")
+    assert len(await calls(fake, "dialogs")) == refreshes, "нове повідомлення прийшло подією, без повторної звірки"
     await shot(page, "29-incoming-toast")
     await page.evaluate("[...document.querySelectorAll('.msg-toast')].find(e => e.innerText.includes('jutro na rozmowę')).click()")
     await page.wait("document.querySelector('.msg-chat-title strong')?.textContent === 'Piotr Nowak'")
     await page.wait("[...document.querySelectorAll('.msg-row')].some(e => e.innerText.includes('jutro na rozmowę'))")
+    await receiver.stop()  # далі — детерміновані сценарії без живих подій
 
     # 17. Довга історія: поступове завантаження старіших повідомлень під час прокручування вгору й кнопка «вниз».
     await open_dialog(page, "Марта Дорош")
@@ -870,7 +896,7 @@ async def exercise_messenger(page, base, fixture, client):
     assert len(restricted) == 1 and restricted[0]["retry_at"], restricted
     await page.wait(f"[...document.querySelectorAll('.msg-account')].some(e => e.innerText.includes({js(restricted[0]['name'])}) && e.innerText.includes('Обмеження Telegram'))"
                     f" || [...document.querySelectorAll('.msg-account')].some(e => e.innerText.includes({js(restricted[0]['name'])}) && e.querySelector('[data-tone=warn]'))")
-    flood_calls = len(await calls(fake, "dialogs"))
+    flood_calls = len(fake.calls)  # позиція в повному журналі викликів (не лише «dialogs»)
     await router.sync.wait()
     await api(page, "sync", "POST")
     await router.sync.wait()

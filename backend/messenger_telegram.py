@@ -8,20 +8,29 @@
 - Читання проходять через ``guarded_telegram_read``: FloodWait стає паузою акаунта (``DialogSyncError``).
 - Зміни проходять через ``serialized_telegram_session``. FloodWait не обходиться повтором, а повертається
   викликачу як ``rate_limit``.
+- Виняток — ``listen`` для фонового отримання нових повідомлень: один постійний клієнт на акаунт із
+  ``receive_updates=True`` на ``MemorySession``. Ключ авторизації один раз читається з файлу сесії лише для
+  читання, тож файл не тримається відкритим і не змінюється, а інші модулі працюють із ним як і раніше.
 
 Клієнт створюється через ``telegram_service.TelegramClient``, тож тестова підміна блокує мережу й тут.
 """
+import asyncio
+import sqlite3
+from contextlib import closing
 from datetime import datetime, timezone
 from functools import wraps
 from pathlib import Path
 
-from telethon import errors
+from telethon import errors, events
+from telethon.crypto import AuthKey
+from telethon.sessions import MemorySession
 from telethon.tl.functions.account import UpdateNotifySettingsRequest
 from telethon.tl.functions.folders import EditPeerFoldersRequest
 from telethon.tl.functions.messages import MarkDialogUnreadRequest, ToggleDialogPinRequest
 from telethon.tl.types import (
     InputDialogPeer, InputFolderPeer, InputNotifyPeer, InputPeerNotifySettings, MessageEntityTextUrl,
-    MessageEntityUrl, MessageMediaWebPage, MessageService, ReactionEmoji, User, UserStatusLastMonth,
+    MessageEntityUrl, MessageMediaWebPage, MessageService, PeerUser, ReactionEmoji, UpdateDialogUnreadMark,
+    UpdateReadHistoryInbox, UpdateReadHistoryOutbox, User, UserStatusLastMonth,
     UserStatusLastWeek, UserStatusOffline, UserStatusOnline, UserStatusRecently, WebPage,
 )
 from telethon.utils import get_display_name
@@ -378,5 +387,91 @@ async def download_media(phone: str, peer_id: int, message_id: int, destination:
         if thumb:
             return await client.download_media(message, file=destination, thumb=-1)
         return await client.download_media(message, file=destination)
+    finally:
+        await client.disconnect()
+
+
+# ---------------------------------------------------------------- отримання в реальному часі
+
+def user_row(user):
+    """Дані співрозмовника з сутності User (без верхнього повідомлення й лічильників)."""
+    return {"peer_id": user.id, "title": get_display_name(user) or (user.username or str(user.id)),
+            "first_name": user.first_name, "last_name": user.last_name, "username": public_username(user),
+            "phone": user.phone, "is_bot": bool(user.bot), "peer_status": peer_status(user), "photo_id": photo_key(user)}
+
+
+def _load_auth(phone):
+    """Копія ключа авторизації наявної сесії в пам'яті. Файл відкривається лише для читання й одразу закривається,
+    тож постійне з'єднання не тримає файл сесії й не заважає іншим модулям. Нової авторизації не створюється."""
+    path = Path(str(get_session_path(phone)) + ".session")
+    if not path.is_file():
+        raise DialogSyncError("unauthorized")
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=10)) as db:
+        row = db.execute("SELECT dc_id, server_address, port, auth_key FROM sessions").fetchone()
+    if not row or not row[3]:
+        raise DialogSyncError("unauthorized")
+    session = MemorySession()
+    session.set_dc(row[0], row[1], row[2])
+    session.auth_key = AuthKey(data=row[3])
+    return session
+
+
+def _peer_user(peer):
+    return peer.user_id if isinstance(peer, PeerUser) else None
+
+
+async def listen(phone, on_event, on_ready):
+    """Постійне з'єднання акаунта для нових повідомлень (вхідних і надісланих з інших пристроїв), змін, прочитання.
+
+    on_event(dict) отримує події особистих діалогів; on_ready() викликається, коли обробники підключено.
+    Повертається, коли з'єднання остаточно втрачено (автоматичне перепідключення Telethon не допомогло)."""
+    session = await asyncio.to_thread(_load_auth, phone)
+    client = telegram_service.TelegramClient(session, TELEGRAM_API_ID, TELEGRAM_API_HASH, receive_updates=True,
+                                             catch_up=False, flood_sleep_threshold=0, auto_reconnect=True,
+                                             connection_retries=5, retry_delay=5, request_retries=1)
+    try:
+        await _connect(client)
+        me = await client.get_me(input_peer=True)
+        own_id = getattr(me, "user_id", None)
+
+        def private_peer(event):
+            if not event.is_private or event.chat_id in (None, own_id):
+                return None
+            chat = event.chat
+            if chat is not None and (not isinstance(chat, User) or chat.is_self):
+                return None
+            return chat
+
+        async def message_event(event, kind):
+            chat = private_peer(event)
+            if chat is None and (not event.is_private or event.chat_id in (None, own_id)):
+                return
+            await on_event({"type": kind, "peer_id": event.chat_id, "message": normalize(event.message),
+                            "user": user_row(chat) if chat is not None else None})
+
+        async def new_message(event):
+            await message_event(event, "message")
+
+        async def edited(event):
+            await message_event(event, "edit")
+
+        async def raw(update):
+            if isinstance(update, UpdateReadHistoryInbox) and _peer_user(update.peer):
+                await on_event({"type": "read_inbox", "peer_id": update.peer.user_id, "max_id": update.max_id,
+                                "still_unread": update.still_unread_count})
+            elif isinstance(update, UpdateReadHistoryOutbox) and _peer_user(update.peer):
+                await on_event({"type": "read_outbox", "peer_id": update.peer.user_id, "max_id": update.max_id})
+            elif isinstance(update, UpdateDialogUnreadMark) and _peer_user(getattr(update.peer, "peer", None)):
+                await on_event({"type": "unread_mark", "peer_id": update.peer.peer.user_id, "value": bool(update.unread)})
+
+        client.add_event_handler(new_message, events.NewMessage())
+        client.add_event_handler(edited, events.MessageEdited())
+        client.add_event_handler(raw, events.Raw((UpdateReadHistoryInbox, UpdateReadHistoryOutbox, UpdateDialogUnreadMark)))
+        await on_ready()
+        await client.disconnected
+    except errors.FloodWaitError as error:
+        raise DialogSyncError("rate_limit", max(1, error.seconds), scope="account") from None
+    except (errors.UnauthorizedError, errors.AuthKeyUnregisteredError, errors.SessionRevokedError):
+        raise DialogSyncError("unauthorized") from None
     finally:
         await client.disconnect()

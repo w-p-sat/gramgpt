@@ -95,6 +95,8 @@ class ClassificationQueueAPITests(unittest.IsolatedAsyncioTestCase):
             # The real refresh downloads the TGSonar export; tests stay offline.
             yield
 
+        # Приймач «Повідомлень» відкривав би постійні з'єднання з Telegram; тести офлайн.
+        self.enterContext(patch.object(main.messenger_api.receiver, "start", lambda: None))
         self.enterContext(patch.multiple(
             main, init_db=init_db, close_db=engine.dispose, auto_refresh=no_catalog_refresh,
             AsyncSessionLocal=self.sessions, load_monitor_settings=lambda: None,

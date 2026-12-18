@@ -86,7 +86,7 @@ export default function MessengerDialogs({ apiUrl, request, data, loading, tab, 
       : tab === 'drafts' ? <EmptyState icon={FileText} title="Чернеток немає">Чернетки зберігаються автоматично для кожного діалогу.</EmptyState>
         : tab === 'important' ? <EmptyState icon={Star} title="Важливих діалогів немає">Позначте діалог через меню правої кнопки миші.</EmptyState>
           : tab !== 'all' ? <EmptyState icon={MessageCircle} title="Тут порожньо" />
-            : <EmptyState icon={MessageCircle} title="Немає діалогів">{accountName ? `У акаунта «${accountName}» ще немає синхронізованих особистих діалогів.` : 'Натисніть «Оновити», щоб завантажити особисті діалоги з Telegram.'}</EmptyState>
+            : <EmptyState icon={MessageCircle} title="Немає діалогів">{accountName ? `У акаунта «${accountName}» ще немає синхронізованих особистих діалогів.` : 'Особисті діалоги підключених акаунтів завантажуються автоматично. Щоб оновити негайно, натисніть «Оновити».'}</EmptyState>
 
   return <section className="msg-panel msg-dialogs-panel" aria-label="Діалоги">
     <div className="msg-panel-head" style={{ borderBottom: 0, paddingBottom: 4 }}>

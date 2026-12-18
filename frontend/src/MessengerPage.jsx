@@ -12,6 +12,7 @@ import './opsTheme.css'
 import './messenger.css'
 
 const POLL = 4000
+const FRESH_MS = 15 * 60 * 1000
 
 function useStored(key, initial) {
   const [value, setValue] = useState(() => {
@@ -122,7 +123,9 @@ export default function MessengerPage({ apiUrl, openAccounts }) {
       seen.current = snapshot
       if (!previous) return
       const notify = info.notifications ?? {}
+      // Лише справді нові: первинна звірка історії не має засипати сповіщеннями про давні повідомлення.
       const fresh = list.rows.filter(row => !row.last_out && !row.muted && row.last_at && row.last_at !== previous[row.id]
+        && Date.now() - Date.parse(row.last_at) < FRESH_MS
         && (accountsRef.current.find(item => item.id === row.account_id)?.notify ?? true))
       if (!fresh.length) return
       if (notify.sound) beep()
@@ -162,7 +165,13 @@ export default function MessengerPage({ apiUrl, openAccounts }) {
   const toggleSide = (mode, force) => setSide(current => (current === mode && !force ? null : mode))
   const settings = info?.general
   const sync = info?.sync
-  const syncState = sync?.running ? 'running' : sync?.errors ? 'error' : sync?.finished_at ? 'ok' : 'idle'
+  const receiver = info?.receiver
+  const live = receiver?.enabled && receiver.total > 0
+  const syncState = sync?.running ? 'running' : sync?.errors ? 'error' : live ? (receiver.online === receiver.total ? 'ok' : 'warn')
+    : sync?.finished_at ? 'ok' : 'idle'
+  const syncTitle = [live ? `Нові повідомлення надходять автоматично: на зв'язку ${receiver.online} з ${receiver.total} акаунтів.`
+    : sync && !sync.auto ? 'Автоматичне отримання вимкнено в налаштуваннях.' : null,
+  sync?.finished_at ? `Повна звірка: ${timeText(sync.finished_at)}.` : null].filter(Boolean).join(' ')
   const accountName = account !== null ? accounts?.find(row => row.id === account)?.name : null
   const noAccounts = accounts !== null && accounts.length === 0
 
@@ -176,10 +185,11 @@ export default function MessengerPage({ apiUrl, openAccounts }) {
         <span className="msg-metric" data-tone="warn">Без відповіді <strong>{info ? info.totals.unanswered : '—'}</strong></span>
       </div>
       <div className="msg-top-actions">
-        <span className="msg-sync" data-state={syncState} role="status" aria-label="Стан синхронізації">
+        <span className="msg-sync" data-state={syncState} role="status" aria-label="Стан синхронізації" title={syncTitle || undefined}>
           <span className="msg-sync-dot" />
           {sync?.running ? `Синхронізація ${sync.done}/${sync.total}…` : sync?.errors ? `Помилки синхронізації: ${sync.errors}`
-            : sync?.finished_at ? `Оновлено о ${timeText(sync.finished_at)}` : sync?.auto ? 'Автосинхронізація' : 'Не синхронізовано'}
+            : live ? `На зв'язку ${receiver.online}/${receiver.total}`
+            : sync?.finished_at ? `Оновлено о ${timeText(sync.finished_at)}` : sync && !sync.auto ? 'Отримання вимкнено' : 'Не синхронізовано'}
         </span>
         <button type="button" className="msg-icon" aria-label="Оновити" title="Оновити діалоги з Telegram" disabled={locked || sync?.running} onClick={startSync}>
           <RefreshCw size={16} className={sync?.running ? 'spin' : undefined} /></button>

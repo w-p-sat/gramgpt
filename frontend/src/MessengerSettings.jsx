@@ -3,7 +3,7 @@ import { Bell, Bot, RefreshCw, Settings2, Stethoscope } from 'lucide-react'
 import ActionButton from './ActionButton'
 import { failedAction } from './buttonActions'
 import { Banner, Modal, Skeleton } from './MessengerUi'
-import { accountStatusText, fullDate, languageOrder, sizeText } from './messengerData'
+import { accountStatusText, fullDate, languageOrder, liveStateText, sizeText } from './messengerData'
 
 const sections = [['general', 'Загальні', Settings2], ['notifications', 'Сповіщення', Bell], ['sync', 'Синхронізація', RefreshCw], ['ai', 'AI', Bot]]
 
@@ -154,9 +154,9 @@ export default function MessengerSettings({ apiUrl, request, onClose, onSaved, a
               checked={account.notify} onChange={value => toggleAccountNotify(account, value)} />)}
           </>}
           {section === 'sync' && <>
-            <Toggle label="Автоматична синхронізація" hint="Типово вимкнена. Акаунти оновлюються по черзі з паузою; обмеження Telegram (FloodWait) не обходяться."
+            <Toggle label="Автоматичне отримання повідомлень" hint="Типово ввімкнене. Для кожного підключеного акаунта тримається одне з'єднання з Telegram: нові вхідні й вихідні (також надіслані з телефона) з'являються без «Оновити». Після втрати з'єднання — автоматичне відновлення й дозвантаження пропущеного. Обмеження Telegram (FloodWait) не обходяться."
               checked={data.sync.auto} onChange={value => update('sync', { auto: value })} />
-            <Row label="Інтервал між проходами (секунд, не менше 30)" htmlFor="msg-interval">
+            <Row label="Повна звірка всіх діалогів кожні (секунд, не менше 30)" htmlFor="msg-interval">
               <input id="msg-interval" type="number" min={30} max={3600} value={data.sync.interval} onChange={event => update('sync', { interval: Number(event.target.value) })} />
             </Row>
             <ActionButton type="button" className="ops-btn ops-btn-primary" onClick={save('sync')}>Зберегти синхронізацію</ActionButton>
@@ -164,8 +164,10 @@ export default function MessengerSettings({ apiUrl, request, onClose, onSaved, a
             {!diagnostics ? <Skeleton rows={3} /> : <div className="msg-list" aria-label="Статуси синхронізації акаунтів">
               {diagnostics.accounts.map(account => {
                 const [label] = accountStatusText[account.status] ?? [account.status]
+                const [liveLabel] = account.live ? liveStateText[account.live.state] ?? [account.live.state] : ['отримання не запущено']
                 return <div key={account.id} className="msg-list-item">
-                  <strong>{account.name} <small>· {label}</small></strong>
+                  <strong>{account.name} <small>· {label} · {liveLabel}</small></strong>
+                  {account.live?.error_text && <small style={{ color: 'var(--ops-danger)' }}>Отримання: {account.live.error_text}{account.live.retry_at ? ` Наступна спроба: ${fullDate(account.live.retry_at)}.` : ''}</small>}
                   <small>Остання синхронізація: {account.synced_at ? fullDate(account.synced_at) : 'ще не було'} · діалогів: {account.dialogs}</small>
                   {account.error_text && <small style={{ color: 'var(--ops-danger)' }}>{account.error_text}{account.retry_at ? ` Пауза до ${fullDate(account.retry_at)}.` : ''}</small>}
                   {results[account.id] && <small style={{ color: results[account.id].tone === 'danger' ? 'var(--ops-danger)' : 'var(--ops-ok)' }}>{results[account.id].text}</small>}
