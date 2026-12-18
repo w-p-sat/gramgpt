@@ -49,6 +49,7 @@ from account_operations import OperationRunner, recover_operations
 from account_profiles import account_profiles_router
 from message_authors import message_authors_router
 from priming import priming_router
+from priming_batch import priming_batch_router
 from parser_service import ParserService
 from classification_service import classify_and_store, message_text_hash
 from chat_sync_service import (
@@ -289,6 +290,7 @@ operations_runner = OperationRunner(lambda: AsyncSessionLocal())
 app.include_router(account_profiles_router(get_db, operations_runner))
 app.include_router(message_authors_router(get_db, operations_runner))
 app.include_router(priming_router(get_db, operations_runner))
+app.include_router(priming_batch_router(get_db, operations_runner))
 app.include_router(publication_templates_router(get_db))
 app.include_router(publication_drafts_router(get_db))
 app.include_router(publication_sources_router(get_db))

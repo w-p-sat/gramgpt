@@ -45,6 +45,8 @@ REASONS = {
     "Username отримувача належить іншому користувачу", "peer_not_found": "Отримувача не знайдено",
     "ttl_rejected": "Telegram відхилив зміну таймера", "already_tested": "Для пари вже виконано тест: «з нуля» неможливо",
     "restore_failed": "Таймер не вдалося відновити", "ttl_not_test_value": "Поточний таймер не тестовий — не змінюємо",
+    "peer_flood": "Обмеження Telegram (PeerFlood): дії акаунта зупинено",
+    "privacy_restricted": "Налаштування приватності отримувача не дозволяють дію",
 }
 RESTORE_ACTION = ("Відкрийте на акаунті-відправнику особистий діалог з акаунтом-отримувачем → меню → "
                   "«Автовидалення» → «Вимкнено».")
@@ -115,18 +117,8 @@ def priming_handlers(adapter):
             await db.commit()
 
     async def restore(phone, item_data):
-        """Повертає таймер у вимкнений стан, лише якщо поточне значення досі тестове."""
-        current = await adapter.read_sender_state(phone, item_data["precheck"]["recipient_username"],
-                                                  item_data["precheck"]["recipient_user_id"])
-        if current["ttl"] == 0:
-            return "restored"
-        if current["ttl"] != TEST_PERIOD:
-            return "ttl_not_test_value"
-        await adapter.set_pair_ttl(phone, item_data["precheck"]["recipient_username"],
-                                   item_data["precheck"]["recipient_user_id"], 0)
-        current = await adapter.read_sender_state(phone, item_data["precheck"]["recipient_username"],
-                                                  item_data["precheck"]["recipient_user_id"])
-        return "restored" if current["ttl"] == 0 else "restore_failed"
+        pre = item_data["precheck"]
+        return await restore_timer(adapter, phone, pre["recipient_username"], pre["recipient_user_id"])
 
     async def save(sessions, item_id, status=None, reason=None, **data):
         async with sessions() as db:
@@ -134,15 +126,6 @@ def priming_handlers(adapter):
             await set_item(db, item, status or item.status, reason if status else item.reason, **data)
             await db.commit()
             return dict(item.data)
-
-    async def observe(phone, sender_id, period, min_id):
-        for poll in range(OBSERVE_POLLS):
-            await asyncio.sleep(OBSERVE_DELAY)
-            seen = await adapter.observe_pair(phone, sender_id, min_id=min_id)
-            event = next((row for row in seen["events"] if row["period"] == period and row["id"] > min_id), None)
-            if event or poll == OBSERVE_POLLS - 1:
-                return seen, event
-        return None, None
 
     async def run(sessions, job_id, item_id):
         async with sessions() as db:
@@ -163,53 +146,16 @@ def priming_handlers(adapter):
             await save(sessions, item_id, "skipped", reason, recheck={"sender_side": sender_side,
                                                                      "recipient_side": before})
             return
-        steps = {"push": step("not_checked")}
-        await save(sessions, item_id, restore_state={"ttl": 0}, changed=False, steps=steps, before=before)
-        try:
-            accepted = await adapter.set_pair_ttl(sender_phone, pre["recipient_username"], pre["recipient_user_id"],
-                                                  TEST_PERIOD)
-        except adapter.PeerUnavailable as error:
-            await save(sessions, item_id, "failed", error.reason, steps=steps)
-            return
-        steps["request_accepted"] = step("yes", message_id=accepted.get("message_id"))
-        await save(sessions, item_id, changed=True, steps=steps)
-        async with sessions() as db:
-            await record_event(db, job_id, "ttl_enabled_request", item_id, period=TEST_PERIOD)
-            await db.commit()
-        try:
-            seen, event = await observe(recipient_phone, pre["sender_user_id"], TEST_PERIOD, 0)
-            steps["dialog_visible"] = step("yes" if seen and seen["present"] else "no",
-                                           dialog_count_before=before["dialog_count"],
-                                           dialog_count_after=seen["dialog_count"] if seen else None)
-            steps["enable_confirmed"] = step("yes", message_id=event["id"], event_at=event["at"],
-                                             period=event["period"]) if event else step("no")
-            await save(sessions, item_id, steps=steps)
-            disabled = await adapter.set_pair_ttl(sender_phone, pre["recipient_username"], pre["recipient_user_id"], 0)
-            steps["disable_accepted"] = step("yes", message_id=disabled.get("message_id"))
+
+        async def store(status=None, reason=None, **values):
+            await save(sessions, item_id, status, reason, **values)
+
+        async def note(kind, **detail):
             async with sessions() as db:
-                await record_event(db, job_id, "ttl_disabled_request", item_id, period=0)
+                await record_event(db, job_id, kind, item_id, **detail)
                 await db.commit()
-            _, off = await observe(recipient_phone, pre["sender_user_id"], 0, event["id"] if event else 0)
-            steps["disable_confirmed"] = step("yes", message_id=off["id"], event_at=off["at"], period=0) if off \
-                else step("no")
-            final = await adapter.read_sender_state(sender_phone, pre["recipient_username"], pre["recipient_user_id"])
-            restored = final["ttl"] == 0
-            steps["timer_restored"] = step("yes" if restored else "no", ttl=final["ttl"])
-            await save(sessions, item_id, "done" if restored else "restore_required",
-                       None if restored else "restore_failed", steps=steps, changed=not restored,
-                       action=None if restored else RESTORE_ACTION)
-        except Exception:
-            # Збій після ввімкнення: відновлюємо, лише якщо таймер досі тестовий.
-            outcome = "restore_failed"
-            try:
-                outcome = await restore(sender_phone, data)
-            except Exception:  # noqa: BLE001
-                pass
-            steps["timer_restored"] = step("yes" if outcome == "restored" else "no")
-            await save(sessions, item_id, "failed" if outcome == "restored" else "restore_required",
-                       "error" if outcome == "restored" else outcome, steps=steps,
-                       changed=outcome != "restored", action=None if outcome == "restored" else RESTORE_ACTION)
-            raise
+
+        await timer_test(adapter, sender_phone, recipient_phone, {**pre, "before": before}, store, note)
 
     async def simulate(sessions, job_id, item_id):
         steps = {key: step("simulated") for key in STEPS if key != "push"}
@@ -228,6 +174,90 @@ def priming_handlers(adapter):
             await run(sessions, job_id, item_id)
 
     return handle, restore
+
+
+async def restore_timer(adapter, phone, username, user_id):
+    """Повертає таймер у вимкнений стан, лише якщо поточне значення досі тестове."""
+    current = await adapter.read_sender_state(phone, username, user_id)
+    if current["ttl"] == 0:
+        return "restored"
+    if current["ttl"] != TEST_PERIOD:
+        return "ttl_not_test_value"
+    await adapter.set_pair_ttl(phone, username, user_id, 0)
+    current = await adapter.read_sender_state(phone, username, user_id)
+    return "restored" if current["ttl"] == 0 else "restore_failed"
+
+
+async def observe_events(adapter, phone, sender_id, period, min_id, sleep):
+    for poll in range(OBSERVE_POLLS):
+        await sleep(OBSERVE_DELAY)
+        seen = await adapter.observe_pair(phone, sender_id, min_id=min_id)
+        event = next((row for row in seen["events"] if row["period"] == period and row["id"] > min_id), None)
+        if event or poll == OBSERVE_POLLS - 1:
+            return seen, event
+    return None, None
+
+
+async def timer_test(adapter, sender_phone, recipient_phone, pre, save, note, sleep=None):
+    """Один тест таймера автовидалення в особистому діалозі відправника з підтвердженим отримувачем.
+
+    pre: recipient_username, recipient_user_id, sender_user_id і before — стан отримувача до зміни (або None).
+    Без сесії отримувача (recipient_phone None) події з його боку не спостерігаються: «не перевірено».
+    Тексту не надсилає. Після ввімкнення таймер вимикається; після збою відновлюється, лише якщо досі тестовий.
+    """
+    sleep = sleep or asyncio.sleep
+    username, user_id = pre["recipient_username"], pre["recipient_user_id"]
+    before = pre.get("before")
+    steps = {"push": step("not_checked")}
+    await save(restore_state={"ttl": 0}, changed=False, steps=steps, before=before)
+    try:
+        accepted = await adapter.set_pair_ttl(sender_phone, username, user_id, TEST_PERIOD)
+    except adapter.PeerUnavailable as error:
+        await save("failed", error.reason, steps=steps)
+        return
+    steps["request_accepted"] = step("yes", message_id=accepted.get("message_id"))
+    await save(changed=True, steps=steps)
+    await note("ttl_enabled_request", period=TEST_PERIOD)
+    try:
+        event = None
+        if recipient_phone:
+            seen, event = await observe_events(adapter, recipient_phone, pre["sender_user_id"], TEST_PERIOD, 0, sleep)
+            steps["dialog_visible"] = step("yes" if seen and seen["present"] else "no",
+                                           dialog_count_before=(before or {}).get("dialog_count"),
+                                           dialog_count_after=seen["dialog_count"] if seen else None)
+            steps["enable_confirmed"] = step("yes", message_id=event["id"], event_at=event["at"],
+                                             period=event["period"]) if event else step("no")
+        else:
+            steps["dialog_visible"] = step("not_checked")
+            steps["enable_confirmed"] = step("not_checked")
+        await save(steps=steps)
+        disabled = await adapter.set_pair_ttl(sender_phone, username, user_id, 0)
+        steps["disable_accepted"] = step("yes", message_id=disabled.get("message_id"))
+        await note("ttl_disabled_request", period=0)
+        if recipient_phone:
+            _, off = await observe_events(adapter, recipient_phone, pre["sender_user_id"], 0,
+                                          event["id"] if event else 0, sleep)
+            steps["disable_confirmed"] = step("yes", message_id=off["id"], event_at=off["at"], period=0) if off \
+                else step("no")
+        else:
+            steps["disable_confirmed"] = step("not_checked")
+        final = await adapter.read_sender_state(sender_phone, username, user_id)
+        restored = final["ttl"] == 0
+        steps["timer_restored"] = step("yes" if restored else "no", ttl=final["ttl"])
+        await save("done" if restored else "restore_required", None if restored else "restore_failed",
+                   steps=steps, changed=not restored, action=None if restored else RESTORE_ACTION)
+    except Exception:
+        # Збій після ввімкнення: відновлюємо, лише якщо таймер досі тестовий.
+        outcome = "restore_failed"
+        try:
+            outcome = await restore_timer(adapter, sender_phone, username, user_id)
+        except Exception:  # noqa: BLE001
+            pass
+        steps["timer_restored"] = step("yes" if outcome == "restored" else "no")
+        await save("failed" if outcome == "restored" else "restore_required",
+                   "error" if outcome == "restored" else outcome, steps=steps,
+                   changed=outcome != "restored", action=None if outcome == "restored" else RESTORE_ACTION)
+        raise
 
 
 def skip_reason(state):

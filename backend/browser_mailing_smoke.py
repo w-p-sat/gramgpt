@@ -2343,7 +2343,7 @@ async def launch_chrome(profile, client):
 
 
 async def run(dist, fixture):
-    async with asyncio.timeout((2700 if os.environ.get("UI_AUDIT_ZOOMS") else 900) if "--ui-audit" in sys.argv else 600 if "--restart-copy" in sys.argv else 240):
+    async with asyncio.timeout((2700 if os.environ.get("UI_AUDIT_ZOOMS") else 900) if "--ui-audit" in sys.argv else 600 if {"--restart-copy", "--priming"}.intersection(sys.argv) else 240):
         base = "http://127.0.0.1:18783"
         if not any(base in asset.read_text(encoding="utf-8") for asset in (dist / "assets").glob("index-*.js")):
             raise RuntimeError(f"Build frontend with VITE_API_URL={base} for the isolated browser test")
@@ -2352,7 +2352,7 @@ async def run(dist, fixture):
         restart_copy = "--restart-copy" in sys.argv
         action_feedback = "--action-feedback" in sys.argv or "--ui-audit" in sys.argv
         group_search = "--group-search" in sys.argv
-        operations = "--account-operations" in sys.argv
+        operations = "--account-operations" in sys.argv or "--priming" in sys.argv
         if target_presets or parser_copy or action_feedback or group_search or operations or {"--candidate-verification", "--bot-export"}.intersection(sys.argv):
             from parser_web_api import router as web_router
             web = fixture.db_path.with_name("web_search.db")
@@ -2495,6 +2495,9 @@ async def run(dist, fixture):
                             await exercise_mailing_language(page, base, fixture, client)
                         elif "--mailing-stats" in sys.argv:
                             await exercise_mailing_stats(page, base, fixture, client)
+                        elif "--priming" in sys.argv:
+                            from browser_priming_smoke import exercise_priming
+                            await exercise_priming(page, base, fixture)
                         elif operations:
                             from browser_operations_smoke import exercise_account_operations
                             await exercise_account_operations(page, base, fixture, CHAT)

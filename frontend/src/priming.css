@@ -1,0 +1,160 @@
+/*
+ * Праймінг. Спирається на спільну тему .ops і перевизначає її палітру за затвердженою специфікацією.
+ * Усі правила обмежені класом .pr.
+ */
+.ops.pr {
+  --ops-bg: #090e0d;
+  --ops-panel: #111a17;
+  --ops-panel-2: #15201d;
+  --ops-input: #090f0e;
+  --ops-border: #31403b;
+  --ops-border-strong: #46574f;
+  --ops-text: #eef4f1;
+  --ops-muted: #a1b3ac;
+  --ops-accent: #b6f758;
+  --ops-accent-ink: #0d1603;
+  --ops-accent-soft: #b6f75817;
+  --ops-link: #86c9ff;
+  --pr-blue: #86c9ff;
+  --pr-blue-soft: #86c9ff1a;
+}
+.pr-page { display: grid; gap: 18px; padding-bottom: 8px; min-width: 0; }
+
+/* ---------- заголовок ---------- */
+.pr-header { display: flex; align-items: center; justify-content: space-between; gap: 12px 20px; flex-wrap: wrap; }
+.pr-title { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; min-width: 0; }
+.pr-title h2 { font-size: 22px; }
+.pr-header-actions { display: flex; gap: 10px; flex-wrap: wrap; }
+.pr .ops-badge[data-tone="info"] { color: var(--pr-blue); border-color: #86c9ff55; background: var(--pr-blue-soft); }
+.pr .ops-badge[data-tone="muted"] { color: var(--ops-muted); }
+
+/* ---------- розкладка «Новий тест» ---------- */
+.pr-columns { display: grid; grid-template-columns: minmax(0, 55fr) minmax(0, 45fr); gap: 20px; align-items: start; }
+@media (max-width: 1180px) { .pr-columns { grid-template-columns: minmax(0, 1fr); } }
+
+/* ---------- відправники ---------- */
+.pr-chips { display: flex; flex-wrap: wrap; gap: 8px; }
+.pr-chip {
+  display: inline-flex; align-items: center; gap: 8px; max-width: 100%;
+  padding: 5px 10px 5px 5px; border-radius: 999px;
+  background: var(--ops-input); border: 1px solid var(--ops-border); font-size: 13px;
+}
+.pr-chip > span:last-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pr-chip-more { padding: 5px 12px; color: var(--pr-blue); cursor: pointer; }
+.pr-chip-more:hover { border-color: var(--pr-blue); }
+.pr-avatar {
+  flex: none; width: 26px; height: 26px; border-radius: 50%; display: grid; place-items: center;
+  font-size: 11px; font-weight: 700; color: var(--ops-accent-ink); background: var(--ops-accent);
+}
+.pr-avatar[data-off="true"] { background: #31403b; color: var(--ops-muted); }
+
+/* ---------- отримувачі ---------- */
+.pr .pr-recipients {
+  min-height: 220px; padding: 16px; font-size: 15px; line-height: 1.6;
+  font-family: ui-monospace, "Cascadia Mono", "JetBrains Mono", Consolas, monospace; resize: vertical;
+}
+.pr .pr-recipients:focus { border-color: var(--ops-accent); box-shadow: 0 0 0 3px #b6f75826; outline: none; }
+.pr-counter { font-variant-numeric: tabular-nums; font-weight: 650; }
+.pr-counter[data-over="true"] { color: var(--ops-danger); }
+.pr-stats { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
+.pr-stats .ops-stat { padding: 10px 12px; }
+.pr-stats .ops-stat strong { font-size: 18px; }
+.pr .ops-stat[data-tone="warn"] strong { color: var(--ops-warn); }
+.pr .ops-stat[data-tone="info"] strong { color: var(--pr-blue); }
+.pr-invalid { display: grid; gap: 4px; max-height: 160px; overflow: auto; margin: 0; padding: 0; list-style: none; font-size: 13px; }
+.pr-invalid li { display: flex; gap: 8px; color: var(--ops-danger); }
+.pr-invalid code { color: var(--ops-text); font-family: ui-monospace, Consolas, monospace; }
+
+/* ---------- інтервали ---------- */
+.pr-interval { display: grid; gap: 10px; padding: 14px; border: 1px solid var(--ops-border); border-radius: 12px; background: var(--ops-input); }
+.pr-interval-head { display: flex; align-items: center; gap: 10px; font-weight: 600; }
+.pr-num {
+  flex: none; width: 24px; height: 24px; border-radius: 50%; display: grid; place-items: center;
+  font-size: 12px; font-weight: 800; color: #0d1603; background: var(--ops-accent);
+}
+.pr-num[data-tone="blue"] { background: var(--pr-blue); color: #04121f; }
+.pr-hms { display: flex; align-items: flex-end; gap: 8px; flex-wrap: wrap; }
+.pr-hms label { display: grid; gap: 4px; font-size: 12px; color: var(--ops-muted); }
+.pr .pr-hms input {
+  width: 64px; min-height: 42px; text-align: center; font-size: 18px; font-variant-numeric: tabular-nums;
+  font-family: ui-monospace, Consolas, monospace; padding: 6px;
+}
+.pr-hms-sep { padding-bottom: 10px; font-size: 18px; color: var(--ops-muted); }
+.pr-explain { font-size: 13px; color: var(--ops-muted); }
+.pr-explain strong { color: var(--ops-text); }
+.pr-days { display: flex; gap: 6px; flex-wrap: wrap; }
+.pr-day {
+  min-width: 42px; min-height: 36px; padding: 0 10px; border-radius: 8px; cursor: pointer;
+  border: 1px solid var(--ops-border); background: var(--ops-input); color: var(--ops-muted); font-weight: 600;
+}
+.pr-day[aria-pressed="true"] { border-color: var(--ops-accent); color: var(--ops-accent); background: var(--ops-accent-soft); }
+.pr-day:focus-visible { outline: 2px solid var(--ops-accent); outline-offset: 2px; }
+.pr .pr-clock { width: 96px; text-align: center; font-family: ui-monospace, Consolas, monospace; font-size: 16px; }
+
+/* ---------- попередній розклад ---------- */
+.pr-time { font-family: ui-monospace, Consolas, monospace; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.pr-time[data-kind="first"] { color: var(--ops-accent); font-weight: 650; }
+.pr-time[data-kind="next"] { color: var(--pr-blue); }
+.pr-time small { color: var(--ops-muted); font-family: inherit; }
+.pr-summary { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 8px; }
+@media (max-width: 1100px) { .pr-summary { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
+.pr-summary .ops-stat strong { font-size: 15px; }
+
+/* ---------- нижня панель дій ---------- */
+.pr-actionbar {
+  position: sticky; bottom: 0; z-index: 5;
+  display: flex; align-items: center; justify-content: space-between; gap: 12px 20px; flex-wrap: wrap;
+  padding: 14px 18px; border: 1px solid var(--ops-border); border-radius: 14px;
+  background: #0d1513f2; backdrop-filter: blur(6px); box-shadow: 0 -12px 30px #0008;
+}
+.pr-actionbar-info { display: grid; gap: 4px; min-width: 0; }
+.pr-actionbar-info p { font-size: 13px; color: var(--ops-muted); }
+.pr-actionbar-info p[data-tone="danger"] { color: var(--ops-danger); }
+.pr .pr-launch { min-width: 220px; min-height: 46px; font-size: 15px; }
+
+/* ---------- завдання ---------- */
+.pr-stats-5 { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 12px; }
+@media (max-width: 900px) { .pr-stats-5 { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+.pr-stats-5 .ops-stat strong { font-size: 24px; }
+.pr-meta { display: flex; gap: 6px 18px; flex-wrap: wrap; font-size: 13px; color: var(--ops-muted); }
+.pr-meta strong { color: var(--ops-text); font-weight: 600; }
+.pr-countdown { font-family: ui-monospace, Consolas, monospace; font-variant-numeric: tabular-nums; color: var(--pr-blue); }
+.pr-detail td { background: var(--ops-input); }
+.pr-detail-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 8px 16px; font-size: 13px; }
+.pr-detail-grid span { color: var(--ops-muted); }
+.pr .ops-table td .ops-row { gap: 6px; }
+.pr .pr-controls { min-width: 236px; }
+
+/* ---------- журнал ---------- */
+.pr-log { max-height: 560px; overflow: auto; }
+.pr-level { display: inline-flex; align-items: center; gap: 6px; }
+.pr-level::before { content: ""; width: 8px; height: 8px; border-radius: 50%; background: var(--ops-muted); }
+.pr-level[data-level="success"]::before { background: var(--ops-ok); }
+.pr-level[data-level="warning"]::before { background: var(--ops-warn); }
+.pr-level[data-level="error"]::before { background: var(--ops-danger); }
+.pr-level[data-level="info"]::before { background: var(--pr-blue); }
+.pr-filters { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 10px; align-items: end; }
+
+/* ---------- модальні вікна ---------- */
+.pr-dialog {
+  width: min(1100px, 95vw); max-width: 95vw; max-height: 90vh; margin: auto; padding: 0;
+  border: 1px solid var(--ops-border); border-radius: 16px; background: var(--ops-bg); color: var(--ops-text);
+  box-shadow: 0 30px 80px #000c; overflow: hidden;
+}
+.pr-dialog[data-size="small"] { width: min(620px, 95vw); }
+.pr-dialog[open] { display: flex; flex-direction: column; }
+.pr-dialog::backdrop { background: #000b; backdrop-filter: blur(2px); }
+.pr-dialog-head { flex: none; display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  padding: 16px 22px; background: var(--ops-panel); border-bottom: 1px solid var(--ops-border); }
+.pr-dialog-body { flex: 1 1 auto; min-height: 0; overflow: auto; padding: 20px 22px; display: grid; gap: 16px; align-content: start; }
+.pr-dialog-foot { flex: none; display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+  padding: 14px 22px; background: var(--ops-panel); border-top: 1px solid var(--ops-border); }
+.pr-picker-table { max-height: 46vh; overflow: auto; }
+.pr-picker-table tr[data-off="true"] td { color: var(--ops-muted); }
+.pr-review { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 6px 18px; font-size: 14px; }
+.pr-review dt { color: var(--ops-muted); }
+.pr-review dd { margin: 0; }
+.pr-pager { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; font-size: 13px; color: var(--ops-muted); }
+.pr-link { color: var(--pr-blue); word-break: break-all; }
+.pr .ops-table th button[aria-sort] { color: var(--ops-text); }
+.pr .ops-alert code { display: inline; padding: 1px 6px; border-radius: 6px; background: #0006; font-family: ui-monospace, Consolas, monospace; font-size: 12.5px; white-space: nowrap; }

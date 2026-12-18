@@ -127,3 +127,79 @@ class MessageAuthorRecord(Base):
     # True/False — підтверджено списком адміністраторів, None — статус невідомий.
     is_admin: Mapped[bool | None] = mapped_column(Boolean)
     sent_at: Mapped[datetime] = mapped_column(DateTime)
+
+
+class PrimingRecipient(Base):
+    """Отримувач праймінгу з підтвердженою власністю. Прив'язка — до Telegram ID, а не до username.
+
+    method: account — власний підключений акаунт GramGPT; bot — разове підтвердження через бота перевірки.
+    Зміна власника username не переносить підтвердження: перед дією username має належати тому самому ID.
+    """
+
+    __tablename__ = "priming_recipients"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    telegram_user_id: Mapped[int] = mapped_column(BigInteger, unique=True)
+    username: Mapped[str | None] = mapped_column(String(64), index=True)  # нижній регістр, без @
+    label: Mapped[str | None] = mapped_column(String(100))
+    method: Mapped[str] = mapped_column(String(16))
+    account_id: Mapped[int | None] = mapped_column(ForeignKey("telegram_accounts.id", ondelete="SET NULL"))
+    verified_at: Mapped[datetime] = mapped_column(DateTime)
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTime)
+
+
+class PrimingVerificationToken(Base):
+    """Разовий токен підтвердження через бота. Зберігається лише SHA-256, сам токен показується один раз."""
+
+    __tablename__ = "priming_verification_tokens"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    token_hash: Mapped[str] = mapped_column(String(64), unique=True)
+    username: Mapped[str] = mapped_column(String(64))
+    created_at: Mapped[datetime] = mapped_column(DateTime)
+    expires_at: Mapped[datetime] = mapped_column(DateTime)
+    used_at: Mapped[datetime | None] = mapped_column(DateTime)
+    result: Mapped[str | None] = mapped_column(String(24))
+    telegram_user_id: Mapped[int | None] = mapped_column(BigInteger)
+
+
+class PrimingBotState(Base):
+    """Позиція читання оновлень бота перевірки (getUpdates offset)."""
+
+    __tablename__ = "priming_bot_state"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    update_offset: Mapped[int] = mapped_column(BigInteger, default=0)
+
+
+class PrimingDraft(Base):
+    """Чернетка налаштувань праймінгу. Відкриття чернетки нічого не запускає."""
+
+    __tablename__ = "priming_drafts"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    name: Mapped[str] = mapped_column(String(120))
+    config: Mapped[dict] = mapped_column(JSON, default=dict)  # поточний стан (зокрема автозбереження)
+    checkpoint: Mapped[dict | None] = mapped_column(JSON)  # стан після останнього ручного збереження
+    previous: Mapped[dict | None] = mapped_column(JSON)  # попереднє ручне збереження — для відновлення
+    created_at: Mapped[datetime] = mapped_column(DateTime)
+    updated_at: Mapped[datetime] = mapped_column(DateTime)
+
+
+class PrimingTaskAccount(Base):
+    """Стан акаунта-відправника в завданні: окрема пауза чи зупинка, час останнього старту, причина блокування.
+
+    Окремі колонки, щоб керування з API й записи планувальника не перезаписували одне одного.
+    """
+
+    __tablename__ = "priming_task_accounts"
+
+    job_id: Mapped[int] = mapped_column(ForeignKey("account_operation_jobs.id", ondelete="CASCADE"),
+                                        primary_key=True)
+    account_id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    position: Mapped[int] = mapped_column(Integer, default=0)
+    control: Mapped[str] = mapped_column(String(16), default="active")  # active | paused | stopped
+    block: Mapped[str | None] = mapped_column(String(32))  # причина, з якої акаунт зараз не діє
+    retry_at: Mapped[datetime | None] = mapped_column(DateTime)
+    last_start_at: Mapped[datetime | None] = mapped_column(DateTime)
+    next_at: Mapped[datetime | None] = mapped_column(DateTime)

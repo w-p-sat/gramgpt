@@ -12,7 +12,7 @@ import asyncio
 import logging
 from datetime import datetime, timedelta, timezone
 
-from sqlalchemy import select, update
+from sqlalchemy import and_, or_, select, update
 from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.exc import IntegrityError
 
@@ -264,9 +264,15 @@ async def recover_operations(sessions):
     Профіль, змінений під час збою, потребує повторного перегляду; праймінг — звірки стану таймера;
     читання авторів безпечно продовжити (повідомлення дедуплікуються), але лише за дією оператора.
     """
+    from priming_batch import MODULE as PRIMING_BATCH, recover_priming
     async with sessions() as db:
-        jobs = list(await db.scalars(select(AccountOperationJob).where(AccountOperationJob.status.in_(ACTIVE))))
+        jobs = list(await db.scalars(select(AccountOperationJob).where(or_(
+            AccountOperationJob.status.in_(ACTIVE), and_(AccountOperationJob.module == PRIMING_BATCH,
+                                                         AccountOperationJob.status.in_(("queued", "waiting")))))))
         for job in jobs:
+            if job.module == PRIMING_BATCH:
+                await recover_priming(db, job)
+                continue
             running = list(await db.scalars(select(AccountOperationItem).where(
                 AccountOperationItem.job_id == job.id, AccountOperationItem.status == "running")))
             for item in running:

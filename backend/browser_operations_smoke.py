@@ -1,4 +1,4 @@
-"""Chrome-сценарій «--account-operations»: масове оформлення профілів, автори повідомлень і праймінг.
+"""Chrome-сценарій «--account-operations»: масове оформлення профілів і автори повідомлень.
 
 Працює на тимчасовій SQLite фікстури з підмінними адаптерами Telegram; реальні сесії не підключаються.
 """
@@ -89,12 +89,10 @@ async def exercise_account_operations(page, base, fixture, chat_id):
     import account_operations
     import account_profiles
     import message_authors
-    import priming
     from telegram_service import AuthorSource
     from test_account_operations import FakeAuthors, FakePairs, FakeProfiles, author
 
     for target, name, value in ((account_operations, "PACE", 0.05), (message_authors, "PAGE_PACE", 0),
-                                (priming, "OBSERVE_DELAY", 0),
                                 (account_profiles, "PHOTO_DIR", fixture.db_path.parent / "profile-photos")):
         fixture.enterContext(patch.object(target, name, value))
     phones = [f"000{index:04d}" for index in range(1, 102)]
@@ -329,30 +327,7 @@ async def exercise_account_operations(page, base, fixture, chat_id):
             json.dumps(layouts, ensure_ascii=False, indent=1), encoding="utf-8")
     await resize(page, 1500, 1400)
 
-    # Праймінг: типово симуляція; реальний тест — лише пара власних акаунтів на підмінному клієнті.
-    await page.click("Праймінг")
-    await page.contains("Симуляція без мережі")
-    assert await page.evaluate("[...document.querySelectorAll('input[name=priming-mode]')][0].checked")
-    await page.fill("Пари для симуляції", "будь-хто; @сторонній")
-    await page.click("Запустити симуляцію (1)")
-    await page.contains("Симуляція — не перевірено в Telegram")
-    assert pairs.calls == [], "симуляція не звертається до Telegram"
-    await page.click("Новий тест")
-    await page.evaluate("[...document.querySelectorAll('input[name=priming-mode]')][1].click()")
-    await page.fill("Відправник", "1")
-    await page.fill("Отримувач (власний акаунт)", "2")
-    await page.click("Перевірити пару (лише читання)")
-    await page.contains("Початковий таймер: вимкнено")
-    await page.fill("Розумію, що в діалозі пари з'являться службові записи", True)
-    await page.fill("Підтверджую запуск реального тесту", True)
-    await page.click("Запустити тест")
-    await page.wait("""[...document.querySelectorAll('table[aria-label="Етапи тесту"] tr')]
-        .some(row => row.innerText.startsWith('Таймер відновлено') && row.innerText.includes('Так'))""")
-    await page.contains("Push-сповіщення")
-    assert pairs.ttl == 0
-    await page.capture("priming-real-pair")
-    await page.click("Журнал")
-    await page.contains("Запит на ввімкнення таймера")
     fixture.sender.assert_not_awaited()
-    print("Account operations: profiles 20/101 + restore, authors (check, pause/resume, TXT/CSV), priming passed.", flush=True)
+    print("Account operations: profiles 20/101 + restore, authors (check, pause/resume, TXT/CSV) passed.", flush=True)
+    # Праймінг перевіряє окремий сценарій «--priming» (browser_priming_smoke.py).
     return json.dumps({"profiles": 20})

@@ -198,6 +198,11 @@ async def set_pair_ttl(phone: str, peer_username: str, peer_user_id: int, period
             updates = await client(SetHistoryTTLRequest(peer=entity, period=period))
         except (errors.TtlPeriodInvalidError, errors.TtlDaysInvalidError):
             raise PeerUnavailable("ttl_rejected") from None
+        except errors.PeerFloodError:
+            # Обмеження Telegram на дії з іншими користувачами: дії акаунта зупиняються, обходу немає.
+            raise PeerUnavailable("peer_flood") from None
+        except (errors.UserPrivacyRestrictedError, errors.UserIsBlockedError):
+            raise PeerUnavailable("privacy_restricted") from None
         message_id = None
         for update in getattr(updates, "updates", None) or ():
             message = getattr(update, "message", None)
