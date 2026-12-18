@@ -15,7 +15,7 @@ from starlette.responses import Response, StreamingResponse
 from automation_control import account_restricted, automation_allowed
 from group_catalog_filters import CatalogExport, CatalogQuery, filter_catalog, tri_state
 from group_discovery_models import AUTOMATIC_PRESET, NATIVE_BATCH, NATIVE_CONTINUOUS, SEARCH_BOT, WEB_VERIFICATION, DiscoveredGroup, GroupSearchEvent, GroupSearchMatch, GroupSearchPreset, GroupSearchRun, NativeSearchHistory
-from group_discovery_service import ACTIVE, SearchFilters, SearchOptions, add_event, eligible_account, latest_native_batch, native_observations, new_run, normalized, now, rank_parser_accounts
+from group_discovery_service import ACTIVE, SearchFilters, SearchOptions, add_event, eligible_account, hand_over, manual_pool, latest_native_batch, native_observations, new_run, normalized, pool_account, now, rank_parser_accounts
 from models import CoordinatorTask, RecruitingSourcePolicy, TelegramAccount, TelegramChat, TelegramSourcePermission
 from parser_catalog import CATALOG, iter_target_catalog, search as search_catalog, statistics as catalog_statistics
 from parser_exports import MEDIA_TYPES, csv_line, stream_xlsx
@@ -531,16 +531,24 @@ def group_discovery_router(get_db, web_path=None, *, get_settings=None):
         row = await lookup(db, GroupSearchRun, run_id)
         if row.filters.get(WEB_VERIFICATION):
             raise HTTPException(409, "Керуйте цим запуском у блоці «Перевірка кандидатів»")
+        successor = row.account_id
+        if action in ("repeat", "resume"):
+            # A manual run whose account left the parser choice continues on a chosen available account.
+            successor = await pool_account(db, row, await manual_pool(web_database()))
+            if successor is None:
+                raise HTTPException(409, "Немає вибраного доступного акаунта парсера: акаунт запуску прибрано з вибору")
         if action == "repeat":
             await require_idle(db)
-            await require_account(db, row.account_id)
-            options = SearchOptions(account_id=row.account_id, queries=row.queries, filters=row.filters)
+            await require_account(db, successor)
+            options = SearchOptions(account_id=successor, queries=row.queries, filters=row.filters)
             row = await new_run(db, options, recheck_ids=row.recheck_ids)
         else:
             expected = {"pause": ("running",), "resume": ("paused",), "stop": ACTIVE}
             if row.status not in expected[action]:
                 raise HTTPException(409, "Дія недоступна для поточного стану")
             if action == "resume":
+                if successor != row.account_id:
+                    hand_over(db, row, successor)
                 await require_account(db, row.account_id)
             row.status = {"pause": "paused", "resume": "running", "stop": "stopped"}[action]
             if action == "stop":

@@ -182,6 +182,71 @@ class GroupDiscoveryTests(unittest.IsolatedAsyncioTestCase):
                 self.assertLessEqual({"alpha", "beta"}, {query for run in active for query in run.queries})
                 self.assertIsNotNone(await db.get(GroupSearchRun, first))
 
+    async def test_manual_run_of_deselected_account_moves_only_to_chosen_unrestricted_account(self):
+        web = self.db_path.with_name("web_search.db")
+        app = FastAPI()
+        app.include_router(web_router(web, self.sessions))
+        coordinator = fixtures.main.account_coordinator
+        async with self.backend() as (client, _), fixtures.AsyncClient(
+            transport=fixtures.ASGITransport(app=app), base_url="http://test",
+        ) as web_client:
+            await self.seed()
+            async with self.sessions() as db:
+                db.add_all([TelegramAccount(id=2, name="Restricted", phone="000002", status="connected"),
+                            TelegramAccount(id=3, name="Chosen", phone="000003", status="connected"),
+                            TelegramAccount(id=5, name="Old", phone="000005", status="connected")])
+                db.add(CoordinatorRestriction(scope="account", subject_id=2, operation="", reason="rate_limit",
+                                              retry_at=(now() + timedelta(hours=1)).replace(tzinfo=None)))
+                await db.commit()
+                run = GroupSearchRun(account_id=5, queries=["one", "two", "three", "four"], position=2, status="paused",
+                                     started_at=now().isoformat(), filters={"kinds": ["group"]}, counters={"found": 7})
+                db.add(run)
+                await db.commit()
+                run_id = run.id
+            await self.api(web_client, "PUT", "/web/settings", json={"native_accounts": [2, 3]})
+
+            async def tick():
+                async with self.sessions() as db:
+                    await GroupDiscovery(coordinator).prepare(db, coordinator.get_settings(), 2)
+
+            async def state():
+                async with self.sessions() as db:
+                    row = await db.get(GroupSearchRun, run_id)
+                    owners = list(await db.scalars(select(CoordinatorTask.account_id)
+                                                   .where(CoordinatorTask.task_type == "group_search")))
+                    return row.status, row.account_id, row.position, row.counters, owners
+
+            with patch("group_discovery_service.CATALOG", web.with_name("catalog.db")), \
+                    patch("group_discovery_service.WEB_DB", web):
+                # A paused run is never resumed by the coordinator on its own.
+                await tick()
+                self.assertEqual((await state())[:2] + ((await state())[4],), ("paused", 5, []))
+                # Resuming hands the unsearched queries to the chosen account; the restricted one is skipped.
+                resumed = (await self.api(client, "POST", f"/runs/{run_id}/resume")).json()
+                self.assertEqual((resumed["status"], resumed["account_id"], resumed["position"]), ("running", 3, 2))
+                await tick()
+                status, account, position, counters, owners = await state()
+                self.assertEqual((status, account, position, owners), ("running", 3, 2, [3]))
+                self.assertEqual((counters["found"], counters["previous_accounts"]), (7, [5]))
+                # When no chosen account is available, the run waits instead of using an unchosen or restricted one.
+                async with self.sessions() as db:
+                    await db.execute(update(CoordinatorTask).values(status="completed"))
+                    await db.commit()
+                await self.api(web_client, "PUT", "/web/settings", json={"native_accounts": [2]})
+                await tick()
+                self.assertEqual((await state())[:2] + ((await state())[4],), ("paused", 3, [3]))
+                await self.api(client, "POST", f"/runs/{run_id}/resume", 409)
+                async with self.sessions() as db:
+                    await db.execute(update(CoordinatorRestriction).values(
+                        retry_at=(now() - timedelta(minutes=1)).replace(tzinfo=None),
+                        recovered_at=now().replace(tzinfo=None)))
+                    await db.commit()
+                resumed = (await self.api(client, "POST", f"/runs/{run_id}/resume")).json()
+                self.assertEqual((resumed["account_id"], resumed["counters"]["previous_accounts"]), (2, [5, 3]))
+                events = [row["category"] for row in (await self.api(client, "GET", f"/runs/{run_id}/events")).json()]
+                self.assertEqual(events.count("account_reassigned"), 2)
+                self.assertIn("account_deselected", events)
+
     async def test_native_history_survives_reload_skips_claims_and_expands(self):
         from group_discovery_models import AUTOMATIC_PRESET, NATIVE_BATCH, NativeSearchHistory
         from parser_native_plan import backfill_native_history, native_plan, store_phrase

@@ -154,7 +154,7 @@ const labels = {
   closed: 'Публікацію обмежено', review: 'Потребує перевірки', unavailable: 'Недоступний', running: 'Виконується',
   paused: 'На паузі', stopped: 'Зупинено', disabled: 'Вимкнено', completed: 'Завершено', started: 'Пошук створено',
   ready: 'Готовий', waiting: 'Очікує виконання',
-  query_completed: 'Запит завершено', queries_dropped: 'Нерезультативні фрази прибрано з черги', account_unavailable: 'Акаунт недоступний', account_deselected: 'Акаунт прибрано з вибору парсера', rate_limit: 'Telegram обмежив запити',
+  query_completed: 'Запит завершено', queries_dropped: 'Нерезультативні фрази прибрано з черги', account_unavailable: 'Акаунт недоступний', account_deselected: 'Акаунт прибрано з вибору парсера', account_reassigned: 'Запуск передано вибраному доступному акаунту', rate_limit: 'Telegram обмежив запити',
   web_resolved: 'Перевірено через веб',
   catalog_not_found: 'Публічне ім’я групи не знайдено',
   failed: 'Помилка', timeout: 'Час очікування вичерпано', unauthorized: 'Потрібна авторизація',

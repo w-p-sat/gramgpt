@@ -20,7 +20,7 @@ from parser_native_plan import (
 )
 from parser_service import write_transaction
 from parser_targets import TARGET_GROUPS, TargetCriteria, assess
-from parser_web_search import WEB_DB, read_web_findings, verification_owners
+from parser_web_search import WEB_DB, parser_account_pool, read_web_findings, verification_owners
 from telegram_service import DialogSyncError
 
 ACTIVE = ("running", "paused")
@@ -255,6 +255,31 @@ async def deselected(db, run):
     return pool is not None and run.account_id not in pool
 
 
+def manual_native(run):
+    return not (run.filters.get(SEARCH_BOT) or run.filters.get(WEB_VERIFICATION) or run.filters.get(AUTOMATIC_PRESET))
+
+
+async def manual_pool(path=None):
+    return await asyncio.to_thread(parser_account_pool, path or CATALOG.with_name(WEB_DB.name))
+
+
+async def pool_account(db, run, pool):
+    """Account allowed to continue a manual native run: its own while chosen, else the best available chosen one."""
+    if pool is None or not manual_native(run) or run.account_id in pool:
+        return run.account_id
+    active = list(await db.scalars(select(GroupSearchRun).where(GroupSearchRun.status.in_(ACTIVE),
+                                                                GroupSearchRun.id != run.id)))
+    # Ranking skips disabled, disconnected, unavailable and Telegram-restricted accounts.
+    return next(iter(await rank_parser_accounts(db, pool, active)), None)
+
+
+def hand_over(db, run, account_id):
+    # The run keeps its position, so only the queries not yet searched move to the chosen account.
+    run.counters = {**run.counters, "previous_accounts": [*run.counters.get("previous_accounts", []), run.account_id]}
+    run.account_id = account_id
+    add_event(db, run, "account_reassigned")
+
+
 def finish_deselected(db, run, timestamp):
     # Unsearched phrases stay out of the history, so the next batch hands them to a chosen account.
     run.status, run.finished_at, run.task_id = "completed", timestamp.isoformat(), None
@@ -378,10 +403,19 @@ class GroupDiscovery:
             func.coalesce(func.json_extract(GroupSearchRun.counters, "$.dispatched_at"), GroupSearchRun.started_at),
             GroupSearchRun.id,
         ).limit(slots))
+        pool, pool_loaded = None, False
         for run in runs:
             task = await db.get(CoordinatorTask, run.task_id) if run.task_id is not None else None
+            if manual_native(run) and not pool_loaded:
+                pool, pool_loaded = await manual_pool(), True
+            successor = await pool_account(db, run, pool)
+            if successor is not None and successor != run.account_id:
+                hand_over(db, run, successor)
             if await deselected(db, run):
                 finish_deselected(db, run, timestamp)
+            elif successor is None:
+                run.status = "paused"
+                add_event(db, run, "account_deselected")
             elif not await eligible_account(db, run.account_id):
                 run.status = "paused"
                 add_event(db, run, "account_unavailable")

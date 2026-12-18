@@ -493,6 +493,25 @@ def verification_accounts(options):
     return [options["verification_account"]] if options.get("verification_account") else []
 
 
+def parser_account_pool(path):
+    """Accounts chosen for native parser search, or None before the parser settings exist."""
+    if not path.exists():
+        return None
+    with closing(connect(path)) as db:
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE name='config'").fetchone():
+            return None
+        row = db.execute("SELECT options FROM config WHERE id=1").fetchone()
+    if row is None:
+        return None
+    options = json.loads(row["options"])
+    if options.get("native_accounts") is not None:
+        return options["native_accounts"]
+    # Without any saved choice manual runs keep their own account; an explicitly empty choice restricts them.
+    if options.get("verification_accounts") is None and not options.get("verification_account"):
+        return None
+    return verification_accounts(options)
+
+
 def verification_owners(path):
     if not path.exists():
         return {}
