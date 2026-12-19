@@ -145,3 +145,48 @@ class EventLoopStallTests(unittest.TestCase):
             text = dumps[0].read_text(encoding="utf-8")
             self.assertIn("Event loop silent", text)
             self.assertIn("blocked_handler", text)
+
+
+@unittest.skipUnless(sys.platform == "win32", "Proactor event loop is Windows-only")
+class ClientAbortTests(unittest.TestCase):
+    def serve_after_aborted_accept(self, resilient):
+        import asyncio
+
+        async def scenario():
+            loop = asyncio.get_running_loop()
+            real = loop._proactor.accept
+            failed = []
+
+            def aborted_once(listener):
+                if not failed:
+                    failed.append(True)
+                    future = loop.create_future()
+                    future.set_exception(OSError(22, "The specified network name is no longer available", None, 64))
+                    return future
+                return real(listener)
+
+            loop._proactor.accept = aborted_once
+            if resilient:
+                local_services.keep_accepting(loop)
+            server = await asyncio.start_server(lambda reader, writer: writer.close(), HOST, 0)
+            port = server.sockets[0].getsockname()[1]
+            await asyncio.sleep(0.2)
+            try:
+                reader, writer = await asyncio.wait_for(asyncio.open_connection(HOST, port), 3)
+                writer.close()
+                return True
+            except OSError:
+                return False
+            finally:
+                server.close()
+
+        loop = asyncio.ProactorEventLoop()
+        loop.set_exception_handler(lambda *_: None)
+        try:
+            return loop.run_until_complete(scenario())
+        finally:
+            loop.close()
+
+    def test_listener_survives_a_client_that_dropped_before_accept(self):
+        self.assertFalse(self.serve_after_aborted_accept(resilient=False))
+        self.assertTrue(self.serve_after_aborted_accept(resilient=True))

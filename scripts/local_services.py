@@ -29,6 +29,49 @@ WATCH_INTERVAL = 5
 STALL_DUMP_AFTER = 30
 
 
+# Windows reports a client that dropped its connection before it was accepted with these codes.
+# CPython's ProactorEventLoop treats any accept error as fatal and closes the listening socket, so
+# one closed browser tab left port 8000 refusing every connection until the hang restart.
+CLIENT_ABORTS = {64, 1236, 10053, 10054}
+
+
+def keep_accepting(loop):
+    proactor = getattr(loop, "_proactor", None)
+    if proactor is None or getattr(proactor, "_keeps_accepting", False):
+        return
+    accept = proactor.accept
+
+    def resilient(listener):
+        outer = loop.create_future()
+        current = [None]
+
+        def start():
+            current[0] = accept(listener)
+            current[0].add_done_callback(settle)
+
+        def settle(inner):
+            if outer.done():
+                return
+            if inner.cancelled():
+                outer.cancel()
+                return
+            error = inner.exception()
+            if isinstance(error, OSError) and getattr(error, "winerror", None) in CLIENT_ABORTS \
+                    and listener.fileno() != -1 and not loop.is_closed():
+                start()
+            elif error is not None:
+                outer.set_exception(error)
+            else:
+                outer.set_result(inner.result())
+
+        outer.add_done_callback(lambda done: current[0].cancel() if done.cancelled() else None)
+        start()
+        return outer
+
+    proactor.accept = resilient
+    proactor._keeps_accepting = True
+
+
 def watch_event_loop(loop, target=RUNTIME, limit=STALL_DUMP_AFTER, interval=5):
     import faulthandler
     import threading
@@ -220,6 +263,7 @@ async def run_backend(marker):
         server.should_exit = True
 
     listener = asyncio.create_task(listen_for_stop())
+    keep_accepting(asyncio.get_running_loop())
     watch_event_loop(asyncio.get_running_loop())
     try:
         await server.serve()
