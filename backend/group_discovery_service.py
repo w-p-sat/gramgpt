@@ -231,7 +231,9 @@ DATA_WAIT = timedelta(minutes=30)
 
 def wait_for_data(run, instant):
     """A continuous search with nothing promising left waits for new data instead of ending:
-    new confirmed groups, a retired pattern due for its retest, or an edited preset."""
+    new confirmed groups, a retired pattern due for its retest, or a refreshable phrase."""
+    if run.status != "running":
+        return
     run.counters = {**run.counters, "waiting_reason": "no_new_queries",
                     "retry_not_before": (instant + DATA_WAIT).isoformat()}
 
@@ -288,9 +290,17 @@ def finish_deselected(db, run, timestamp):
 
 
 async def refill_continuous(db, run):
-    """Append the next adaptive batch to a continuous native run; False when none is left."""
-    preset = await db.get(GroupSearchPreset, run.filters[AUTOMATIC_PRESET]) if run.filters.get(NATIVE_CONTINUOUS) else None
+    """Append the next adaptive batch to a continuous native run; False when none is left.
+
+    A run whose preset was edited or removed ends instead of waiting forever: the next launch
+    plans from the current preset, and the executed phrases stay in its history."""
+    if not run.filters.get(NATIVE_CONTINUOUS):
+        return False
+    preset = await db.get(GroupSearchPreset, run.filters.get(AUTOMATIC_PRESET))
     if not preset or mode_for(preset.options) != mode_for(run.filters) or preset.options.get("target") != run.filters.get("target"):
+        run.status, run.finished_at, run.task_id = "completed", now().isoformat(), None
+        run.counters = {**run.counters, "waiting_reason": "preset_changed"}
+        add_event(db, run, "preset_changed")
         return False
     phrases, skipped, filtered = await native_plan(db, preset, expand=True, limit=NATIVE_BATCH_SIZE)
     run.counters = {**run.counters, "skipped_queries": skipped, "filtered_queries": filtered}

@@ -10,9 +10,9 @@ from database import Base
 from group_discovery_models import AUTOMATIC_PRESET, NATIVE_CONTINUOUS, NativeSearchHistory
 from parser_geography import infer_country, mentioned_countries
 from parser_native_plan import (
-    EXHAUST_TRIALS, RETEST_AFTER, YieldModel, plan_phrases, predicted_yield, prune_queue, template_of, word_scores,
+    EXHAUST_TRIALS, REFRESH_AFTER, RETEST_AFTER, YieldModel, plan_phrases, predicted_yield, prune_queue, template_of, word_scores,
 )
-from parser_query_expansion import FALLBACK_CITIES, MAX_GENERATED_WORDS
+from parser_query_expansion import FALLBACK_CITIES, MAX_GENERATED_WORDS, content_words, script
 from parser_targets import terms
 
 OPTIONS = {
@@ -30,7 +30,7 @@ class NativePlanTests(unittest.TestCase):
         base = {terms(query) for query in OPTIONS["queries"]}
         generated = [phrase for phrase in self.plan() if terms(phrase) not in base]
         self.assertTrue(generated)
-        self.assertTrue(all(len(terms(phrase).split()) <= MAX_GENERATED_WORDS for phrase in generated), generated)
+        self.assertTrue(all(len(content_words(terms(phrase))) <= MAX_GENERATED_WORDS for phrase in generated), generated)
 
     def test_seed_naming_a_place_in_any_case_gets_no_extra_geography(self):
         for phrase in self.plan():
@@ -44,8 +44,9 @@ class NativePlanTests(unittest.TestCase):
     def test_country_without_cities_uses_polish_city_list_first(self):
         self.assertGreater(len(FALLBACK_CITIES["PL"]), 40)
         base = {terms(query) for query in OPTIONS["queries"] + OPTIONS["target"]["keywords"]}
-        variants = [phrase for phrase in self.plan()
-                    if terms(phrase).startswith("українці ") and terms(phrase) not in base]
+        variants = [phrase for phrase in self.plan()  # variants of the seed «українці», not of «українці в Польщі»
+                    if terms(phrase).startswith("українці ") and not terms(phrase).startswith("українці в польщі")
+                    and terms(phrase) not in base]
         cities = {terms(city) for city in FALLBACK_CITIES["PL"]}
         first = terms(variants[0]).removeprefix("українці ").strip()
         self.assertIn(first, cities | {"чат", "група", "group chat", "community"})
@@ -72,7 +73,9 @@ class NativePlanTests(unittest.TestCase):
         history = {key: confirmed for key, _, _, confirmed in outcomes}
         batch = plan_phrases(OPTIONS, history, set(), expand=True, limit=12, outcomes=outcomes)[0]
         self.assertEqual(terms(batch[0]).split()[0], "українці")
-        qualifiers = [terms(phrase).split()[-1] for phrase in batch]
+        cities = {terms(city) for city in FALLBACK_CITIES["PL"]}
+        qualifiers = [terms(phrase).split()[-1] for phrase in batch if terms(phrase).split()[-1] in cities]
+        self.assertGreater(len(qualifiers), 3)
         self.assertEqual(len(set(qualifiers)), len(qualifiers))
 
     def test_template_ignores_place_names(self):
@@ -153,6 +156,112 @@ class QueuePruningTests(unittest.IsolatedAsyncioTestCase):
         run.queries.append("PESEL UKR Opole")
         async with self.sessions() as db:
             self.assertEqual(await prune_queue(db, run, NOW), [])
+
+    async def test_refreshed_phrase_keeps_one_row_with_growing_totals(self):
+        from sqlalchemy import select
+        from parser_native_plan import store_phrase
+        async with self.sessions() as db:
+            await store_phrase(db, 5, "contacts", "работа в Польше", "2026-12-01T00:00:00+00:00",
+                               {"new": 3, "confirmed_new": 1, "telegram": {"returned": 9}})
+            await store_phrase(db, 5, "contacts", "работа в польше", "2026-12-09T00:00:00+00:00",
+                               {"new": 2, "confirmed_new": 0, "telegram": {"returned": 7}})
+            await db.commit()
+            rows = (await db.scalars(select(NativeSearchHistory))).all()
+        self.assertEqual(len(rows), 1)
+        self.assertEqual((rows[0].new_groups, rows[0].confirmed_new, rows[0].completed_at),
+                         (5, 1, "2026-12-09T00:00:00+00:00"))
+        self.assertEqual(rows[0].metrics["telegram"]["returned"], 7)
+
+    async def test_continuous_run_of_edited_preset_ends_instead_of_waiting_forever(self):
+        from group_discovery_models import GroupSearchPreset, GroupSearchRun
+        from group_discovery_service import refill_continuous, wait_for_data
+        async with self.sessions() as db:
+            db.add(GroupSearchPreset(id=5, name="p", options={"queries": ["вахта"], "target": {"keywords": ["вахта"]}}))
+            run = GroupSearchRun(queries=["вахта"], position=1, status="running", started_at=NOW.isoformat(), counters={},
+                                 filters={AUTOMATIC_PRESET: 5, NATIVE_CONTINUOUS: True, "target": {"keywords": ["інше"]}})
+            db.add(run)
+            await db.flush()
+            self.assertFalse(await refill_continuous(db, run))
+            wait_for_data(run, NOW)
+            self.assertEqual((run.status, run.counters["waiting_reason"]), ("completed", "preset_changed"))
+            self.assertNotIn("retry_not_before", run.counters)
+
+
+# Як пресет №5: «за кордоном» без власних країн, громадяни РФ і РБ, лише трислівні ключові фрази.
+ABROAD = {
+    "queries": ["работа за границей", "вахта в Европе", "сезонные вакансии"],
+    "target": {"keywords": ["работа за границей", "вахта в Европе", "вакансии для граждан России",
+                            "вакансии для граждан Беларуси"],
+               "categories": {"Русскоязычные": ["работа для русскоязычных"], "Сезонная работа": ["сезонные вакансии"]},
+               "languages": ["ru"]},
+}
+
+
+class AbroadPresetTests(unittest.TestCase):
+    def plan(self, history=(), **kwargs):
+        return plan_phrases(ABROAD, {terms(phrase): 0 for phrase in history}, set(), expand=True, **kwargs)
+
+    def test_exhausted_keywords_expand_to_destinations_not_origins(self):
+        base = [*ABROAD["queries"], *ABROAD["target"]["keywords"], "работа для русскоязычных"]
+        phrases, skipped, filtered = self.plan(history=base)
+        keys = {terms(phrase) for phrase in phrases}
+        self.assertGreater(len(keys), 60)
+        self.assertTrue({"работа в польше", "работа в германии", "вахта в чехии", "работа в израиле"} <= keys)
+        # «В Европе» — лише європейські країни; країни громадянства з пресету не стають напрямком.
+        self.assertNotIn("вахта в израиле", keys)
+        self.assertFalse([key for key in keys if mentioned_countries(key) & {"RU", "BY"} and "граждан" not in key])
+        self.assertFalse(keys & {terms(phrase) for phrase in base})
+        self.assertGreater(skipped, 0)
+
+    def test_prepositions_do_not_count_against_phrase_length(self):
+        self.assertEqual(content_words("работа за границей с проживанием"), ["работа", "границей", "проживанием"])
+        keys = {terms(phrase) for phrase in self.plan()[0]}
+        self.assertIn("работа за границей чат", keys)
+        self.assertTrue(all(len(content_words(key)) <= MAX_GENERATED_WORDS
+                            for key in keys - {terms(query) for query in ABROAD["queries"]}))
+
+    def test_generated_phrases_keep_grammar_and_one_alphabet(self):
+        keys = {terms(phrase) for phrase in self.plan()[0]}
+        for broken in ("сезонные работа", "сезонные трудоустройство", "вакансии для граждан россия",
+                       "работа для русскоязычных русскоязычные"):
+            self.assertNotIn(broken, keys)
+        self.assertIn("трудоустройство за границей", keys)
+        self.assertTrue(all(script(key) != "mixed" for key in keys), [key for key in keys if script(key) == "mixed"])
+
+    def test_productive_phrases_are_refreshed_only_when_nothing_new_is_left(self):
+        old = (NOW - REFRESH_AFTER - timedelta(days=1)).isoformat()
+        everything = self.plan()[0]
+        outcomes = [(terms(phrase), 0, 0, 0, NOW.isoformat()) for phrase in everything]
+        outcomes[0] = (terms(everything[0]), 8, 2, 0, old)
+        outcomes[1] = (terms(everything[1]), 9, 0, 0, NOW.isoformat())  # ran recently: waits
+        outcomes[2] = (terms(everything[2]), 0, 0, 0, old)              # never returned groups
+        history = {key: 0 for key, *_ in outcomes}
+        phrases = plan_phrases(ABROAD, history, set(), expand=True, limit=24, outcomes=outcomes, instant=NOW)[0]
+        self.assertEqual(phrases, [terms(everything[0])])
+        reserved = {terms(everything[0])}
+        self.assertEqual(plan_phrases(ABROAD, history, reserved, expand=True, limit=24, outcomes=outcomes,
+                                      instant=NOW)[0], [])
+        # While unsearched phrases remain, refresh does not displace them.
+        fresh = plan_phrases(ABROAD, {terms(everything[0]): 0}, set(), expand=True, limit=24, outcomes=outcomes[:1],
+                             instant=NOW)[0]
+        self.assertEqual(len(fresh), 24)
+        self.assertNotIn(terms(everything[0]), {terms(phrase) for phrase in fresh})
+
+
+class AbroadRelevanceTests(unittest.TestCase):
+    def test_title_naming_a_destination_matches_abroad_keywords(self):
+        from parser_targets import TargetCriteria, assess
+        target = TargetCriteria.model_validate(ABROAD["target"])
+        filters = {"kinds": ["group", "supergroup"]}
+        verdict = lambda title: assess({"title": title, "username": "x", "kind": "group"}, target, filters)[0]
+        self.assertEqual(verdict("Работа в Германии | вакансии"), "candidate")
+        self.assertEqual(verdict("Вахта в Польше"), "candidate")
+        for title in ("Работа в России", "Работа в Москве", "Вахта в Израиле", "Котики в Польше"):
+            self.assertEqual(verdict(title), "irrelevant", title)
+        # A preset with its own countries keeps its exact geography rules.
+        own = TargetCriteria.model_validate({**ABROAD["target"], "countries": ["Польша"]})
+        self.assertEqual(assess({"title": "Работа в Германии", "username": "x", "kind": "group"}, own, filters)[0],
+                         "irrelevant")
 
 
 if __name__ == "__main__":

@@ -10,7 +10,7 @@ from group_discovery_models import (
     GroupSearchRun, NativeSearchHistory,
 )
 from parser_geography import country_key, infer_country, mentioned_countries
-from parser_query_expansion import MAX_GENERATED_WORDS, redundant_country_suffix, variants
+from parser_query_expansion import MAX_GENERATED_WORDS, content_words, redundant_country_suffix, variants
 from parser_targets import TargetCriteria, has_term, terms
 
 NATIVE_BATCH_SIZE = 24
@@ -26,6 +26,9 @@ RETEST_AFTER = timedelta(days=14)
 EXPLORE_SHARE = 0.25
 EXPLORE_TRIALS = 3
 TEMPLATE_WEIGHT = 2
+# Telegram keeps gaining groups, so when no unsearched phrase is left a continuous search repeats
+# the phrases that returned groups, each at most once per this period, most productive first.
+REFRESH_AFTER = timedelta(days=7)
 
 
 # Learned vocabulary: words that recur in confirmed target groups' titles far more than in
@@ -122,7 +125,7 @@ class YieldModel:
     def predicted(self, key):
         words = key.split()
         total = TEMPLATE_WEIGHT * self.template_score(key) + sum(self.scores.get(word, self.prior) for word in words)
-        return total / (TEMPLATE_WEIGHT + len(words)) * (0.7 if len(words) > 2 else 1.0)
+        return total / (TEMPLATE_WEIGHT + len(words)) * (0.7 if len(content_words(key)) > 2 else 1.0)
 
 
 def word_scores(outcomes):
@@ -185,10 +188,17 @@ def native_runs(preset_id):
 async def store_phrase(db, preset_id, mode, phrase, at, metrics):
     if phrase.startswith("@") or not terms(phrase):
         return
-    await db.execute(insert(NativeSearchHistory).values(
+    statement = insert(NativeSearchHistory).values(
         preset_id=preset_id, mode=mode, phrase_key=terms(phrase), phrase=phrase, completed_at=at,
         new_groups=metrics.get("new", 0), confirmed_new=metrics.get("confirmed_new", 0), metrics=metrics,
-    ).on_conflict_do_nothing())
+    )
+    # A refreshed phrase keeps one history row: totals grow, the latest result and time replace the old ones.
+    await db.execute(statement.on_conflict_do_update(
+        index_elements=[NativeSearchHistory.preset_id, NativeSearchHistory.mode, NativeSearchHistory.phrase_key],
+        set_={"completed_at": statement.excluded.completed_at, "metrics": statement.excluded.metrics,
+              "new_groups": NativeSearchHistory.new_groups + statement.excluded.new_groups,
+              "confirmed_new": NativeSearchHistory.confirmed_new + statement.excluded.confirmed_new},
+    ))
 
 
 async def backfill_native_history(db):
@@ -236,8 +246,8 @@ def adaptive_batch(selected, model, limit):
         return ranked, len(selected) - len(candidates)
     quota = ceil(limit * EXPLORE_SHARE)
     fresh = sorted((phrase for phrase in ranked if model.tries(terms(phrase)) < EXPLORE_TRIALS
-                    and len(terms(phrase).split()) <= 2),
-                   key=lambda phrase: (len(terms(phrase).split()), -model.predicted(terms(phrase))))
+                    and len(content_words(terms(phrase))) <= 2),
+                   key=lambda phrase: (len(content_words(terms(phrase))), -model.predicted(terms(phrase))))
     used = {}
     explore = diversified(fresh, model.predicted, quota, used=used)[:quota]
     chosen = set(explore)
@@ -248,7 +258,13 @@ def adaptive_batch(selected, model, limit):
         if explore and len(batch) % 4 == 3:
             batch.append(explore.pop(0))
         batch.append(phrase)
-    return [*batch[:limit], *explore], len(selected) - len(candidates)
+    batch = batch[:limit]
+    if batch:
+        # The best proven pattern runs first even when exploration already used its words.
+        best = max(range(len(batch)), key=lambda index: (model.tries(terms(batch[index])) > 0,
+                                                          model.predicted(terms(batch[index]))))
+        batch.insert(0, batch.pop(best))
+    return [*batch, *explore], len(selected) - len(candidates)
 
 
 def plan_phrases(options, history, reserved, *, expand, limit=None, outcomes=None, instant=None, learned=()):
@@ -278,7 +294,7 @@ def plan_phrases(options, history, reserved, *, expand, limit=None, outcomes=Non
             skipped += 1
             continue
         seen.add(canonical(key))
-        long = len(key.split()) > MAX_GENERATED_WORDS
+        long = len(content_words(key)) > MAX_GENERATED_WORDS
         if discovered and long:
             filtered += 1
             continue
@@ -304,7 +320,24 @@ def plan_phrases(options, history, reserved, *, expand, limit=None, outcomes=Non
         selected, retired = adaptive_batch(selected, YieldModel(outcomes, instant), limit)
         filtered += retired
     selected = [*selected, *deferred]
+    if outcomes is not None and limit is not None and len(selected) < limit:
+        selected += refresh_phrases(outcomes, seen, instant, limit - len(selected))
     return (selected if limit is None else selected[:limit]), skipped, filtered
+
+
+def refresh_phrases(outcomes, reserved, instant, limit):
+    """Executed phrases that returned groups and last ran at least REFRESH_AFTER ago, most productive first."""
+    instant = instant or datetime.now(timezone.utc)
+    due = []
+    for key, returned, new, confirmed, *rest in outcomes:
+        try:
+            stamp = datetime.fromisoformat((rest[0] or "") if rest else "")
+        except ValueError:
+            continue
+        stamp = stamp if stamp.tzinfo else stamp.replace(tzinfo=timezone.utc)
+        if (returned or new) and instant - stamp >= REFRESH_AFTER and canonical(key) not in reserved:
+            due.append((-gain_of(returned, new, confirmed), stamp, key))
+    return [key for *_, key in sorted(due)[:limit]]
 
 
 async def native_plan(db, preset, *, expand=False, limit=None):

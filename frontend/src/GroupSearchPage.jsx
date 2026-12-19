@@ -154,7 +154,7 @@ const labels = {
   closed: 'Публікацію обмежено', review: 'Потребує перевірки', unavailable: 'Недоступний', running: 'Виконується',
   paused: 'На паузі', stopped: 'Зупинено', disabled: 'Вимкнено', completed: 'Завершено', started: 'Пошук створено',
   ready: 'Готовий', waiting: 'Очікує виконання',
-  query_completed: 'Запит завершено', queries_dropped: 'Нерезультативні фрази прибрано з черги', account_unavailable: 'Акаунт недоступний', account_deselected: 'Акаунт прибрано з вибору парсера', account_reassigned: 'Запуск передано вибраному доступному акаунту', rate_limit: 'Telegram обмежив запити',
+  query_completed: 'Запит завершено', queries_dropped: 'Нерезультативні фрази прибрано з черги', account_unavailable: 'Акаунт недоступний', account_deselected: 'Акаунт прибрано з вибору парсера', preset_changed: 'Пресет змінено: запуск завершено, наступний візьме нові налаштування', account_reassigned: 'Запуск передано вибраному доступному акаунту', rate_limit: 'Telegram обмежив запити',
   web_resolved: 'Перевірено через веб',
   catalog_not_found: 'Публічне ім’я групи не знайдено',
   failed: 'Помилка', timeout: 'Час очікування вичерпано', unauthorized: 'Потрібна авторизація',
@@ -370,7 +370,7 @@ export default function GroupSearchPage({ apiUrl }) {
     if (result?.waiting_reason === 'no_new_queries') {
       throw new Error('Пошук не запущено: для активного пресету не залишилося нових пошукових фраз — усі допустимі фрази вже виконано '
         + `(повторів пропущено: ${result.skipped_queries ?? 0}, відсіяно фільтрами пресету: ${result.filtered_queries ?? 0}). `
-        + 'Додайте ключові слова чи категорії в пресет або застосуйте інший пресет.')
+        + 'Пошук продовжиться автоматично: результативні фрази повторюються через 7 днів після виконання, нові фрази формуються зі знайдених груп.')
     }
     return result?.id ? `Пошук запущено: запуск №${result.id}, акаунт №${result.account_id}.` : 'Пошук запущено.'
   }
@@ -643,7 +643,7 @@ export default function GroupSearchPage({ apiUrl }) {
       {message?.text && <p role={message.error ? 'alert' : 'status'}>{message.text}</p>}
       <dl className="group-search-metrics">
         <div><dt>Внутрішній пошук</dt><dd>{progress ? `${({
-          no_new_queries: 'Очікує нових допустимих запитів', account_deselected: 'Акаунт прибрано з вибору парсера', coordinator_paused: 'Очікує координатора',
+          no_new_queries: 'Очікує нових допустимих запитів', account_deselected: 'Акаунт прибрано з вибору парсера', preset_changed: 'Пресет змінено: запуск завершено', coordinator_paused: 'Очікує координатора',
           connection_retry: 'Очікує повтору після помилки з’єднання', account_cooldown: 'Очікує завершення обмеження Telegram',
         }[progress.waiting_reason] ?? displayStatus(progress.status))} · ${progress.completed}/${progress.total}` : 'Очікує запуску'}</dd></div>
         {progress && <div><dt>Історія пошуку</dt><dd>{progress.history_queries} виконано · {progress.remaining_queries} у черзі · {progress.skipped_queries} повторів пропущено</dd></div>}

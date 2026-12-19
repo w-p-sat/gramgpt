@@ -5,7 +5,9 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, Field
 from snowballstemmer import stemmer
-from parser_geography import country_key, group_country
+from parser_geography import (
+    ABROAD_MARKERS, EUROPE, abroad_markers, abroad_origins, country_key, destination_mentions, group_country,
+)
 
 
 Term = Annotated[str, Field(min_length=1, max_length=160, pattern=r"\w")]
@@ -63,6 +65,24 @@ def russian_phrase(text):
     return " ".join(map(russian_stem, text.split()))
 
 
+@lru_cache(maxsize=256)
+def _abroad(required):
+    return abroad_markers(required), abroad_origins(required)
+
+
+def abroad_equivalents(text, required):
+    """The title with each named destination replaced by the preset's "abroad" wording:
+    "работа в германии" also reads as "работа за границей" and, inside Europe, "работа в европе".
+    Countries the preset names as origins ("для граждан России") are never abroad."""
+    markers, origins = _abroad(tuple(required))
+    if not markers:
+        return []
+    padded = f" {text} "
+    return [padded.replace(f" {phrase} ", f" {marker} ").strip()
+            for code, phrase in destination_mentions(text, origins)
+            for marker in markers if not ABROAD_MARKERS[marker] or code in EUROPE]
+
+
 def explicit_channel(row):
     kind = (row.get("kind") or "").casefold()
     if kind in {"group", "supergroup", "chat"}:
@@ -118,8 +138,13 @@ def assess(row, target, filters, *, public=False, checked=False, account_id=None
     required = target.keywords + [word for words in target.categories.values() for word in words]
     matches = {term for word, term in _padded_words(tuple(required)) if word and word in padded}
     enough = len(matches) >= target.minimum_matches
+    # A preset that says "abroad" without naming countries accepts a title naming a foreign destination.
+    alternatives = abroad_equivalents(text, required) if not enough and not geographic else []
+    for alternative in alternatives:
+        matches |= {term for word, term in _padded_words(tuple(required)) if word and word in f" {alternative} "}
+    enough = len(matches) >= target.minimum_matches
     if not enough and "ru" in languages and row.get("language") in (None, "", "ru"):
-        stemmed_text = russian_phrase(text)
+        stemmed_text = russian_phrase(" | ".join([text, *alternatives]))
         phrases = {russian_phrase(terms(word)) for word in required}
         enough = sum(has_term(stemmed_text, phrase) for phrase in phrases) >= target.minimum_matches
     dimensions = (target.cities, target.professions)

@@ -223,6 +223,63 @@ def infer_country(*fields):
     return next(iter(countries)) if len(countries) == 1 else None
 
 
+# "Abroad" wording in a preset's vocabulary. Telegram group titles name the country instead
+# ("Работа в Польше"), so such a preset searches each destination and accepts groups found there.
+# The value marks wording limited to Europe.
+ABROAD_MARKERS = {
+    "за границей": False, "за рубежом": False, "за кордоном": False, "abroad": False,
+    "в европе": True, "в евросоюзе": True, "в європі": True, "у європі": True, "in europe": True,
+}
+MARKER_LANGUAGE = {"за кордоном": "uk", "в європі": "uk", "у європі": "uk", "abroad": "en", "in europe": "en"}
+EUROPE = frozenset("PL DE CZ LT LV EE FI NL BE FR IT ES PT NO SE SK AT CH IE GR BG RS ME CY".split())
+# Locative forms per language; each is recognised by mentioned_countries.
+DESTINATIONS = {
+    "ru": {"PL": "в Польше", "DE": "в Германии", "CZ": "в Чехии", "LT": "в Литве", "LV": "в Латвии",
+           "EE": "в Эстонии", "FI": "в Финляндии", "NL": "в Нидерландах", "BE": "в Бельгии", "FR": "во Франции",
+           "IT": "в Италии", "ES": "в Испании", "PT": "в Португалии", "NO": "в Норвегии", "SE": "в Швеции",
+           "SK": "в Словакии", "AT": "в Австрии", "CH": "в Швейцарии", "IE": "в Ирландии", "GR": "в Греции",
+           "BG": "в Болгарии", "RS": "в Сербии", "ME": "в Черногории", "CY": "на Кипре", "IL": "в Израиле",
+           "TR": "в Турции", "AE": "в ОАЭ", "GE": "в Грузии", "AM": "в Армении", "KZ": "в Казахстане",
+           "US": "в США", "CA": "в Канаде"},
+    "uk": {"PL": "у Польщі", "DE": "у Німеччині", "CZ": "у Чехії", "LT": "у Литві", "LV": "у Латвії",
+           "EE": "в Естонії", "FI": "у Фінляндії", "NL": "у Нідерландах", "BE": "у Бельгії", "FR": "у Франції",
+           "IT": "в Італії", "ES": "в Іспанії", "PT": "у Португалії", "NO": "у Норвегії", "SE": "у Швеції",
+           "SK": "у Словаччині", "AT": "в Австрії", "CH": "у Швейцарії", "IE": "в Ірландії", "GR": "у Греції",
+           "BG": "у Болгарії", "RS": "у Сербії", "ME": "у Чорногорії", "CY": "на Кіпрі", "IL": "в Ізраїлі",
+           "TR": "у Туреччині", "AE": "в ОАЕ", "GE": "у Грузії", "AM": "у Вірменії", "KZ": "у Казахстані",
+           "US": "у США", "CA": "у Канаді"},
+    "en": {"PL": "in Poland", "DE": "in Germany", "CZ": "in Czechia", "LT": "in Lithuania", "LV": "in Latvia",
+           "EE": "in Estonia", "FI": "in Finland", "NL": "in Netherlands", "BE": "in Belgium", "FR": "in France",
+           "IT": "in Italy", "ES": "in Spain", "PT": "in Portugal", "NO": "in Norway", "SE": "in Sweden",
+           "SK": "in Slovakia", "AT": "in Austria", "CH": "in Switzerland", "IE": "in Ireland", "GR": "in Greece",
+           "BG": "in Bulgaria", "RS": "in Serbia", "ME": "in Montenegro", "CY": "in Cyprus", "IL": "in Israel",
+           "TR": "in Turkey", "AE": "in UAE", "GE": "in Georgia", "AM": "in Armenia", "KZ": "in Kazakhstan",
+           "CA": "in Canada"},
+}
+_DESTINATION_TEXT = tuple((code, geographic_text(phrase)) for forms in DESTINATIONS.values()
+                          for code, phrase in forms.items())
+
+
+@lru_cache(maxsize=256)
+def abroad_origins(vocabulary):
+    """Countries a preset names other than as a destination ("для граждан России"): never treated as abroad."""
+    text = " ".join(vocabulary)
+    padded = f" {geographic_text(text)} "
+    stated = {code for code, phrase in _DESTINATION_TEXT if f" {phrase} " in padded}
+    return frozenset(mentioned_countries(text) - stated)
+
+
+def abroad_markers(vocabulary):
+    padded = f" {geographic_text(' '.join(vocabulary))} "
+    return tuple(marker for marker in ABROAD_MARKERS if f" {marker} " in padded)
+
+
+def destination_mentions(text, origins=frozenset()):
+    """(code, phrase) for each destination named in a normalized title, such as ("DE", "в германии")."""
+    padded = f" {text} "
+    return [(code, phrase) for code, phrase in _DESTINATION_TEXT if code not in origins and f" {phrase} " in padded]
+
+
 DIASPORA = {
     "UA": ("українці", "украинцы", "украінцы", "ukrainians", "ukraińcy"),
     "BY": ("білоруси", "белорусы", "беларусы", "belarusians", "białorusini"),
