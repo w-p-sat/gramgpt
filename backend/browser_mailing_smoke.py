@@ -691,6 +691,21 @@ async def exercise_group_search(page, base):
     assert await page.evaluate(f"[...({card}).querySelectorAll('button')].find(b => b.textContent === 'Усі акаунти').getAttribute('aria-pressed') === 'true'")
     await page.click("Вибрані акаунти")
     await page.wait(f"{chosen}.then(ids => {rows}.length === Math.min(ids.length, 25))")
+    # Block 06 has its own verification accounts and a maximum of simultaneously active accounts.
+    settings = "fetch('/api/group-search/web/settings').then(r=>r.json()).then(x=>x.options)"
+    await page.click("06. Перевірка та фільтрація")
+    await page.click("Вибрати акаунти для перевірки")
+    await page.pick_account(2)
+    await page.click("Зберегти акаунти")
+    await page.wait(f"{settings}.then(x => x.verification_accounts.includes(2))")
+    await page.fill("Максимальна кількість одночасно активних акаунтів", "1")
+    await page.click("Зберегти максимум")
+    await page.wait(f"{settings}.then(x => x.verification_concurrency === 1)")
+    await page.contains("Черга не змінилася")
+    verifying = PARSER_CARD.format("Акаунти перевірки")
+    await page.wait(f"{settings}.then(x => [...({verifying}).querySelectorAll('tbody tr')].length "
+                    "=== Math.min(x.verification_accounts.length, 25))")
+    await page.click("06. Перевірка та фільтрація")
     await page.fill("Один запит на рядок", "Вакансії\nРобота")
     if not (await page.request("coordinator/status"))["running"]:
         await page.click("Увімкнути координатор")
@@ -758,6 +773,16 @@ async def exercise_parser_cycle(page, base, gate):
     await page.contains("Парсер Telegram-груп")
     await page.click("Пошукові пресети")
     first = await save_parser_preset(page, "Перший цикл", "альфа клуб\nбета клуб")
+    # The chosen preset survives a visit to another section of GramGPT.
+    edited = ("[...document.querySelectorAll('label')].find(e => e.textContent.trim().startsWith('Редагувати пресет'))"
+              "?.querySelector('select')?.value")
+    assert await page.evaluate(edited) == str(first)
+    await page.click("Повідомлення")
+    await page.wait("!document.body.innerText.includes('Парсер Telegram-груп')")
+    await page.click("Парсер")
+    await page.contains("Парсер Telegram-груп")
+    await page.click("Пошукові пресети")
+    await page.wait(f"{edited} === {json.dumps(str(first))}")
     await page.click("02. Внутрішній пошук Telegram")
     await page.click("Вибрати акаунти")
     await page.pick_account(2)

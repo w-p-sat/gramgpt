@@ -344,8 +344,10 @@ def configure(options, path=WEB_DB, *, selection=False):
                 "SELECT 1 FROM candidate_verification WHERE state='running'").fetchone()):
             raise ValueError("Призупиніть вебпошук і перевірку перед зміною пресету")
         active_batch = config["run_id"] or db.execute("SELECT 1 FROM verification_batch LIMIT 1").fetchone()
+        # Changing the verification accounts is allowed: reconcile stops the batches of removed
+        # accounts and returns their unchecked names to the queue.
         if active_batch and any(prior.get(key) != options.get(key) for key in
-                ("preset_id", "target", "target_filters", "verification_account", "verification_accounts")):
+                ("preset_id", "target", "target_filters")):
             raise ValueError("Зупиніть поточну партію перевірки перед зміною пресету")
         db.execute("UPDATE config SET options=? WHERE id=1", (json.dumps(options, ensure_ascii=False),))
         refresh_schedule(db, options)

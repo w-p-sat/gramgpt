@@ -118,6 +118,8 @@ class GroupDiscoveryTests(unittest.IsolatedAsyncioTestCase):
                         await asyncio.sleep(.2)
                 self.assertEqual(progress["completed"], 4)
                 self.assertEqual(progress["history_queries"], 4)
+                # The interface shows when the automatic refill looks for new phrases again.
+                self.assertGreater(progress["next_check_at"], now().isoformat())
                 calls = [call.kwargs["query"] for call in self.search.await_args_list]
                 self.assertEqual(len(calls), len(set(calls)))
                 # The exhausted continuous search stays active and waits for new data instead of
@@ -1733,7 +1735,6 @@ class GroupDiscoveryTests(unittest.IsolatedAsyncioTestCase):
             self.assertIsNotNone(statuses[0]["retry_at"])
             self.assertIsNotNone(statuses[0]["last_limited_at"])
             self.assertIsNone(statuses[1]["last_limited_at"])
-            await self.api(client, "PUT", "/web/settings", 409, json={"verification_accounts": [2]})
             async with web_worker(self.sessions, web, self.catalog):
                 # A backend restart keeps verification and its batches running.
                 current = (await self.api(client, "GET", "/web/verification")).json()
@@ -1743,11 +1744,78 @@ class GroupDiscoveryTests(unittest.IsolatedAsyncioTestCase):
                 async with self.sessions() as db:
                     self.assertEqual(list(await db.scalars(select(GroupSearchRun.status).order_by(GroupSearchRun.id))),
                                      ["running", "running"])
-            await self.api(client, "POST", "/web/verification/stop")
+            # The choice may change during an active batch: the removed account stops and its name returns
+            # to the queue, but it keeps the name while FloodWait lasts instead of handing it to another account.
             await self.api(client, "PUT", "/web/settings", json={"verification_accounts": [2]})
+            await reconcile(self.sessions, web, self.catalog)
+            async with self.sessions() as db:
+                self.assertEqual(list(await db.scalars(select(GroupSearchRun.status).order_by(GroupSearchRun.id))),
+                                 ["stopped", "running"])
+            with closing(connect(web)) as local:
+                self.assertIsNone(local.execute("SELECT run_id FROM pending WHERE username='group_101'").fetchone()[0])
+            await self.api(client, "POST", "/web/verification/stop")
             with closing(connect(web)) as local:
                 self.assertEqual(dict(local.execute("SELECT * FROM verification_owner")), {"group_101": 1, "group_102": 2})
                 self.assertEqual(local.execute("SELECT count(*) FROM pending WHERE run_id IS NULL").fetchone()[0], 2)
+        self.search.assert_not_awaited()
+
+    async def test_verification_concurrency_and_account_reselection(self):
+        from parser_web_api import verification_state
+        web = self.catalog.with_name("pool_concurrency.db")
+        init_web(web)
+        app = FastAPI()
+        app.include_router(web_router(web, self.sessions))
+        async with self.backend(), fixtures.AsyncClient(transport=fixtures.ASGITransport(app=app),
+                                                        base_url="http://test") as client:
+            await self.seed()
+            async with self.sessions() as db:
+                db.add_all(TelegramAccount(id=i, name=f"Fixture {i}", phone=f"{i:06}", status="connected")
+                           for i in (2, 3))
+                await db.commit()
+            await self.api(client, "PUT", "/web/settings", 422, json={"verification_concurrency": 0})
+            await self.api(client, "PUT", "/web/settings", json={"verification_accounts": [1, 2, 3],
+                                                                 "verification_concurrency": 2})
+            verification_state(web, "running")
+            with closing(connect(web)) as local, local:
+                local.execute("""INSERT INTO request(id,provider,query,at,cycle,status)
+                    VALUES(1,'wikimedia','fixture',?,'fixture','ok')""", (now().isoformat(),))
+                names = capture(local, 1, [f"https://t.me/group_{i}" for i in range(101, 107)], {})
+                local.executemany("INSERT INTO pending(request_id,username) VALUES(1,?)", ((name,) for name in names))
+            await reconcile(self.sessions, web, self.catalog, batch_limit=None)
+            async with self.sessions() as db:
+                runs = list(await db.scalars(select(GroupSearchRun).order_by(GroupSearchRun.id)))
+            # Never more batches than the chosen maximum, one account per batch.
+            self.assertEqual(len(runs), 2)
+            self.assertEqual(len({run.account_id for run in runs}), 2)
+            rows = (await self.api(client, "GET", "/web/verification/accounts")).json()
+            idle = next(row for row in rows if row["id"] not in {run.account_id for run in runs})
+            self.assertTrue(idle["selected"])
+            self.assertEqual(idle["idle_reason"], "Досягнуто максимум одночасно активних акаунтів.")
+            totals = (await self.api(client, "GET", "/web/verification")).json()["accounts"]
+            self.assertEqual((totals["selected"], totals["max_active"]), (3, 2))
+            removed = runs[0].account_id
+            kept = [account for account in (1, 2, 3) if account != removed]
+            # The maximum changes without clearing the queue, and the choice changes during the batch.
+            await self.api(client, "PUT", "/web/settings", json={"verification_accounts": kept,
+                                                                 "verification_concurrency": 3})
+            await reconcile(self.sessions, web, self.catalog, batch_limit=None)
+            async with self.sessions() as db:
+                self.assertEqual((await db.get(GroupSearchRun, runs[0].id)).status, "stopped")
+                active = list(await db.scalars(select(GroupSearchRun).where(GroupSearchRun.status == "running")))
+            self.assertTrue(active)
+            self.assertNotIn(removed, {run.account_id for run in active})
+            self.assertLessEqual(len(active), 2)
+            with closing(connect(web)) as local:
+                owners = dict(local.execute("SELECT * FROM verification_owner"))
+                self.assertNotIn(removed, owners.values())
+                # Nothing is lost: every name is either queued or assigned to a chosen account.
+                self.assertEqual(local.execute("SELECT count(*) FROM pending").fetchone()[0], len(names))
+            # With a preset applied the settings keep the preset's options, the maximum is still saved.
+            with closing(connect(web)) as local, local:
+                local.execute("UPDATE config SET options=json_set(options,'$.preset_id',99) WHERE id=1")
+            await self.api(client, "PUT", "/web/settings", json={"verification_concurrency": 1})
+            options = (await self.api(client, "GET", "/web/settings")).json()["options"]
+            self.assertEqual((options["verification_concurrency"], options["preset_id"]), (1, 99))
         self.search.assert_not_awaited()
 
     async def test_web_candidate_controls_preserve_progress_and_respect_floodwait(self):

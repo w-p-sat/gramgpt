@@ -11,9 +11,9 @@ import models  # noqa: F401  registers tables
 import parser_insights
 from database import Base
 from group_discovery_models import (
-    AUTOMATIC_PRESET, NATIVE_CONTINUOUS, CatalogLedger, GroupSearchPreset, GroupSearchRun, NativeSearchHistory,
+    AUTOMATIC_PRESET, NATIVE_CONTINUOUS, SEARCH_BOT, CatalogLedger, GroupSearchPreset, GroupSearchRun, NativeSearchHistory,
 )
-from models import AutomationControl, CoordinatorTask
+from models import AutomationControl, CoordinatorTask, CoordinatorTaskActivity
 from parser_geography import infer_country, mentioned_countries
 from parser_native_plan import canonical, learned_terms, plan_phrases
 from parser_targets import terms
@@ -134,6 +134,25 @@ class DiagnosisTests(InsightsDatabase):
             checks = {item["code"]: item for item in await parser_insights.diagnose(db, instant=NOW)}
         self.assertEqual(checks["search_exhausted"]["kind"], "natural")
         self.assertEqual(checks["search_stalled"]["kind"], "technical")
+
+    async def test_searchbot_without_completed_steps_is_reported_as_hang(self):
+        naive = NOW.replace(tzinfo=None)
+        async with self.sessions() as db:
+            db.add(GroupSearchRun(id=7, account_id=None, queries=["вахта"], position=0, status="running",
+                                  started_at=(NOW - timedelta(hours=1)).isoformat(),
+                                  filters={AUTOMATIC_PRESET: 4, SEARCH_BOT: True}, counters={}))
+            await db.commit()
+            checks = {item["code"]: item for item in await parser_insights.diagnose(db, instant=NOW)}
+            self.assertEqual(checks["bot_stalled"]["kind"], "technical")
+            self.assertEqual(checks["bot_stalled"]["runs"], [7])
+            # A completed bot step within the window means the run moves.
+            db.add(CoordinatorTask(id=3, task_type="group_search", module="bot", status="completed", priority=0,
+                                   attempts=1, created_at=naive))
+            db.add(CoordinatorTaskActivity(task_id=3, task_type="group_search", status="completed", attempt=1, duration_ms=1000,
+                                           occurred_at=naive - timedelta(minutes=5)))
+            await db.commit()
+            codes = [item["code"] for item in await parser_insights.diagnose(db, instant=NOW)]
+        self.assertNotIn("bot_stalled", codes)
 
     async def test_unproductive_hours_are_reported_as_exhaustion_not_failure(self):
         async with self.sessions() as db:

@@ -41,7 +41,8 @@ from group_discovery_models import GroupSearchRun
 from math import ceil
 from parser_dispatch import sqlite_busy
 from parser_telegram_load import (
-    PARSER_TASKS, TASK_BUDGET, ParserCoolingDown, ParserRpcState, dispatch_ready, parser_capacity, parser_load_scope,
+    PARSER_TASKS, ParserCoolingDown, ParserRpcState, dispatch_ready, parser_capacity, parser_load_scope,
+    task_budget,
     seed_existing_cooldown,
 )
 
@@ -820,10 +821,11 @@ class AccountCoordinator:
                 await db.commit()
                 return
             try:
-                async with asyncio.timeout(65):
+                lane = task.module or task.task_type
+                budget = task_budget(lane).total_seconds()
+                async with asyncio.timeout(budget + 15):
                     if self.parser_rate_control and task.task_type in PARSER_TASKS:
-                        with parser_load_scope(sessions, task.account_id, task.module or task.task_type,
-                                               budget=TASK_BUDGET.total_seconds()):
+                        with parser_load_scope(sessions, task.account_id, lane, budget=budget):
                             await handler(db, task)
                     else:
                         await handler(db, task)

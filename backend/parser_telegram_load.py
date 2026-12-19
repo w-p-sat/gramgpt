@@ -26,6 +26,15 @@ RPC_MARGIN = timedelta(seconds=10)
 # bound how many parser tasks can run at once without returning each other to the queue.
 TASK_BUDGET = timedelta(seconds=50)
 RPC_PER_TASK = 3
+# One @en_SearchBot step is a short dialog: read the chat, press or send, then poll for the reply,
+# about ten paced requests. Within the shared interval it needs more time than a search task;
+# with 50 s it was returned to the queue mid-step and repeated from the start, never finishing.
+# The request rate is unchanged: only the time the step may wait for its slots grows.
+BOT_TASK_BUDGET = timedelta(seconds=150)
+
+
+def task_budget(lane):
+    return BOT_TASK_BUDGET if lane == "bot" else TASK_BUDGET
 # Telethon's own session bookkeeping on every connection. They are counted, not paced:
 # pacing them made each task wait for several 9 s slots before its first search.
 SESSION_METHODS = frozenset({"GetStateRequest", "GetDifferenceRequest"})

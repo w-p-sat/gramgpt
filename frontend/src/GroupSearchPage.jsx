@@ -8,7 +8,7 @@ import { actionFetch as fetch, cancelledAction, failedAction } from './buttonAct
 import AccountPicker from './AccountPicker'
 import GroupTargetCatalog from './GroupTargetCatalog'
 import SearchBotSettings from './SearchBotSettings'
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { dateLabel, json, route, useData } from './mailingData'
 import './groupSearch.css'
 import ParserSources from './ParserSources'
@@ -201,6 +201,87 @@ function Pager({ offset, total, setOffset }) {
 function Rights({ rights }) {
   return <dl className="group-search-metrics">{Object.entries(rights ?? {}).map(([key, value]) =>
     <div key={key}><dt>{displayStatus(key)}</dt><dd>{right(value)}</dd></div>)}</dl>
+}
+
+// Акаунти блоку 06: власний вибір, максимум одночасно активних і стан кожного акаунта перевірки.
+function VerificationAccounts({ request, revision, period, options, accounts, onPick, onSaved }) {
+  const [scope, setScope] = useState('selected')
+  const [offset, setOffset] = useState(0)
+  const [limit, setLimit] = useState(null)
+  const [feedback, setFeedback] = useState(null)
+  const [saving, setSaving] = useState(false)
+  const stats = useData(request, route(root + '/web/verification/accounts', scope === 'all'
+    ? { period, all_accounts: true } : { period }), revision, 5000)
+  const saved = options?.verification_concurrency ?? null
+  const draft = limit ?? (saved == null ? '' : String(saved))
+  const chosen = options?.verification_accounts ?? (options?.verification_account ? [options.verification_account] : [])
+  const rows = stats.data && (scope === 'all' ? stats.data : stats.data.filter(row => chosen.includes(row.id)))
+  const page = Math.min(offset, Math.max(0, Math.ceil((rows?.length ?? 0) / pageSize) - 1) * pageSize)
+  const value = draft === '' ? null : Number(draft)
+  const invalid = value != null && (!Number.isInteger(value) || value < 1 || value > 100)
+  const count = text => text == null ? '—' : text
+  async function save() {
+    setSaving(true); setFeedback(null)
+    try {
+      await request(root + '/web/settings', json('PUT', { ...options, verification_concurrency: value }))
+      setLimit(null)
+      setFeedback({ text: value == null ? 'Обмеження знято: працюють усі вибрані акаунти.'
+        : `Збережено: не більше ${value} одночасно активних акаунтів. Черга не змінилася.` })
+      onSaved()
+    } catch (error) {
+      setFeedback({ error: true, text: error.message })
+      return failedAction(error)
+    } finally { setSaving(false) }
+  }
+  return <Card title="Акаунти перевірки">
+    <div className="group-search-row">
+      <ActionButton type="button" disabled={!options} onClick={onPick}>Вибрати акаунти для перевірки</ActionButton>
+      <span>Вибрано {chosen.length} · Підключено {accounts.filter(item => item.status === 'connected').length}</span>
+      {rows && <span>Активні зараз {rows.filter(row => row.selected && row.task_kind === 'verification').length}</span>}
+    </div>
+    <div className="group-search-row">
+      <label>Максимальна кількість одночасно активних акаунтів
+        <input type="number" min="1" max="100" value={draft} placeholder="Усі вибрані"
+          aria-invalid={invalid} onChange={event => setLimit(event.target.value)} /></label>
+      <ActionButton type="button" disabled={!options || saving || invalid || value === saved}
+        disabledReason={invalid ? 'Вкажіть ціле число від 1 до 100 або залиште поле порожнім.' : undefined}
+        onClick={save}>Зберегти максимум</ActionButton>
+    </div>
+    <p>Зміна максимуму або вибору не очищає чергу: незавершені кандидати знятих акаунтів повертаються до черги.
+      Акаунт з обмеженням Telegram зберігає свої кандидати до завершення обмеження.</p>
+    {feedback && <p role={feedback.error ? 'alert' : 'status'}>{feedback.text}</p>}
+    <div className="group-search-row" role="group" aria-label="Акаунти перевірки в таблиці">
+      {[['selected', 'Вибрані акаунти'], ['all', 'Усі акаунти']].map(([key, label]) =>
+        <ActionButton key={key} type="button" aria-pressed={scope === key}
+          onClick={() => { setScope(key); setOffset(0) }}>{label}</ActionButton>)}
+    </div>
+    {stats.error && <p role="alert">{stats.error}</p>}
+    {rows && !rows.length && <p>{scope === 'all' ? 'Немає підключених акаунтів.'
+      : 'Для перевірки не вибрано жодного акаунта. Натисніть «Вибрати акаунти для перевірки».'}</p>}
+    {!!rows?.length && <div className="group-search-table"><table>
+      <thead><tr><th>Акаунт</th><th>Стан</th><th>Призначено</th><th>Виконано перевірок</th><th>У черзі</th>
+        <th>Підтверджено</th><th>Відхилено</th><th>Ручна перевірка</th><th>Помилки</th>
+        <th>Обмеження Telegram</th><th>Наступна дозволена операція</th></tr></thead>
+      <tbody>{rows.slice(page, page + pageSize).map(row => <tr key={row.id}>
+        <td>{row.name || accounts.find(item => item.id === row.id)?.name || `#${row.id}`}
+          {scope === 'all' && <small className="block">{row.selected ? 'Вибрано для перевірки' : 'Не вибрано'}</small>}</td>
+        <td>{displayStatus(row.state)}{row.idle_reason && <small className="block">{row.idle_reason}</small>}
+          {row.task_kind && <small className="block">{{
+            bot_history: 'Історія бота', bot_search: 'Пошук через бота',
+            verification: 'Перевірка кандидата', native_search: 'Внутрішній пошук',
+          }[row.task_kind]}</small>}</td>
+        <td>{row.assigned}</td><td>{row.completed}</td><td>{row.pending_tasks ?? 0}</td>
+        <td>{count(row.confirmed_groups)}</td><td>{count(row.rejected_groups)}</td><td>{count(row.manual_groups)}</td>
+        <td>{row.errors}</td>
+        <td>{{ rate_limit: 'Обмеження частоти Telegram', flood_wait: 'Обмеження Telegram для акаунта',
+          slow_mode: 'Повільний режим чату' }[row.restriction_reason] ?? (row.limits ? `За період ${row.limits}` : '—')}</td>
+        <td>{row.recovery_pending ? 'Очікує перевірки доступності'
+          : row.retry_at ? telegramDeadline(row.retry_at)
+            : row.next_operation_at ? dateLabel(row.next_operation_at) : '—'}</td>
+      </tr>)}</tbody>
+    </table></div>}
+    <Pager offset={page} total={rows?.length ?? 0} setOffset={setOffset} />
+  </Card>
 }
 
 export default function GroupSearchPage({ apiUrl }) {
@@ -569,7 +650,19 @@ export default function GroupSearchPage({ apiUrl }) {
     })
   }
   const [exportScope, setExportScope] = useState('open')
+  const presetRestored = useRef(editorDraft.preset !== undefined)
+  useEffect(() => {
+    // Без незбереженої чернетки редактор відкриває останній вибраний пресет, інакше — застосований.
+    if (presetRestored.current || !presets.data || !webSettings.data) return
+    presetRestored.current = true
+    const stored = Number(localStorage.getItem('gramgpt.groupSearch.preset')) || 0
+    const id = [stored, activePreset].find(value => value && presets.data.some(item => item.id === value))
+    if (id && !preset) selectPreset(id)
+  })
   function selectPreset(id) {
+    // Вибір пресету в редакторі переживає перехід між розділами й перезавантаження сторінки.
+    if (id) localStorage.setItem('gramgpt.groupSearch.preset', String(id))
+    else localStorage.removeItem('gramgpt.groupSearch.preset')
     editor.clear()
     setPresetTouched(false)
     const value = presets.data?.find(item => item.id === id)
@@ -645,7 +738,8 @@ export default function GroupSearchPage({ apiUrl }) {
         <div><dt>Внутрішній пошук</dt><dd>{progress ? `${({
           no_new_queries: 'Очікує нових допустимих запитів', account_deselected: 'Акаунт прибрано з вибору парсера', preset_changed: 'Пресет змінено: запуск завершено', coordinator_paused: 'Очікує координатора',
           connection_retry: 'Очікує повтору після помилки з’єднання', account_cooldown: 'Очікує завершення обмеження Telegram',
-        }[progress.waiting_reason] ?? displayStatus(progress.status))} · ${progress.completed}/${progress.total}` : 'Очікує запуску'}</dd></div>
+        }[progress.waiting_reason] ?? displayStatus(progress.status))} · ${progress.completed}/${progress.total}` : 'Очікує запуску'}
+          {progress?.next_check_at && <small className="block">Наступна перевірка · {dateLabel(progress.next_check_at)}</small>}</dd></div>
         {progress && <div><dt>Історія пошуку</dt><dd>{progress.history_queries} виконано · {progress.remaining_queries} у черзі · {progress.skipped_queries} повторів пропущено</dd></div>}
         {progress && <div><dt>Нові групи поточного запуску</dt><dd>{progress.new_groups} унікальних · {progress.new_confirmed} підтверджених</dd></div>}
         <div><dt>@en_SearchBot</dt><dd>{({
@@ -655,6 +749,7 @@ export default function GroupSearchPage({ apiUrl }) {
           telegram_cooldown: `Обмеження Telegram до ${telegramDeadline(bot.data?.retry_at)}`,
           account_cooldown: `Обмеження акаунта до ${telegramDeadline(bot.data?.retry_at)}`,
           waiting_for_task: 'Очікує завдання координатора',
+          telegram_pacing: `Пауза між запитами Telegram до ${dateLabel(bot.data?.retry_at)}`,
         }[bot.data?.wait_reason] ?? (bot.data?.state === 'running' && bot.data?.uncertain ? 'Перевіряє відповідь'
           : bot.data?.error || bot.data?.uncertain ? 'Потрібна ручна перевірка'
             : botEnabled ? displayStatus(bot.data?.state ?? 'stopped') : 'Потрібне підтвердження дозволу'))}</dd></div>
@@ -1057,6 +1152,7 @@ export default function GroupSearchPage({ apiUrl }) {
         automation_disabled: 'Автоматизацію вимкнено',
         coordinator_paused: 'Координатор на паузі',
         waiting_for_task: 'Очікує завдання координатора',
+        telegram_pacing: `Пауза між запитами Telegram до ${dateLabel(botHistory.data.retry_at)}`,
       }[botHistory.data.wait_reason]) : displayStatus(botHistory.data.state)} · Повідомлень {botHistory.data.messages} ·
         Унікальних імен {botHistory.data.found} · У черзі {botHistory.data.queued} · Повторів {botHistory.data.duplicates}</p>}
       {botHistory.data?.error && <p role="status">{botHistory.data.error === 'telegram_flood_wait'
@@ -1085,11 +1181,11 @@ export default function GroupSearchPage({ apiUrl }) {
           filters: { open_only: false, available_only: false, check_rights: true } })
         return 'Перевірку групи додано до черги.'
       })} />
-    <div className="group-search-row">
-      <ActionButton type="button" disabled={!webSettings.data} onClick={() => setShowAccounts('verification_accounts')}>Вибрати акаунти перевірки</ActionButton>
-      <span>Вибрано {selectedAccounts.length}</span>
-    </div>
-    <CandidateVerification request={request} presetRevision={revision} period={statisticsPeriod} />
+    <CandidateVerification request={request} presetRevision={revision} period={statisticsPeriod}>
+      <VerificationAccounts request={request} revision={revision} period={statisticsPeriod}
+        options={webSettings.data?.options} accounts={accounts.data ?? []}
+        onPick={() => setShowAccounts('verification_accounts')} onSaved={reload} />
+    </CandidateVerification>
     <details open><summary>07. Готова база груп та експорт</summary>
       {activePreset ? <GroupTargetCatalog key={activePreset} presetId={activePreset}
         presetName={webSettings.data.options.preset_name} request={request} rawRequest={rawRequest}

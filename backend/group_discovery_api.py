@@ -16,7 +16,7 @@ from automation_control import account_restricted, automation_allowed
 from group_catalog_filters import CatalogExport, CatalogQuery, filter_catalog, tri_state
 from group_discovery_models import AUTOMATIC_PRESET, NATIVE_BATCH, NATIVE_CONTINUOUS, SEARCH_BOT, WEB_VERIFICATION, DiscoveredGroup, GroupSearchEvent, GroupSearchMatch, GroupSearchPreset, GroupSearchRun, NativeSearchHistory
 from group_discovery_service import ACTIVE, SearchFilters, SearchOptions, add_event, eligible_account, hand_over, manual_pool, latest_native_batch, native_observations, new_run, normalized, pool_account, now, rank_parser_accounts
-from models import CoordinatorTask, RecruitingSourcePolicy, TelegramAccount, TelegramChat, TelegramSourcePermission
+from models import CoordinatorRestriction, CoordinatorTask, RecruitingSourcePolicy, TelegramAccount, TelegramChat, TelegramSourcePermission
 from parser_catalog import CATALOG, iter_target_catalog, search as search_catalog, statistics as catalog_statistics
 from parser_exports import MEDIA_TYPES, csv_line, stream_xlsx
 from parser_service import write_transaction
@@ -474,7 +474,7 @@ def group_discovery_router(get_db, web_path=None, *, get_settings=None):
         queued = await asyncio.to_thread(native_queue_count, web_database(), tokens)
         status = next((state for state in ("running", "paused", "stopped")
                        if any(run.status == state for run in runs)), "completed")
-        wait_reason = None
+        wait_reason, next_check_at = None, None
         if status == "running":
             instant = now()
             running = [run for run in runs if run.status == "running"]
@@ -484,11 +484,20 @@ def group_discovery_router(get_db, web_path=None, *, get_settings=None):
                 wait_reason = "no_new_queries"
             elif all(run.counters.get("retry_not_before", "") > instant.isoformat() for run in running):
                 wait_reason = "connection_retry"
+            if wait_reason in {"no_new_queries", "connection_retry"}:
+                # The automatic refill or retry checks again at this time.
+                next_check_at = min((run.counters["retry_not_before"] for run in running
+                                     if run.counters.get("retry_not_before")), default=None)
             elif all([await db.scalar(select(account_restricted(run.account_id, instant.replace(tzinfo=None))))
                       for run in running]):
                 wait_reason = "account_cooldown"
+                until = await db.scalar(select(func.min(CoordinatorRestriction.retry_at)).where(
+                    CoordinatorRestriction.scope == "account", CoordinatorRestriction.recovered_at.is_(None),
+                    CoordinatorRestriction.subject_id.in_([run.account_id for run in running])))
+                next_check_at = until.replace(tzinfo=timezone.utc).isoformat() if until else None
         elif status == "completed" and any(run.counters.get("waiting_reason") for run in runs):
             wait_reason = "no_new_queries"
+            next_check_at = preset.next_at
         history = await db.scalar(select(func.count()).select_from(NativeSearchHistory).where(
             NativeSearchHistory.preset_id == preset_id, NativeSearchHistory.mode == mode_for(preset.options),
         ))
@@ -499,7 +508,7 @@ def group_discovery_router(get_db, web_path=None, *, get_settings=None):
         return {
             "status": status, "batches": [{"id": run.id, "status": run.status} for run in runs],
             "completed": sum(run.position for run in runs), "total": sum(len(run.queries) for run in runs),
-            "waiting_reason": wait_reason, "history_queries": history,
+            "waiting_reason": wait_reason, "next_check_at": next_check_at, "history_queries": history,
             "remaining_queries": sum(len(run.queries) - run.position for run in runs),
             "skipped_queries": sum(run.counters.get("skipped_queries", 0) for run in runs),
             "filtered_queries": sum(run.counters.get("filtered_queries", 0) for run in runs),

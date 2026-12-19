@@ -57,7 +57,7 @@ const verificationActions = [
   ['stop', 'Зупинити', null],
 ]
 
-export function CandidateVerification({ request, presetRevision, period = 'all' }) {
+export function CandidateVerification({ request, presetRevision, period = 'all', children }) {
   const [revision, setRevision] = useState(0)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
@@ -83,6 +83,7 @@ export function CandidateVerification({ request, presetRevision, period = 'all' 
   return <details>
     <summary>06. Перевірка та фільтрація</summary>
     <p>Спільна перевірка результатів, отриманих з усіх джерел.</p>
+    {children}
     {(error || loadError) && <p role="alert">{error || loadError}</p>}
     {data && <>
       <strong>{data.state === 'running' && !data.coordinator_ready ? 'Очікує координатора'
@@ -101,9 +102,11 @@ export function CandidateVerification({ request, presetRevision, period = 'all' 
         : !data.coordinator_ready && <p>Перевірка очікує готовності координатора.</p>}
       <dl className="group-search-metrics">
         {data.accounts && [
-          ['connected', 'Підключені акаунти'], ['active', 'Активні акаунти'],
+          ['connected', 'Підключені акаунти'], ['selected', 'Вибрані для перевірки'], ['active', 'Активні акаунти'],
           ['waiting', 'Акаунти в черзі'], ['restricted', 'Акаунти з обмеженнями доступу'],
         ].map(([key, label]) => <div key={key}><dt>{label}</dt><dd>{format.format(data.accounts[key] ?? 0)}</dd></div>)}
+        {data.accounts && <div><dt>Максимум одночасно активних</dt>
+          <dd>{data.accounts.max_active ?? 'Усі вибрані'}</dd></div>}
         <div><dt>Знайдено кандидатів за період</dt><dd>{format.format(data.found ?? 0)}</dd></div>
         <div><dt>Кандидати в черзі</dt><dd>{format.format(data.queued)}</dd></div>
         {data.eligible_queued != null &&

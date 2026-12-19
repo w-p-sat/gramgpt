@@ -14,7 +14,7 @@ from telethon.tl.types import (
 )
 
 from parser_web_providers import username
-from parser_telegram_load import close_parser_client, parser_client
+from parser_telegram_load import pooled_parser_client
 from telegram_service import (
     DialogSyncError, TELEGRAM_API_HASH, TELEGRAM_API_ID, TelegramClient, get_session_path, guarded_telegram_read,
 )
@@ -36,8 +36,10 @@ def session_authorizations(phone):
 
 
 ACTION_DELAY = 5
-REPLY_TIMEOUT = 20
-REPLY_POLL_INTERVAL = 2
+# Each poll of the dialog waits for its shared parser request slot (a few seconds per running
+# parser task), so 20 s expired after one or two polls although the bot had already replied.
+REPLY_TIMEOUT = 60
+REPLY_POLL_INTERVAL = 3
 NEXT_PAGE = {"next", "next page", "далее", "следующая", "следующая страница", "вперёд", "вперед",
              "→", "➡", "➜", "➝", "➔", "⟶", "⟹", "»", "›", "▶", "⏩", "⏭"}
 GROUP_BUTTONS = {"👥", "groups", "группы", "групи", "👥 groups", "👥 группы", "👥 групи"}
@@ -398,14 +400,14 @@ def page_numbers(message):
 
 @asynccontextmanager
 async def connected_client(phone):
-    await close_parser_client(phone)  # one connection per session at a time
-    client = parser_client(TelegramClient(str(get_session_path(phone)), TELEGRAM_API_ID, TELEGRAM_API_HASH,
-                                         receive_updates=False, flood_sleep_threshold=0, request_retries=0))
-    try:
-        await client.connect()
+    # The account's pooled parser connection: a fresh one per bot step cost three Telegram
+    # bookkeeping requests and dropped the connection candidate verification was using.
+    factory = lambda: TelegramClient(  # noqa: E731
+        str(get_session_path(phone)), TELEGRAM_API_ID, TELEGRAM_API_HASH,
+        receive_updates=False, flood_sleep_threshold=0, request_retries=0,
+    )
+    async with pooled_parser_client(phone, factory) as client:
         yield client
-    finally:
-        await client.disconnect()
 
 
 @guarded_telegram_read

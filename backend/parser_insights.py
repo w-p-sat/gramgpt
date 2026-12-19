@@ -28,6 +28,7 @@ log = logging.getLogger(__name__)
 CHECK_INTERVAL = 180
 STALE_TASK = timedelta(minutes=5)
 STALL = timedelta(minutes=20)
+BOT_STALL = timedelta(minutes=30)
 HEAL_WINDOW = timedelta(hours=1)
 HEAL_LIMIT = {"coordinator": 3, "stale_tasks": 20}
 
@@ -248,6 +249,18 @@ async def diagnose(db, coordinator=None, autostart_allowed=None, *, heal=False, 
             results.append(check("verification_stalled", "warning", "technical",
                                  "Перевірка кандидатів не обробляє черги понад 45 хв",
                                  "Перевірте акаунти перевірки і журнал backend"))
+    # SearchBot runs are excluded above; a bot run reported as running without a single completed step
+    # for half an hour is a hang, not a natural pause (quota waits leave the run, not a pending task).
+    bots = list(await db.scalars(select(GroupSearchRun).where(
+        GroupSearchRun.status == "running", func.json_extract(GroupSearchRun.filters, "$." + SEARCH_BOT).is_(True),
+        GroupSearchRun.started_at < (instant - BOT_STALL).isoformat())))
+    if allowed and not cooling and bots:
+        latest = await last_completed("bot")
+        if latest is None or naive - latest > BOT_STALL:
+            results.append(check("bot_stalled", "error", "technical",
+                                 f"Пошук через SearchBot не просувається: запусків без завершеного кроку {len(bots)}"
+                                 + (f", останній крок {int((naive - latest).total_seconds() // 60)} хв тому" if latest else ""),
+                                 "Перевірте журнал backend і стан акаунтів бота", runs=[run.id for run in bots]))
     if any(run.counters.get("waiting_reason") == "no_new_queries" for run in running):
         results.append(check("search_exhausted", "info", "natural",
                              "Перспективні пошукові напрямки вичерпано. Пошук очікує нових даних",
