@@ -125,3 +125,23 @@ class WatchdogTests(unittest.TestCase):
             self.assertFalse(thread.is_alive())
             self.assertEqual(failures, [])
 
+
+
+class EventLoopStallTests(unittest.TestCase):
+    def test_blocked_event_loop_writes_thread_stacks_once(self):
+        import asyncio
+        from tempfile import TemporaryDirectory
+
+        async def blocked_handler():
+            local_services.watch_event_loop(asyncio.get_running_loop(), Path(directory), limit=0.3, interval=0.1)
+            await asyncio.sleep(0.3)
+            time.sleep(1.2)  # synchronous work inside the loop, as a blocking handler would do
+            await asyncio.sleep(0.3)
+
+        with TemporaryDirectory() as directory, mock.patch.object(local_services, "log"):
+            asyncio.run(blocked_handler())
+            dumps = list(Path(directory).glob("backend-stall-*.log"))
+            self.assertEqual(len(dumps), 1)
+            text = dumps[0].read_text(encoding="utf-8")
+            self.assertIn("Event loop silent", text)
+            self.assertIn("blocked_handler", text)

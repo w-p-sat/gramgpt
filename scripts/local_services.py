@@ -24,6 +24,39 @@ MAX_RESTARTS = 5
 RESTART_WINDOW = 1800
 HANG_TIMEOUT = 120
 WATCH_INTERVAL = 5
+# A backend event loop silent this long gets its thread stacks written to data/runtime before the
+# supervisor's hang restart, so the blocking code can be identified (stacks only, no data).
+STALL_DUMP_AFTER = 30
+
+
+def watch_event_loop(loop, target=RUNTIME, limit=STALL_DUMP_AFTER, interval=5):
+    import faulthandler
+    import threading
+
+    beat = [time.monotonic()]
+
+    def tick():
+        beat[0] = time.monotonic()
+
+    def watch():
+        dumped = False
+        while not loop.is_closed():
+            try:
+                loop.call_soon_threadsafe(tick)
+            except RuntimeError:
+                return
+            time.sleep(interval)
+            stalled = time.monotonic() - beat[0]
+            if stalled > limit and not dumped:
+                target.mkdir(parents=True, exist_ok=True)
+                with open(target / f"backend-stall-{time.strftime('%Y%m%d-%H%M%S')}.log", "w", encoding="utf-8") as out:
+                    out.write(f"Event loop silent for {stalled:.0f} s\n")
+                    out.flush()
+                    faulthandler.dump_traceback(out, all_threads=True)
+                log(f"Цикл подій сервера не відповідає {stalled:.0f} с; стеки потоків записано в {target}")
+            dumped = stalled > limit
+
+    threading.Thread(target=watch, name="event-loop-watchdog", daemon=True).start()
 
 
 @contextmanager
@@ -187,6 +220,7 @@ async def run_backend(marker):
         server.should_exit = True
 
     listener = asyncio.create_task(listen_for_stop())
+    watch_event_loop(asyncio.get_running_loop())
     try:
         await server.serve()
     finally:
