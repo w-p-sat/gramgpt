@@ -526,10 +526,15 @@ def preset_options(current, preset):
     target = TargetCriteria.model_validate(options.get("target") or {"keywords": options["queries"]})
     saved = current.get("preset_account_pools", {}).get(str(preset.id))
     defaults = current.get("account_defaults", current) if saved is None else saved
+    native = defaults.get("native_accounts")
+    if saved is None and current.get("native_accounts") is not None:
+        # A preset applied for the first time keeps the parser accounts chosen now instead of
+        # falling back to the candidate-verification pool.
+        native = current["native_accounts"]
     return {**current, "preset_id": preset.id, "preset_name": preset.name, "target": target.model_dump(),
             "target_filters": {**options.get("filters", {}), "check_rights": target.verify_writing},
             "verification_accounts": defaults.get("verification_accounts"),
-            "native_accounts": defaults.get("native_accounts"), "bot_account": defaults.get("bot_account"),
+            "native_accounts": native, "bot_account": defaults.get("bot_account"),
             "bot_accounts": defaults.get("bot_accounts"),
             "verification_account": (next(iter(verification_accounts(defaults)), None)
                                      if defaults.get("verification_accounts") is not None

@@ -182,6 +182,53 @@ class GroupDiscoveryTests(unittest.IsolatedAsyncioTestCase):
                 self.assertLessEqual({"alpha", "beta"}, {query for run in active for query in run.queries})
                 self.assertIsNotNone(await db.get(GroupSearchRun, first))
 
+    async def test_new_preset_keeps_parser_accounts_and_launches_once_after_finished_cycle(self):
+        from parser_native_plan import store_phrase
+
+        web = self.db_path.with_name("web_search.db")
+        app = FastAPI()
+        app.include_router(web_router(web, self.sessions))
+        async with self.backend() as (client, _), fixtures.AsyncClient(
+            transport=fixtures.ASGITransport(app=app), base_url="http://test",
+        ) as web_client:
+            await self.seed()
+            async with self.sessions() as db:
+                db.add_all([TelegramAccount(id=2, name="Chosen", phone="000002", status="connected"),
+                            TelegramAccount(id=3, name="Chosen 2", phone="000003", status="connected")])
+                await db.commit()
+            finished, fresh = [(await self.api(client, "POST", "/presets", 201, json={
+                "name": name, "account_id": 1, "queries": [query], "target": {"keywords": [query]},
+            })).json()["id"] for name, query in (("Finished", "alpha"), ("Fresh", "gamma"))]
+            await self.api(web_client, "POST", f"/web/preset/{finished}")
+            await self.api(web_client, "PUT", "/web/settings", json={"native_accounts": [2, 3], "verification_accounts": [1]})
+            async with self.sessions() as db:
+                await store_phrase(db, finished, "contacts", "alpha", now().isoformat(), {})
+                await db.commit()
+            with patch("parser_native_plan.variants", side_effect=lambda *_: iter(())):
+                # The finished cycle has nothing new: the reason is returned and no run is created.
+                exhausted = (await self.api(client, "POST", f"/presets/{finished}/run?coordinated=true&continuous=true", 201)).json()
+                self.assertEqual((exhausted["status"], exhausted["waiting_reason"], exhausted["skipped_queries"]),
+                                 ("waiting", "no_new_queries", 1))
+                # A preset applied for the first time keeps the chosen parser accounts and stores them.
+                await self.api(web_client, "POST", f"/web/preset/{fresh}")
+                options = (await self.api(web_client, "GET", "/web/settings")).json()["options"]
+                self.assertEqual((options["native_accounts"], options["preset_account_pools"][str(fresh)]["native_accounts"]),
+                                 ([2, 3], [2, 3]))
+                async with self.sessions() as db:
+                    stored = await db.get(GroupSearchPreset, fresh)
+                    self.assertEqual(stored.options["account_assignments"]["native"], [2, 3])
+                route = f"/presets/{fresh}/run?coordinated=true&continuous=true"
+                first = (await self.api(client, "POST", route, 201)).json()
+                again = (await self.api(client, "POST", route, 201)).json()
+            self.assertEqual((first["status"], again["id"]), ("running", first["id"]))
+            async with self.sessions() as db:
+                runs = list(await db.scalars(select(GroupSearchRun)))
+            self.assertEqual(len(runs), 1)
+            self.assertIn(runs[0].account_id, (2, 3))
+            # Switching back restores the finished preset's own saved choice.
+            await self.api(web_client, "POST", f"/web/preset/{finished}")
+            self.assertEqual((await self.api(web_client, "GET", "/web/settings")).json()["options"]["native_accounts"], [2, 3])
+
     async def test_manual_run_of_deselected_account_moves_only_to_chosen_unrestricted_account(self):
         web = self.db_path.with_name("web_search.db")
         app = FastAPI()

@@ -716,6 +716,125 @@ async def exercise_group_search(page, base):
     await page.call("Emulation.setDeviceMetricsOverride", width=1500, height=1100, deviceScaleFactor=1, mobile=False)
 
 
+PARSER_CARD = "[...document.querySelectorAll('section')].find(s => s.querySelector('h2')?.textContent === '{}')"
+
+
+async def parser_control(page, label):
+    card = PARSER_CARD.format("Керування пошуком")
+    button = f"[...({card}).querySelectorAll('button')].find(b => b.textContent === {json.dumps(label)} && !b.disabled)"
+    await page.wait(f"Boolean({button})")
+    await page.evaluate(f"void setTimeout(() => ({button}).click(), 0)")
+
+
+async def parser_feedback(page, text):
+    card = PARSER_CARD.format("Керування пошуком")
+    await page.wait(f"[...({card}).querySelectorAll('[role=status],[role=alert]')].some(e => e.textContent.includes({json.dumps(text)}))")
+
+
+async def parser_runs(page, preset):
+    return await page.request(f"group-search/runs?preset_id={preset}&limit=50")
+
+
+async def save_parser_preset(page, name, queries):
+    await page.fill("Редагувати пресет", "0")
+    await page.fill("Один запит на рядок", queries)
+    await page.fill("Назва пресету", name)
+    await page.click("Зберегти пресет")
+    await page.contains("Пресет збережено.")
+    await page.click("Застосувати пресет")
+    await page.contains("Пресет застосовано.")
+    settings = await page.request("group-search/web/settings")
+    assert settings["options"]["preset_name"] == name, settings["options"]["preset_name"]
+    return settings["options"]["preset_id"]
+
+
+async def exercise_parser_cycle(page, base, gate):
+    """Preset → accounts → launch → queue → results → pause/resume → stop → relaunch → new preset."""
+    rows = f"[...({PARSER_CARD.format('Акаунти парсера')})?.querySelectorAll('tbody tr') ?? []].length"
+    await page.call("Page.enable")
+    await page.call("Emulation.setDeviceMetricsOverride", width=1500, height=1300, deviceScaleFactor=1, mobile=False)
+    await page.call("Page.navigate", url=base + "/index.html")
+    await page.click("Парсер")
+    await page.contains("Парсер Telegram-груп")
+    await page.click("Пошукові пресети")
+    first = await save_parser_preset(page, "Перший цикл", "альфа клуб\nбета клуб")
+    await page.click("02. Внутрішній пошук Telegram")
+    await page.click("Вибрати акаунти")
+    await page.pick_account(2)
+    await page.pick_account(3)
+    await page.click("Зберегти акаунти")
+    await page.wait(f"{rows} === 2")
+    if not (await page.request("coordinator/status"))["running"]:
+        await page.click("Увімкнути координатор")
+    await page.wait("fetch('/api/coordinator/status').then(r=>r.json()).then(x=>x.running && x.automation.enabled)")
+
+    # Launch: the queue is split between the two chosen accounts only; Telegram answers wait on the gate.
+    gate.clear()
+    await parser_control(page, "Запустити пошук Telegram")
+    await parser_feedback(page, "Пошук запущено: запуск №")
+    runs = await parser_runs(page, first)
+    assert {run["account_id"] for run in runs} <= {2, 3} and runs, runs
+    # A repeated launch request returns the active run instead of creating another.
+    again = await page.evaluate(f"fetch('/api/group-search/presets/{first}/run?coordinated=true&continuous=true',{{method:'POST'}}).then(r=>r.json())")
+    assert again["id"] in {run["id"] for run in runs}, again
+    assert len(await parser_runs(page, first)) == len(runs)
+
+    await page.wait(f"fetch('/api/group-search/runs?preset_id={first}&active_only=true').then(r=>r.json()).then(x=>x.some(r=>r.counters.dispatched_at))")
+    await parser_control(page, "Пауза")
+    await parser_feedback(page, "Пошук призупинено.")
+    await page.wait(f"fetch('/api/group-search/runs?preset_id={first}&active_only=true').then(r=>r.json()).then(x=>x.every(r=>r.status==='paused'))")
+    gate.set()
+    await parser_control(page, "Відновити")
+    await parser_feedback(page, "Пошук відновлено.")
+    summary = f"fetch('/api/group-search/presets/{first}/search-summary').then(r=>r.json())"
+    await page.wait(f"{summary}.then(x => x.completed === 2 && x.total === 2 && x.waiting_reason === 'no_new_queries')")
+    await page.contains("Очікує нових допустимих запитів · 2/2")
+    stats = await page.request(f"group-search/presets/{first}/search-summary")
+    assert stats["history_queries"] == 2 and stats["new_groups"] >= 1, stats
+
+    await parser_control(page, "Зупинити")
+    await parser_feedback(page, "Пошук зупинено.")
+    await page.wait(f"fetch('/api/group-search/runs?preset_id={first}&active_only=true').then(r=>r.json()).then(x=>!x.length)")
+    # The exhausted preset explains why nothing starts instead of silently resetting the button.
+    await parser_control(page, "Запустити пошук Telegram")
+    await parser_feedback(page, "Пошук не запущено: для активного пресету не залишилося нових пошукових фраз")
+    count = len(await parser_runs(page, first))
+
+    # A new preset starts after the finished cycle without clearing anything and keeps the chosen accounts.
+    second = await save_parser_preset(page, "Другий цикл", "гамма клуб\nдельта клуб")
+    assert (await page.request("group-search/web/settings"))["options"]["native_accounts"] == [2, 3]
+    await page.wait(f"{rows} === 2")
+    await parser_control(page, "Запустити пошук Telegram")
+    await parser_feedback(page, "Пошук запущено: запуск №")
+    await page.wait(f"fetch('/api/group-search/presets/{second}/search-summary').then(r=>r.json()).then(x => x.completed === 2 && x.waiting_reason === 'no_new_queries')")
+    assert {run["account_id"] for run in await parser_runs(page, second)} <= {2, 3}
+    assert len(await parser_runs(page, first)) == count
+    await parser_control(page, "Зупинити")
+    await parser_feedback(page, "Пошук зупинено.")
+    # «Повторити пошук» after a stop tells the same specific reason for an exhausted preset.
+    await parser_control(page, "Повторити пошук")
+    await parser_feedback(page, "Пошук не запущено")
+    print(f"Chrome parser cycle: presets {first} and {second}, launch, pause, resume, stop, relaunch.", flush=True)
+    return first, second, count
+
+
+async def exercise_parser_after_restart(page, base, first, second, count):
+    rows = f"[...({PARSER_CARD.format('Акаунти парсера')})?.querySelectorAll('tbody tr') ?? []].length"
+    await page.call("Page.navigate", url=base + "/index.html")
+    await page.click("Парсер")
+    await page.click("02. Внутрішній пошук Telegram")
+    settings = await page.request("group-search/web/settings")
+    assert (settings["options"]["preset_id"], settings["options"]["native_accounts"]) == (second, [2, 3]), settings["options"]
+    await page.wait(f"{rows} === 2")
+    assert len(await parser_runs(page, first)) == count
+    for preset in (first, second):
+        stats = await page.request(f"group-search/presets/{preset}/search-summary")
+        assert stats["history_queries"] == 2, (preset, stats)
+    names = {item["name"] for item in await page.request("group-search/presets")}
+    assert {"Перший цикл", "Другий цикл"} <= names
+    print("Chrome parser cycle: presets, accounts, history and statistics survived a server restart.", flush=True)
+
+
 async def exercise_account_dashboard(page, base, fixture):
     from sqlalchemy import insert
     from time import perf_counter
@@ -2363,15 +2482,16 @@ async def run(dist, fixture):
         restart_copy = "--restart-copy" in sys.argv
         action_feedback = "--action-feedback" in sys.argv or "--ui-audit" in sys.argv
         group_search = "--group-search" in sys.argv
+        parser_cycle = "--parser-cycle" in sys.argv
         operations = bool({"--account-operations", "--priming", "--priming-picker"}.intersection(sys.argv))
-        if target_presets or parser_copy or action_feedback or group_search or operations or {"--candidate-verification", "--bot-export"}.intersection(sys.argv):
+        if target_presets or parser_copy or action_feedback or group_search or parser_cycle or operations or {"--candidate-verification", "--bot-export"}.intersection(sys.argv):
             from parser_web_api import router as web_router
             web = fixture.db_path.with_name("web_search.db")
             catalog = fixture.db_path.with_name("source_catalog.db")
             original_routes = main.app.router.routes[:]
             main.app.include_router(web_router(web, fixture.sessions,
                                                dispatch_ready=lambda: main.account_coordinator.dispatch_running))
-            if target_presets or parser_copy or action_feedback or group_search or operations:
+            if target_presets or parser_copy or action_feedback or group_search or parser_cycle or operations:
                 from group_discovery_api import group_discovery_router
                 from parser_source_api import router as source_router
                 from unittest.mock import patch
@@ -2397,6 +2517,25 @@ async def run(dist, fixture):
             fixture.enterContext(patch("main.parser_source_worker", no_external_worker))
             fixture.enterContext(patch("parser_web_api.CATALOG", catalog))
         release_search = asyncio.Event()
+        parser_gate = asyncio.Event()
+        if parser_cycle:
+            from unittest.mock import patch
+            from group_discovery_telegram import GroupSearchInterrupted
+            from test_group_discovery import snapshot
+
+            # The coordinator reads the parser account choice from this run's own databases, never data/.
+            fixture.enterContext(patch("group_discovery_service.CATALOG", catalog))
+            fixture.enterContext(patch("group_discovery_service.WEB_DB", web))
+            fixture.enterContext(patch("parser_native_plan.variants", side_effect=lambda *_: iter(())))
+            found = iter(range(-100000009100, -100000009000))
+
+            async def synthetic_search(*args, can_continue, **kwargs):
+                await parser_gate.wait()
+                if not await can_continue():
+                    raise GroupSearchInterrupted
+                return [snapshot(next(found), f"Синтетична група {kwargs.get('query')}", True)]
+
+            fixture.enterContext(patch("group_discovery_service.discover_public_groups", side_effect=synthetic_search))
         if parser_copy:
             from backup_sqlite import copy_database
             from unittest.mock import patch
@@ -2550,6 +2689,20 @@ async def run(dist, fixture):
                             await check_locale(page, base + "/index.html")
                             if "--working" in sys.argv:
                                 await check_locale(page, "http://127.0.0.1:5173/")
+                        elif parser_cycle:
+                            cycle = await exercise_parser_cycle(page, base, parser_gate)
+                            stop_server(server)
+                            await task
+                            await fixture.engine.dispose()
+                            server = uvicorn.Server(uvicorn.Config(main.app, host="127.0.0.1", port=18783, log_level="warning"))
+                            task = asyncio.create_task(server.serve())
+                            while not server.started and not task.done():
+                                await asyncio.sleep(.1)
+                            if not server.started:
+                                await task
+                                raise RuntimeError("Isolated API unavailable after restart")
+                            await exercise_parser_after_restart(page, base, *cycle)
+                            fixture.sender.assert_not_awaited()
                         elif group_search:
                             from test_group_discovery import snapshot
                             mock_search = fixture.enterContext(patch("group_discovery_service.discover_public_groups", new_callable=AsyncMock))
@@ -2610,6 +2763,7 @@ async def run(dist, fixture):
                             await asyncio.gather(page.reader, return_exceptions=True)
         finally:
             release_search.set()
+            parser_gate.set()
             if chrome is not None and chrome.poll() is None:
                 chrome.terminate()
                 await asyncio.to_thread(chrome.wait)

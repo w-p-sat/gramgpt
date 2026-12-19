@@ -1025,16 +1025,20 @@ def router(path=WEB_DB, sessions=None, *, dispatch_ready=None):
                 await asyncio.to_thread(configure, options, path)
             except ValueError as error:
                 raise HTTPException(409, str(error)) from error
-            if sessions and options.get("preset_id"):
-                assignments = {"native": options.get("native_accounts"), "verification": verification_accounts(options),
-                               "bot": bot_accounts(options)}
-                async with sessions() as db:
-                    await db.execute(update(GroupSearchPreset).where(
-                        GroupSearchPreset.id == options["preset_id"],
-                    ).values(options=func.json_set(GroupSearchPreset.options, "$.account_assignments",
-                                                  func.json(json.dumps(assignments)))))
-                    await db.commit()
+            await store_assignments(options)
         return {"queries": len(queries(options))}
+
+    async def store_assignments(options):
+        if not (sessions and options.get("preset_id")):
+            return
+        assignments = {"native": options.get("native_accounts"), "verification": verification_accounts(options),
+                       "bot": bot_accounts(options)}
+        async with sessions() as db:
+            await db.execute(update(GroupSearchPreset).where(
+                GroupSearchPreset.id == options["preset_id"],
+            ).values(options=func.json_set(GroupSearchPreset.options, "$.account_assignments",
+                                          func.json(json.dumps(assignments)))))
+            await db.commit()
 
     @api.post("/preset/{preset_id}")
     async def choose_preset(preset_id: int):
@@ -1054,10 +1058,16 @@ def router(path=WEB_DB, sessions=None, *, dispatch_ready=None):
                     raise HTTPException(404, "Пресет не знайдено")
             current = (await asyncio.to_thread(status, path))["options"]
             next_options = preset_options(current, preset)
+            keys = ("verification_accounts", "verification_account", "native_accounts", "bot_account", "bot_accounts")
+            # The accounts in use are saved for this preset at once, so a refresh or restart keeps them.
+            next_options["preset_account_pools"] = {**current.get("preset_account_pools", {}),
+                                                    str(preset_id): {key: next_options.get(key) for key in keys}}
+            next_options.setdefault("account_defaults", {key: current.get(key) for key in keys})
             try:
                 await asyncio.to_thread(configure, next_options, path, selection=True)
             except ValueError as error:
                 raise HTTPException(409, str(error)) from error
+            await store_assignments(next_options)
         return {"queries": len(queries(next_options))}
 
     @api.put("/engine/{provider}")

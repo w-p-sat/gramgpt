@@ -212,6 +212,8 @@ export default function GroupSearchPage({ apiUrl }) {
   const [filters, setFilters] = useState(() => ({ ...defaults, ...editorDraft.filters }))
   const [revision, setRevision] = useState(0)
   const [message, setMessage] = useState(null)
+  // Відгук кнопок блоку «Керування пошуком» показується поруч із ними.
+  const [controlMessage, setControlMessage] = useState(null)
   const [busy, setBusy] = useState(false)
   const [view, setView] = useState('open')
   const [search, setSearch] = useState('')
@@ -362,6 +364,15 @@ export default function GroupSearchPage({ apiUrl }) {
   }
   function send(path, data = {}, method = 'POST') {
     return request(root + '/' + path, json(method, data))
+  }
+  async function launchPreset() {
+    const result = await send(`presets/${activePreset}/run?coordinated=true&continuous=true`)
+    if (result?.waiting_reason === 'no_new_queries') {
+      throw new Error('Пошук не запущено: для активного пресету не залишилося нових пошукових фраз — усі допустимі фрази вже виконано '
+        + `(повторів пропущено: ${result.skipped_queries ?? 0}, відсіяно фільтрами пресету: ${result.filtered_queries ?? 0}). `
+        + 'Додайте ключові слова чи категорії в пресет або застосуйте інший пресет.')
+    }
+    return result?.id ? `Пошук запущено: запуск №${result.id}, акаунт №${result.account_id}.` : 'Пошук запущено.'
   }
   function botPayload(saved) {
     return {
@@ -830,22 +841,22 @@ export default function GroupSearchPage({ apiUrl }) {
         <ActionButton type="button" className="group-search-primary" disabled={busy || active || (!activePreset && (!canStart || !queryList.length || !filters.kinds.length))}
           disabledReason={why([[busy, 'Недоступно: виконується інша операція, зачекайте.'], [active, 'Недоступно: пошук уже виконується.'], [!activePreset && !queryList.length, 'Недоступно: додайте пошукові запити.'], [!activePreset && !filters.kinds.length, 'Недоступно: виберіть типи груп.'], [!activePreset && !canStart, 'Недоступно: немає вибраних підключених акаунтів.']])}
           onClick={() => perform(async () => {
-            if (activePreset) await send(`presets/${activePreset}/run?coordinated=true&continuous=true`)
-            else await send('runs', options())
-            return 'Запит на пошук збережено.'
-          })}>{activePreset ? 'Запустити пошук Telegram' : 'Почати пошук'}</ActionButton>
+            if (activePreset) return launchPreset()
+            const result = await send('runs', options())
+            return `Пошук запущено: запуск №${result.id}, акаунт №${result.account_id}.`
+          }, setControlMessage)}>{activePreset ? 'Запустити пошук Telegram' : 'Почати пошук'}</ActionButton>
         {[['pause', 'Пауза', running], ['resume', 'Відновити', progress?.batches.some(batch => batch.status === 'paused') || searchStatus === 'paused'],
           ['stop', 'Зупинити', active], ['repeat', 'Повторити пошук', !active && (progress || run)]].map(([action, label, enabled]) =>
           <ActionButton key={action} type="button" disabled={busy || !enabled || run?.candidate_verification}
           disabledReason={why([[busy, 'Недоступно: виконується інша операція, зачекайте.'], [run?.candidate_verification, 'Недоступно: триває перевірка кандидатів.'], [!enabled, {pause: 'Недоступно: пошук зараз не виконується.', resume: 'Недоступно: пошук не призупинено.', stop: 'Недоступно: пошук не виконується.', repeat: 'Недоступно: пошук виконується або ще не запускався.'}[action]]])} onClick={() => perform(async () => {
             if (!activePreset) await send(`runs/${run.id}/${action}`)
-            else if (action === 'repeat') await send(`presets/${activePreset}/run?coordinated=true&continuous=true`)
+            else if (action === 'repeat') return launchPreset()
             else await Promise.all(progress.batches.filter(batch =>
               (action === 'pause' && batch.status === 'running') || (action === 'resume' && batch.status === 'paused') ||
               (action === 'stop' && ['running', 'paused'].includes(batch.status)))
               .map(batch => send(`runs/${batch.id}/${action}`)))
-            return 'Стан пошуку оновлено.'
-          })}>{label}</ActionButton>)}
+            return {pause: 'Пошук призупинено.', resume: 'Пошук відновлено.', stop: 'Пошук зупинено.', repeat: 'Пошук запущено повторно.'}[action]
+          }, setControlMessage)}>{label}</ActionButton>)}
         <ActionButton type="button" disabled={busy || active || !selected || !canStart}
           disabledReason={why([[busy, 'Недоступно: виконується інша операція, зачекайте.'], [active, 'Пошук виконується: зупиніть його, щоб змінювати базу.'], [!selected, 'Виберіть групи для перевірки.'],
             [!canStart, 'Виберіть підключений і ввімкнений акаунт перевірки.']])}
@@ -858,6 +869,7 @@ export default function GroupSearchPage({ apiUrl }) {
           })
         }}>Аварійна зупинка</ActionButton>
       </div>
+      {controlMessage?.text && <p role={controlMessage.error ? 'alert' : 'status'}>{controlMessage.text}</p>}
       {[accounts, coordinator, latest, summary, groups, events, presets, history, detail].map((result, index) =>
         result.error && <p key={index} role="alert">{result.error}</p>)}
       {progress && activePreset && <>
