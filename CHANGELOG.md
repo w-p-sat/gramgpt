@@ -1,5 +1,9 @@
 # Журнал змін GramGPT
 
+## «Парсер груп»: акцентний колір Tiffany Blue · 20 грудня 2026 року
+
+- Жовті акценти замінено на `#81D8D0`; темний фон без змін. Змінено лише `frontend/src/groupSearch.css`.
+
 ## «Парсер груп»: стабілізація та шість вкладок · 20 грудня 2026 року
 
 - **Точка відновлення:** тег `backup/before-parser-redesign`, копії баз через Backup API у `data/backups/before-parser-redesign-20261220`.
