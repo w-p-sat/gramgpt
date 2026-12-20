@@ -74,7 +74,7 @@ MESSAGES = {
     "window": "Перевірте робочі години, дні та часовий пояс.",
     "too_long": "Розклад триває понад 14 днів — зменште паузи або кількість отримувачів.",
     "senders_unavailable": "Деякі відправники вимкнені, не підключені або мають антиспам-обмеження.",
-    "unverified": "Деякі отримувачі не є підключеними акаунтами GramGPT і не мають підтвердження власності.",
+    "unverified": "Жоден отримувач не є підключеним акаунтом GramGPT і не має підтвердження власності.",
     "simulation_disabled": "Симуляція доступна лише в автоматичних тестах.",
     "mode_missing": "Запит не вказує режим виконання. Завдання не створено: режим ніколи не підставляється мовчки.",
     "contract_mismatch": "Інтерфейс і сервер GramGPT різних версій. Перезапустіть GramGPT (scripts/stop.ps1, потім scripts/start.ps1) і повторіть запуск.",
@@ -93,6 +93,7 @@ REASONS = {
     "дію не повторено", "account_missing": "Акаунт не знайдено", "disabled": "Акаунт вимкнено",
     "disconnected": "Акаунт не підключено", "emergency_stop": "Діє аварійна зупинка",
     "account_restricted": "Діє обмеження Telegram", "account_busy": "Акаунт зайнятий іншим завданням",
+    "unverified": "Немає підтвердження власності отримувача: username пропущено",
 }
 
 
@@ -321,12 +322,15 @@ async def evaluate(db, config: TaskConfig, now, adapter=None):
             errors.append("senders_unavailable")
         if busy:
             errors.append("conflict")
-        if unverified:
+        if unverified and len(unverified) == len(parsed["usernames"]):
+            # Непідтверджені отримувачі пропускаються із записом у журналі; запуск блокується, лише якщо
+            # підтверджених немає зовсім. Дії з непідтвердженими username не виконуються ніколи.
             errors.append("unverified")
         if adapter is not None and not adapter.ttl_supported():
             errors.append("ttl_unsupported")
     preview = None
-    recipients = parsed["usernames"][:MAX_RECIPIENTS]
+    skipped = set(unverified) if real else set()
+    recipients = [name for name in parsed["usernames"][:MAX_RECIPIENTS] if name not in skipped]
     if window and senders and recipients and action_gap:
         start = parse_instant(config.start_at.isoformat()) if config.start_at else now
         plan = build_plan(senders, recipients, start=max(start, now), start_gap=start_gap, action_gap=action_gap,
@@ -656,7 +660,8 @@ class PrimingScheduler:
             sender_side = await self.adapter.read_sender_state(sender.phone, record.username, record.telegram_user_id)
         except self.adapter.PeerUnavailable as error:
             # peer_mismatch: username тепер належить іншому користувачу — підтвердження не переноситься.
-            await self.save(job_id, item_id, "failed", error.reason)
+            # Неіснуючий username пропускається з причиною, решта завдання триває.
+            await self.save(job_id, item_id, "skipped" if error.reason == "peer_not_found" else "failed", error.reason)
             return
         before = await self.adapter.observe_pair(recipient_phone, sender_uid) if recipient_phone else None
         pre = {"recipient_username": record.username, "recipient_user_id": record.telegram_user_id,
@@ -1224,6 +1229,8 @@ def priming_batch_router(get_db, runner, adapter=None, bot=None, clock=None, all
                 db.add(PrimingTaskAccount(job_id=job.id, account_id=account_id, position=position))
             await note(db, job.id, "started", level="info", mode=config.mode, items=len(items),
                        senders=len(result["senders"]))
+            for name in (result["unverified"] if real else []):
+                await note(db, job.id, "recipient_skipped", recipient=name, level="warning", category="unverified")
             await db.commit()
             scheduler.spawn(job.id)
         return await task_view(db, scheduler, job)

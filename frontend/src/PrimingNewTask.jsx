@@ -205,7 +205,7 @@ function RecipientsCard({ request, config, update, parsed, plan, accounts, onSyn
     </div>}
     {unverified.length > 0 && <div id="pr-unverified" className="pr-unverified" role="alert">
       <p><strong>Не підтверджено ({unverified.length}):</strong> {unverified.slice(0, 20).map(name => `@${name}`).join(', ')}{unverified.length > 20 ? '…' : ''}</p>
-      <p className="ops-help">Ці username не належать підключеним акаунтам GramGPT і не мають підтвердження власності, тому дії з ними не виконуються.
+      <p className="ops-help">Ці username не належать підключеним акаунтам GramGPT і не мають підтвердження власності, тому дії з ними не виконуються: під час запуску їх буде пропущено із записом у журналі.
         {noUsername > 0 && ` У ${noUsername} підключених акаунтів ще не завантажено username — оновіть дані профілів.`}
         {' '}Підтвердження сторонніх отримувачів — у «Налаштуваннях».</p>
       <div className="ops-row">
@@ -372,7 +372,8 @@ export default function PrimingNewTask({ request, info, config, update, onStarte
     try {
       const task = await request('priming/tasks', 'POST', { config: body, request_key: pendingKey.current, contract: PRIMING_CONTRACT })
       pendingKey.current = null
-      onStarted(task)
+      // Погоджений список (без непідтверджених) лишається у формі для наступних запусків.
+      onStarted(task, withoutUsernames(config.recipients_text, plan?.unverified ?? []))
       return null
     } catch (failure) {
       pendingKey.current = null

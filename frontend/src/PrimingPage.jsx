@@ -162,16 +162,16 @@ export default function PrimingPage({ apiUrl }) {
     setServer({ state: null, savedAt: null })
     local.clear(defaultConfig(next?.next_name))
   }
-  const started = async task => {
+  const started = async (task, approved = '') => {
     setTaskId(task.id)
     setResultsTask(task.id)
     setRevision(value => value + 1)
     const next = await loadInfo()
-    // Після запуску форма отримує новий номер, а список отримувачів очищується від випадкового повтору.
+    // Після запуску форма отримує новий номер; погоджений список отримувачів зберігається для наступних запусків.
     savedConfig.current = null
     setDraftId(null)
     setServer({ state: null, savedAt: null })
-    setConfig(previous => ({ ...cleanConfig(previous), name: next?.next_name ?? previous.name, recipients_text: '' }))
+    setConfig(previous => ({ ...cleanConfig(previous), name: next?.next_name ?? previous.name, recipients_text: approved }))
     setTab('tasks')
   }
 

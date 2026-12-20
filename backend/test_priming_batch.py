@@ -79,6 +79,8 @@ class FakeTimers:
         self.calls.append(("read", phone, username))
         if phone in self.unauthorized:
             raise DialogSyncError("unauthorized")
+        if username in getattr(self, "missing", ()):
+            raise PeerUnavailable("peer_not_found")
         if self.owners.get(username) != uid:
             raise PeerUnavailable("peer_mismatch")
         return {"has_history": (phone, uid) in self.history, "last_message_id": None,
@@ -508,9 +510,20 @@ class RealTesting(PrimingCase):
         plan = (await self.client.post("/api/priming/plan", json=config(
             mode="real", recipients_text="@owner_one\n@stranger_x", action_gap={"minutes": 1}, concurrency=1))).json()
         self.assertEqual(plan["unverified"], ["stranger_x"])
-        refused = await self.start(mode="real", recipients_text="@owner_one\n@stranger_x",
-                                   action_gap={"minutes": 1}, concurrency=1)
-        self.assertEqual(refused.status_code, 403, "введений username не є доказом власності")
+        # Змішаний список: непідтверджений username пропускається із записом у журналі, решта запускається.
+        mixed = await self.start(mode="real", recipients_text="@owner_one\n@stranger_x",
+                                 action_gap={"minutes": 1}, concurrency=1)
+        self.assertEqual(mixed.status_code, 201)
+        await self.wait(mixed.json()["id"])
+        rows = (await self.results(mixed.json()["id"]))["rows"]
+        self.assertEqual([row["recipient"] for row in rows], ["owner_one"], "введений username не є доказом власності")
+        self.assertFalse([call for call in self.fake.calls if "stranger_x" in call])
+        log = (await self.client.get("/api/priming/events", params={
+            "task_id": mixed.json()["id"], "kind": "recipient_skipped"})).json()["rows"]
+        self.assertEqual([(row["recipient"], row["category"]) for row in log], [("stranger_x", "unverified")])
+        self.fake.calls.clear()
+        refused = await self.start(mode="real", recipients_text="@stranger_x", action_gap={"minutes": 1}, concurrency=1)
+        self.assertEqual(refused.status_code, 403, "без жодного підтвердженого отримувача завдання не створюється")
         legacy = await self.client.post("/api/priming/tasks", json={"config": config(
             mode="real", recipients_text="@owner_one", action_gap={"minutes": 1}, concurrency=1),
             "confirm": True, "acknowledge_service_records": True})
@@ -663,13 +676,25 @@ class OwnedRecipients(PrimingCase):
         plan = (await self.client.post("/api/priming/plan", json=config(
             mode="real", sender_ids=[1], recipients_text="@own_005\n@stranger_x", action_gap={"minutes": 1},
             concurrency=1))).json()
-        self.assertEqual((plan["unverified"], [row["code"] for row in plan["errors"]]), (["stranger_x"], ["unverified"]))
-        refused = await self.real_start(["own_005", "stranger_x"])
-        self.assertEqual(refused.status_code, 403)
-        self.assertEqual(refused.json()["detail"]["unverified"], ["stranger_x"])
-        self.assertEqual(self.fake.calls, [], "відмова до будь-яких звернень до Telegram")
+        self.assertEqual((plan["unverified"], plan["errors"]), (["stranger_x"], []))
+        started = await self.real_start(["own_005", "stranger_x"])
+        self.assertEqual(started.status_code, 201)
+        await self.wait(started.json()["id"])
+        rows = (await self.results(started.json()["id"]))["rows"]
+        self.assertEqual([row["recipient"] for row in rows], ["own_005"])
+        self.assertFalse([call for call in self.fake.calls if "stranger_x" in call], "без звернень до Telegram")
         async with self.sessions() as db:
-            self.assertEqual(await db.scalar(select(func.count()).select_from(PrimingRecipient)), 0)
+            self.assertEqual(await db.scalar(select(func.count()).select_from(PrimingRecipient).where(
+                PrimingRecipient.username == "stranger_x")), 0, "довільний username не стає підтвердженим")
+
+    async def test_missing_username_is_skipped_without_stopping_task(self):
+        self.fake.missing = {"own_005"}  # username зник у Telegram після підтвердження
+        started = await self.real_start(["own_005", "own_006"])
+        self.assertEqual(started.status_code, 201)
+        view = await self.wait(started.json()["id"])
+        rows = {row["recipient"]: (row["status"], row["reason"]) for row in (await self.results(view["id"]))["rows"]}
+        self.assertEqual(rows["own_005"], ("skipped", "peer_not_found"))
+        self.assertEqual(rows["own_006"][0], "done", "решта завдання виконується")
 
     async def test_stale_username_is_not_trusted(self):
         self.fake.usernames["380000000007"] = "renamed_007"  # у Telegram username акаунта вже інший

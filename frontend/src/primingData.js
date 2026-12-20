@@ -185,7 +185,7 @@ export const eventText = {
   account_resumed: 'Акаунт продовжено', account_stopped: 'Акаунт зупинено', account_blocked: 'Акаунт недоступний',
   flood_wait: 'Обмеження Telegram', paused: 'Завдання призупинено', resumed: 'Завдання продовжено',
   stop_requested: 'Запит на зупинку', cancelled: 'Завдання зупинено', finished: 'Завдання завершено',
-  interrupted: 'Перервано перезапуском', reconciled: 'Звірка таймера',
+  interrupted: 'Перервано перезапуском', reconciled: 'Звірка таймера', recipient_skipped: 'Отримувача пропущено',
 }
 export const levelText = { success: 'Успіх', warning: 'Попередження', error: 'Помилка', info: 'Інформація', muted: 'Службове' }
 export const modeText = { simulation: 'Симуляція', real: 'Перевірка власних акаунтів' }
