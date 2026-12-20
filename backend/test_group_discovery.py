@@ -29,7 +29,7 @@ import test_classification_queue_api as fixtures
 from group_discovery_telegram import GroupSearchInterrupted, channel_snapshot, discover_public_groups
 from database import enable_foreign_keys
 from group_discovery_models import DiscoveredGroup, GroupSearchPreset, GroupSearchRun
-from group_discovery_api import group_discovery_router
+from group_discovery_api import group_discovery_router, target_rows
 from group_discovery_service import GroupDiscovery, normalized, now
 from parser_catalog import import_rows, source_details
 from parser_source_api import control_verification, queue_checks
@@ -1006,7 +1006,15 @@ class GroupDiscoveryTests(unittest.IsolatedAsyncioTestCase):
                 await db.commit()
             base = f"{ROOT}/presets/{preset.id}/usernames"
             async with fixtures.AsyncClient(transport=fixtures.ASGITransport(app=app), base_url="http://test") as client:
-                listing = (await client.get(f"{ROOT}/presets/{preset.id}/catalog?view=manual_access")).json()
+                # Одночасні запити каталогу чекають на одну спільну побудову.
+                catalog = f"{ROOT}/presets/{preset.id}/catalog"
+                with patch("group_discovery_api.target_rows", wraps=target_rows) as built:
+                    listing, *_ = await asyncio.gather(
+                        client.get(catalog + "?view=manual_access"), client.get(catalog + "?view=confirmed&limit=1"),
+                        client.post(catalog + "/query", json={}), client.post(catalog + "/query", json={}))
+                self.assertEqual(built.call_count, 1)
+                listing = listing.json()
+                self.assertNotIn("description", listing["items"][0])
                 self.assertEqual((listing["counts"]["confirmed"], listing["counts"]["manual_access"]), (9999, 1))
                 self.assertEqual([item["username"] for item in listing["items"]], ["scope_1"])
                 empty = await client.post(base, json={"scope": "selected"})

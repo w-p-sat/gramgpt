@@ -9,7 +9,7 @@ export default function ParserOverview({ presets, activePreset, onApply, onEdit,
   busy, period, onPeriod, cards, processes, overall, onOpen, alerts, floods }) {
   return <>
     <div className="group-search-head">
-      <div className="group-search-row"><strong>Стан парсера</strong><StatusPill {...overall} />
+      <div className="group-search-row"><strong>Стан парсера</strong><StatusPill status={overall.status} tone={overall.tone} />
         {overall.reason && <span>{overall.reason}{overall.until && ` · до ${dateLabel(overall.until)}`}</span>}</div>
       <div className="group-search-row">
         <label className="group-search-inline">Активний пресет<select value={activePreset ?? 0} disabled={busy}
@@ -53,7 +53,7 @@ export default function ParserOverview({ presets, activePreset, onApply, onEdit,
       <div className="group-search-table"><table>
         <thead><tr><th>Процес</th><th>Стан</th><th>Прогрес</th><th>Причина очікування</th><th>Налаштування</th></tr></thead>
         <tbody>{processes.map(item => <tr key={item.key} data-process={item.key}>
-          <th scope="row">{item.name}</th><td><StatusPill {...item} /></td><td>{item.progress}</td>
+          <th scope="row">{item.name}</th><td><StatusPill status={item.status} tone={item.tone} /></td><td>{item.progress}</td>
           <td>{item.reason ?? '—'}{item.until && <small className="block">до {dateLabel(item.until)}</small>}</td>
           <td><ActionButton type="button" aria-label={`Налаштування: ${item.name}`} onClick={() => onOpen(item.key)}>Відкрити</ActionButton></td>
         </tr>)}</tbody>

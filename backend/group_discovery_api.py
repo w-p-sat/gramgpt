@@ -169,6 +169,7 @@ EXPORT_FIELDS = (
 INVENTORY_TTL = 60
 # Polling pages reuse a catalog this young even while search keeps changing the data.
 INVENTORY_MIN_AGE = 15
+INVENTORY_DETAILS = {"category", "description", "city", "city_names", "target_topics"}
 
 
 def group_discovery_router(get_db, web_path=None, *, get_settings=None):
@@ -221,20 +222,31 @@ def group_discovery_router(get_db, web_path=None, *, get_settings=None):
     # Pages poll it; a short-lived copy per preset settings serves them without rebuilding.
     inventory_cache = {}
     query_cache = {}
+    building = asyncio.Lock()
 
-    async def target_inventory(preset_id, db, view, q):
+    async def target_inventory(preset_id, db, view, q, exact=False):
+        """One build serves every view; simultaneous requests wait for it instead of repeating the same work.
+
+        Exports ask for exact data; the page itself may show a list up to INVENTORY_MIN_AGE old.
+        """
         preset = await lookup(db, GroupSearchPreset, preset_id)
-        key = (preset_id, view, q)
         settings = json.dumps(preset.options, sort_keys=True, ensure_ascii=False)
-        version = await inventory_version(db)
-        cached = inventory_cache.get(key)
-        if cached and fresh(cached, settings, version):
-            return list(cached[3]), dict(cached[4])
-        items, counts = await build_inventory(preset, db, view, q)
-        if len(inventory_cache) > 8:
-            inventory_cache.clear()
-        inventory_cache[key] = (asyncio.get_running_loop().time(), settings, version, items, counts)
-        return list(items), dict(counts)
+        async with building:
+            version = await inventory_version(db)
+            cached = inventory_cache.get(preset_id)
+            if not cached or not fresh(cached, settings, version) or exact and cached[2] != version:
+                items, counts = await build_inventory(preset, db)
+                if len(inventory_cache) > 8:
+                    inventory_cache.clear()
+                cached = inventory_cache[preset_id] = (asyncio.get_running_loop().time(), settings, version, items, counts)
+        items, counts = cached[3], dict(cached[4])
+        if view is None and not q:
+            return list(items), counts
+        wanted = {"target": TARGET_GROUPS, "unconfirmed": ("candidate", "review")}.get(view, (view,))
+        needle = normalized(q)
+        return [{key: value for key, value in item.items() if view is None or key not in INVENTORY_DETAILS}
+                for item in items if (view is None or item["category"] in wanted)
+                and needle in normalized(f"{item['username'] or ''} {item['title'] or ''} {item['description'] or ''}")], counts
 
     def fresh(cached, settings, version):
         """Same preset settings, and either unchanged data or rebuilt less than INVENTORY_MIN_AGE ago."""
@@ -255,7 +267,7 @@ def group_discovery_router(get_db, web_path=None, *, get_settings=None):
                     files.append(None)
         return (*groups, *runs, *files)
 
-    async def build_inventory(preset, db, view, q):
+    async def build_inventory(preset, db):
         target = TargetCriteria.model_validate(preset.options.get("target") or {"keywords": preset.options["queries"]})
         filters, account = preset.options.get("filters", {}), preset.options.get("account_id")
         saved = await db.scalars(select(DiscoveredGroup).where(DiscoveredGroup.username.is_not(None))
@@ -299,27 +311,21 @@ def group_discovery_router(get_db, web_path=None, *, get_settings=None):
             else:
                 category, reason = item["audit_category"], item["audit_reason"]
             counts[category] += 1
-            matches_view = view is None or category in {
-                "target": TARGET_GROUPS, "unconfirmed": ("candidate", "review"),
-            }.get(view, (view,))
-            if matches_view and normalized(q) in normalized(f"{item.get('username') or ''} {item.get('title') or ''} {item.get('description') or ''}"):
-                entry = {"key": ":".join(map(str, identity)), "username": item.get("username"),
-                              "title": item.get("title"), "members": item.get("members"),
-                              "kind": item.get("kind"), "reason": reason, "checked_at": item.get("checked_at"),
-                              "first_seen_at": item.get("first_seen_at"), "language": item.get("language"),
-                              "country": group_country(item, target.countries), "topic": item.get("topic"),
-                              "public_access": item.get("public_access"), "is_member": item.get("is_member"),
-                              "history_readable": item.get("history_readable"),
-                              "join_to_send": item.get("join_to_send"), "join_request": item.get("join_request"),
-                              "verification_source": "telegram" if group else item.get("web_source"),
-                              "verification_url": None if group else item.get("web_source_url"),
-                              "sources": sorted({origin["source"] for origin in item.get("origins", []) if origin.get("source")}
-                                                | sources.get(username, set())),
-                              "text": (item.get("rights") or {}).get("text"), "publication": bool(group and group.id in allowed)}
-                if view is None:
-                    entry.update(category=category, description=item.get("description"), city=item.get("city"),
-                                 city_names=target.cities, target_topics=target.categories)
-                items.append(entry)
+            items.append({"key": ":".join(map(str, identity)), "username": item.get("username"),
+                          "title": item.get("title"), "members": item.get("members"),
+                          "kind": item.get("kind"), "reason": reason, "checked_at": item.get("checked_at"),
+                          "first_seen_at": item.get("first_seen_at"), "language": item.get("language"),
+                          "country": group_country(item, target.countries), "topic": item.get("topic"),
+                          "public_access": item.get("public_access"), "is_member": item.get("is_member"),
+                          "history_readable": item.get("history_readable"),
+                          "join_to_send": item.get("join_to_send"), "join_request": item.get("join_request"),
+                          "verification_source": "telegram" if group else item.get("web_source"),
+                          "verification_url": None if group else item.get("web_source_url"),
+                          "sources": sorted({origin["source"] for origin in item.get("origins", []) if origin.get("source")}
+                                            | sources.get(username, set())),
+                          "text": (item.get("rights") or {}).get("text"), "publication": bool(group and group.id in allowed),
+                          "category": category, "description": item.get("description"), "city": item.get("city"),
+                          "city_names": target.cities, "target_topics": target.categories})
         return items, counts
 
     register_inventory(target_inventory)
@@ -371,7 +377,7 @@ def group_discovery_router(get_db, web_path=None, *, get_settings=None):
 
     @router.post("/presets/{preset_id}/catalog/export/{format}")
     async def export_target_catalog(preset_id: int, format: Literal["txt", "csv"], data: CatalogExport, db: DB):
-        inventory, _ = await target_inventory(preset_id, db, None, "")
+        inventory, _ = await target_inventory(preset_id, db, None, "", exact=True)
         await db.rollback()
         items, _, _ = await asyncio.to_thread(filter_catalog, inventory, data)
         if not items:
@@ -421,7 +427,7 @@ def group_discovery_router(get_db, web_path=None, *, get_settings=None):
         rows = []
         view = "unconfirmed" if data.scope == "unconfirmed" else "target"
         for identifier in preset_ids:
-            inventory, _ = await target_inventory(identifier, db, view, data.q if data.scope == "filter" else "")
+            inventory, _ = await target_inventory(identifier, db, view, data.q if data.scope == "filter" else "", exact=True)
             rows.extend(item for item in inventory if
                         (data.scope != "selected" or item["key"] in selected) and
                         (timeframe is None or item["first_seen_at"] and

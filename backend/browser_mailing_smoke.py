@@ -1279,6 +1279,9 @@ async def exercise_target_presets(page, base, fixture, web, catalog, downloads, 
     await page.wait("fetch('/api/group-search/web/settings').then(r=>r.json()).then(x=>x.state==='stopped')")
     active = (await page.request("group-search/web/settings"))["options"]["preset_id"]
     classified = {}
+    # Під час безперервних змін список каталогу може відставати до 15 секунд (INVENTORY_MIN_AGE).
+    await page.wait(f"fetch('/api/group-search/presets/{active}/catalog?view=review').then(r=>r.json())"
+                    ".then(x=>x.items.some(item=>item.username==='sky_store'))")
     for view in ("candidate", "review", "irrelevant", "rejected"):
         page_data = await page.request(f"group-search/presets/{active}/catalog?view={view}")
         classified.update({item["username"]: (view, item["reason"]) for item in page_data["items"]})
