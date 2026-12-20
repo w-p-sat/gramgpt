@@ -167,7 +167,7 @@ function RecipientsCard({ request, config, update, parsed, plan, accounts, onSyn
   return <Card title="Отримувачі" subtitle="Username по одному в рядку. Власні підключені акаунти GramGPT розпізнаються автоматично."
     actions={<span className="pr-counter" data-over={parsed.unique > MAX_RECIPIENTS || undefined} aria-label="Унікальних отримувачів">{parsed.unique} / {MAX_RECIPIENTS}</span>}>
     <textarea className="ops-textarea pr-recipients" aria-label="Отримувачі" spellCheck={false} placeholder={PLACEHOLDER}
-      value={text} maxLength={MAX_TEXT} aria-invalid={parsed.invalid > 0 || parsed.overLimit || unverified.length > 0 || undefined}
+      value={text} maxLength={MAX_TEXT} aria-invalid={parsed.invalid > 0 || parsed.overLimit || undefined}
       aria-describedby={unverified.length ? 'pr-unverified' : undefined}
       onChange={event => update({ recipients_text: event.target.value })} />
     <div className="ops-row">
@@ -195,7 +195,7 @@ function RecipientsCard({ request, config, update, parsed, plan, accounts, onSyn
       <Stat label="Некоректних" value={parsed.invalid} tone={parsed.invalid ? 'danger' : undefined} />
       <Stat label="Власні акаунти" value={plan ? plan.own_accounts ?? 0 : '—'} tone="info" />
       <Stat label="Підтверджені" value={plan ? plan.verified : '—'} tone="info" />
-      <Stat label="Не підтверджені" value={plan ? unverified.length : '—'} tone={unverified.length ? 'danger' : undefined} />
+      <Stat label="Не підтверджені" value={plan ? unverified.length : '—'} tone={unverified.length ? 'warn' : undefined} />
     </div>
     {parsed.overLimit && <div className="ops-alert" data-tone="danger">Не більше {MAX_RECIPIENTS} унікальних отримувачів: зараз {parsed.unique}.</div>}
     {invalid.length > 0 && <div className="ops-field">
@@ -203,16 +203,14 @@ function RecipientsCard({ request, config, update, parsed, plan, accounts, onSyn
       <ul className="pr-invalid">{invalid.slice(0, 50).map(item => <li key={item.number}>
         <span>Рядок {item.number}:</span><code>{item.line.slice(0, 60)}</code><span>— {RECIPIENT_ERRORS[item.error]}</span></li>)}</ul>
     </div>}
-    {unverified.length > 0 && <div id="pr-unverified" className="pr-unverified" role="alert">
-      <p><strong>Не підтверджено ({unverified.length}):</strong> {unverified.slice(0, 20).map(name => `@${name}`).join(', ')}{unverified.length > 20 ? '…' : ''}</p>
-      <p className="ops-help">Ці username не належать підключеним акаунтам GramGPT і не мають підтвердження власності, тому дії з ними не виконуються: під час запуску їх буде пропущено із записом у журналі.
-        {noUsername > 0 && ` У ${noUsername} підключених акаунтів ще не завантажено username — оновіть дані профілів.`}
-        {' '}Підтвердження сторонніх отримувачів — у «Налаштуваннях».</p>
-      <div className="ops-row">
-        <button type="button" className="ops-btn ops-btn-small" onClick={() => update({ recipients_text: withoutUsernames(text, unverified) })}>
-          Прибрати непідтверджені ({unverified.length})</button>
-        {noUsername > 0 && <ProfileSync request={request} small onDone={onSynced} />}
-      </div>
+    {/* Компактний інформаційний рядок: отримувачі без зафіксованої згоди пропускаються під час запуску. */}
+    {unverified.length > 0 && <div id="pr-unverified" className="pr-unverified" role="status"
+      title={unverified.slice(0, 50).map(name => `@${name}`).join(', ')}>
+      <span className="ops-help">Без зафіксованої згоди: {unverified.length} — буде пропущено, запис у журналі.
+        {noUsername > 0 && ` Username ${noUsername} акаунтів не завантажено.`}</span>
+      <button type="button" className="ops-btn ops-btn-small ops-btn-ghost" onClick={() => update({ recipients_text: withoutUsernames(text, unverified) })}>
+        Прибрати ({unverified.length})</button>
+      {noUsername > 0 && <ProfileSync request={request} small onDone={onSynced} />}
     </div>}
   </Card>
 }

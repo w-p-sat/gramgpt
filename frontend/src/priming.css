@@ -163,8 +163,7 @@
 .pr-more { border: 1px solid var(--ops-border); border-radius: 12px; padding: 10px 14px; background: var(--ops-input); }
 .pr-more > summary { cursor: pointer; color: var(--ops-muted); font-size: 13px; }
 .pr-more[open] > summary { margin-bottom: 10px; }
-.pr-unverified { display: grid; gap: 8px; padding: 12px 14px; border: 1px solid #ff6b6b66; border-radius: 12px; background: #2a1215; }
-.pr-unverified > p:first-child { color: var(--ops-danger); }
+.pr-unverified { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 10px; font-size: 13px; }
 .pr-note { display: grid; gap: 8px; padding: 10px 14px; border: 1px solid var(--ops-border); border-radius: 12px; background: var(--ops-panel-2); }
 .pr-sync { display: flex; align-items: center; gap: 8px 14px; flex-wrap: wrap; }
 .pr .pr-launch { background: #3fd46b; border-color: #3fd46b; color: #03140a; min-width: 240px; min-height: 50px; font-size: 16px; letter-spacing: .01em; }
