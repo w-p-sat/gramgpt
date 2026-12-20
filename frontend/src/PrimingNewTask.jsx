@@ -150,6 +150,40 @@ function SenderCard({ request, config, update, names, onSynced }) {
 
 // ---------------------------------------------------------------- отримувачі
 
+const CONSENT_RESULTS = { verified: 'підтверджено', username_mismatch: 'username не збігається', expired: 'посилання прострочене' }
+
+/** Пакетні посилання згоди: отримувач один раз підтверджує у боті, згода зберігається для наступних запусків. */
+function ConsentLinks({ request, names, onChecked }) {
+  const [result, setResult] = useState(null)
+  const [status, setStatus] = useState('')
+  const text = (result?.links ?? []).map(row => `@${row.username} — ${row.link}`).join('\n')
+  return <>
+    <ActionButton type="button" className="ops-btn ops-btn-small" onClick={async () => {
+      try { setResult(await request('priming/batch/recipients/tokens/batch', 'POST', { usernames: names })); setStatus(''); return null }
+      catch (failure) { return failedAction(failure) }
+    }}>Посилання згоди ({names.length})</ActionButton>
+    {result && <div className="pr-note" style={{ flexBasis: '100%' }}>
+      <span className="ops-help">Створено посилань: {result.links.length}{result.skipped.length ? ` · пропущено: ${result.skipped.length}` : ''}.
+        {' '}Надішліть кожному отримувачу його посилання; вони одноразові й діють до {smartTime(result.expires_at)}.</span>
+      {result.links.length > 0 && <textarea className="ops-input" aria-label="Посилання згоди" readOnly rows={Math.min(6, result.links.length)} value={text} />}
+      <div className="ops-row">
+        {result.links.length > 0 && <button type="button" className="ops-btn ops-btn-small ops-btn-ghost"
+          onClick={() => navigator.clipboard?.writeText(text).then(() => setStatus('Скопійовано.'), () => setStatus('Не вдалося скопіювати.'))}>Копіювати всі</button>}
+        <ActionButton type="button" className="ops-btn ops-btn-small" onClick={async () => {
+          try {
+            const checked = await request('priming/batch/recipients/tokens/check', 'POST')
+            setStatus(checked.results.length ? checked.results.map(row => `@${row.username}: ${CONSENT_RESULTS[row.result] ?? row.result}`).join('; ')
+              : 'Нових підтверджень немає.')
+            onChecked?.()
+            return null
+          } catch (failure) { return failedAction(failure) }
+        }}>Перевірити підтвердження</ActionButton>
+        {status && <span className="ops-help" role="status">{status}</span>}
+      </div>
+    </div>}
+  </>
+}
+
 /** Прибрати рядки з указаними username (інші рядки, зокрема некоректні, лишаються для виправлення). */
 function withoutUsernames(text, names) {
   const drop = new Set(names)
@@ -210,6 +244,7 @@ function RecipientsCard({ request, config, update, parsed, plan, accounts, onSyn
         {noUsername > 0 && ` Username ${noUsername} акаунтів не завантажено.`}</span>
       <button type="button" className="ops-btn ops-btn-small ops-btn-ghost" onClick={() => update({ recipients_text: withoutUsernames(text, unverified) })}>
         Прибрати ({unverified.length})</button>
+      <ConsentLinks request={request} names={unverified} onChecked={onSynced} />
       {noUsername > 0 && <ProfileSync request={request} small onDone={onSynced} />}
     </div>}
   </Card>

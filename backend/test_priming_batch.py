@@ -505,6 +505,28 @@ class RealTesting(PrimingCase):
         self.assertEqual(refused.status_code, 409)
         self.assertIn("PRIMING_VERIFY_BOT_TOKEN", refused.json()["detail"])
 
+    async def test_batch_consent_links_saved_for_next_runs(self):
+        await self.verify("owner_one")
+        made = await self.client.post("/api/priming/batch/recipients/tokens/batch", json={
+            "usernames": ["@owner_one", "@Owner_Two", "owner_two", "bad name"]})
+        self.assertEqual(made.status_code, 201)
+        body = made.json()
+        self.assertEqual([row["username"] for row in body["links"]], ["owner_two"], "дублікати й підтверджені — без посилань")
+        self.assertEqual(sorted(row["reason"] for row in body["skipped"]), ["invalid", "verified"])
+        token = body["links"][0]["link"].split("start=")[1]
+        self.bot.rows = [{"update_id": 1, "user_id": 778, "username": "owner_two", "is_bot": False,
+                          "text": f"/start {token}", "private": True}]
+        checked = (await self.client.post("/api/priming/batch/recipients/tokens/check")).json()
+        self.assertEqual([row["result"] for row in checked["results"]], ["verified"])
+        self.fake.owners["owner_two"] = 778
+        for _ in range(2):  # згода зберігається: повторні запуски без нового підтвердження
+            plan = (await self.client.post("/api/priming/plan", json=config(
+                mode="real", recipients_text="@owner_one\n@owner_two", action_gap={"minutes": 1}, concurrency=1))).json()
+            self.assertEqual((plan["unverified"], plan["verified"]), ([], 2))
+        self.bot.configured = False
+        refused = await self.client.post("/api/priming/batch/recipients/tokens/batch", json={"usernames": ["x_name1"]})
+        self.assertEqual(refused.status_code, 409)
+
     async def test_26_28_revoked_and_unauthorized_requests(self):
         await self.verify("owner_one", "owner_two")
         plan = (await self.client.post("/api/priming/plan", json=config(

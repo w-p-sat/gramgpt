@@ -213,6 +213,12 @@ class TokenInput(BaseModel):
     username: str = Field(min_length=1, max_length=100)
 
 
+class TokenBatchInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    usernames: list[Annotated[str, Field(min_length=1, max_length=100)]] = Field(min_length=1,
+                                                                                  max_length=MAX_RECIPIENTS)
+
+
 class ParseInput(BaseModel):
     model_config = ConfigDict(extra="forbid")
     text: str = Field("", max_length=200000)
@@ -1043,6 +1049,34 @@ def priming_batch_router(get_db, runner, adapter=None, bot=None, clock=None, all
         await db.commit()
         return {"username": username, "link": f"https://t.me/{settings['username']}?start={token}",
                 "expires_at": iso(now + TOKEN_TTL)}
+
+    @router.post("/batch/recipients/tokens/batch", status_code=201)
+    async def create_tokens(data: TokenBatchInput, db: DB):
+        """Разові посилання підтвердження для всього списку. Уже підтверджені й некоректні username
+        пропускаються; згоду фіксує лише сам отримувач через бота, і вона зберігається для наступних запусків."""
+        settings = bot.config()
+        if settings is None:
+            raise HTTPException(409, "Бот перевірки не налаштовано: задайте PRIMING_VERIFY_BOT_TOKEN і "
+                                     "PRIMING_VERIFY_BOT_USERNAME у середовищі запуску GramGPT")
+        names, skipped = [], []
+        for raw in data.usernames:
+            username, error = normalize_username(raw)
+            if error or not username:
+                skipped.append({"username": raw[:64], "reason": "invalid"})
+            elif username not in names:
+                names.append(username)
+        verified = await recipient_records(db, names)
+        now, links = utc_now(), []
+        for username in names:
+            if username in verified:
+                skipped.append({"username": username, "reason": "verified"})
+                continue
+            token = secrets.token_urlsafe(18)
+            db.add(PrimingVerificationToken(token_hash=hashlib.sha256(token.encode()).hexdigest(), username=username,
+                                            created_at=now, expires_at=now + TOKEN_TTL))
+            links.append({"username": username, "link": f"https://t.me/{settings['username']}?start={token}"})
+        await db.commit()
+        return {"links": links, "skipped": skipped, "expires_at": iso(now + TOKEN_TTL)}
 
     @router.post("/batch/recipients/tokens/check")
     async def check_tokens(db: DB):
