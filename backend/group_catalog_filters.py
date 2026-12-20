@@ -1,3 +1,4 @@
+import re
 from collections import Counter
 from datetime import date, datetime, timezone
 from typing import Annotated, Literal
@@ -29,6 +30,7 @@ class CatalogFilters(BaseModel):
     sources: Values = Field(default_factory=list)
     keywords: Values = Field(default_factory=list)
     stop_words: Values = Field(default_factory=list)
+    search: str = Field("", max_length=160)
     min_members: int | None = Field(None, ge=0)
     max_members: int | None = Field(None, ge=0)
     found_from: date | None = None
@@ -95,6 +97,12 @@ def tri_state(value):
     return "yes" if value is True else "no" if value is False else "unknown"
 
 
+def search_key(value):
+    """A group name, @username or t.me link as typed by the operator."""
+    value = " ".join((value or "").split()).casefold()
+    return re.sub(r"^(?:https?://)?(?:t|telegram)\.me/|^@", "", value).rstrip("/")
+
+
 def in_range(value, minimum, maximum):
     if minimum is None and maximum is None:
         return True
@@ -115,11 +123,14 @@ def filter_catalog(rows, query, *, facets=False):
     excluded = [word for word in filters.stop_words if terms(word)]
     selected = set(getattr(query, "selected", []))
     scope = getattr(query, "scope", "filtered")
+    needle = search_key(filters.search)
     visible = []
     counts = Counter()
     for row in rows:
         if row["category"] == "confirmed" and row["public_access"] is not True:
             row = {**row, "category": "review", "reason": "target_missing_evidence"}
+        if needle and not any(needle in (row.get(key) or "").casefold() for key in ("title", "username")):
+            continue
         description = " ".join(row.get(key) or "" for key in ("title", "description", "username"))
         text = terms(description)
         cities = catalog_cities(row, geographic_text(description),

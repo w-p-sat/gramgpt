@@ -19,7 +19,8 @@ from database import Base
 from models import AutomationControl, CoordinatorTask
 from parser_telegram_load import (
     BASE_ACCOUNT, BASE_GLOBAL, MAX_WAIT, QUIET_PERIOD, ParserCoolingDown, ParserRpcMinute, ParserRpcState,
-    ADMIT_BACKLOG, apply_cooldown, close_parser_clients, dispatch_ready, load_status, parser_client,
+    ADMIT_BACKLOG, apply_cooldown, close_parser_clients, dispatch_ready, load_status, note_success, parser_client,
+    seed_existing_cooldown,
     parser_load_scope, pooled_parser_client, remaining_penalty, reserve_rpc, session_call,
 )
 
@@ -152,6 +153,119 @@ class LoadTests(IsolatedDatabase):
                 self.assertFalse(other.connected)
         self.assertEqual(client.calls, 1)
         self.assertEqual(client._request_retries, 0)
+
+    async def flood(self, account, seconds, method="ResolveUsernameRequest"):
+        async with self.sessions() as db:
+            await apply_cooldown(db, account, self.clock.instant + timedelta(seconds=seconds), self.clock.instant, method)
+            await db.commit()
+
+    async def success(self, account, method="ResolveUsernameRequest", sent_after=3):
+        async with self.sessions() as db:
+            await note_success(db, account, method, self.clock.instant + timedelta(seconds=sent_after),
+                               self.clock.instant + timedelta(seconds=sent_after))
+            await db.commit()
+
+    async def scopes(self):
+        async with self.sessions() as db:
+            return {row["account_id"]: row["scope"] for row in (await load_status(db, self.clock.instant))["floods"]}
+
+    async def test_flood_is_individual_only_after_two_other_accounts_repeat_the_operation(self):
+        # 19.12: one account was limited for 21 h while two others completed the same request
+        # seconds later; the whole parser still waited 21 h.
+        await self.flood(10, 77_000)
+        deadline = START + timedelta(seconds=77_000)
+        self.assertEqual(await self.scopes(), {10: "unknown"})
+        await self.success(10)                                    # the restricted account is no evidence
+        await self.success(7, method="SearchRequest")             # neither is another operation
+        await self.success(7, sent_after=-1)                      # nor a request sent before the limit
+        await self.success(7)
+        await self.success(7)                                     # one account counts once
+        self.assertEqual((await self.state(0)).cooldown_until, deadline)
+        await self.success(8)
+        self.assertEqual(await self.scopes(), {10: "individual"})
+        self.assertLessEqual((await self.state(0)).cooldown_until, START + timedelta(seconds=3))
+        self.assertEqual((await self.state(0)).penalty, 1)        # the slower pace stays
+        self.clock.instant += timedelta(seconds=5)
+        with self.assertRaises(ParserCoolingDown) as caught:
+            await self.reserve(10)
+        self.assertEqual(caught.exception.until, deadline)
+        await self.reserve(7)
+
+    async def test_floods_of_two_accounts_are_shared_even_after_one_looked_individual(self):
+        # 08.12: six accounts were limited within 87 s.
+        await self.flood(9, 3_000)
+        await self.success(7)
+        await self.success(8)
+        self.assertEqual(await self.scopes(), {9: "individual"})
+        self.clock.instant += timedelta(seconds=20)
+        await self.flood(7, 600)
+        self.assertEqual(await self.scopes(), {9: "shared", 7: "shared"})
+        self.assertEqual((await self.state(0)).cooldown_until, START + timedelta(seconds=3_000))
+        await self.success(5)
+        await self.success(6)
+        self.assertEqual((await self.state(0)).cooldown_until, START + timedelta(seconds=3_000))
+
+    async def test_restart_keeps_recorded_scope_and_adds_no_penalty(self):
+        from models import CoordinatorRestriction
+        await self.flood(10, 7_200)
+        await self.success(7)
+        await self.success(8)
+        async with self.sessions() as db:
+            task = CoordinatorTask(task_type="group_search", status="pending", priority=50, targeted=False,
+                                   attempts=1, created_at=START)
+            db.add(task)
+            await db.flush()
+            db.add(CoordinatorRestriction(scope="account", subject_id=10, operation="all", reason="flood_wait",
+                                          retry_at=START + timedelta(seconds=7_201), task_id=task.id))
+            await db.commit()
+            before = (await db.get(ParserRpcState, 0)).cooldown_until
+            await seed_existing_cooldown(db, START + timedelta(minutes=5))
+            await db.commit()
+            state = await db.get(ParserRpcState, 0)
+        self.assertEqual((state.cooldown_until, state.penalty, state.last_flood_at), (before, 1, START))
+
+    async def test_guarded_client_reports_evidence_from_reserved_slots(self):
+        # Accounts 2 and 3 hold slots reserved before the restriction and send after it.
+        limited, parked, gate = asyncio.Event(), [], asyncio.Event()
+
+        async def sleep(seconds):
+            if seconds:
+                parked.append(seconds)
+                await gate.wait()
+
+        client = FakeClient(failures=[600])
+        original = client._call
+
+        async def restricted(*args, **kwargs):
+            await limited.wait()
+            return await original(*args, **kwargs)
+        client._call = restricted
+
+        async def until(condition):
+            for _ in range(500):
+                if condition():
+                    return
+                await real_sleep(0.01)
+            self.fail("condition not reached")
+
+        real_sleep = asyncio.sleep
+        with patch("parser_telegram_load.utc_now", self.clock), patch("parser_telegram_load.asyncio.sleep", sleep):
+            tasks = []
+            for account, target in ((1, client), (2, FakeClient()), (3, FakeClient())):
+                with parser_load_scope(self.sessions, account, "verification"):
+                    tasks.append(asyncio.create_task(parser_client(target)._call(None, FakeRequest())))
+                if account > 1:
+                    await until(lambda: len(parked) == account - 1)
+                else:
+                    await real_sleep(0.3)
+            limited.set()
+            with self.assertRaises(FloodWaitError):
+                await tasks[0]
+            self.assertEqual(await self.scopes(), {1: "unknown"})
+            self.clock.instant += timedelta(seconds=3)
+            gate.set()
+            self.assertEqual([await task for task in tasks[1:]], ["ok", "ok"])
+        self.assertEqual(await self.scopes(), {1: "individual"})
 
     async def test_adaptive_penalty_slows_rate_and_decays_after_quiet_period(self):
         async with self.sessions() as db:

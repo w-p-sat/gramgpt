@@ -6,7 +6,8 @@ from typing import Annotated, Literal
 from pydantic import BaseModel, Field
 from snowballstemmer import stemmer
 from parser_geography import (
-    ABROAD_MARKERS, EUROPE, abroad_markers, abroad_origins, country_key, destination_mentions, group_country,
+    ABROAD_MARKERS, EUROPE, abroad_evidence, abroad_markers, abroad_origins, abroad_required, country_key,
+    destination_mentions, group_country,
 )
 
 
@@ -162,6 +163,10 @@ def assess(row, target, filters, *, public=False, checked=False, account_id=None
         return "review", "target_missing_evidence"
     if geographic and not country:
         return "review", "target_country_unknown"
+    # In a preset about work abroad a general word such as "вахта" alone also finds domestic groups.
+    if not geographic and abroad_required(tuple(required)) and not abroad_evidence(
+            f"{row.get('title') or ''} {row.get('description') or ''} {username}", _abroad(tuple(required))[1]):
+        return "review", "target_abroad_unconfirmed"
     if languages and not language:
         return "review", "target_missing_evidence"
     if members is None and any(filters.get(key) is not None for key in ("min_members", "max_members")):
@@ -180,18 +185,21 @@ def assess(row, target, filters, *, public=False, checked=False, account_id=None
     if row.get("captcha_required") or needs_join or row.get("join_request"):
         return "manual_access", "target_access_required"
     required_rights = {"text", *target.rights} if target.verify_writing else {"text"}
-    rights_checks = [rights]
-    if target.verify_writing and target.account_rights:
-        rights_checks.append((row.get("account_rights") or {}) if account_id is not None
-                             and row.get("checked_account_id") == account_id else {})
-    if row.get("status") == "closed" or False in rights.values() or any(
-        values.get(right) is False for values in rights_checks for right in required_rights
-    ):
+    # Only the rights this preset needs decide: a group that forbids photos still accepts text.
+    if row.get("status") == "closed" or any(rights.get(right) is False for right in required_rights):
         return "manual_access", "target_rights"
+    own = {}
+    if target.verify_writing and target.account_rights:
+        own = (row.get("account_rights") or {}) if (
+            account_id is not None and row.get("checked_account_id") == account_id) else {}
+        if any(own.get(right) is False for right in required_rights):
+            return "manual_access", "target_account_rights"
     if row.get("public_access") is False or row.get("status") in {"review", "unavailable"} or any(
-        values.get(right) is not True for values in rights_checks for right in required_rights
-    ):
+            rights.get(right) is not True for right in required_rights):
         return "manual_access", "target_rights_unknown"
+    if target.verify_writing and target.account_rights and any(own.get(right) is not True for right in required_rights):
+        # Public permissions allow it; the account's own right is known only after joining.
+        return "manual_access", "target_account_rights_unknown"
     return "confirmed", "target_match"
 
 

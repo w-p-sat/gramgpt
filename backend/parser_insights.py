@@ -7,12 +7,15 @@ with their cause and the action needed.
 """
 import asyncio
 import logging
-from contextlib import asynccontextmanager
+import sqlite3
+from collections import Counter
+from contextlib import asynccontextmanager, closing
 from datetime import datetime, timedelta, timezone
-from typing import Annotated
+from pathlib import Path
+from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, Query
-from sqlalchemy import case, func, select, update
+from sqlalchemy import case, func, select, text, update
 from sqlalchemy.dialects.sqlite import insert
 
 from automation_control import automation_allowed
@@ -22,7 +25,7 @@ from group_discovery_models import (
 )
 from models import CoordinatorTask, CoordinatorTaskActivity
 from parser_native_plan import EXHAUST_TRIALS, EXPLORE_TRIALS, mode_for, preset_learned_terms, yield_model
-from parser_telegram_load import PARSER_TASKS, ParserRpcState, load_status
+from parser_telegram_load import PARSER_TASKS, ParserFlood, ParserRpcState, flood_list, load_status
 
 log = logging.getLogger(__name__)
 CHECK_INTERVAL = 180
@@ -31,6 +34,8 @@ STALL = timedelta(minutes=20)
 BOT_STALL = timedelta(minutes=30)
 HEAL_WINDOW = timedelta(hours=1)
 HEAL_LIMIT = {"coordinator": 3, "stale_tasks": 20}
+
+QUOTA_STATES = {"quota", "local_quota", "free_credit_required", "free_credit_exhausted"}
 
 _inventory = None
 _state = {"checked_at": None, "health": [], "synced": {}, "first_synced": {}, "heals": []}
@@ -181,13 +186,23 @@ async def diagnose(db, coordinator=None, autostart_allowed=None, *, heal=False, 
         results.append(check("automation_paused", "info", "manual", "Автоматичні операції вимкнено або призупинено",
                              "Увімкніть автоматичні операції, якщо пошук має працювати"))
     pause = await db.get(ParserRpcState, 0)
+    floods = await flood_list(db, naive)
     if pause and pause.cooldown_until and pause.cooldown_until > naive:
-        results.append(check("flood_wait", "info", "external", "Telegram тимчасово обмежив частоту запитів",
-                             "Відновлення автоматичне після завершення обмеження",
+        shared = any(row["scope"] == "shared" for row in floods)
+        results.append(check("flood_wait", "info", "external", "Спільна пауза парсера після обмеження Telegram: " + (
+                                 "обмежено кілька акаунтів поспіль" if shared else
+                                 "ще не підтверджено, що обмеження стосується лише одного акаунта"),
+                             "Відновлення автоматичне після завершення обмеження. Вебпошук і каталоги працюють",
                              until=pause.cooldown_until.isoformat() + "Z"))
         cooling = True
     else:
         cooling = False
+    for row in floods:
+        results.append(check("account_flood", "info", "external",
+                             f"Telegram обмежив акаунт «{row['account_name'] or row['account_id']}»"
+                             + (f", операція {row['method']}" if row["method"] else ""),
+                             "Акаунт продовжить роботу автоматично після завершення обмеження",
+                             until=row["until"], scope=row["scope"], account=row["account_id"]))
 
     if coordinator is not None and allowed and not coordinator.dispatch_running:
         wanted = autostart_allowed is None or await autostart_allowed()
@@ -266,6 +281,13 @@ async def diagnose(db, coordinator=None, autostart_allowed=None, *, heal=False, 
                              "Перспективні пошукові напрямки вичерпано. Пошук очікує нових даних",
                              "Пошук продовжиться автоматично, щойно з’являться нові слова або повторні перевірки шаблонів"))
 
+    owners = Counter((run.account_id, run.filters.get(AUTOMATIC_PRESET)) for run in running
+                     if not run.filters.get(WEB_VERIFICATION))
+    if duplicates := [owner for owner, amount in owners.items() if amount > 1]:
+        results.append(check("duplicate_runs", "warning", "technical",
+                             f"Акаунтів з кількома одночасними запусками пошуку: {len(duplicates)}",
+                             "Зупиніть зайвий запуск у розділі «Джерела»"))
+
     presets = {run.filters.get(AUTOMATIC_PRESET) for run in running if run.filters.get(AUTOMATIC_PRESET)}
     for preset_id in presets:
         preset = await db.get(GroupSearchPreset, preset_id)
@@ -301,6 +323,15 @@ async def diagnose(db, coordinator=None, autostart_allowed=None, *, heal=False, 
                 results.append(check("source_errors", "warning", "external",
                                      f"Джерело {engine['name']} систематично повертає помилки",
                                      "Джерело призупинено до наступної спроби", source=engine["id"],
+                                     until=engine["next_retry_at"]))
+            elif engine["enabled"] and engine["status"] == "auth_error":
+                results.append(check("source_auth", "error", "external",
+                                     f"Джерело {engine['name']} відхилило ключ доступу",
+                                     "Замініть ключ у налаштуваннях джерела", source=engine["id"]))
+            elif engine["enabled"] and engine["status"] in QUOTA_STATES:
+                results.append(check("source_quota", "info", "external",
+                                     f"Вичерпано квоту джерела {engine['name']}",
+                                     "Джерело продовжить роботу після оновлення квоти", source=engine["id"],
                                      until=engine["next_retry_at"]))
     await db.rollback()
     return results
@@ -347,7 +378,76 @@ async def parser_health_worker(sessions, coordinator=None, autostart_allowed=Non
         await asyncio.gather(task, return_exceptions=True)
 
 
-def insights_router(get_db, web_path=None, coordinator=None):
+EVENT_KINDS = {
+    "launch": ("started", "running", "paused", "stopped", "completed", "account_reassigned"),
+    "limit": ("rate_limit", "flood_wait", "slow_mode", "rate_limited", "service_limit", "bot_page_limit"),
+    "quota": ("quota", "local_quota", "bot_quota_exhausted", "bot_quota_refresh_required"),
+    "error": ("failed", "timeout", "unauthorized", "permanent", "error", "auth_error", "gateway_timeout", "network_error"),
+    "warning": ("account_unavailable", "account_deselected", "preset_changed", "queries_dropped", "interrupted",
+                "unavailable", "license_changed", "bot_keyword_skipped", "catalog_not_found"),
+}
+KIND_OF = {category: kind for kind, categories in EVENT_KINDS.items() for category in categories}
+JOURNAL_PAGE = 50
+JOURNAL_DEPTH = 2000
+
+
+def _local_journal(path, query, names, limit):
+    """Rows of one local SQLite journal; an absent database means no events yet."""
+    if path is None or not Path(path).exists():
+        return []
+    try:
+        with closing(sqlite3.connect(Path(path).resolve().as_uri() + "?mode=ro", uri=True, timeout=5)) as db:
+            return [dict(zip(names, row)) for row in db.execute(query, (limit,))]
+    except sqlite3.Error:
+        log.warning("Журнал %s тимчасово недоступний", Path(path).name)
+        return []
+
+
+def _filter(column, kind):
+    """SQL condition of one event kind; every unlisted category is ordinary work."""
+    if kind is None:
+        return "1=1"
+    values = KIND_OF if kind == "work" else EVENT_KINDS[kind]
+    return f"{column} {'NOT IN' if kind == 'work' else 'IN'} (" + ",".join(f"'{value}'" for value in values) + ")"
+
+
+async def read_journal(db, web_path, catalog_path, source=None, kind=None, offset=0):
+    """One chronological view over the existing histories; nothing is copied or deleted."""
+    limit = min(offset, JOURNAL_DEPTH) + JOURNAL_PAGE + 1
+    rows = []
+    origin = case((func.json_extract(GroupSearchRun.filters, "$." + SEARCH_BOT).is_not(None), "bot"),
+                  (func.json_extract(GroupSearchRun.filters, "$." + WEB_VERIFICATION).is_not(None), "verification"),
+                  else_="telegram")
+    if source in {None, "telegram", "bot", "verification"}:
+        query = select(GroupSearchEvent.id, GroupSearchEvent.run_id, GroupSearchEvent.position, GroupSearchEvent.category,
+                       GroupSearchEvent.at, GroupSearchRun.account_id, origin.label("source")).join(
+            GroupSearchRun, GroupSearchRun.id == GroupSearchEvent.run_id).where(text(_filter("category", kind)))
+        if source:
+            query = query.where(origin == source)
+        rows += [{"key": f"run:{row.id}", "at": row.at, "source": row.source, "category": row.category,
+                  "run_id": row.run_id, "account_id": row.account_id, "position": row.position}
+                 for row in (await db.execute(query.order_by(GroupSearchEvent.id.desc()).limit(limit))).all()]
+    if source in {None, "telegram"} and kind in {None, "limit"}:
+        rows += [{"key": f"flood:{row.id}", "at": row.at.replace(tzinfo=timezone.utc).isoformat(), "source": "telegram",
+                  "category": "flood_wait", "account_id": row.account_id, "detail": row.method, "scope": row.scope,
+                  "until": row.until.replace(tzinfo=timezone.utc).isoformat()}
+                 for row in await db.scalars(select(ParserFlood).order_by(ParserFlood.id.desc()).limit(limit))]
+    if source in {None, "web"}:
+        rows += [{**row, "key": f"web:{row['key']}", "source": "web"} for row in await asyncio.to_thread(
+            _local_journal, web_path, "SELECT id,at,status,provider,query,count FROM request WHERE "
+            + _filter("status", kind) + " ORDER BY id DESC LIMIT ?",
+            ("key", "at", "category", "provider", "detail", "count"), limit)]
+    if source in {None, "catalogs"}:
+        rows += [{**row, "key": f"catalog:{row['key']}", "source": "catalogs"} for row in await asyncio.to_thread(
+            _local_journal, catalog_path, "SELECT id,at,action,provider FROM event WHERE "
+            + _filter("action", kind) + " ORDER BY id DESC LIMIT ?", ("key", "at", "category", "provider"), limit)]
+    rows.sort(key=lambda row: stamp(row["at"]), reverse=True)
+    page = rows[offset:offset + JOURNAL_PAGE]
+    return {"items": [{**row, "kind": KIND_OF.get(row["category"], "work")} for row in page],
+            "more": len(rows) > offset + JOURNAL_PAGE}
+
+
+def insights_router(get_db, web_path=None, coordinator=None, catalog_path=None):
     router = APIRouter(prefix="/api/group-search", tags=["Parser V3"])
     DB = Annotated[object, Depends(get_db)]
 
@@ -379,6 +479,12 @@ def insights_router(get_db, web_path=None, coordinator=None):
         result["native"]["period"] = await native_statistics(db, preset_id, mode, start)
         await db.rollback()
         return result
+
+    @router.get("/journal")
+    async def journal(db: DB, source: Literal["telegram", "web", "bot", "catalogs", "verification"] | None = None,
+                      kind: Literal["launch", "limit", "quota", "error", "warning", "work"] | None = None,
+                      offset: Annotated[int, Query(ge=0, le=JOURNAL_DEPTH)] = 0):
+        return await read_journal(db, web_path, catalog_path, source, kind, offset)
 
     @router.get("/health")
     async def health(db: DB):

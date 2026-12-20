@@ -457,7 +457,7 @@ async def check_sections(page, url, *, buttons=False):
                 "Особисті розсилки", "Масові реакції", "Масові перегляди", "Налаштування")
     for title in sections:
         await page.click(title)
-        heading = "Парсер Telegram-груп" if title == "Парсер" else title
+        heading = "Парсер груп" if title == "Парсер" else title
         await page.wait(f"[...document.querySelectorAll('h1,h2')].some(e => e.textContent.trim() === {json.dumps(heading)})")
         if buttons:
             assert await page.evaluate("!document.querySelector('button:not(.action-button)')"), title
@@ -616,6 +616,7 @@ async def exercise_action_feedback(page, base, fixture):
     await page.wait("Boolean(document.querySelector('dialog[open] .action-button'))")
     await page.click("Закрити історію розсилок")
     await page.click("Парсер")
+    await parser_tab(page, "Каталог груп")
     journal = ("[...document.querySelectorAll('summary')].find(e=>"
                "e.innerText.trim()==='Журнал знайдених спільнот і експорт')")
     await page.wait(f"Boolean({journal})")
@@ -669,16 +670,30 @@ async def check_locale(page, url):
     print(f"Chrome: Ukrainian interface at 1440 and 390 pixels at {url}", flush=True)
 
 
+async def parser_tab(page, name):
+    selector = f"[...document.querySelectorAll('.group-search-tabs [role=tab]')].find(e => e.textContent === {json.dumps(name)})"
+    await page.wait(f"Boolean({selector})")
+    await page.evaluate(f"void setTimeout(() => ({selector}).click(), 0)")
+    await page.wait(f"({selector}).getAttribute('aria-selected') === 'true' && "
+                    f"!document.querySelector('[role=tabpanel][aria-label={json.dumps(name)}]').hidden")
+
+
+async def parser_accounts(page):
+    await parser_tab(page, "Джерела")
+    await page.evaluate("[...document.querySelectorAll('#parser-source-native summary')]"
+                        ".find(e => e.textContent.startsWith('Акаунти, навантаження')).parentElement.open = true")
+
+
 async def exercise_group_search(page, base):
     await page.call("Page.enable")
     await page.call("Emulation.setDeviceMetricsOverride", width=1500, height=1320, deviceScaleFactor=1, mobile=False)
     await page.call("Page.navigate", url=base + "/index.html")
     await page.click("Парсер")
-    await page.contains("Парсер Telegram-груп")
-    await page.click("02. Внутрішній пошук Telegram")
+    await page.contains("Парсер груп")
+    await parser_accounts(page)
     await page.click("Вибрати акаунти")
     await page.pick_account(2)
-    await page.click("Зберегти акаунти")
+    await page.click("Зберегти")
     await page.wait("fetch('/api/group-search/web/settings').then(r=>r.json()).then(x=>x.options.native_accounts.includes(2))")
     # The parser account table lists only the chosen accounts until «Усі акаунти» is pressed.
     card = "[...document.querySelectorAll('section')].find(s => s.querySelector('h2')?.textContent === 'Акаунти парсера')"
@@ -693,10 +708,10 @@ async def exercise_group_search(page, base):
     await page.wait(f"{chosen}.then(ids => {rows}.length === Math.min(ids.length, 25))")
     # Block 06 has its own verification accounts and a maximum of simultaneously active accounts.
     settings = "fetch('/api/group-search/web/settings').then(r=>r.json()).then(x=>x.options)"
-    await page.click("06. Перевірка та фільтрація")
+    await parser_tab(page, "Перевірка")
     await page.click("Вибрати акаунти для перевірки")
     await page.pick_account(2)
-    await page.click("Зберегти акаунти")
+    await page.click("Зберегти")
     await page.wait(f"{settings}.then(x => x.verification_accounts.includes(2))")
     await page.fill("Максимальна кількість одночасно активних акаунтів", "1")
     await page.click("Зберегти максимум")
@@ -705,13 +720,15 @@ async def exercise_group_search(page, base):
     verifying = PARSER_CARD.format("Акаунти перевірки")
     await page.wait(f"{settings}.then(x => [...({verifying}).querySelectorAll('tbody tr')].length "
                     "=== Math.min(x.verification_accounts.length, 25))")
-    await page.click("06. Перевірка та фільтрація")
+    await parser_tab(page, "Пресети")
     await page.fill("Один запит на рядок", "Вакансії\nРобота")
+    await parser_tab(page, "Джерела")
     if not (await page.request("coordinator/status"))["running"]:
         await page.click("Увімкнути координатор")
     await page.click("Почати пошук")
-    await page.contains("Відкрита синтетична група")
     await page.wait("document.querySelector('progress')?.value === 2")
+    await parser_tab(page, "Каталог груп")
+    await page.contains("Відкрита синтетична група")
     assert not await page.evaluate("document.body.innerText.includes('Закрита синтетична група')")
     await page.fill("Показати", "all")
     await page.contains("Закрита синтетична група")
@@ -722,6 +739,7 @@ async def exercise_group_search(page, base):
     await page.contains("Загальні права учасників")
     await page.contains("Пишуть лише адміністратори")
     await page.click("Закрити")
+    await parser_tab(page, "Журнал")
     await page.click("Історія запусків")
     await page.wait("Boolean([...document.querySelectorAll('.group-search summary')].find(el => el.textContent.startsWith('№')))")
     await page.evaluate("[...document.querySelectorAll('.group-search summary')].find(el => el.textContent.startsWith('№')).click()")
@@ -750,7 +768,145 @@ async def parser_runs(page, preset):
     return await page.request(f"group-search/runs?preset_id={preset}&limit=50")
 
 
+async def exercise_parser_picker(page, base):
+    """Вікно вибору акаунтів перевірки: відкриття, вибір, скасування, збереження, стан вкладок і розміри екрана."""
+    errors = "window.smokeErrors"
+    watch = """window.smokeErrors = []; window.parserWrites = [];
+        window.addEventListener('error', e => window.smokeErrors.push(e.error?.stack ?? e.message));
+        window.addEventListener('unhandledrejection', e => window.smokeErrors.push(String(e.reason)));
+        const plain = window.fetch;
+        window.fetch = (input, init) => {
+            const method = init?.method ?? 'GET';
+            if (method !== 'GET') window.parserWrites.push(method + ' ' + new URL(input instanceof Request ? input.url : input, location.href).pathname);
+            return plain(input, init);
+        };"""
+    opened = "Boolean(document.querySelector('dialog[open]'))"
+    picked = "[...document.querySelectorAll('dialog[open] .account-option input')].filter(e => e.checked).length"
+    total = "document.querySelectorAll('dialog[open] .account-option').length"
+    saved = "fetch('/api/group-search/web/settings').then(r=>r.json()).then(x=>x.options.verification_accounts)"
+    name = "Назва, номер, ID або username"
+    await page.call("Page.enable")
+    await page.call("Page.addScriptToEvaluateOnNewDocument", source=watch)
+    await page.call("Emulation.setDeviceMetricsOverride", width=1366, height=768, deviceScaleFactor=1, mobile=False)
+    await page.call("Page.navigate", url=base + "/index.html")
+    await page.click("Парсер")
+    await parser_tab(page, "Перевірка")
+
+    async def open_picker():
+        # Справжній клік мишею: перевіряє, що кнопку нічого не перекриває.
+        point = await page.wait("""(() => {
+            const button = [...document.querySelectorAll('button')].find(e => e.innerText.trim() === 'Вибрати акаунти для перевірки' && !e.disabled);
+            if (!button) return null;
+            button.scrollIntoView({block: 'center'});
+            const rect = button.getBoundingClientRect();
+            return rect.width ? {x: rect.x + rect.width / 2, y: rect.y + rect.height / 2} : null;
+        })()""")
+        for event in ("mousePressed", "mouseReleased"):
+            await page.call("Input.dispatchMouseEvent", type=event, button="left", clickCount=1, **point)
+        await page.wait(opened)
+        await page.wait(f"{total} > 2")
+
+    async def visible_buttons():
+        # Усі головні дії вікна видимі без прокручування.
+        assert await page.evaluate("""['Закрити', 'Вибрати всі', 'Вибрати доступні', 'Зняти вибір', 'Скасувати', 'Зберегти'].every(name => {
+            const button = [...document.querySelectorAll('dialog[open] button')].find(e => e.innerText.trim() === name);
+            const rect = button?.getBoundingClientRect();
+            return rect && rect.top >= 0 && rect.bottom <= innerHeight && rect.left >= 0 && rect.right <= innerWidth;
+        })""")
+
+    await open_picker()
+    assert await page.evaluate("document.querySelector('dialog[open] h2').textContent === 'Акаунти для перевірки груп'")
+    await visible_buttons()
+    await page.capture("parser-picker-1366")
+    await page.click("Зняти вибір")
+    await page.wait(f"{picked} === 0")
+    await page.click("Вибрати всі")
+    await page.wait(f"{picked} === {total}")
+    await page.click("Вибрати доступні")
+    await page.click("Зняти вибір")
+    await page.wait(f"{picked} === 0")
+    for identity in (2, 3):
+        await page.pick_account(identity)
+    await page.pick_account(3, False)
+    await page.pick_account(3)
+    await page.fill(name, "немає такого акаунта")
+    await page.wait(f"{total} === 0")
+    await page.fill(name, "")
+    await page.click("Зберегти")
+    await page.wait(f"!{opened}")
+    await page.wait(f"{saved}.then(ids => JSON.stringify(ids) === '[2,3]')")
+    # Скасування нічого не застосовує.
+    await open_picker()
+    await page.wait(f"{picked} === 2")
+    await page.click("Зняти вибір")
+    await page.click("Скасувати")
+    await page.wait(f"!{opened}")
+    assert await page.evaluate(saved) == [2, 3]
+    # Вибір і вкладка переживають інший розділ та перезавантаження.
+    await page.click("Повідомлення")
+    await page.wait("!document.querySelector('.group-search')")
+    await page.click("Парсер")
+    await page.wait("document.querySelector('.group-search-tabs [aria-selected=true]')?.textContent === 'Перевірка'")
+    await open_picker()
+    await page.wait(f"{picked} === 2")
+    await page.click("Закрити")
+    writes = await page.evaluate("window.parserWrites.filter(item => item.includes('/group-search/'))")
+    assert writes == ["PUT /api/group-search/web/settings"], writes
+    assert await page.evaluate(errors) == [], await page.evaluate(errors)
+    await page.call("Page.reload")
+    await page.wait("document.querySelector('.group-search-tabs [aria-selected=true]')?.textContent === 'Перевірка'")
+    # Вікно відкривається незалежно від стану перевірки.
+    await page.evaluate("""fetch('/api/coordinator/automation', {method:'PUT',
+        headers:{'Content-Type':'application/json'},body:'{"enabled":true}'}).then(r=>r.ok)""")
+    for action in ("start", "pause", "resume", "stop"):
+        assert await page.evaluate(f"fetch('/api/group-search/web/verification/{action}', {{method:'POST', "
+                                   "headers:{'Content-Type':'application/json'}, body:'{}'}).then(r=>r.ok)"), action
+        await open_picker()
+        await page.wait(f"{picked} === 2")
+        await page.click("Скасувати")
+        await page.wait(f"!{opened}")
+    # Вимикач джерела переживає перехід між вкладками; новий пресет застосовується на «Огляді».
+    preset = await save_parser_preset(page, "Перевірка вигляду", "альфа клуб")
+    await parser_tab(page, "Огляд")
+    toggle = "document.querySelector('.group-search-toggle input')"
+    await page.wait(f"({toggle})?.checked && !({toggle}).disabled")
+    await page.evaluate(f"({toggle}).click()")
+    await page.wait(f"!({toggle}).checked")
+    await page.call("Page.reload")
+    await page.wait(f"({toggle})?.disabled === false && !({toggle})?.checked")
+    await page.evaluate(f"({toggle}).click()")
+    assert (await page.request("group-search/web/settings"))["options"]["preset_id"] == preset
+    for width, height in ((1366, 768), (1920, 1080)):
+        await page.call("Emulation.setDeviceMetricsOverride", width=width, height=height, deviceScaleFactor=1, mobile=False)
+        for index, label in enumerate(("Огляд", "Пресети", "Джерела", "Перевірка", "Каталог груп", "Журнал"), 1):
+            await parser_tab(page, label)
+            await asyncio.sleep(.6)
+            assert await page.evaluate("document.documentElement.scrollWidth <= innerWidth"), (width, label)
+            # Видимі вимкнені кнопки пояснюють причину; підписи кнопок не обрізані.
+            bad = await page.evaluate("""[...document.querySelectorAll('[role=tabpanel]:not([hidden]) button')].filter(e =>
+                e.getClientRects().length && (e.scrollWidth > e.clientWidth + 1
+                || e.disabled && !(e.title || e.getAttribute('aria-describedby') || e.closest('[title]')))).map(e => e.innerText)""")
+            print(width, label, "buttons:", bad, flush=True)
+            await page.evaluate("scrollTo(0, 0)")
+            await page.capture(f"parser-{width}-{index}")
+        await parser_tab(page, "Перевірка")
+        await open_picker()
+        await visible_buttons()
+        await page.capture(f"parser-picker-{width}")
+        await page.click("Скасувати")
+        await page.wait(f"!{opened}")
+    # Прокручування не скидається під час автооновлення даних.
+    await parser_tab(page, "Джерела")
+    await page.evaluate("scrollTo(0, 400)")
+    before = await page.evaluate("scrollY")
+    await asyncio.sleep(6)
+    assert before and await page.evaluate("scrollY") == before
+    assert await page.evaluate(errors) == [], await page.evaluate(errors)
+    print("Chrome parser picker: open, search, all/available/clear, cancel, save, module change, reload, states, two screens.", flush=True)
+
+
 async def save_parser_preset(page, name, queries):
+    await parser_tab(page, "Пресети")
     await page.fill("Редагувати пресет", "0")
     await page.fill("Один запит на рядок", queries)
     await page.fill("Назва пресету", name)
@@ -770,24 +926,23 @@ async def exercise_parser_cycle(page, base, gate):
     await page.call("Emulation.setDeviceMetricsOverride", width=1500, height=1300, deviceScaleFactor=1, mobile=False)
     await page.call("Page.navigate", url=base + "/index.html")
     await page.click("Парсер")
-    await page.contains("Парсер Telegram-груп")
-    await page.click("Пошукові пресети")
+    await page.contains("Парсер груп")
+    await parser_tab(page, "Пресети")
     first = await save_parser_preset(page, "Перший цикл", "альфа клуб\nбета клуб")
     # The chosen preset survives a visit to another section of GramGPT.
     edited = ("[...document.querySelectorAll('label')].find(e => e.textContent.trim().startsWith('Редагувати пресет'))"
               "?.querySelector('select')?.value")
     assert await page.evaluate(edited) == str(first)
     await page.click("Повідомлення")
-    await page.wait("!document.body.innerText.includes('Парсер Telegram-груп')")
+    await page.wait("!document.body.innerText.includes('Парсер груп')")
     await page.click("Парсер")
-    await page.contains("Парсер Telegram-груп")
-    await page.click("Пошукові пресети")
+    await page.contains("Парсер груп")
     await page.wait(f"{edited} === {json.dumps(str(first))}")
-    await page.click("02. Внутрішній пошук Telegram")
+    await parser_accounts(page)
     await page.click("Вибрати акаунти")
     await page.pick_account(2)
     await page.pick_account(3)
-    await page.click("Зберегти акаунти")
+    await page.click("Зберегти")
     await page.wait(f"{rows} === 2")
     if not (await page.request("coordinator/status"))["running"]:
         await page.click("Увімкнути координатор")
@@ -813,7 +968,8 @@ async def exercise_parser_cycle(page, base, gate):
     await parser_feedback(page, "Пошук відновлено.")
     summary = f"fetch('/api/group-search/presets/{first}/search-summary').then(r=>r.json())"
     await page.wait(f"{summary}.then(x => x.completed === 2 && x.total === 2 && x.waiting_reason === 'no_new_queries')")
-    await page.contains("Очікує нових допустимих запитів · 2/2")
+    await page.wait("/^Очікує (нових фраз|наступного циклу)$/.test(document.querySelector('#parser-source-native .group-search-pill').textContent)")
+    await page.wait("/Очікує (нових фраз|наступного циклу) · 2\\/2/.test(document.body.innerText)")
     stats = await page.request(f"group-search/presets/{first}/search-summary")
     assert stats["history_queries"] == 2 and stats["new_groups"] >= 1, stats
 
@@ -828,6 +984,7 @@ async def exercise_parser_cycle(page, base, gate):
     # A new preset starts after the finished cycle without clearing anything and keeps the chosen accounts.
     second = await save_parser_preset(page, "Другий цикл", "гамма клуб\nдельта клуб")
     assert (await page.request("group-search/web/settings"))["options"]["native_accounts"] == [2, 3]
+    await parser_tab(page, "Джерела")
     await page.wait(f"{rows} === 2")
     await parser_control(page, "Запустити пошук Telegram")
     await parser_feedback(page, "Пошук запущено: запуск №")
@@ -847,7 +1004,7 @@ async def exercise_parser_after_restart(page, base, first, second, count):
     rows = f"[...({PARSER_CARD.format('Акаунти парсера')})?.querySelectorAll('tbody tr') ?? []].length"
     await page.call("Page.navigate", url=base + "/index.html")
     await page.click("Парсер")
-    await page.click("02. Внутрішній пошук Telegram")
+    await parser_accounts(page)
     settings = await page.request("group-search/web/settings")
     assert (settings["options"]["preset_id"], settings["options"]["native_accounts"]) == (second, [2, 3]), settings["options"]
     await page.wait(f"{rows} === 2")
@@ -935,25 +1092,24 @@ async def exercise_candidate_verification(page, base, client, web, catalog):
         await page.call("Page.enable")
         await page.call("Page.navigate", url=base + "/index.html")
         await page.click("Парсер")
-        await page.click("06. Перевірка та фільтрація")
-        panel = "[...document.querySelectorAll('summary')].find(e => e.textContent === '06. Перевірка та фільтрація').parentElement"
+        await parser_tab(page, "Перевірка")
+        panel = "document.querySelector('section[aria-label=\"Перевірка та фільтрація\"]')"
         for label in ("Кандидати в черзі", "Опрацьовані кандидати", "Підтверджені цільові групи", "Відхилені кандидати",
-                      "Поточна швидкість перевірки", "Орієнтовний час завершення", "Telegram підтвердив канал"):
+                      "Перевірок за хвилину", "Орієнтовний час завершення", "Telegram підтвердив канал"):
             await page.contains(label)
         await page.click("Ефективність джерел")
         await page.wait(f"[...({panel}).querySelectorAll('tbody tr')].some(row => "
                         "row.cells[0].textContent === 'wikimedia' && row.cells[1].textContent === '2' && "
                         "row.cells[3].textContent === '1')")
-        for label, state, stored in (("Запустити", "Очікує координатора", "running"), ("Призупинити", "На паузі", "paused"),
-                                     ("Відновити", "Очікує координатора", "running"), ("Зупинити", "Зупинено", "stopped")):
+        for label, state, stored in (("Запустити", "Потрібна ручна дія", "running"), ("Призупинити", "На паузі", "paused"),
+                                     ("Відновити", "Потрібна ручна дія", "running"), ("Зупинити", "Зупинено", "stopped")):
             button = f"[...({panel}).querySelectorAll('button')].find(b => b.textContent === {json.dumps(label)})"
             await page.wait(f"({button})?.disabled === false")
             await page.evaluate(f"({button}).click()")
-            await page.wait(f"({panel}).querySelector('strong')?.textContent === {json.dumps(state)}")
+            await page.wait(f"({panel}).querySelector('.group-search-pill')?.textContent === {json.dumps(state)}")
             assert (await page.request("group-search/web/verification"))["state"] == stored
         await page.call("Page.reload")
-        await page.click("06. Перевірка та фільтрація")
-        await page.wait(f"({panel}).querySelector('strong')?.textContent === 'Зупинено'")
+        await page.wait(f"({panel})?.querySelector('.group-search-pill')?.textContent === 'Зупинено'")
         await page.call("Emulation.setDeviceMetricsOverride", width=390, height=844, deviceScaleFactor=1, mobile=True)
         await page.wait("document.documentElement.scrollWidth <= innerWidth + 1")
         assert (await page.request("group-search/web/settings"))["state"] == "paused"
@@ -981,7 +1137,7 @@ async def catalog_category(page, label):
 
 async def target_catalog(page, name):
     # Блок 07 показує назву активного пресету заголовком компонента GroupTargetCatalog.
-    await page.wait("[...document.querySelectorAll('details h3')].some(e => e.innerText.trim() === " + json.dumps(name) + ")")
+    await page.wait("[...document.querySelectorAll('.group-target-catalog h3')].some(e => e.innerText.trim() === " + json.dumps(name) + ")")
 
 
 async def exercise_target_presets(page, base, fixture, web, catalog, downloads, *, exports_only=False):
@@ -1022,15 +1178,16 @@ async def exercise_target_presets(page, base, fixture, web, catalog, downloads, 
     await page.call("Emulation.setDeviceMetricsOverride", width=1500, height=1100, deviceScaleFactor=1, mobile=False)
     await page.call("Page.navigate", url=base + "/index.html")
     await page.click("Парсер")
-    for number in range(1, 8):
-        await page.wait(f"[...document.querySelectorAll('summary')].some(e=>e.textContent.startsWith('{number:02}.'))")
-    for section in ("03. Пошук через Telegram-ботів", "05. Готові каталоги груп"):
-        await page.click(section)
-        await page.click(section)
-    await page.click("Пошукові пресети")
+    for name in ("Огляд", "Джерела", "Перевірка", "Каталог груп", "Журнал", "Пресети"):
+        await parser_tab(page, name)
 
     async def control(section, button):
-        selector = f"[...document.querySelectorAll('summary')].find(e=>e.textContent.startsWith('{section}.')).parentElement"
+        name, selector = {
+            "01": ("Огляд", "document.querySelector('[aria-label=\"Керування парсером\"]')"),
+            "04": ("Джерела", "document.getElementById('parser-source-web')"),
+            "06": ("Перевірка", "document.querySelector('section[aria-label=\"Перевірка та фільтрація\"]')"),
+        }[section]
+        await parser_tab(page, name)
         expression = f"[...({selector}).querySelectorAll('button')].find(e=>!e.disabled && e.textContent==={json.dumps(button)})"
         await page.wait(f"Boolean({expression})")
         await page.evaluate(f"void setTimeout(()=>({expression}).click(),0)")
@@ -1058,11 +1215,10 @@ async def exercise_target_presets(page, base, fixture, web, catalog, downloads, 
     await page.click("Застосувати пресет")
     await target_catalog(page, "Астрономія")
     assert (await page.request("group-search/web/settings"))["options"]["minutes"] == 75
-    await page.click("03. Пошук через Telegram-ботів")
+    await parser_tab(page, "Джерела")
     await page.contains("@en_SearchBot використовує запити активного пресету.")
     await page.contains("Вибрати акаунти бота")
-    await page.click("03. Пошук через Telegram-ботів")
-    await page.click("05. Готові каталоги груп")
+    await page.click("Імпортувати каталог із файлу")
     file = fixture.db_path.parent / "catalog-import.txt"
     file.write_text("@synthetic_catalog_group\n", encoding="utf-8")
     node = await page.call("Runtime.evaluate", expression="document.querySelector('input[accept=\".txt,.csv,.json,.xlsx\"]')")
@@ -1072,7 +1228,7 @@ async def exercise_target_presets(page, base, fixture, web, catalog, downloads, 
     await page.fill("Атрибуція", "Synthetic source")
     await page.click("Імпортувати каталог")
     await page.contains("Нових записів · 1")
-    await page.click("05. Готові каталоги груп")
+    await parser_tab(page, "Каталог груп")
     await page.contains("Клуб телескопів")
     await page.contains("Не погоджено")
     await page.call("Browser.setDownloadBehavior", behavior="allow", downloadPath=str(downloads))
@@ -1098,8 +1254,7 @@ async def exercise_target_presets(page, base, fixture, web, catalog, downloads, 
     print("Chrome 07: actual target and unconfirmed TXT downloads.", flush=True)
     if exports_only:
         return
-    await page.click("04. Пошук через інтернет")
-    await control("01", "Почати пошук")
+    await control("01", "Запустити")
     await page.wait("fetch('/api/group-search/web/history').then(r=>r.json()).then(x=>x.items.some(i=>i.status==='ok'&&i.provider==='wikimedia'))")
     await page.evaluate("""(() => {
         window.stabilityFetch = window.fetch;
@@ -1129,18 +1284,20 @@ async def exercise_target_presets(page, base, fixture, web, catalog, downloads, 
         classified.update({item["username"]: (view, item["reason"]) for item in page_data["items"]})
     assert classified.get("sky_store") == ("review", "web_evidence_insufficient"), classified
     assert classified.get("cooking_confirmed") == ("irrelevant", "target_keywords"), classified
+    await parser_tab(page, "Каталог груп")
     await catalog_category(page, "Нерелевантні")
     await page.contains("@cooking_confirmed")
     await catalog_category(page, "На розгляді")
     await page.contains("@sky_store")
     await page.contains("@sky_not_sure")
-    await page.click("04. Пошук через інтернет")
 
-    await page.fill("Редагувати пресет", "0")
-    await page.click("02. Внутрішній пошук Telegram")
+    await parser_accounts(page)
     await page.click("Вибрати акаунти")
     await page.pick_account(2)
-    await page.click("Зберегти акаунти")
+    await page.click("Зберегти")
+    await page.wait("!document.querySelector('dialog[open]')")
+    await parser_tab(page, "Пресети")
+    await page.fill("Редагувати пресет", "0")
     await page.fill("Назва пресету", "Кулінарія")
     await page.fill("Категорії та синоніми", "Випічка | рецепти")
     await page.fill("Wikimedia", True)
@@ -1149,13 +1306,12 @@ async def exercise_target_presets(page, base, fixture, web, catalog, downloads, 
     await page.contains("Пресет збережено.")
     await page.click("Застосувати пресет")
     await target_catalog(page, "Кулінарія")
+    await parser_tab(page, "Каталог груп")
     await page.contains("Рецепти")
-    await page.click("04. Пошук через інтернет")
-    await page.click("Запустити")
+    await control("04", "Запустити")
     await page.wait("""fetch('/api/group-search/web/history').then(r=>r.json())
         .then(x=>x.items.filter(i=>i.status==='ok'&&i.provider==='wikimedia').length === 2)""")
     await control("04", "Зупинити")
-    await page.click("04. Пошук через інтернет")
     assert searches.call_count == 2 and "рецепти" in searches.call_args.args[1]
     async def telegram(_phone, *, username, query, **kwargs):
         if query:
@@ -1176,8 +1332,8 @@ async def exercise_target_presets(page, base, fixture, web, catalog, downloads, 
         x[0]?.position===x[0]?.queries.length && x[0]?.counters.waiting_reason==='no_new_queries')""")
     await page.contains("Виконано ключових запитів")
     await page.contains("Передано на перевірку")
-    await page.click("06. Перевірка та фільтрація")
-    await page.click("Запустити")
+    await control("06", "Запустити")
+    await parser_tab(page, "Каталог груп")
     # Цикл перевірки координатора може тривати довше за стандартне очікування в 25 секунд.
     for attempt in range(4):
         try:
@@ -1188,7 +1344,6 @@ async def exercise_target_presets(page, base, fixture, web, catalog, downloads, 
                 raise
     await control("06", "Зупинити")
     await page.wait("fetch('/api/group-search/web/settings').then(r=>r.json()).then(x=>x.run_id===null)")
-    await page.click("06. Перевірка та фільтрація")
     await page.evaluate("""fetch('/api/coordinator/automation', {method:'PUT',
         headers:{'Content-Type':'application/json'},body:'{"enabled":false}'}).then(r=>r.ok)""")
     searches_executed = [(call.kwargs["query"], call.kwargs["username"]) for call in telegram_search.await_args_list]
@@ -1198,9 +1353,13 @@ async def exercise_target_presets(page, base, fixture, web, catalog, downloads, 
     names_checked = [name for _, name in searches_executed if name]
     assert names_checked.count("cooking_new") == 1, searches_executed
     assert set(names_checked) <= {"cooking_new", "sky_new", "sky_not_sure", "sky_store"}, searches_executed
+    await parser_tab(page, "Пресети")
     await page.fill("Мінімум збігів фраз", "2")
     await page.click("Зберегти пресет")
+    await page.contains("Пресет збережено.")
+    await parser_tab(page, "Каталог груп")
     await page.contains("За цими фільтрами немає записів.")
+    await parser_tab(page, "Пресети")
     await page.click("Копіювати під новою назвою")
     await page.wait("[...document.querySelectorAll('option')].some(e=>e.textContent==='Кулінарія (копія)')")
     await page.click("Видалити пресет")
@@ -1242,7 +1401,7 @@ async def exercise_bot_export(page, base, fixture, web, downloads):
                                      "https://t.me/pending_group"], {})
     await page.call("Page.navigate", url=base + "/index.html")
     await page.click("Парсер")
-    await page.click("03. Пошук через Telegram-ботів")
+    await parser_tab(page, "Джерела")
     await page.contains("Не вдалося однозначно пов’язати відповідь із поточним пошуком.")
     await page.evaluate("""window.smokeErrors = [];
         window.addEventListener('error', event => window.smokeErrors.push(event.error?.stack ?? event.message));
@@ -1256,7 +1415,7 @@ async def exercise_bot_export(page, base, fixture, web, downloads):
     await page.click("Оновити стан")
     await page.contains("Підтвердження користувача збережено.")
     await page.evaluate("""[...document.querySelectorAll('label')]
-        .find(label => label.textContent.includes('Долучити @en_SearchBot до загальної команди запуску'))
+        .find(label => label.textContent.includes('Долучити SearchBot до загальної команди запуску'))
         .querySelector('input').click()""")
     await page.contains("Повторювати за розкладом пресету")
     await page.evaluate("""[...document.querySelectorAll('label')]
@@ -1314,9 +1473,7 @@ async def exercise_bot_export(page, base, fixture, web, downloads):
             body: {json.dumps(json.dumps(body) if body else None)}
         }}).then(r => r.ok)""")
     for title, state in (("Почати", "running"), ("Пауза", "paused"), ("Продовжити", "running"), ("Зупинити", "stopped")):
-        button = f"""[...([...document.querySelectorAll('summary')].find(
-            item => item.textContent.includes('Пошук через Telegram-ботів'))
-            ?.parentElement.querySelectorAll('button') ?? [])]
+        button = f"""[...document.querySelectorAll('#parser-source-bot button')]
             .find(item => item.textContent === {json.dumps(title)} && !item.disabled)"""
         await page.wait(f"Boolean({button})")
         await page.evaluate(f"({button}).click()")
@@ -1334,7 +1491,7 @@ async def exercise_bot_export(page, base, fixture, web, downloads):
     bot_cursor(web, token, {"phase": "groups", "page": 5, "pages": 5, "total_pages": 11})
     await page.call("Page.navigate", url=base + "/index.html")
     await page.click("Парсер")
-    await page.click("03. Пошук через Telegram-ботів")
+    await parser_tab(page, "Джерела")
     point = await page.wait("""(() => {
         const button = [...document.querySelectorAll('button')]
             .find(item => item.innerText.trim() === 'Вибрати акаунти бота' && !item.disabled);
@@ -1345,17 +1502,17 @@ async def exercise_bot_export(page, base, fixture, web, downloads):
     })()""")
     for event in ("mousePressed", "mouseReleased"):
         await page.call("Input.dispatchMouseEvent", type=event, button="left", clickCount=1, **point)
-    await page.wait("Boolean(document.querySelector('dialog[open][aria-label=\"Вибрати акаунти бота\"]'))")
+    await page.wait("Boolean(document.querySelector('dialog[open][aria-label=\"Акаунти для пошуку через SearchBot\"]'))")
     await page.fill("Назва, номер, ID або username", "Другий акаунт Search Bot")
     await page.contains("Другий акаунт Search Bot")
     await page.fill("Назва, номер, ID або username", "")
     await page.click("Вибрати всі")
-    await page.click("Зберегти акаунти")
+    await page.click("Зберегти")
     await page.wait("!document.querySelector('dialog[open]')")
     init(web)
     await page.call("Page.navigate", url=base + "/index.html")
     await page.click("Парсер")
-    await page.click("03. Пошук через Telegram-ботів")
+    await parser_tab(page, "Джерела")
     await page.contains("Другий акаунт Search Bot")
     state = await page.request("group-search/web/bot/accounts")
     assert {row["account_id"] for row in state} >= {1, 8}
@@ -1386,8 +1543,7 @@ async def exercise_parser_start_copy(page, base, fixture, web, catalog):
     await page.call("Page.enable")
     await page.call("Page.navigate", url=base + "/index.html")
     await page.click("Парсер")
-    for block in range(1, 8):
-        await page.wait(f"[...document.querySelectorAll('summary')].some(e=>e.textContent.startsWith('{block:02}.'))")
+    await parser_tab(page, "Огляд")
     async def export():
         result = await page.evaluate(rf"""fetch('/api/group-search/presets/{preset}/usernames', {{
             method: 'POST', headers: {{'Content-Type':'application/json'}}, body: '{{"scope":"preset"}}'
@@ -1396,8 +1552,8 @@ async def exercise_parser_start_copy(page, base, fixture, web, catalog):
         return set(result)
     before = await export()
     bot_before = await page.request("group-search/web/bot")
-    selector = """[...document.querySelectorAll('summary')].find(e=>e.textContent.startsWith('01.')).parentElement"""
-    click = f"[...({selector}).querySelectorAll('button')].find(b=>b.textContent==='Почати пошук' && !b.disabled)"
+    selector = """document.querySelector('[aria-label="Керування парсером"]')"""
+    click = f"[...({selector}).querySelectorAll('button')].find(b=>b.textContent==='Запустити' && !b.disabled)"
     await page.wait(f"Boolean({click})")
     await page.evaluate(f"void setTimeout(()=>({click}).click(),0)")
     # Каталоги запускаються спільною кнопкою лише тоді, коли пошук у каталогах увімкнено в активному пресеті.
@@ -2497,9 +2653,13 @@ async def launch_chrome(profile, client):
         raise
 
 
+# Окремий порт дає змогу запускати незалежні сценарії паралельно; збірка має містити ту саму адресу.
+PORT = int(os.environ.get("SMOKE_PORT", 18783))
+
+
 async def run(dist, fixture):
     async with asyncio.timeout((2700 if os.environ.get("UI_AUDIT_ZOOMS") else 900) if "--ui-audit" in sys.argv else 600 if {"--restart-copy", "--priming", "--messenger"}.intersection(sys.argv) else 240):
-        base = "http://127.0.0.1:18783"
+        base = f"http://127.0.0.1:{PORT}"
         if not any(base in asset.read_text(encoding="utf-8") for asset in (dist / "assets").glob("index-*.js")):
             raise RuntimeError(f"Build frontend with VITE_API_URL={base} for the isolated browser test")
         target_presets = {"--target-presets", "--target-exports"}.intersection(sys.argv)
@@ -2507,7 +2667,8 @@ async def run(dist, fixture):
         restart_copy = "--restart-copy" in sys.argv
         action_feedback = "--action-feedback" in sys.argv or "--ui-audit" in sys.argv
         group_search = "--group-search" in sys.argv
-        parser_cycle = "--parser-cycle" in sys.argv
+        parser_picker = "--parser-picker" in sys.argv
+        parser_cycle = "--parser-cycle" in sys.argv or parser_picker
         operations = bool({"--account-operations", "--priming", "--priming-picker"}.intersection(sys.argv))
         if target_presets or parser_copy or action_feedback or group_search or parser_cycle or operations or {"--candidate-verification", "--bot-export"}.intersection(sys.argv):
             from parser_web_api import router as web_router
@@ -2624,7 +2785,7 @@ async def run(dist, fixture):
         fixture.enterContext(mock.patch.object(main.messenger_api.receiver, "start", lambda: None))
         fixture.enterContext(mock.patch("messenger_telegram.listen", side_effect=AssertionError("External client forbidden")))
         main.app.mount("/", StaticFiles(directory=dist, html=True))
-        server = uvicorn.Server(uvicorn.Config(main.app, host="127.0.0.1", port=18783, log_level="warning"))
+        server = uvicorn.Server(uvicorn.Config(main.app, host="127.0.0.1", port=PORT, log_level="warning"))
         task = asyncio.create_task(server.serve())
         chrome = None
         try:
@@ -2714,12 +2875,15 @@ async def run(dist, fixture):
                             await check_locale(page, base + "/index.html")
                             if "--working" in sys.argv:
                                 await check_locale(page, "http://127.0.0.1:5173/")
+                        elif parser_picker:
+                            await exercise_parser_picker(page, base)
+                            fixture.sender.assert_not_awaited()
                         elif parser_cycle:
                             cycle = await exercise_parser_cycle(page, base, parser_gate)
                             stop_server(server)
                             await task
                             await fixture.engine.dispose()
-                            server = uvicorn.Server(uvicorn.Config(main.app, host="127.0.0.1", port=18783, log_level="warning"))
+                            server = uvicorn.Server(uvicorn.Config(main.app, host="127.0.0.1", port=PORT, log_level="warning"))
                             task = asyncio.create_task(server.serve())
                             while not server.started and not task.done():
                                 await asyncio.sleep(.1)
@@ -2757,7 +2921,7 @@ async def run(dist, fixture):
                     stop_server(server)
                     await task
                     await fixture.engine.dispose()
-                    server = uvicorn.Server(uvicorn.Config(main.app, host="127.0.0.1", port=18783, log_level="warning"))
+                    server = uvicorn.Server(uvicorn.Config(main.app, host="127.0.0.1", port=PORT, log_level="warning"))
                     task = asyncio.create_task(server.serve())
                     while not server.started and not task.done():
                         await asyncio.sleep(.1)

@@ -22,7 +22,7 @@ from group_discovery_telegram import GroupSearchInterrupted
 from parser_search_bot import BOT_PROVIDER, HISTORY_PROVIDER, BotProtocolError, my_quota, prepare_dialog, read_history_batch, refresh_quota, resumable, search_page, service_limited, session_authorizations, signature
 from parser_catalog import CATALOG, import_rows, iter_target_catalog, lookup_usernames
 from parser_dispatch import run_periodic
-from parser_telegram_load import ParserCoolingDown
+from parser_telegram_load import ParserCoolingDown, shared_pause
 from parser_service import write_transaction
 from models import CoordinatorControl, CoordinatorRestriction, CoordinatorTask, CoordinatorTaskActivity, TelegramAccount, TelegramAccountAvailability
 from parser_source_api import control_verification
@@ -668,7 +668,7 @@ def router(path=WEB_DB, sessions=None, *, dispatch_ready=None):
                                          retry_at=task.available_at.replace(tzinfo=timezone.utc))
                 execution["task_state"] = task.status if task else None
             if run and not history and run.status in ACTIVE:
-                retry_at = await bot_cooldown(db)
+                retry_at = await bot_cooldown(db) or await shared_pause(db)
                 if retry_at:
                     execution.update(wait_reason="telegram_cooldown", retry_at=retry_at)
                 else:
@@ -1168,7 +1168,11 @@ def router(path=WEB_DB, sessions=None, *, dispatch_ready=None):
                                   "max_active": options.get("verification_concurrency")}
                 if pause and pause.pause_reason == "rate_limit" and pause.paused_until:
                     retry_at = pause.paused_until.replace(tzinfo=timezone.utc)
-                if current["state"] == "running":
+                flood_until = await shared_pause(db)
+                if flood_until and current["state"] == "running":
+                    retry_at = max(retry_at or flood_until, flood_until)
+                    idle_reason = "Спільна пауза після обмеження Telegram. Черга збережена."
+                elif current["state"] == "running":
                     if pause and not retry_at:
                         idle_reason = "Координатор призупинено без визначеного часу відновлення."
                     elif not pause and not allowed:
@@ -1188,7 +1192,7 @@ def router(path=WEB_DB, sessions=None, *, dispatch_ready=None):
                                 idle_reason = "Очікування призначення. Кандидати з попереднім призначенням очікують свого акаунта."
         data = await asyncio.to_thread(verification_stats, path, CATALOG, groups, include_sources=include_sources,
                                        since=statistics_since(period))
-        rate = data["rate_per_minute"] if allowed and data["state"] == "running" else 0
+        rate = data["rate_per_minute"] if allowed and data["state"] == "running" and not retry_at else 0
         return {**data, "coordinator_ready": bool(allowed), "retry_at": retry_at, "rate_per_minute": rate,
                 "accounts": account_totals,
                 "idle_reason": idle_reason if not rate and data["eligible_queued"] else None,

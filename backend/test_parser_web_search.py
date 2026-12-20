@@ -354,6 +354,46 @@ class WebSearchTests(unittest.TestCase):
             self.assertEqual(group_country({"description": f"Робота {city}"}), "PL")
         self.assertIsNone(group_country({"title": "Poland Germany"}))
 
+    def test_only_required_rights_send_a_group_to_manual_check(self):
+        preset = TargetCriteria(keywords=["робота"], rights=["text"], verify_writing=True)
+        row = {"title": "Робота", "kind": "supergroup", "username": "robota_chat", "public_access": True,
+               "rights": {"text": True, "photo": False, "video": False, "document": False}}
+        verdict = lambda row, preset, account=None: assess(row, preset, {}, checked=True, account_id=account)
+        self.assertEqual(verdict(row, preset), ("confirmed", "target_match"))
+        self.assertEqual(verdict(row, preset.model_copy(update={"rights": ["text", "photo"]})),
+                         ("manual_access", "target_rights"))
+        self.assertEqual(verdict({**row, "rights": {"text": None, "photo": False}}, preset),
+                         ("manual_access", "target_rights_unknown"))
+        own = preset.model_copy(update={"account_rights": True})
+        self.assertEqual(verdict(row, own, 5), ("manual_access", "target_account_rights_unknown"))
+        self.assertEqual(verdict({**row, "checked_account_id": 5, "account_rights": {"text": False}}, own, 5),
+                         ("manual_access", "target_account_rights"))
+        self.assertEqual(verdict({**row, "checked_account_id": 5, "account_rights": {"text": True}}, own, 5)[0], "confirmed")
+
+    def test_each_source_reports_why_it_waits(self):
+        target = TargetCriteria(keywords=["робота", "житло"], providers={"wikimedia": 1})
+        configure({"preset_id": 7, "target": target.model_dump(), "minutes": 60}, self.db)
+        reason = lambda name: next((row["wait_reason"], row["wait_until"]) for row in status(self.db)["engines"]
+                                   if row["id"] == name)
+        with closing(connect(self.db)) as db, db:
+            db.execute("UPDATE engine SET enabled=0")
+        self.assertEqual(reason("wikimedia"), ("disabled", None))
+        engine_config("wikimedia", True, 10, None, False, None, self.db)
+        engine_config("commoncrawl", True, 10, None, False, None, self.db)
+        self.assertEqual(reason("commoncrawl")[0], "not_in_preset")
+        self.assertEqual(reason("wikimedia")[0], "stopped")
+        control("running", self.db)
+        self.assertEqual(reason("wikimedia"), (None, None))
+        with patch("parser_web_search.now", return_value=now()):
+            tick(self.db, self.catalog, urls=Mock(return_value=[]))
+        self.assertEqual(reason("wikimedia")[0], "preset_quota")
+        # GramGPT's own low-yield pause belongs to the previous preset.
+        with closing(connect(self.db)) as db, db:
+            db.execute("UPDATE engine SET status='low_yield',retry_after='2999-01-01' WHERE id='wikimedia'")
+        control("stopped", self.db)
+        configure({"preset_id": 8, "target": target.model_dump(), "minutes": 60}, self.db, selection=True)
+        self.assertEqual(next(row["status"] for row in status(self.db)["engines"] if row["id"] == "wikimedia"), "ready")
+
     def test_russian_keyword_inflections_preserve_language_and_phrase_order(self):
         target = TargetCriteria(keywords=["поиск вакансий"], languages=["ru"])
         row = {"title": "Поиска вакансии", "username": "work_fixture", "kind": "supergroup", "members": 100}

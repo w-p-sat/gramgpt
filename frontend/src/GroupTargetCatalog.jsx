@@ -1,6 +1,7 @@
 import { useCallback, useState } from 'react'
 import ActionButton from './ActionButton'
 import { dateLabel, json, useData } from './mailingData'
+import { useStoredState } from './accountStatus'
 
 const pageSize = 25
 const unknown = '__unknown__'
@@ -14,12 +15,17 @@ const reasons = {
   target_language: 'Інша мова', target_country: 'Інша країна', target_members: 'Кількість поза діапазоном',
   target_keywords: 'Замало збігів', target_missing_evidence: 'Недостатньо даних',
   target_country_unknown: 'Країну не визначено', target_activity: 'Поза межами активності',
-  target_rights: 'Публікацію обмежено', target_rights_unknown: 'Право не підтверджено',
+  target_rights: 'Типові права забороняють публікацію', target_rights_unknown: 'Типові права групи невідомі',
+  target_account_rights: 'Акаунту перевірки заборонено публікувати', target_account_rights_unknown: 'Права акаунта невідомі: він не учасник групи',
+  target_abroad_unconfirmed: 'Немає підтвердження роботи за кордоном',
   target_access_required: 'Потрібна ручна перевірка умов доступу',
   web_evidence_conflict: 'Вебджерела суперечать одне одному', web_evidence_insufficient: 'Недостатньо вебданих',
   telegram_bot: 'Бот', telegram_profile: 'Особистий профіль', telegram_broadcast_channel: 'Канал',
   legacy_no_verdict: 'Причина історичної перевірки невідома',
 }
+const quickFilters = [['Усі', Object.keys(categoryLabels)], ['Підтверджені', ['confirmed']], ['Ручна перевірка', ['manual_access']],
+  ['Очікують', ['candidate', 'review']], ['Відхилені', ['irrelevant', 'rejected']]]
+const sameValues = (left, right) => left.length === right.length && right.every(value => left.includes(value))
 const facetLabels = { countries: 'Країна', cities: 'Місто', topics: 'Тематика', languages: 'Мова', sources: 'Джерело' }
 const flagLabels = {
   public_access: 'Публічність', history_readable: 'Читання історії', text: 'Надсилання тексту',
@@ -83,12 +89,14 @@ function readPresets(key) {
 function flag(value) { return value === true ? states.yes : value === false ? states.no : states.unknown }
 function wordList(value) { return [...new Set(value.split(/[\n,]+/).map(word => word.trim()).filter(Boolean))] }
 
-export default function GroupTargetCatalog({ presetId, presetName, request, rawRequest, perform, revision, busy, active, onVerify }) {
-  const [query, setQuery] = useState(defaults)
+export default function GroupTargetCatalog({ presetId, presetName, request, rawRequest, perform, revision, busy, active, visible = true, onVerify }) {
+  // Фільтри каталогу зберігаються для пресету: перехід між розділами й оновлення їх не скидають.
+  const [query, setQuery] = useStoredState(`groupSearch.catalogQuery.${presetId}`, defaults)
   const [offset, setOffset] = useState(0)
   const [selected, setSelected] = useState([])
   const [scope, setScope] = useState('filtered')
-  const [words, setWords] = useState({ keywords: '', stop_words: '' })
+  const [words, setWords] = useState(() => ({
+    keywords: (query.filters.keywords ?? []).join('\n'), stop_words: (query.filters.stop_words ?? []).join('\n') }))
   const storageKey = `gramgpt.groupSearch.catalogFilters.${presetId}`
   const [presets, setPresets] = useState(() => readPresets(storageKey))
   const [presetNameInput, setPresetNameInput] = useState('')
@@ -98,7 +106,8 @@ export default function GroupTargetCatalog({ presetId, presetName, request, rawR
   const loadCatalog = useCallback((key, { signal }) => request(base + '/query', {
     ...json('POST', JSON.parse(key)), signal,
   }), [request, base])
-  const { data, error } = useData(loadCatalog, JSON.stringify({ ...query, offset, limit: pageSize }), revision, active ? 30000 : 0)
+  // Каталог поповнюють і вебпошук, і перевірка, тому відкрита вкладка оновлюється незалежно від пошуку Telegram.
+  const { data, error } = useData(loadCatalog, visible ? JSON.stringify({ ...query, offset, limit: pageSize }) : null, revision, 20000)
   const [knownFacets, setKnownFacets] = useState({})
   const facets = data?.facets ?? knownFacets
   if (data?.facets && data.facets !== knownFacets) setKnownFacets(data.facets)
@@ -152,7 +161,15 @@ export default function GroupTargetCatalog({ presetId, presetName, request, rawR
   }
 
   return <div className="group-target-catalog">
-    <h3>{presetName}</h3>
+    <div className="group-search-row"><h3>{presetName}</h3>{data && <span>Усього записів: {Object.values(data.counts).reduce((sum, value) => sum + value, 0)}</span>}</div>
+    <div className="group-target-controls">
+      <Field label="Пошук за назвою, username або посиланням"><input value={query.filters.search ?? ''} maxLength={160}
+        placeholder="Назва, @username або https://t.me/…" onChange={event => applyFilters('search', event.target.value)} /></Field>
+      <div className="group-search-row" role="group" aria-label="Швидкі фільтри каталогу">
+        {quickFilters.map(([label, values]) => <ActionButton key={label} type="button" aria-pressed={sameValues(query.filters.categories, values)}
+          onClick={() => applyFilters('categories', values)}>{label}{data && ` · ${values.reduce((sum, key) => sum + (data.counts[key] ?? 0), 0)}`}</ActionButton>)}
+      </div>
+    </div>
     <div className="group-target-controls">
       <MultiSelect label="Категорія записів" values={query.filters.categories} options={categoryLabels}
         onChange={value => applyFilters('categories', value.length ? value : ['confirmed'])} />

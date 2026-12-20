@@ -5703,7 +5703,7 @@ export default function App() {
           {active !== 'Messages' && <div className={`flex flex-wrap items-end justify-between gap-4 ${active === 'Campaigns' ? 'mx-auto mb-4 max-w-[76rem]' : 'mb-7'}`}>
             <div>
               {active !== 'Campaigns' && active !== 'Parser' && <div className="text-xs text-gray-500">Ваш робочий простір</div>}
-              <h1 className={active === 'Campaigns' ? 'text-xl font-bold tracking-tight text-sky-200' : 'mt-2 text-2xl font-bold tracking-tight text-white lg:text-3xl'}>{active === 'Parser' ? 'Парсер Telegram-груп' : pageLabels[active] ?? active}</h1>
+              <h1 className={active === 'Campaigns' ? 'text-xl font-bold tracking-tight text-sky-200' : 'mt-2 text-2xl font-bold tracking-tight text-white lg:text-3xl'}>{active === 'Parser' ? 'Парсер груп' : pageLabels[active] ?? active}</h1>
               <p className="mt-2 text-xs text-gray-400">{active === 'Campaigns'
                 ? 'Плануйте публікації вакансій у погоджених групах.'
                 : active === 'Parser' ? 'Пошук публічних груп, перевірка прав звичайних учасників і статистика авторів повідомлень.'

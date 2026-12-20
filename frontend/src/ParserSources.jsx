@@ -6,6 +6,7 @@ import { useUnsavedWarning } from './uiHooks'
 import { fieldProps, isPositiveInteger } from './validation'
 import { useState } from 'react'
 import { dateLabel, json, route, useData } from './mailingData'
+import { StatusPill } from './parserUi'
 
 const root = 'group-search/sources'
 const labels = {
@@ -22,8 +23,7 @@ const classes = { telegram_reference: 'Посилання на Telegram без �
   unconfirmed_license: 'Непідтверджені права використання', repository_file: 'Файл репозиторію',
   dataset: 'Набір даних', unclassified: 'Недостатньо метаданих' }
 
-export default function ParserSources({ request, accounts, onVerify, canVerify }) {
-  const [open, setOpen] = useState(false)
+export default function ParserSources({ request, accounts, onVerify, canVerify, active: open, state }) {
   const [revision, setRevision] = useState(0)
   const [edit, setEdit] = useState(null)
   const [busy, setBusy] = useState(false)
@@ -68,9 +68,23 @@ export default function ParserSources({ request, accounts, onVerify, canVerify }
     </div>
   }
 
-  return <details onToggle={event => setOpen(event.currentTarget.open)}>
-    <summary>05. Готові каталоги груп</summary>
+  return <section>
+    <div className="group-search-row"><h2>Каталоги груп</h2><StatusPill {...state} /></div>
     <p>Імпорт доступних готових баз Telegram-груп та пошук нових каталогів.</p>
+    {config && <div className="group-search-row">
+      {Object.entries({ start: 'Запустити', pause: 'Пауза', stop: 'Зупинити' }).map(([action, label]) =>
+        <ActionButton type="button" key={action} disabled={busy || (action === 'pause' ? config.state !== 'running'
+          : config.state === { start: 'running', stop: 'stopped' }[action])}
+          disabledReason={why([[busy, 'Недоступно: виконується інша операція, зачекайте.'], [true, { start: 'Сканування каталогів уже виконується.',
+            pause: 'Сканування каталогів зараз не виконується.', stop: 'Сканування каталогів уже зупинено.' }[action]]])}
+          onClick={() => send('/control/' + action, 'POST', {})}>{label}</ActionButton>)}
+      {config.platforms.filter(platform => config.providers.includes(platform.id)).map(platform => <span key={platform.id}>
+        <a href={config.terms[platform.id]} target="_blank" rel="noreferrer">{titles[platform.id]}</a>
+        {' · '}{labels[platform.status]}{platform.blocked_until && ' до ' + dateLabel(platform.blocked_until)}
+      </span>)}
+    </div>}
+    {config && <p>Наступний цикл: {config.next_at && config.state === 'running' ? dateLabel(config.next_at) : 'після запуску'}</p>}
+    <details><summary>Імпортувати каталог із файлу</summary>
     <p>TGStat і Telemetr · пошук каталогу за безкоштовним доступом не підтверджено.
       TeraGram · повний набір очікує перевірки доступності. Pixel Parser · відкритий API не підтверджено.</p>
     <ActionForm onSubmit={async event => {
@@ -96,9 +110,10 @@ export default function ParserSources({ request, accounts, onVerify, canVerify }
       {field('Атрибуція', <input required value={manual.attribution}
         onChange={event => setManual({ ...manual, attribution: event.target.value })} />)}
       <ActionButton disabled={busy || !manual.file} disabledReason={why([[busy, 'Недоступно: виконується інша операція, зачекайте.'], [!manual.file, 'Недоступно: спочатку виберіть файл.']])}>Імпортувати каталог</ActionButton>
-    </ActionForm>
+    </ActionForm></details>
     {(message || settings.error || registry.error || events.error || stats.error) && <p role="alert">
       {message || settings.error || registry.error || events.error || stats.error}</p>}
+    <details><summary>Налаштування сканування</summary>
     {form && config && <ActionForm noValidate onSubmit={event => {
       event.preventDefault()
       if (Object.keys(sourceErrors).length) return failedAction(Object.values(sourceErrors).join(' '))
@@ -127,24 +142,12 @@ export default function ParserSources({ request, accounts, onVerify, canVerify }
         onChange={event => update('auto_licensed', event.target.checked)} /> Автоматично підключати каталоги Zenodo з підтвердженою ліцензією</label>
       <ActionButton disabled={busy || !edit} disabledReason={why([[busy, 'Недоступно: виконується інша операція, зачекайте.'], [!edit, 'Змін немає: налаштування вже збережено.']])}>Зберегти налаштування</ActionButton></div>
       <SaveState state={edit ? 'manual' : null} error="налаштування каталогів впливають на автоматичне сканування, тому зберігаються кнопкою." />
-    </ActionForm>}
-    {config && <div className="group-search-row">
-      <strong>{labels[config.state]}</strong>
-      {Object.entries({ start: 'Запустити', pause: 'Пауза', stop: 'Зупинити' }).map(([action, label]) =>
-        <ActionButton type="button" key={action} disabled={busy || (action === 'pause' ? config.state !== 'running'
-          : config.state === { start: 'running', stop: 'stopped' }[action])}
-          disabledReason={why([[busy, 'Недоступно: виконується інша операція, зачекайте.'], [true, { start: 'Сканування каталогів уже виконується.',
-            pause: 'Сканування каталогів зараз не виконується.', stop: 'Сканування каталогів уже зупинено.' }[action]]])}
-          onClick={() => send('/control/' + action, 'POST', {})}>{label}</ActionButton>)}
-      {config.platforms.filter(platform => config.providers.includes(platform.id)).map(platform => <span key={platform.id}>
-        <a href={config.terms[platform.id]} target="_blank" rel="noreferrer">{titles[platform.id]}</a>
-        {' · '}{labels[platform.status]}{platform.blocked_until && ' до ' + dateLabel(platform.blocked_until)}
-      </span>)}
-    </div>}
+    </ActionForm>}</details>
     {stats.data && <p>Знайдено джерел {stats.data.sources_found} · Джерела з файлами {stats.data.file_candidates}
       {' · '}Погоджено каталогів {stats.data.approved_catalogs}</p>}
     {stats.data && <p>Приріст імпортованого каталогу за день: {stats.data.growth.day} · за 7 днів: {stats.data.growth.week}
       {' · '}за 30 днів: {stats.data.growth.month}</p>}
+    <details><summary>Знайдені каталоги та погодження</summary>
     {field('Стан джерела', <select value={status} onChange={event => {
       setStatus(event.target.value); setOffset(0); setApproval(null)
     }}>
@@ -194,10 +197,10 @@ export default function ParserSources({ request, accounts, onVerify, canVerify }
       <ActionButton disabled={busy}>Погодити та підключити</ActionButton>
       <ActionButton type="button" onClick={() => setApproval(null)}>Скасувати</ActionButton>
     </ActionForm>}
-    {pager(offset, setOffset, registry.data?.total)}
-    <h3>Журнал джерел</h3>
+    {pager(offset, setOffset, registry.data?.total)}</details>
+    <details><summary>Журнал каталогів</summary>
     <ul>{events.data?.items.map(event => <li key={event.id}>{dateLabel(event.at)} · {labels[event.action] || event.action}
       {event.provider && ' · ' + titles[event.provider]}{event.source_id && ' · #' + event.source_id}</li>)}</ul>
-    {pager(logOffset, setLogOffset, events.data?.total)}
-  </details>
+    {pager(logOffset, setLogOffset, events.data?.total)}</details>
+  </section>
 }

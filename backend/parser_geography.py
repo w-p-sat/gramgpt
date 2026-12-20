@@ -274,6 +274,22 @@ def abroad_markers(vocabulary):
     return tuple(marker for marker in ABROAD_MARKERS if f" {marker} " in padded)
 
 
+_ABROAD_WORDS = re.compile(r"\b(?:за границ\w*|за рубеж\w*|зарубеж\w*|за кордон\w*|закордон\w*|международн\w*|"
+                           r"европ\w*|європ\w*|евросоюз\w*|євросоюз\w*|ес|єс|шенген\w*|abroad|overseas|europe\w*|eu)\b")
+
+
+@lru_cache(maxsize=256)
+def abroad_required(vocabulary):
+    """A vocabulary that is mostly about work abroad: at least a third of its phrases say so.
+    Presets that only list a few such phrases among others are not narrowed."""
+    stated = sum(bool(_ABROAD_WORDS.search(geographic_text(phrase))) for phrase in vocabulary)
+    return bool(stated) and stated * 3 >= len(vocabulary)
+
+
+def abroad_evidence(text, origins=frozenset()):
+    return bool(_ABROAD_WORDS.search(geographic_text(text)) or set(mentioned_countries(text)) - origins)
+
+
 def destination_mentions(text, origins=frozenset()):
     """(code, phrase) for each destination named in a normalized title, such as ("DE", "в германии")."""
     padded = f" {text} "

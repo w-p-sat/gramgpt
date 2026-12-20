@@ -258,6 +258,18 @@ class AbroadRelevanceTests(unittest.TestCase):
         self.assertEqual(verdict("Вахта в Польше"), "candidate")
         for title in ("Работа в России", "Работа в Москве", "Вахта в Израиле", "Котики в Польше"):
             self.assertEqual(verdict(title), "irrelevant", title)
+        # Most of this preset's phrases are about work abroad, so "вахта" alone confirms nothing.
+        mostly = TargetCriteria.model_validate({"keywords": ["работа за границей", "вахта за рубежом", "вакансии в Европе",
+                                                             "вахта", "чат вакансий"]})
+        row = {"username": "x", "kind": "supergroup", "public_access": True, "rights": {"text": True}}
+        check = lambda target, title, text="": assess({**row, "title": title, "description": text}, target, filters, checked=True)
+        self.assertEqual(check(mostly, "Вахта Сургут"), ("review", "target_abroad_unconfirmed"))
+        for title, text in (("Вахта в Польше", ""), ("Вахта", "Работа в Европе с жильём"), ("Вахта за рубежом", "")):
+            self.assertEqual(check(mostly, title, text)[0], "confirmed", title)
+        # Presets that mention abroad only among other topics are not narrowed.
+        mixed = TargetCriteria.model_validate({"keywords": ["работа за границей", "вахта", "работа москва", "работа минск",
+                                                            "чат вакансий"]})
+        self.assertEqual(check(mixed, "Вахта Сургут")[0], "confirmed")
         # A preset with its own countries keeps its exact geography rules.
         own = TargetCriteria.model_validate({**ABROAD["target"], "countries": ["Польша"]})
         self.assertEqual(assess({"title": "Работа в Германии", "username": "x", "kind": "group"}, own, filters)[0],

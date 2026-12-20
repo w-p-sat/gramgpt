@@ -1,11 +1,13 @@
 import ActionButton, { ActionForm } from './ActionButton'
 import { failedAction } from './buttonActions'
-import { useState } from 'react'
+import { Fragment, useState } from 'react'
 import { dateLabel, json, route, useData } from './mailingData'
 import { why } from './uiState'
 import { FieldError, SaveState } from './StatusBadge'
 import { useAutosave, useUnsavedWarning } from './uiHooks'
 import { fieldProps, isPositiveInteger } from './validation'
+import { engineWait, verificationState } from './parserStatus'
+import { StatusPill } from './parserUi'
 
 const root = 'group-search/web'
 const labels = { running: 'Працює', stopped: 'Зупинено', paused: 'На паузі', ready: 'Готово',
@@ -46,7 +48,10 @@ const reasons = {
   target_language: 'Мова не відповідає пресету', target_country: 'Країна не відповідає пресету',
   target_members: 'Кількість учасників поза межами пресету', target_kind: 'Тип спільноти не відповідає пресету',
   target_not_group: 'Запис не є групою', target_unavailable: 'Група недоступна', target_activity: 'Активність поза межами пресету',
-  target_rights: 'Публікацію обмежено', target_rights_unknown: 'Права не підтверджено',
+  target_rights: 'Типові права групи забороняють потрібну публікацію', target_rights_unknown: 'Типові права групи невідомі',
+  target_account_rights: 'Акаунту перевірки заборонено публікувати', target_account_rights_unknown: 'Права акаунта невідомі: він не учасник групи',
+  target_abroad_unconfirmed: 'Немає підтвердження роботи за кордоном', target_access_required: 'Потрібен вступ, заявка або капча',
+  target_country_unknown: 'Країну не визначено',
   confirmed_by_web: 'Підтверджено публічним вебджерелом',
 }
 
@@ -57,12 +62,12 @@ const verificationActions = [
   ['stop', 'Зупинити', null],
 ]
 
-export function CandidateVerification({ request, presetRevision, period = 'all', children }) {
+export function CandidateVerification({ request, presetRevision, period = 'all', active = true, children }) {
   const [revision, setRevision] = useState(0)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const [sourcesOpen, setSourcesOpen] = useState(false)
-  const { data, error: loadError } = useData(request, root + '/verification?period=' + period, `${revision}:${presetRevision}`, 5000)
+  const { data, error: loadError } = useData(request, active ? root + '/verification?period=' + period : null, `${revision}:${presetRevision}`, 5000)
   const sources = useData(request, sourcesOpen ? root + '/verification/sources' : null, presetRevision, 30000)
   const format = new Intl.NumberFormat('uk-UA', { maximumFractionDigits: 1 })
 
@@ -80,15 +85,20 @@ export function CandidateVerification({ request, presetRevision, period = 'all',
     }
   }
 
-  return <details>
-    <summary>06. Перевірка та фільтрація</summary>
-    <p>Спільна перевірка результатів, отриманих з усіх джерел.</p>
-    {children}
+  const status = verificationState(data)
+  return <section aria-label="Перевірка та фільтрація">
+    <div className="group-search-row"><h2>Перевірка та фільтрація</h2><StatusPill {...status} />
+      {status.reason && <span role="status">{status.reason}{status.until && ` · до ${dateLabel(status.until)}`}</span>}</div>
     {(error || loadError) && <p role="alert">{error || loadError}</p>}
+    {data && <dl className="group-search-cards">
+      {[['Підключені акаунти', data.accounts?.connected], ['Вибрані акаунти', data.accounts?.selected],
+        ['Максимум одночасно', data.accounts ? data.accounts.max_active ?? 'Усі вибрані' : null], ['Активні зараз', data.accounts?.active],
+        ['Кандидати в черзі', data.queued], ['Перевірок за хвилину', format.format(data.rate_per_minute)]].map(([label, value]) =>
+        <div key={label}><dt>{label}</dt><dd>{value ?? '—'}</dd></div>)}
+    </dl>}
+    {children}
     {data && <>
-      <strong>{data.state === 'running' && !data.coordinator_ready ? 'Очікує координатора'
-        : data.state === 'running' && !data.eligible_queued
-          ? (data.queued ? 'Очікування придатних кандидатів' : 'Очікування нових кандидатів') : labels[data.state]}</strong>
+      <h3>Керування перевіркою</h3>
       <div className="group-search-row">
         {verificationActions.map(([action, label, state]) => <ActionButton key={action} type="button"
           disabled={busy || (state ? data.state !== state : data.state === 'stopped')}
@@ -97,18 +107,10 @@ export function CandidateVerification({ request, presetRevision, period = 'all',
             resume: 'Перевірку не призупинено.', stop: 'Перевірку вже зупинено.' }[action]]])}
           onClick={() => control(action)}>{label}</ActionButton>)}
       </div>
-      {data.retry_at ? <p>Обмеження Telegram до {dateLabel(data.retry_at)}</p>
-        : data.idle_reason ? <p role="status">{data.idle_reason}</p>
-        : !data.coordinator_ready && <p>Перевірка очікує готовності координатора.</p>}
       <dl className="group-search-metrics">
-        {data.accounts && [
-          ['connected', 'Підключені акаунти'], ['selected', 'Вибрані для перевірки'], ['active', 'Активні акаунти'],
-          ['waiting', 'Акаунти в черзі'], ['restricted', 'Акаунти з обмеженнями доступу'],
+        {data.accounts && [['waiting', 'Акаунти в черзі'], ['restricted', 'Акаунти з обмеженнями доступу'],
         ].map(([key, label]) => <div key={key}><dt>{label}</dt><dd>{format.format(data.accounts[key] ?? 0)}</dd></div>)}
-        {data.accounts && <div><dt>Максимум одночасно активних</dt>
-          <dd>{data.accounts.max_active ?? 'Усі вибрані'}</dd></div>}
         <div><dt>Знайдено кандидатів за період</dt><dd>{format.format(data.found ?? 0)}</dd></div>
-        <div><dt>Кандидати в черзі</dt><dd>{format.format(data.queued)}</dd></div>
         {data.eligible_queued != null &&
           <div><dt>Допущені до перевірки</dt><dd>{format.format(data.eligible_queued)}</dd></div>}
         <div><dt>Опрацьовані кандидати</dt><dd>{format.format(data.processed)}</dd></div>
@@ -117,7 +119,6 @@ export function CandidateVerification({ request, presetRevision, period = 'all',
         <div><dt>Відхилені кандидати</dt><dd>{format.format(data.rejected)}</dd></div>
         {data.unconfirmed > 0 && <div><dt>Потребують даних</dt><dd>{format.format(data.unconfirmed)}</dd></div>}
         <div><dt>Дублікати</dt><dd>{format.format(data.duplicates ?? 0)}</dd></div>
-        <div><dt>Поточна швидкість перевірки</dt><dd>{format.format(data.rate_per_minute)} / хв</dd></div>
         <div><dt>Орієнтовний час завершення</dt>
           <dd>{data.eta_seconds == null ? 'Ще не розраховано' : data.eta_seconds === 0 ? 'Немає записів до перевірки'
             : `Приблизно ${format.format(Math.ceil(data.eta_seconds / 60))} хв`}</dd></div>
@@ -163,7 +164,7 @@ export function CandidateVerification({ request, presetRevision, period = 'all',
         </table></div>}
       </details>
     </>}
-  </details>
+  </section>
 }
 
 function EngineForm({ engine, save, busy, accountRequired, progress, checkUsage }) {
@@ -243,17 +244,19 @@ function EngineForm({ engine, save, busy, accountRequired, progress, checkUsage 
   </ActionForm>
 }
 
-export default function ParserWebSearch({ request, accounts, presetRevision }) {
-  const [open, setOpen] = useState(false)
+export default function ParserWebSearch({ request, accounts, presetRevision, active: open, state }) {
+  const [engineOpen, setEngineOpen] = useState(null)
+  // Відкриті раніше форми лишаються змонтованими, щоб незбережені зміни не губилися.
+  const [opened, setOpened] = useState([])
+  const showEngine = id => {
+    setEngineOpen(current => current === id ? null : id)
+    setOpened(current => current.includes(id) ? current : [...current, id])
+  }
   const [edit, setEdit] = useState(null)
   const [revision, setRevision] = useState(0)
-  const [offset, setOffset] = useState(0)
-  const [auditId, setAuditId] = useState(null)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const settings = useData(request, open ? root + '/settings' : null, `${revision}:${presetRevision}`, 5000)
-  const history = useData(request, open ? route(root + '/history', { offset }) : null, revision, 5000)
-  const audit = useData(request, open ? route(root + '/diagnostics', { request_id: auditId }) : null, revision, 5000)
   const config = settings.data
   const form = edit ?? config?.options
   const update = (name, value) => setEdit(current => ({ ...(current ?? config.options), [name]: value }))
@@ -271,15 +274,12 @@ export default function ParserWebSearch({ request, accounts, presetRevision }) {
     finally { setBusy(false) }
   }
 
-  return <details onToggle={event => setOpen(event.currentTarget.open)}>
-    <summary>04. Пошук через інтернет</summary>
-    <p>Пошук Telegram-груп, проіндексованих пошуковими системами.</p>
-    {(error || settings.error || history.error) && <p role="alert">{error || settings.error || history.error}</p>}
+  return <section>
+    <div className="group-search-row"><h2>Пошук через інтернет</h2><StatusPill {...state} />
+      {state.reason && <span>{state.reason}</span>}</div>
+    <p>Пошук Telegram-груп, проіндексованих пошуковими системами. Обмеження Telegram не зупиняє вебпошук.</p>
+    {(error || settings.error) && <p role="alert">{error || settings.error}</p>}
     {config && form && <>
-      <strong>{({
-        sources_unavailable: 'Очікує доступного джерела', no_sources: 'Немає ввімкнених джерел',
-        no_new_queries: 'Очікує нових допустимих запитів',
-      }[config.waiting_reason] ?? (config.waiting_for_cycle ? 'Очікування наступного циклу' : labels[config.state]))}</strong>
       {config.options.preset_name && <p>Пресет · {config.options.preset_name}</p>}
       <p>Наступний цикл: {config.next_at ? dateLabel(config.next_at) : config.cycle_active
         ? 'після завершення поточного циклу' : 'ще не заплановано'}</p>
@@ -334,11 +334,38 @@ export default function ParserWebSearch({ request, accounts, presetRevision }) {
       </ActionForm>
       <p>Common Crawl шукає точні URL у вебархіві. Для додавання груп потрібен акаунт і дозвіл на перевірку через координатор.
         {' · '}Очікують підтвердження: {config.pending}</p>
-      {config.engines.map(engine => <EngineForm key={engine.id} engine={engine} busy={busy} accountRequired={!config.keyless.includes(engine.id)}
-        progress={config.progress?.[engine.id]} checkUsage={() => send('/engine/tavily/usage', 'POST', {})}
-        save={(id, data, after) => send('/engine/' + id, 'PUT', data, after)} />)}
-      <ul>{Object.entries(config.unavailable).map(([name, reason]) => <li key={name}>{name} · {reason}</li>)}</ul>
+      <div className="group-search-table"><table>
+        <thead><tr><th>Джерело</th><th>Увімкнено</th><th>Стан</th><th>Загальна квота</th><th>Квота пресету</th><th>Залишок</th>
+          <th>Виконано запитів</th><th>Нові кандидати</th><th>Налаштування</th></tr></thead>
+        <tbody>{config.engines.map(engine => <Fragment key={engine.id}><tr data-engine={engine.id}>
+          <th scope="row">{engine.name}</th><td>{engine.enabled ? 'Так' : 'Ні'}</td>
+          <td>{engineWait[engine.wait_reason] ?? 'Працює'}{engine.wait_until && engine.wait_until < '9999'
+            && <small className="block">до {dateLabel(engine.wait_until)}</small>}</td>
+          <td>{engine.used}/{engine.cap}</td><td>{engine.preset_cap == null ? '—' : `${engine.preset_used}/${engine.preset_cap}`}</td>
+          <td>{engine.remaining}</td><td>{engine.requests_done}</td><td>{engine.new_groups}</td>
+          <td><ActionButton type="button" aria-expanded={engineOpen === engine.id} aria-label={`Налаштування ${engine.name}`}
+            onClick={() => showEngine(engine.id)}>{engineOpen === engine.id ? 'Згорнути' : 'Налаштування'}</ActionButton></td>
+        </tr>{opened.includes(engine.id) && <tr hidden={engineOpen !== engine.id}><td colSpan={9}>
+          <EngineForm engine={engine} busy={busy} accountRequired={!config.keyless.includes(engine.id)}
+            progress={config.progress?.[engine.id]} checkUsage={() => send('/engine/tavily/usage', 'POST', {})}
+            save={(id, data, after) => send('/engine/' + id, 'PUT', data, after)} />
+        </td></tr>}</Fragment>)}</tbody>
+      </table></div>
+      <details><summary>Непідключені джерела</summary>
+        <ul>{Object.entries(config.unavailable).map(([name, reason]) => <li key={name}>{name} · {reason}</li>)}</ul></details>
     </>}
+  </section>
+}
+
+// Історія вебзапитів і діагностика кандидатів показуються у вкладці «Журнал».
+export function WebHistory({ request, revision, active, engines }) {
+  const [offset, setOffset] = useState(0)
+  const [auditId, setAuditId] = useState(null)
+  const history = useData(request, active ? route(root + '/history', { offset }) : null, revision, 5000)
+  const audit = useData(request, active ? route(root + '/diagnostics', { request_id: auditId }) : null, revision, 5000)
+  return <details>
+    <summary>Історія вебпошуку й діагностика кандидатів</summary>
+    {history.error && <p role="alert">{history.error}</p>}
     <h3>Діагностика кандидатів</h3>
     {auditId && <ActionButton type="button" onClick={() => setAuditId(null)}>Показати всі запити</ActionButton>}
     {audit.error && <p role="alert">{audit.error}</p>}
@@ -366,7 +393,7 @@ export default function ParserWebSearch({ request, accounts, presetRevision }) {
     <div className="group-search-table"><table>
       <thead><tr><th>Час</th><th>Джерело</th><th>Запит або випуск архіву</th><th>Результат</th><th>Кандидати</th><th>Нові групи</th></tr></thead>
       <tbody>{history.data?.items.map(item => <tr key={item.id}><td>{dateLabel(item.at)}</td>
-        <td>{config?.engines.find(engine => engine.id === item.provider)?.name ?? item.provider}</td>
+        <td>{engines?.find(engine => engine.id === item.provider)?.name ?? item.provider}</td>
         <td>{item.query}</td><td>{labels[item.status]}</td><td><ActionButton type="button"
           onClick={() => setAuditId(item.id)} aria-label={'Причини для запиту №' + item.id}>{item.count}</ActionButton></td>
         <td>{item.new_groups}</td></tr>)}</tbody>

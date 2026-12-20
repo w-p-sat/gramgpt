@@ -38,7 +38,7 @@ async def set_value(page, selector, value):
 
 async def tab(page, name):
     selector = (f"[...(document.querySelector('dialog[open]') ?? document).querySelectorAll('[role=tab]')]"
-                f".find(e => e.firstChild?.textContent.trim() === {json.dumps(name)})")
+                f".find(e => e.getClientRects().length && e.firstChild?.textContent.trim() === {json.dumps(name)})")
     await page.wait(f"Boolean({selector})")
     await page.evaluate(f"({selector}).click()")
     await page.wait(f"({selector}).getAttribute('aria-selected') === 'true'")
@@ -226,7 +226,7 @@ async def exercise_account_operations(page, base, fixture, chat_id):
 
     # ── Сценарій A: автори повідомлень ──
     await page.click("Парсер")
-    await page.click("02. Внутрішній пошук Telegram")
+    await tab(page, "Пресети")
     await page.fill("Один запит на рядок", "Вакансії водіїв")
     await page.click("Автори повідомлень")
     await tab(page, "Новий парсинг")

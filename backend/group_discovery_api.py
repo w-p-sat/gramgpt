@@ -23,7 +23,7 @@ from parser_service import write_transaction
 from parser_geography import group_country
 from parser_insights import register_inventory
 from parser_native_plan import NATIVE_BATCH_SIZE, mode_for, native_plan
-from parser_telegram_load import load_status
+from parser_telegram_load import load_status, shared_pause
 from parser_targets import TARGET_GROUPS, TargetCriteria, assess
 from parser_web_providers import PROVIDERS
 from parser_web_search import WEB_DB, candidate_audit, connect, configure as configure_web, observed_sources, preset_options, queries as web_queries, read_web_findings, status as web_status, verification_accounts, verification_owners
@@ -480,6 +480,8 @@ def group_discovery_router(get_db, web_path=None, *, get_settings=None):
             running = [run for run in runs if run.status == "running"]
             if not await db.scalar(select(automation_allowed())):
                 wait_reason = "coordinator_paused"
+            elif paused_until := await shared_pause(db):
+                wait_reason, next_check_at = "flood_wait", paused_until.isoformat()
             elif all(run.counters.get("waiting_reason") == "no_new_queries" for run in running):
                 wait_reason = "no_new_queries"
             elif all(run.counters.get("retry_not_before", "") > instant.isoformat() for run in running):
@@ -488,7 +490,7 @@ def group_discovery_router(get_db, web_path=None, *, get_settings=None):
                 # The automatic refill or retry checks again at this time.
                 next_check_at = min((run.counters["retry_not_before"] for run in running
                                      if run.counters.get("retry_not_before")), default=None)
-            elif all([await db.scalar(select(account_restricted(run.account_id, instant.replace(tzinfo=None))))
+            elif wait_reason is None and all([await db.scalar(select(account_restricted(run.account_id, instant.replace(tzinfo=None))))
                       for run in running]):
                 wait_reason = "account_cooldown"
                 until = await db.scalar(select(func.min(CoordinatorRestriction.retry_at)).where(

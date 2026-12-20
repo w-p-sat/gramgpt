@@ -40,6 +40,7 @@ from parser_insights import insights_router, parser_health_worker
 from mailing_groups import publication_check_worker
 from mailing_preparation import preparation_worker
 from parser_web_api import router as parser_web_router, worker as parser_web_worker
+from parser_source_registry import REGISTRY as PARSER_SOURCES_DB
 from parser_web_search import WEB_DB as PARSER_WEB_DB
 from mailing_api import mailing_router
 from account_antispam import account_status_router
@@ -283,7 +284,7 @@ async def get_db():
 app.include_router(vacancy_router(get_db))
 app.include_router(parser_router(get_db))
 app.include_router(group_discovery_router(get_db, get_settings=account_coordinator.get_settings))
-app.include_router(insights_router(get_db, PARSER_WEB_DB, account_coordinator))
+app.include_router(insights_router(get_db, PARSER_WEB_DB, account_coordinator, PARSER_SOURCES_DB))
 app.include_router(parser_source_router(sessions=lambda: AsyncSessionLocal()))
 app.include_router(parser_web_router(sessions=lambda: AsyncSessionLocal(),
                                      dispatch_ready=lambda: account_coordinator.dispatch_running))

@@ -9,6 +9,7 @@ from unittest.mock import patch
 from pyarrow import table
 from pyarrow.parquet import write_table
 
+from group_catalog_filters import FLAGS, CatalogQuery, filter_catalog
 from parser_catalog import TGSONAR, import_rows, search, source_details, statistics
 from parser_catalog_sources import import_local, refresh_tgsonar
 
@@ -94,3 +95,17 @@ class ParserCatalogTests(unittest.TestCase):
         import_local(self.db, chats, source_details("teragram"), languages)
         group, = search(self.db, language="ru")
         self.assertEqual(group["telegram_id"], -1000000000044)
+
+
+class CatalogSearchTests(unittest.TestCase):
+    def test_search_accepts_name_username_and_link(self):
+        base = {**dict.fromkeys(FLAGS, True), "category": "confirmed", "public_access": True, "reason": None,
+                "description": "", "topic": None, "country": None, "language": None, "sources": [], "city_names": [],
+                "target_topics": {}, "members": None, "first_seen_at": None, "checked_at": None}
+        rows = [{**base, "key": "1", "title": "Робота в Польщі", "username": "praca_pl"},
+                {**base, "key": "2", "title": "Сад", "username": "garden"}]
+        for text, expected in (("", ["praca_pl", "garden"]), ("  робота в ", ["praca_pl"]), ("@Garden", ["garden"]),
+                               ("https://t.me/praca_pl/", ["praca_pl"]), ("t.me/gard", ["garden"]), ("немає", [])):
+            found, counts, _ = filter_catalog(rows, CatalogQuery(filters={"search": text}))
+            self.assertEqual(sorted(row["username"] for row in found), sorted(expected), text)
+            self.assertEqual(counts.get("confirmed", 0), len(expected))

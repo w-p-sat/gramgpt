@@ -319,6 +319,13 @@ def status(path=WEB_DB):
             wait_reason = ("no_sources" if not available else
                            "sources_unavailable" if any(progress.get(e["id"], {}).get("remaining")
                                                         for e in available) else "no_new_queries")
+        cycle_wait = bool(config["state"] == "running" and config["next_at"] and config["next_at"] > instant.isoformat()
+                          and not (scan and not scan["completed_at"]))
+        for engine in engines:
+            engine["wait_reason"], engine["wait_until"] = engine_wait(
+                engine, config, caps, progress.get(engine["id"], {}), instant, cycle_wait=cycle_wait)
+            engine["requests_done"] = db.execute(
+                "SELECT count(*) FROM request WHERE provider=? AND status='ok'", (engine["id"],)).fetchone()[0]
         return {**config, "engines": engines, "progress": progress, "waiting_reason": wait_reason,
                 "waiting_for_cycle": bool(config["state"] == "running" and config["next_at"]
                                           and config["next_at"] > now().isoformat()
@@ -333,6 +340,32 @@ def refresh_schedule(db, options):
     if scan and scan["completed_at"]:
         next_at = (datetime.fromisoformat(scan["completed_at"]) + timedelta(minutes=options.get("minutes", 60))).isoformat()
     db.execute("UPDATE config SET next_at=? WHERE id=1", (next_at,))
+
+
+def engine_wait(engine, config, caps, progress, instant, *, cycle_wait):
+    """Why this source sends nothing now, and until when. (None, None) while it works."""
+    later = engine["next_retry_at"]
+    if not engine["enabled"]:
+        return "disabled", None
+    if caps is not None and engine["id"] not in caps:
+        return "not_in_preset", None
+    if engine["status"] in {"auth_error", "free_credit_required", "free_credit_exhausted"}:
+        return engine["status"], None
+    if engine["status"] in {"quota", "local_quota"}:
+        return engine["status"], later
+    if not engine["local_remaining"]:
+        return "local_quota", engine["local_reset_at"]
+    if engine["preset_remaining"] == 0:
+        return "preset_quota", engine["local_reset_at"]
+    if config["state"] != "running":
+        return config["state"], None
+    if later and later > instant.isoformat():
+        return {"ready": "pacing"}.get(engine["status"], engine["status"]), later
+    if progress.get("in_flight"):
+        return None, None
+    if not progress.get("remaining"):
+        return ("waiting_cycle", config["next_at"]) if cycle_wait else ("no_new_queries", config["next_at"])
+    return ("waiting_cycle", config["next_at"]) if cycle_wait else (None, None)
 
 
 def configure(options, path=WEB_DB, *, selection=False):
@@ -350,6 +383,9 @@ def configure(options, path=WEB_DB, *, selection=False):
                 ("preset_id", "target", "target_filters")):
             raise ValueError("Зупиніть поточну партію перевірки перед зміною пресету")
         db.execute("UPDATE config SET options=? WHERE id=1", (json.dumps(options, ensure_ascii=False),))
+        if prior.get("preset_id") != options.get("preset_id"):
+            # GramGPT's own pause after empty answers was earned by the previous preset's phrases.
+            db.execute("UPDATE engine SET status='ready',retry_after=NULL WHERE status='low_yield'")
         refresh_schedule(db, options)
 
 

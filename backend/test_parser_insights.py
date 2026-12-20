@@ -223,6 +223,40 @@ class GeographyTests(unittest.TestCase):
             self.assertFalse(mentioned_countries(text), text)
 
 
+class JournalTests(InsightsDatabase):
+    async def test_histories_merge_by_time_and_filter_by_source_and_kind(self):
+        import sqlite3
+        from contextlib import closing
+        from group_discovery_models import SEARCH_BOT, GroupSearchEvent, GroupSearchRun
+        from parser_telegram_load import ParserFlood
+        web, catalogs = (Path(self.directory.name) / name for name in ("web.db", "sources.db"))
+        at = lambda minutes: (NOW - timedelta(minutes=minutes)).isoformat()
+        with closing(sqlite3.connect(web)) as db, db:
+            db.execute("CREATE TABLE request(id INTEGER PRIMARY KEY,at,status,provider,query,count)")
+            db.executemany("INSERT INTO request VALUES(?,?,?,?,?,?)", [(1, at(9), "ok", "exa", "a", 3), (2, at(3), "quota", "exa", "b", 0)])
+        with closing(sqlite3.connect(catalogs)) as db, db:
+            db.execute("CREATE TABLE event(id INTEGER PRIMARY KEY,at,action,provider)")
+            db.execute("INSERT INTO event VALUES(1,?,'found','github')", (at(5),))
+        async with self.sessions() as db:
+            for filters in ({}, {SEARCH_BOT: True}):
+                run = GroupSearchRun(queries=["a"], filters=filters, status="running", position=0, counters={}, started_at=at(20))
+                db.add(run)
+                await db.flush()
+                db.add(GroupSearchEvent(run_id=run.id, position=0, category="started", at=at(20 if filters else 8)))
+            db.add(ParserFlood(account_id=10, method="ResolveUsernameRequest", at=(NOW - timedelta(minutes=1)).replace(tzinfo=None),
+                               until=NOW.replace(tzinfo=None) + timedelta(hours=1), scope="individual", witnesses="7,8"))
+            await db.commit()
+            read = lambda *args: parser_insights.read_journal(db, web, catalogs, *args)
+            everything = (await read())["items"]
+            self.assertEqual([(row["source"], row["category"]) for row in everything], [
+                ("telegram", "flood_wait"), ("web", "quota"), ("catalogs", "found"), ("telegram", "started"),
+                ("web", "ok"), ("bot", "started")])
+            self.assertEqual([row["category"] for row in (await read("web", "quota"))["items"]], ["quota"])
+            self.assertEqual([row["source"] for row in (await read(None, "launch"))["items"]], ["telegram", "bot"])
+            self.assertEqual([row["category"] for row in (await read(None, "work"))["items"]], ["found", "ok"])
+            self.assertEqual((await parser_insights.read_journal(db, Path("absent.db"), None, "web"))["items"], [])
+
+
 class InsightsRouteTests(InsightsDatabase):
     async def test_first_request_after_start_reads_preset_after_ledger_sync(self):
         """Перший запит після запуску синхронізує журнал (rollback + commit) і не падає з MissingGreenlet."""
