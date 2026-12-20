@@ -53,17 +53,29 @@ SERVICE_LIMIT = re.compile(
     r"\s*(?:⚠\ufe0f?\s*)?(?:captcha|premium|payment|rate limit|try again later|капча|подписка|оплата|лимит|слишком много)\b",
     re.I,
 )
-MY_BUTTONS = {"my", "👤my"}
+MY_NAMES = {"my", "мой", "мои", "моё", "мое", "моя", "мой профиль", "мой аккаунт", "моя квота"}
+MY_BUTTONS = MY_NAMES | {"👤" + name for name in MY_NAMES}
+RUSSIAN_NAMES = {"русский", "русский язык", "russian", "російська", "ru", "rus", "рус"}
+LANGUAGE_NAMES = {"english", "en", "eng", "українська", "ukrainian", "uk", "español", "spanish", "es", "deutsch", "german",
+                  "français", "french", "italiano", "português", "türkçe", "polski", "فارسی", "persian", "العربية",
+                  "arabic", "中文", "chinese", "हिन्दी", "bahasa indonesia", "oʻzbekcha", "қазақша"}
+FLAG = re.compile("[\U0001F1E6-\U0001F1FF]{2}")
+LANGUAGE_QUESTION = re.compile(r"(?i)\b(?:language|язык|мов[ауи])\b")
+TERMS_BUTTON = re.compile(r"(?i)^\W*(?:i\s+)?(?:accept|agree|принять|принимаю|соглас\w*)\b")
 SERVICE_COMMANDS = {"/start", "/more", "🔏privacy and terms", "❓help"}
-QUOTA_COUNTER = re.compile(r"(?im)^\s*(?:daily[ \t]+)?(searches|pages viewed)\s*:\s*(\d{1,4})\s*/\s*(\d{1,4})\s*$")
-SUBSCRIPTION = re.compile(r"(?im)^\s*(?:subscription(?: status)?|plan)\s*:\s*([^\r\n]{1,60})$")
+QUOTA_COUNTER = re.compile(r"(?im)^[^\w\n]*(?:(?:daily|дневн\w+|ежедневн\w+)[ \t]+)?"
+                           r"(searches|pages viewed|поиск(?:и|ов|овы[ех] запрос(?:ы|ов))?|запрос(?:ы|ов)"
+                           r"|(?:просмотр(?:ы|ов|ено)|просмотренн\w+)(?: страниц\w*)?|страниц просмотрено)"
+                           r"\s*:\s*(\d{1,4})\s*/\s*(\d{1,4})\s*$")
+SUBSCRIPTION = re.compile(r"(?im)^[^\w\n]*(?:subscription(?: status)?|plan|(?:статус )?подписк[аи]|тариф|план)\s*:\s*([^\r\n]{1,60})$")
 
 
 def my_quota(message):
     if message.out:
         return None
     fields = QUOTA_COUNTER.findall(message.raw_text or "")
-    counts = {name.casefold(): (int(used), int(limit)) for name, used, limit in fields}
+    counts = {"searches" if name.casefold().startswith(("search", "поиск", "запрос")) else "pages viewed":
+              (int(used), int(limit)) for name, used, limit in fields}
     if len(fields) != 2 or counts.keys() != {"searches", "pages viewed"}:
         return None
     if any(not 0 <= used <= limit or limit == 0 for used, limit in counts.values()):
@@ -81,14 +93,63 @@ def service_limited(message):
     return not message.out and any(SERVICE_LIMIT.match(line) for line in (message.raw_text or "").splitlines()[:2])
 
 
+def pressable(message):
+    if message.out or not (getattr(message, "buttons", None) or isinstance(
+            getattr(message, "reply_markup", None), (ReplyInlineMarkup, ReplyKeyboardMarkup))):
+        return []
+    return [button for button in buttons(message)
+            if isinstance(kind := button_type(button), ButtonTypeDefault)
+            or isinstance(kind, InlineButtonTypeCallback) and not kind.requires_password and isinstance(kind.data, bytes)]
+
+
+def language_name(text):
+    return re.sub(r"[^\w\s]", "", label(text)).strip()
+
+
+def russian_choice(message):
+    """The Russian button of a language question, or None for any other message."""
+    options = pressable(message) if message else []
+    if any(is_my(button.text) for button in options):
+        return None
+    russian = [button for button in options if language_name(button.text) in RUSSIAN_NAMES or "🇷🇺" in button.text]
+    if len(russian) != 1 or re.search(r"[✅✓✔☑]", russian[0].text):
+        return None
+    others = any(button is not russian[0] and (language_name(button.text) in LANGUAGE_NAMES or FLAG.search(button.text))
+                 for button in options)
+    return russian[0] if others or LANGUAGE_QUESTION.search(message.raw_text or "") else None
+
+
+async def choose_russian(client, peer, message, button, can_continue):
+    from group_discovery_telegram import GroupSearchInterrupted
+
+    await asyncio.sleep(ACTION_DELAY)
+    if not await can_continue():
+        raise GroupSearchInterrupted()
+    if isinstance(kind := button_type(button), InlineButtonTypeCallback):
+        try:
+            await client(GetBotCallbackAnswerRequest(peer=peer, msg_id=message.id, data=kind.data))
+        except BotResponseTimeoutError:
+            pass
+    else:
+        await client.send_message(peer, button.text, parse_mode=None)
+
+
+def require_no_terms(message):
+    # Accepting terms of use is the account owner's decision; the parser never presses these buttons.
+    if message and any(TERMS_BUTTON.match(button.text) for button in pressable(message)):
+        raise BotProtocolError("bot_terms_required")
+
+
 def reply_keyboard_state(message):
     markup = getattr(message, "reply_markup", None)
     if message.out or not isinstance(markup, (ReplyKeyboardMarkup, ReplyKeyboardHide)):
         return None
     if isinstance(markup, ReplyKeyboardHide):
         return {"message_id": message.id, "my": None}
-    labels = [button.text for button in buttons(message)
-              if isinstance(button_type(button), ButtonTypeDefault) and is_my(button.text)]
+    options = [button.text for button in buttons(message) if isinstance(button_type(button), ButtonTypeDefault)]
+    # In a translated menu My keeps its icon even when its wording is not known in advance.
+    labels = [text for text in options if is_my(text)] or [
+        text for text in options if label(text).startswith("👤") and re.search("[а-яё]", label(text))]
     return {"message_id": message.id, "my": labels[0] if len(labels) == 1 else None}
 
 
@@ -128,12 +189,19 @@ async def restore_reply_menu(client, peer, messages, reserve, can_continue, pend
             except FloodWaitError:
                 await reserve(checkpoint, rejected=True)
                 raise
+    answered = set()
     async with asyncio.timeout(REPLY_TIMEOUT):
         while await can_continue():
             messages = await client.get_messages(peer, limit=KEYBOARD_LOOKBACK)
             for message in messages:
                 if message.id <= checkpoint:
                     continue
+                require_no_terms(message)
+                if choice := russian_choice(message):
+                    if message.id not in answered:
+                        answered.add(message.id)
+                        await choose_russian(client, peer, message, choice, can_continue)
+                    break
                 if service_limited(message):
                     raise BotProtocolError("service_limit")
                 if state := reply_keyboard_state(message):
@@ -145,7 +213,8 @@ async def restore_reply_menu(client, peer, messages, reserve, can_continue, pend
 
 
 async def refresh_quota(client, peer, reserve, can_continue, *, pending_after=None, keyboard_state=None,
-                        save_keyboard=None, restore_menu=None, menu_pending_after=None, newer_than=0):
+                        save_keyboard=None, restore_menu=None, menu_pending_after=None, newer_than=0,
+                        language_chosen=False):
     from group_discovery_telegram import GroupSearchInterrupted
 
     messages = await client.get_messages(peer, limit=KEYBOARD_LOOKBACK)
@@ -154,6 +223,15 @@ async def refresh_quota(client, peer, reserve, can_continue, *, pending_after=No
     incoming = next((message for message in messages if not message.out), None)
     if incoming and not my_quota(incoming) and service_limited(incoming):
         raise BotProtocolError("service_limit")
+    require_no_terms(incoming)
+    if not language_chosen and (choice := russian_choice(incoming)):
+        await choose_russian(client, peer, incoming, choice, can_continue)
+        await asyncio.sleep(ACTION_DELAY)
+        if pending_after is not None:
+            await reserve(pending_after, rejected=True)
+        return await refresh_quota(client, peer, reserve, can_continue, keyboard_state=keyboard_state,
+                                   save_keyboard=save_keyboard, restore_menu=restore_menu,
+                                   menu_pending_after=menu_pending_after, newer_than=newer_than, language_chosen=True)
     # A reply may have arrived after the caller inspected the dialog or while
     # another worker was waiting for My.
     if messages[0].id > max(newer_than, pending_after or 0) and (observation := my_quota(messages[0])):
@@ -196,6 +274,7 @@ async def refresh_quota(client, peer, reserve, can_continue, *, pending_after=No
                     raise
     if checkpoint is None:
         raise BotProtocolError("bot_quota_keyboard_missing")
+    unrecognized = language_asked = False
     try:
         async with asyncio.timeout(REPLY_TIMEOUT):
             while True:
@@ -212,10 +291,22 @@ async def refresh_quota(client, peer, reserve, can_continue, *, pending_after=No
                         raise BotProtocolError("bot_quota_refresh_required")
                     if service_limited(message):
                         raise BotProtocolError("service_limit")
+                    require_no_terms(message)
+                    unrecognized = unrecognized or not message.out
+                    if not language_chosen and russian_choice(message):
+                        language_asked = True
+                        break
+                if language_asked:
+                    break
                 await asyncio.sleep(REPLY_POLL_INTERVAL)
     except TimeoutError:
         pass
-    raise BotProtocolError("bot_quota_refresh_required")
+    if language_asked:
+        # The bot asked for a language instead of answering My: answer it, then ask My once more.
+        return await refresh_quota(client, peer, reserve, can_continue, pending_after=checkpoint,
+                                   keyboard_state=keyboard_state, save_keyboard=save_keyboard,
+                                   restore_menu=restore_menu, newer_than=newer_than)
+    raise BotProtocolError("bot_reply_unrecognized" if unrecognized else "bot_quota_refresh_required")
 
 
 def buttons(message):
@@ -250,7 +341,7 @@ async def prepare_dialog(client, peer, state, save, can_continue, *, permitted, 
     async def has_search_prompt(messages):
         for message in messages:
             if not message.out and isinstance(getattr(message, "reply_markup", None), ReplyKeyboardMarkup):
-                if any(is_my(button.text) for button in buttons(message)):
+                if (reply_keyboard_state(message) or {}).get("my"):
                     return True
             if not message.out and (groups_applied(message) or re.search(
                     r"(?i)\b(?:enter (?:a |your )?query|введіть запит|введите запрос)\b", message.raw_text or "")
@@ -260,10 +351,19 @@ async def prepare_dialog(client, peer, state, save, can_continue, *, permitted, 
 
     messages = await client.get_messages(peer, limit=KEYBOARD_LOOKBACK)
     latest = next((message for message in messages if not message.out), None)
-    if latest and any(SERVICE_LIMIT.match(line) for line in (latest.raw_text or "").splitlines()[:2]):
+    if latest and not my_quota(latest) and service_limited(latest):
         raise BotProtocolError("service_limit")
-    if state.get("ready"):
+    require_no_terms(latest)
+    choice = russian_choice(latest)
+    # A deleted chat has no menu any more, so a saved "ready" mark needs a new Start.
+    if state.get("ready") and not choice and (messages or not permitted):
         return
+    if choice:
+        if not permitted:
+            raise BotProtocolError("bot_initialization_permission_required")
+        await choose_russian(client, peer, latest, choice, can_continue)
+        await asyncio.sleep(ACTION_DELAY)
+        messages = await client.get_messages(peer, limit=KEYBOARD_LOOKBACK)
     if await has_search_prompt(messages):
         await save({"ready": True})
         return
@@ -285,11 +385,20 @@ async def prepare_dialog(client, peer, state, save, can_continue, *, permitted, 
     except FloodWaitError:
         await save({})
         raise
-    for _ in range(3):
+    attempts, answered = 3, False
+    while attempts:
+        attempts -= 1
         await asyncio.sleep(ACTION_DELAY)
         if not await can_continue():
             raise GroupSearchInterrupted()
-        if await has_search_prompt(await client.get_messages(peer, limit=10)):
+        messages = await client.get_messages(peer, limit=10)
+        latest = next((message for message in messages if not message.out), None)
+        require_no_terms(latest)
+        if not answered and (choice := russian_choice(latest)):
+            answered, attempts = True, 3
+            await choose_russian(client, peer, latest, choice, can_continue)
+            continue
+        if await has_search_prompt(messages):
             await save({"ready": True})
             return
     raise BotProtocolError("bot_start_pending")
@@ -309,7 +418,7 @@ def is_my(text):
 
 
 def is_service_command(text):
-    return is_my(text) or label(text) in SERVICE_COMMANDS
+    return (is_my(text) or label(text) in SERVICE_COMMANDS or label(text).startswith("👤"))
 
 
 def callback_matches(message, labels, icons=None):
@@ -408,6 +517,17 @@ async def connected_client(phone):
     )
     async with pooled_parser_client(phone, factory) as client:
         yield client
+
+
+@guarded_telegram_read
+async def check_quota(phone, prepare, request):
+    """Opens the bot dialog, starts it when needed and asks My. Never sends a search phrase."""
+    async with connected_client(phone) as client:
+        if not await client.is_user_authorized():
+            raise DialogSyncError("unauthorized")
+        peer = await client.get_input_entity(BOT)
+        await prepare(client, peer)
+        return await request(client, peer)
 
 
 @guarded_telegram_read

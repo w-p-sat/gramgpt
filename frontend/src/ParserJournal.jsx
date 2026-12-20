@@ -19,7 +19,7 @@ const categories = {
   interrupted: 'Перервано під час перезапуску', configured: 'Налаштування збережено', found: 'Джерело знайдено', approve: 'Джерело погоджено',
   reject: 'Джерело відхилено', imported: 'Імпорт виконано', license_changed: 'Ліцензія змінилася', verification_queued: 'Перевірку поставлено в чергу',
   screened: 'Відсіяно посилання без файлу каталогу', unavailable: 'Джерело недоступне',
-  bot_quota_refresh_required: 'Потрібна свіжа квота SearchBot', bot_quota_exhausted: 'Квоту SearchBot вичерпано', service_limit: 'SearchBot обмежив доступ',
+  bot_quota_refresh_required: 'Потрібна свіжа квота SearchBot', bot_reply_unrecognized: 'Відповідь SearchBot не розпізнано', bot_quota_exhausted: 'Квоту SearchBot вичерпано', service_limit: 'SearchBot обмежив доступ',
 }
 const scopes = { individual: 'лише цей акаунт', shared: 'кілька акаунтів', unknown: 'поширення не підтверджено' }
 

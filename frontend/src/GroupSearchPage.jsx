@@ -448,6 +448,14 @@ export default function GroupSearchPage({ apiUrl }) {
       repeat: botRepeat ?? saved?.repeat ?? false,
     }
   }
+  function refreshBot() {
+    return perform(async () => {
+      const { accounts: rows } = await send('web/bot/refresh')
+      const text = { queued: 'запит My передано координатору', searching: 'пошук триває, квота оновлюється автоматично',
+        fresh: 'квоту щойно перевірено' }
+      return rows.map(row => `№${row.account_id} · ${row.detail ?? text[row.state]}`).join(' · ')
+    }, setBotFeedback)
+  }
   function controlBot(action) {
     return perform(async () => {
       const start = action === 'start'
@@ -1102,9 +1110,8 @@ export default function GroupSearchPage({ apiUrl }) {
         <ActionButton type="button" disabled={busy || (botAccounts.length < 2 && !['running', 'paused'].includes(bot.data?.state) && !bot.data?.repeat)}
           disabledReason={why([[busy, 'Недоступно: виконується інша операція, зачекайте.'], [true, '@en_SearchBot уже зупинено.']])}
           onClick={() => controlBot('stop')}>Зупинити</ActionButton>
-        <ActionButton type="button" onClick={() => Promise.all([
-          bot.refresh(), botPoolState.refresh(), botHistory.refresh(), botSettings.refresh(),
-        ])}>Оновити стан</ActionButton>
+        <ActionButton type="button" disabled={busy} disabledReason="Недоступно: виконується інша операція, зачекайте."
+          onClick={refreshBot}>Оновити стан</ActionButton>
       </div>
       {botFeedback?.text && <p role={botFeedback.error ? 'alert' : 'status'}>{botFeedback.text}</p>}
       {botSettings.error && <p role="alert">{botSettings.error}</p>}
@@ -1122,6 +1129,8 @@ export default function GroupSearchPage({ apiUrl }) {
         переглядів {bot.data.quota.pages_viewed.join('/')} · залишок {bot.data.quota.searches[1] - bot.data.quota.searches[0]}
         {' пошуків і '}{bot.data.quota.pages_viewed[1] - bot.data.quota.pages_viewed[0]} переглядів
         {' · '}{bot.data.quota.received_at ? dateLabel(bot.data.quota.received_at) : 'Час відповіді невідомий'}</p>}
+      {bot.data?.quota_check_error && bot.data.quota_check_error !== bot.data.error && <p role="status">
+        Квоту не оновлено · {botErrorText({ error: bot.data.quota_check_error })}</p>}
       {bot.data?.quota && <p>Підписка · {bot.data.quota.subscription ?? 'Статус невідомий'}</p>}
       {bot.data?.schedule && <p>Розклад бота · доступно для наступних циклів {bot.data.schedule.remaining} дій
         {bot.data.schedule.next_at ? ` · наступний цикл ${dateLabel(bot.data.schedule.next_at)}`

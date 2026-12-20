@@ -6,7 +6,8 @@ const working = reason => result('Виконується', 'run', reason)
 const idle = { paused: result('На паузі', 'pause'), stopped: result('Зупинено', 'stop'), completed: result('Завершено', 'stop') }
 const flood = until => result('FloodWait', 'wait', 'Telegram обмежив запити парсера', until)
 
-export const quotaErrors = new Set(['bot_quota_refresh_required', 'bot_quota_exhausted', 'bot_quota_keyboard_missing'])
+const unknownQuota = new Set(['bot_quota_refresh_required', 'bot_quota_keyboard_missing', 'bot_reply_unrecognized',
+  'bot_start_pending', 'bot_start_unconfirmed'])
 export const botErrorText = bot => ({
   unconfirmed_action: 'Немає даних для безпечного відновлення попередньої дії.',
   group_filter_missing: 'Бот не повернув однозначну кнопку фільтра груп.',
@@ -27,6 +28,8 @@ export const botErrorText = bot => ({
     + (bot.next_cycle_at ? `Наступна перевірка квоти — ${dateLabel(bot.next_cycle_at)}.` : 'Натисніть «Продовжити» у блоці SearchBot, щоб перевірити квоту знову.'),
   bot_quota_keyboard_missing: 'Не знайдено однозначної кнопки My. Курсор збережено.',
   bot_quota_exhausted: 'За останньою відповіддю My залишку недостатньо для безпечної дії.',
+  bot_reply_unrecognized: 'Бот відповів, але лічильники квоти не розпізнано. Залишок невідомий. Прогрес збережено.',
+  bot_terms_required: 'Бот просить прийняти умови використання. Прийміть або відхиліть їх у Telegram самостійно, потім натисніть «Продовжити».',
   bot_initialization_permission_required: 'Для автоматичного Start вкажіть підтвердження дозволу сервісу або запустіть бота вручну.',
   bot_manual_action: 'Діалог існує, але пошук недоступний. Перевірте його вручну.',
   bot_start_pending: 'Команду Start надіслано. Відновіть пошук після відповіді бота.',
@@ -84,7 +87,11 @@ export function botStatus(bot, floodUntil) {
   }
   if (bot.wait_reason === 'telegram_cooldown' || floodUntil) return flood(bot.retry_at ?? floodUntil)
   if (bot.error === 'telegram_flood_wait') return flood(bot.retry_at)
-  if (quotaErrors.has(bot.error)) return result('Вичерпано квоту', 'wait', botErrorText(bot), bot.next_cycle_at)
+  if (bot.error === 'bot_quota_exhausted') return result('Вичерпано квоту', 'wait', botErrorText(bot), bot.next_cycle_at)
+  if (unknownQuota.has(bot.error)) return result('Квота невідома', 'wait', botErrorText(bot), bot.next_cycle_at)
+  if (bot.state === 'paused' && bot.next_cycle_at) {
+    return result('Очікує повтору', 'wait', bot.error ? botErrorText(bot) : null, bot.next_cycle_at)
+  }
   if (bot.error) return result('Потрібна ручна дія', 'error', botErrorText(bot))
   if (bot.wait_reason === 'account_cooldown') return result('Очікує доступного акаунта', 'wait', 'Акаунт бота має обмеження Telegram', bot.retry_at)
   if (bot.state === 'paused') return idle.paused
