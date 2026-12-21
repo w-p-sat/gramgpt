@@ -2,7 +2,7 @@ import { why } from './uiState'
 import ActionButton, { ActionForm } from './ActionButton'
 import { actionFetch as fetch, cancelledAction, failedAction } from './buttonActions'
 import AccountPicker from './AccountPicker'
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Activity, BarChart3, Ban, Eye, FileText, Link2, ListChecks, MessageSquare,
   Play, Radio, Save, ShieldCheck, SlidersHorizontal, X } from 'lucide-react'
 import { uiError } from './uk'
@@ -573,13 +573,13 @@ function NeuroDialogues({ value, onChange, request, revision, profile, dirty, op
   </div>
 }
 
-function EditorPreview({ profile, form, chats, request, dirty, accounts, apiUrl, revision }) {
+function EditorPreview({ profile, form, chats, request, dirty, accounts, apiUrl, revision, blocked }) {
   const [chat, setChat] = useState('')
   const [result, setResult] = useState(null)
   const [refresh, setRefresh] = useState(0)
   const chosen = form.chat_ids.includes(Number(chat)) ? chat : ''
   const payload = dirty || !profile ? JSON.stringify(profilePayload(form)) : null
-  const endpoint = chosen && (payload && payload !== 'null' ? route(root + '/preview', { chat_id: chosen, profile_id: profile?.id })
+  const endpoint = chosen && !(payload && blocked) && (payload && payload !== 'null' ? route(root + '/preview', { chat_id: chosen, profile_id: profile?.id })
     : (!dirty && profile ? route(`${root}/profiles/${profile.id}/preview`, { chat_id: chosen }) : null))
   const key = `${endpoint}:${payload}:${refresh}:${revision}`
   useEffect(() => {
@@ -606,6 +606,7 @@ function EditorPreview({ profile, form, chats, request, dirty, accounts, apiUrl,
     <ActionButton type="button" className={button} disabled={!endpoint} onClick={() => setRefresh(value => value + 1)}>
       Переглянути матеріал і правила
     </ActionButton>
+    {chosen && payload && blocked && <p role="alert" className="text-sm text-red-300">{blocked}</p>}
     {current?.error && <p role="alert" className="text-sm text-red-300">{current.error}</p>}
     <Preview value={current?.data} accounts={accounts} apiUrl={apiUrl} />
   </div>
@@ -843,7 +844,15 @@ export default function ChatMailingsPage({ SourceImportPanel, apiUrl, openCandid
       setRevision(current => current + 1)
     }
   }, [])
+  // Сервер відхиляє (422) кампанію з акаунтом, якого вже немає в GramGPT: такий запит не надсилається.
+  const missingReason = useMemo(() => {
+    const known = new Set((accounts.data ?? []).map(account => account.id))
+    const missing = known.size ? form.account_ids.filter(id => !known.has(id)) : []
+    return missing.length ? `Кампанія містить видалені акаунти (ID ${missing.join(', ')}). Натисніть «Прибрати з кампанії» у блоці «Акаунти для розсилки».` : ''
+  }, [accounts.data, form.account_ids])
+  const accountsReady = Boolean(accounts.data || accounts.error)
   const persist = useCallback(async () => {
+    if (missingReason) throw new Error(missingReason)
     const payload = profilePayload(form)
     if (!payload) throw new Error('Перевірте назву кампанії, незаповнені матеріали, додаткові повідомлення та введений час. Незавершені зміни зберігаються в цьому браузері.')
     const version = editVersion.current
@@ -876,7 +885,7 @@ export default function ChatMailingsPage({ SourceImportPanel, apiUrl, openCandid
       failedDraft.current = null
     }
     return row
-  }, [draftKey, form, keepDraft, profile, request, select])
+  }, [draftKey, form, keepDraft, missingReason, profile, request, select])
   const save = useCallback((automatic = false) => perform(async () => {
     await persist()
     return automatic ? 'Чернетку збережено автоматично.' : 'Кампанію збережено.'
@@ -884,10 +893,10 @@ export default function ChatMailingsPage({ SourceImportPanel, apiUrl, openCandid
   // Чернетка зберігається й у браузері, але браузер попереджає, доки SQLite не підтвердила збереження.
   useUnsavedWarning(dirty)
   useEffect(() => {
-    if (restoring || !dirty || busy || failedDraft.current === form || !profilePayload(form)) return
+    if (restoring || !dirty || busy || !accountsReady || missingReason || failedDraft.current === form || !profilePayload(form)) return
     const timer = setTimeout(() => { void save(true) }, 1000)
     return () => clearTimeout(timer)
-  }, [busy, dirty, form, restoring, save])
+  }, [accountsReady, busy, dirty, form, missingReason, restoring, save])
   // Лише читання списку діалогів вибраних акаунтів: без вступу до груп і без повідомлень.
   function refreshGroups() {
     return perform(async () => {
@@ -900,8 +909,10 @@ export default function ChatMailingsPage({ SourceImportPanel, apiUrl, openCandid
   }
   const refreshReason = why([[busy, busyReason], [!form.account_ids.length, 'Недоступно: спочатку виберіть акаунти.'],
     [!form.name.trim(), 'Вкажіть назву кампанії: групи оновлюються для збереженої кампанії.'],
+    [dirty && missingReason, missingReason],
     [dirty && !profilePayload(form), 'Завершіть незаповнені матеріали, щоб зберегти кампанію.']])
-  const saveReason = why([[busy, busyReason], [!dirty, 'Змін немає: кампанію вже збережено.'], [!form.name.trim(), 'Вкажіть назву кампанії.']])
+  const saveReason = why([[busy, busyReason], [!dirty, 'Змін немає: кампанію вже збережено.'], [!form.name.trim(), 'Вкажіть назву кампанії.'],
+    [missingReason, missingReason]])
   function dispatch(path, message, confirm) {
     if (confirm && !window.confirm(confirm)) return cancelledAction
     return perform(async () => { await request(`coordinator/${path}`, { method: 'POST' }); return message })
@@ -1081,7 +1092,7 @@ export default function ChatMailingsPage({ SourceImportPanel, apiUrl, openCandid
         <details className="mailing-subpanel">
             <summary><Eye aria-hidden="true" className="mailing-inline-icon" />Попередній перегляд</summary>
             <EditorPreview key={profile?.id} profile={profile} form={form} chats={catalog} request={request}
-              dirty={dirty} accounts={recruiters} apiUrl={apiUrl} revision={revision} />
+              dirty={dirty} accounts={recruiters} apiUrl={apiUrl} revision={revision} blocked={missingReason} />
         </details>
       </Block>
     </div>

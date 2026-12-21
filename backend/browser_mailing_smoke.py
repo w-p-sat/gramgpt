@@ -2111,9 +2111,18 @@ async def exercise_mailing_campaign(page, base, fixture, client):
     await page.call("Page.reload")
     await page.click("Розсилки в чати")
     await page.contains("Акаунтів кампанії вже немає у GramGPT: 1 (ID 999).")
+    # Правка не надсилає запит, який сервер відхилить (422), і збереже зміни після прибирання акаунта.
+    await page.evaluate("""(() => { window.profileWrites = 0; const send = window.fetch;
+      window.fetch = (url, options) => { if (options?.method === 'PUT' && String(url).includes('/profiles/')) window.profileWrites++;
+        return send(url, options) } })()""")
+    await page.fill("Назва кампанії", "Після видалення")
+    await page.wait("document.querySelector('.mailing-profile-state')?.textContent.includes('Незбережені зміни')")
+    await asyncio.sleep(2.5)
+    assert await page.evaluate("window.profileWrites") == 0
+    assert "видалені акаунти (ID 999)" in await page.evaluate(reason.format("'Оновити групи з Telegram'"))
     await page.click("Прибрати з кампанії")
     await page.wait(f"""fetch('/api/chat-mailings/profiles/{row['id']}').then(r => r.json()).then(
-        value => JSON.stringify(value.account_ids) === '[1,2]')""")
+        value => JSON.stringify(value.account_ids) === '[1,2]' && value.name === 'Після видалення')""")
     await page.wait(saved)
     print("Chrome: campaign tab, account group tree, reasons, topics, duplicate material, schedule, narrow widths.", flush=True)
 
