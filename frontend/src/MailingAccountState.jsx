@@ -8,8 +8,8 @@ import { accountRequest, antispamReasons, antispamSources, antispamStateLabels, 
 import { matchAccount } from './accountStates'
 import { cancelledAction } from './buttonActions'
 import { Feedback, PanePages } from './MailingControls'
-import { Block } from './MailingLayout'
-import { accountKind, accountKinds, accountTone, groupsQuery, limitUntil, mediaLabels, reasonsFor, stateUpdatedAt } from './accountStateRules'
+import { Badge, Block } from './MailingLayout'
+import { accountKind, accountKinds, accountTone, groupsQuery, limitText, limitUntil, mediaLabels, reasonsFor, stateUpdatedAt } from './accountStateRules'
 import { button, errors, input, primary, publicationStates, root, route, useData } from './mailingData'
 
 const empty = []
@@ -35,18 +35,6 @@ function jobSummary(job) {
   const missed = Object.values(rest).reduce((sum, count) => sum + count, 0)
   return [[clear, 'без обмежень'], [spam_block, 'SpamBlock'], [banned, 'заблоковано'], [missed, 'не перевірено']]
     .filter(([count]) => count).map(([count, label]) => ` · ${label}: ${count}`).join('')
-}
-
-function Badge({ tone, children, title }) {
-  return <span className="mailing-badge mailing-tone" data-tone={tone} title={title}>{children}</span>
-}
-
-function limitText(status) {
-  const kind = accountKind(status)
-  if (kind === 'clear') return accountKinds.clear
-  if (kind === 'unknown') return status?.antispam?.state === 'check_failed' ? 'Не вдалося перевірити' : 'Не перевірено'
-  // Дата завершення має власну колонку.
-  return status.status === 'flood_wait' ? 'FloodWait' : kind === 'spam' ? 'SpamBlock' : statusText(status)
 }
 
 function Restriction({ status }) {

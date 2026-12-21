@@ -341,7 +341,7 @@ async def exercise(page, fixture, base_url, downloads, video):
     await page.contains("Запуск додано до спільного календаря.")
     await page.click("Пауза кампанії")
     await page.contains("На паузі")
-    await page.click("Відновити кампанію")
+    await page.click("Продовжити кампанію")
     await page.contains("Виконується")
     runs = await page.request("chat-mailings/runs")
     await fixture.make_due(runs[0]["id"])
@@ -359,8 +359,8 @@ async def exercise(page, fixture, base_url, downloads, video):
     async with asyncio.timeout(15):
         while (await page.request(f"chat-mailings/runs/{runs[0]['id']}"))["status"] != "completed":
             await asyncio.sleep(0.1)
-    await page.wait("""[...document.querySelectorAll('.mailing-metrics > div')].some(
-        item => item.querySelector('dt').textContent === 'Цілі' && item.querySelector('dd').textContent === '1')""")
+    await page.wait("""document.querySelector('[data-run-fact="processed"] dd').textContent === '1 із 1'
+        && document.querySelector('.mailing-run-progress strong').textContent === '100%'""")
     await page.capture("06-statistics")
     fixture.sender.assert_not_awaited()
     await page.click("Кампанія")
@@ -2118,6 +2118,106 @@ async def exercise_mailing_campaign(page, base, fixture, client):
     print("Chrome: campaign tab, account group tree, reasons, topics, duplicate material, schedule, narrow widths.", flush=True)
 
 
+async def exercise_mailing_run(page, base, fixture, client):
+    """Вкладка «Поточна розсилка»: заголовок, показники, акаунти, журнали та оновлення без перезавантаження."""
+    from datetime import timedelta
+    from sqlalchemy import update
+    from mailing_models import MailingAssignment, MailingPublicationMaterial, MailingRun, MailingSlot
+    from models import PublicationPlan
+    await fixture.approve(client)
+    await fixture.request(client, "PUT", "/coordinator/automation", base="/api", json={"enabled": True})
+    _, run = await fixture.live(client, account_ids=[1, 2])
+    now = fixture.aware_now().replace(tzinfo=None)
+    # Стан -> (акаунт, спроба, причина): усі варіанти, які розрізняє журнал.
+    cases = [("published", 1, True, None), ("published", 1, True, None), ("failed", 1, True, "slow_mode"),
+             ("failed", 2, False, "not_sent_expired"), ("failed", 2, False, None), ("review", 2, True, "unknown_outcome"),
+             ("processing", 1, True, None), ("planned", 1, False, None)]
+    async with fixture.sessions() as db:
+        plan, slot = await db.scalar(select(PublicationPlan)), await db.scalar(select(MailingSlot))
+        plan_values = {column.key: getattr(plan, column.key) for column in PublicationPlan.__table__.columns}
+        slot_values = {column.key: getattr(slot, column.key) for column in MailingSlot.__table__.columns}
+        for index, (status, account, attempted, reason) in enumerate(cases):
+            chat = -100000050000 - index
+            db.add(TelegramChat(telegram_chat_id=chat, title=f"Група {index + 1}", chat_type="supergroup", observed_at=now))
+            await db.flush()
+            moment = now - timedelta(minutes=9 - index)
+            item = PublicationPlan(**{**plan_values, "id": None, "chat_id": chat, "status": status, "dry_run": False,
+                                      "account_id": account if attempted else None, "started_at": moment if attempted else None,
+                                      "scheduled_at": now + timedelta(hours=1) if status == "planned" else moment,
+                                      "finished_at": None if status in ("planned", "processing") else moment})
+            db.add(item)
+            await db.flush()
+            db.add(MailingSlot(**{**slot_values, "plan_id": item.id, "failure_reason": reason, "expires_at": now + timedelta(hours=3)}))
+            db.add(MailingAssignment(run_id=run["id"], chat_id=chat, account_id=account, created_at=now))
+            await db.flush()
+            if status == "processing":
+                db.add(MailingPublicationMaterial(plan_id=item.id, material_id="a" * 32, name="Водій", body="x", format="text"))
+                processing = item.id
+        await db.execute(update(PublicationPlan).where(PublicationPlan.id == plan.id).values(status="cancelled", finished_at=now))
+        await db.commit()
+    await page.call("Page.enable")
+    await page.call("Runtime.enable")
+    await page.call("Emulation.setDeviceMetricsOverride", width=1536, height=1000, deviceScaleFactor=1, mobile=False)
+    await page.call("Page.navigate", url=base + "/index.html")
+    await page.click("Розсилки в чати")
+    await page.contains("Збережені кампанії")
+    await page.click("Поточна розсилка")
+    fact = "document.querySelector('[data-run-fact=\"{}\"] dd')?.innerText.trim()"
+    await page.wait(f"{fact.format('processed')} === '7 із 9'")
+    await page.wait("document.querySelector('.mailing-run-progress strong').textContent === '77%'")
+    assert await page.evaluate(fact.format("name")) == "Fixture" and await page.evaluate(fact.format("run")) == f"#{run['id']}"
+    assert await page.evaluate(fact.format("state")) == "Виконується"
+    before = await page.evaluate(fact.format("elapsed"))
+    await page.wait(f"{fact.format('elapsed')} !== {json.dumps(before)}")
+    await page.contains("Координатор зупинено: завдання не виконуються.")
+    count = "document.querySelector('.mailing-state-cards [data-kind=\"{}\"] strong').textContent"
+    for kind, value in (("published", 2), ("queued", 2), ("failed", 1), ("skipped", 2), ("review", 1), ("cancelled", 1)):
+        assert await page.evaluate(count.format(kind)) == str(value), kind
+    cells = "[...document.querySelector('[data-run-account=\"{}\"]').cells].map(cell => cell.innerText.trim())"
+    row = await page.evaluate(cells.format(1))
+    assert row[:7] == ["Recruiter 1", "Публікує", "Група 7", "Водій", "2", "2", "1"] and row[7].startswith("Група 8\n"), row
+    row = await page.evaluate(cells.format(2))
+    assert row[1:6] == ["Потребує звірки", "—", "—", "0", "0"] and row[7] == "—" and "пропущено 2" in row[6], row
+    for text in ("Не надсилалося: час публікації минув без спроби надсилання", "Невідомо: причину не збережено"):
+        await page.contains(text)
+    await page.capture("run-overview")
+    # Картка фільтрує журнал; акаунт у таблиці відкриває свій розділ.
+    shown = "[...document.querySelectorAll('[data-plan-id]')].filter(e => e.closest('details').open).length"
+    await page.evaluate("document.querySelector('.mailing-state-cards [data-kind=skipped]').click()")
+    await page.wait("document.querySelectorAll('[data-journal-account]').length === 1")
+    await page.click("Розгорнути всі")
+    await page.wait(f"{shown} === 2")
+    await page.click("Згорнути всі")
+    await page.evaluate("document.querySelector('[data-run-account=\"1\"]').cells[4].click()")
+    await page.wait("document.querySelector('[data-journal-id=\"1\"]').open && document.querySelectorAll('[data-journal-account]').length === 2")
+    await page.contains("Повільний режим Telegram (Slow Mode)")
+    # Нові дані сервера з'являються без перезавантаження сторінки.
+    async with fixture.sessions() as db:
+        await db.execute(update(PublicationPlan).where(PublicationPlan.id == processing).values(status="published", finished_at=now))
+        await db.commit()
+    await page.wait(f"{fact.format('processed')} === '8 із 9' && {count.format('published')} === '3'")
+    assert (await page.evaluate(cells.format(1)))[1:4] == ["Очікує", "—", "—"]
+    # Під час паузи точний час наступної дії невідомий: графік зсунеться.
+    await page.click("Пауза кампанії")
+    await page.wait(f"{cells.format(1)}[7].includes('Час невідомий')")
+    await page.wait(f"{fact.format('state')} === 'На паузі'")
+    await page.click("Продовжити кампанію")
+    await page.contains("Кампанію відновлено.")
+    await page.click("Зупинити кампанію")
+    await page.wait(f"{fact.format('state')} === 'Зупинено' && {fact.format('processed')} === '9 із 9'")
+    assert await page.evaluate(count.format("cancelled")) == "2"
+    async with fixture.sessions() as db:
+        assert (await db.get(MailingRun, run["id"])).status == "stopped"
+    for width in (1024, 768, 390):
+        await page.call("Emulation.setDeviceMetricsOverride", width=width, height=900, deviceScaleFactor=1, mobile=width < 500)
+        await no_page_scroll(page, f"run {width}")
+        await page.evaluate("window.scrollTo(0, 0)")
+        await page.capture(f"run-{width}")
+    assert not page.exceptions, page.exceptions
+    fixture.sender.assert_not_awaited()
+    print("Chrome: run header, counters, account table, journal filters, live update and controls.", flush=True)
+
+
 async def exercise_mailing_accounts(page, base, fixture, client):
     """Вкладка «Стан акаунтів»: картки, таблиця, фільтри, деталі та оновлення через підмінний @SpamBot."""
     from datetime import timedelta
@@ -3108,6 +3208,8 @@ async def run(dist, fixture):
                             await socket.send(json.dumps({"id": 1000000, "method": "Browser.close"}))
                         elif "--mailing-accounts" in sys.argv:
                             await exercise_mailing_accounts(page, base, fixture, client)
+                        elif "--mailing-run" in sys.argv:
+                            await exercise_mailing_run(page, base, fixture, client)
                         elif "--mailing-campaign" in sys.argv:
                             await exercise_mailing_campaign(page, base, fixture, client)
                         elif "--mailing-bulk" in sys.argv:

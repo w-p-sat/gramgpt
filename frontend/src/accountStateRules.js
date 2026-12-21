@@ -1,3 +1,4 @@
+import { statusText } from './accountStatus'
 import { json, topicStates } from './mailingData'
 
 export const mediaLabels = { photo: 'фото', video: 'відео', document: 'файли', sticker: 'стікери' }
@@ -38,6 +39,14 @@ export function accountKind(status) {
   return 'unknown'
 }
 export const accountTone = status => tones[accountKind(status)]
+
+export function limitText(status) {
+  const kind = accountKind(status)
+  if (kind === 'clear') return accountKinds.clear
+  if (kind === 'unknown') return status?.antispam?.state === 'check_failed' ? 'Не вдалося перевірити' : 'Не перевірено'
+  // Дата завершення показується окремо.
+  return status.status === 'flood_wait' ? 'FloodWait' : kind === 'spam' ? 'SpamBlock' : statusText(status)
+}
 
 /** Час, який назвав Telegram; внутрішні паузи GramGPT сюди не потрапляють. */
 export const limitUntil = status => status?.status === 'flood_wait' ? status.flood_until : status?.antispam?.until ?? null

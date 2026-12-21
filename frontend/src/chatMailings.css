@@ -347,3 +347,31 @@ label.mailing-list-row:hover { background: rgba(255, 255, 255, .04); }
 @media (max-width: 32rem) {
   .mailing-state-cards { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
+
+/* Поточна розсилка */
+.mailing-run-facts { display: grid; grid-template-columns: repeat(auto-fit, minmax(10rem, 1fr)); gap: .5rem 1rem; margin: 0; }
+.mailing-run-facts dt { color: var(--mailing-muted); font-size: .74rem; }
+.mailing-run-facts dd { display: flex; flex-wrap: wrap; align-items: center; gap: .3rem; margin: 0; font-size: .9rem; font-weight: 600;
+  font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.mailing-workspace .mailing-run-facts select { width: 100%; padding: .2rem .5rem; font-size: .82rem; }
+.mailing-run-progress { display: flex; align-items: center; gap: .6rem; font-variant-numeric: tabular-nums; }
+.mailing-run-progress strong { color: var(--mailing-accent); }
+.mailing-state-cards [data-kind="published"] :is(svg, strong) { color: var(--mailing-accent); }
+.mailing-state-cards :is([data-kind="queued"], [data-kind="skipped"], [data-kind="review"]) :is(svg, strong) { color: #facc15; }
+.mailing-state-cards [data-kind="failed"] :is(svg, strong) { color: #f87171; }
+.mailing-state-cards :is([data-kind="cancelled"], [data-kind="simulated"]) :is(svg, strong) { color: #9ca3af; }
+.mailing-run-table { min-width: 58rem; }
+.mailing-run-journal { scroll-margin-top: 5rem; }
+.mailing-run-journal .ui-journal-account { scroll-margin-top: 5rem; }
+.mailing-journal-table { min-width: 60rem; }
+.mailing-workspace .ui-journal-account { border-color: var(--mailing-line); background: var(--mailing-inset); }
+.mailing-run-progress > progress { appearance: none; overflow: hidden; border: 0; border-radius: 1rem; background: var(--mailing-inset); }
+.mailing-run-progress > progress::-webkit-progress-bar { background: var(--mailing-inset); }
+.mailing-run-progress > progress::-webkit-progress-value { border-radius: 1rem; background: var(--mailing-accent); }
+.mailing-run-progress > progress::-moz-progress-bar { background: var(--mailing-accent); }
+.mailing-error-log { max-height: 20rem; overflow-y: auto; }
+.mailing-workspace .mailing-error-log { font-size: .8rem; }
+.mailing-workspace .ui-journal-account > summary { font-size: .87rem; }
+@media (max-width: 32rem) {
+  .mailing-run-facts { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}

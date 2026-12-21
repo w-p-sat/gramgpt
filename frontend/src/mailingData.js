@@ -228,4 +228,14 @@ export function useData(request, path, revision = 0, poll = 0) {
   return { ...(path && result.path === path && result.request === request ? result : {}), refresh: () => manual.current?.() }
 }
 
+// Невдала публікація без спроби надсилання (attempted === false) — «пропущено», а не невдала спроба.
+export const skipped = row => row.status === 'failed' && row.attempted === false
+export const rowMatches = (row, filter) => filter === 'all' || (filter === 'queued'
+  ? ['planned', 'processing'].includes(row.status) : filter === 'skipped' ? skipped(row)
+    : filter === 'failed' ? row.status === 'failed' && !skipped(row) : row.status === filter)
+
+// Після видалення акаунта його спроби лишаються в журналі без посилання на нього: це не «ще не призначено».
+export const accountTitle = account => account.name ?? (account.account_id ? `#${account.account_id}`
+  : account.rows.some(row => row.attempted) ? 'Невідомий акаунт' : 'Ще не призначено')
+
 export const dateLabel = value => value ? new Date(value).toLocaleString('uk-UA') : '—'

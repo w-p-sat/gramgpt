@@ -1,5 +1,10 @@
 import { useState } from 'react'
 
+/** Значок стану: clear — Тіффані, wait — жовтий, error — червоний, unknown — сірий. */
+export function Badge({ tone, children, title }) {
+  return <span className="mailing-badge mailing-tone" data-tone={tone} title={title}>{children}</span>
+}
+
 export function Section({ title, Icon, children }) {
   return <section className="mailing-card">
     <header className="mailing-card-header"><h2 className="mailing-heading">{Icon && <Icon aria-hidden="true" />}{title}</h2></header>

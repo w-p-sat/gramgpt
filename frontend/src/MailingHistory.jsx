@@ -1,9 +1,10 @@
 import ActionButton, { ActionForm } from './ActionButton'
 import { useMemo, useState } from 'react'
-import { button, grid, input, root, route, json, useData, statuses, errors, dateLabel } from './mailingData'
+import { button, grid, input, root, route, json, useData, statuses, errors, dateLabel, accountTitle, rowMatches, skipped } from './mailingData'
 import { Field, Feedback, PanePages } from './MailingControls'
-import { useAccountDirectory, useStoredState } from './accountStatus'
-import { AccountStatusBadge } from './AccountStatusBadge'
+import { statusDetails, useAccountDirectory } from './accountStatus'
+import { accountTone, limitText } from './accountStateRules'
+import { Badge } from './MailingLayout'
 
 const size = 20
 const planStates = ['planned', 'processing', 'published', 'simulated', 'cancelled', 'failed', 'review']
@@ -59,12 +60,6 @@ const checkStates = {
 }
 const journalFilters = [['all', 'Усі'], ['published', 'Опубліковано'], ['queued', 'У черзі'], ['failed', 'Невдалі спроби'],
   ['skipped', 'Пропущено без спроби'], ['review', 'Потребують звірки'], ['simulated', 'Симуляції'], ['cancelled', 'Скасовано']]
-// Невдала публікація без спроби надсилання (attempted === false) — «пропущено», а не невдала спроба.
-const skipped = row => row.status === 'failed' && row.attempted === false
-const rowMatches = (row, filter) => filter === 'all' || (filter === 'queued'
-  ? ['planned', 'processing'].includes(row.status) : filter === 'skipped' ? skipped(row)
-    : filter === 'failed' ? row.status === 'failed' && !skipped(row) : row.status === filter)
-
 const reconcileResults = {
   not_found: 'Автозвірка: у історії групи повідомлення не знайдено (могло бути не надіслано або видалено)',
   ambiguous: 'Автозвірка: кілька однакових повідомлень — потрібна ручна звірка',
@@ -82,13 +77,8 @@ function DeletionCheck({ row, request, perform }) {
 }
 
 /** Журнал запуску: публікації згруповано за акаунтами (Chat-1, Chat-2, … у числовому порядку). */
-export function AccountJournal({ runId, request, revision, perform }) {
-  // Зміна статусу будь-якого акаунта (потік SSE) одразу оновлює журнал.
+export function AccountJournal({ runId, result, request, perform, query, setQuery, filter, setFilter, open, setOpen }) {
   const directory = useAccountDirectory()
-  const result = useData(request, `${root}/runs/${runId}/journal`, `${revision}:${directory.receivedAt ?? 0}`, 5000)
-  const [query, setQuery] = useStoredState('mailingJournal.query', '')
-  const [filter, setFilter] = useStoredState('mailingJournal.filter', 'all')
-  const [open, setOpen] = useState(() => new Set())
   const term = query.trim().replace(/^@/, '').toLocaleLowerCase('uk')
   const accounts = useMemo(() => (result.data ?? []).map(account => {
     const accountMatch = !term || String(account.name ?? '').toLocaleLowerCase('uk').includes(term)
@@ -97,6 +87,7 @@ export function AccountJournal({ runId, request, revision, perform }) {
     return { ...account, visible: rows }
   }).filter(account => account.visible.length || (filter === 'all' && !term)), [result.data, term, filter])
   const reviewCount = (result.data ?? []).reduce((sum, account) => sum + account.rows.filter(row => row.status === 'review').length, 0)
+  const statusOf = account => directory.statuses.get(account.account_id) ?? account.account_status
   const key = account => String(account.account_id ?? 'none')
   const toggle = (id, value) => setOpen(current => {
     const next = new Set(current)
@@ -105,9 +96,7 @@ export function AccountJournal({ runId, request, revision, perform }) {
     return next
   })
   return <div className="space-y-3">
-    <h3 className="font-semibold">Журнал за акаунтами</h3>
-    <Feedback result={result} />
-    <div className="flex flex-wrap items-end gap-2">
+    <div className="mailing-toolbar">
       <Field label="Пошук за акаунтом або групою"><input className={input} value={query} maxLength={100}
         onChange={event => setQuery(event.target.value)} placeholder="Chat-3 або @група" /></Field>
       <Field label="Статус публікації"><select className={input} value={filter} onChange={event => setFilter(event.target.value)}>
@@ -128,34 +117,34 @@ export function AccountJournal({ runId, request, revision, perform }) {
     </div>
     {result.data && !accounts.length && <p className="text-sm text-gray-400">Записів за цими умовами немає.</p>}
     {accounts.map(account => <details key={key(account)} className="ui-journal-account" open={open.has(key(account))}
-      onToggle={event => toggle(key(account), event.currentTarget.open)} data-journal-account={account.name ?? ''}>
+      onToggle={event => toggle(key(account), event.currentTarget.open)} data-journal-account={account.name ?? ''} data-journal-id={key(account)}>
       <summary>
-        <strong>{account.name ?? (account.account_id ? `#${account.account_id}` : 'Ще не призначено')}</strong>
-        {account.account_id && <AccountStatusBadge status={directory.statuses.get(account.account_id) ?? account.account_status} />}
+        <strong>{accountTitle(account)}</strong>
+        {account.account_id && <Badge tone={accountTone(statusOf(account))} title={statusDetails(statusOf(account))}>{limitText(statusOf(account))}</Badge>}
         <span className="text-xs text-gray-400">груп {account.groups} · опубліковано {account.published} · невдалих спроб {account.failed}
           {account.skipped ? ` · пропущено без спроби ${account.skipped}` : ''}
           {' · '}у черзі {account.queued} · звірка {account.review}{account.simulated ? ` · симуляцій ${account.simulated}` : ''}</span>
       </summary>
-      <div className="overflow-x-auto px-2 pb-2">
-        <table className="w-full text-left text-sm text-gray-300">
-          <thead className="text-gray-400"><tr>{['Група', 'Матеріал', 'Заплановано', 'Опубліковано', 'Статус', 'Причина помилки', 'ID повідомлення', 'Дії'].map(label =>
-            <th className="p-2" key={label}>{label}</th>)}</tr></thead>
-          <tbody>{account.visible.map(row => <tr key={row.plan_id} className="border-t border-white/10" data-plan-id={row.plan_id}>
-            <td className="p-2">{row.group_link ? <a className="text-[#a3ff12] hover:underline" href={row.group_link} target="_blank" rel="noreferrer">
+      <div className="mailing-scroll px-2 pb-2">
+        <table className="mailing-stats-table mailing-journal-table">
+          <thead><tr>{['Група', 'Матеріал', 'Заплановано', 'Опубліковано', 'Статус', 'Причина помилки', 'ID повідомлення', 'Дії'].map(label =>
+            <th key={label}>{label}</th>)}</tr></thead>
+          <tbody>{account.visible.map(row => <tr key={row.plan_id} data-plan-id={row.plan_id}>
+            <td>{row.group_link ? <a className="text-[#a3ff12] hover:underline" href={row.group_link} target="_blank" rel="noreferrer">
               {row.title ?? row.chat_id}</a> : (row.title ?? row.chat_id)}
               {row.topic_id && <span className="text-gray-300" data-topic-id={row.topic_id}> › {row.topic_title ?? `гілка #${row.topic_id}`}</span>}
-              <small className="block text-gray-500">{row.username ? `@${row.username}` : `ID ${row.chat_id}`}</small></td>
-            <td className="p-2">{row.material ?? '—'}</td>
-            <td className="whitespace-nowrap p-2">{dateLabel(row.scheduled_at)}</td>
-            <td className="whitespace-nowrap p-2">{row.status === 'published' ? dateLabel(row.finished_at ?? row.started_at) : '—'}</td>
-            <td className="p-2">{skipped(row) ? 'Пропущено без спроби' : statuses[row.status] ?? 'Невідомий стан'}{row.dry_run && <small className="block text-gray-400">Тестовий режим</small>}
+              <small className="block text-gray-400">{row.username ? `@${row.username}` : `ID ${row.chat_id}`}</small></td>
+            <td>{row.material ?? '—'}</td>
+            <td className="whitespace-nowrap">{dateLabel(row.scheduled_at)}</td>
+            <td className="whitespace-nowrap">{row.status === 'published' ? dateLabel(row.finished_at ?? row.started_at) : '—'}</td>
+            <td>{skipped(row) ? 'Пропущено без спроби' : statuses[row.status] ?? 'Невідомий стан'}{row.dry_run && <small className="block text-gray-400">Тестовий режим</small>}
               {row.check_state && row.status === 'published' && <small className="block text-gray-400">{checkStates[row.check_state] ?? row.check_state}</small>}</td>
-            <td className="p-2">{row.failure_reason ? (errors[row.failure_reason] ?? row.failure_reason) : '—'}
-              {row.telegram_error && <small className="block text-gray-500">Код Telegram: {row.telegram_error}</small>}</td>
-            <td className="p-2">{row.telegram_message_id ? (row.message_link
+            <td>{row.failure_reason ? (errors[row.failure_reason] ?? row.failure_reason) : ['failed', 'review'].includes(row.status) ? 'Невідомо' : '—'}
+              {row.telegram_error && <small className="block text-gray-400">Код Telegram: {row.telegram_error}</small>}</td>
+            <td>{row.telegram_message_id ? (row.message_link
               ? <a className="text-[#a3ff12] hover:underline" href={row.message_link} target="_blank" rel="noreferrer">{row.telegram_message_id}</a>
               : row.telegram_message_id) : '—'}</td>
-            <td className="p-2">{row.status === 'review' && row.reconcile_result &&
+            <td>{row.status === 'review' && row.reconcile_result &&
               <small className="block text-gray-400" data-reconcile={row.reconcile_result}>{reconcileResults[row.reconcile_result]}</small>}
               {row.status === 'review' && (row.reconcile_result
                 ? <Reconcile row={row} request={request} perform={perform} />
@@ -171,16 +160,17 @@ export function AccountJournal({ runId, request, revision, perform }) {
   </div>
 }
 
-export function RunJournal({ request, revision, runId }) {
+export function RunJournal({ request, revision, runId, plans }) {
   const [page, setPage] = useState(0)
   const result = useData(request, route(root + '/errors', { run_id: runId, limit: size, offset: page * size }), revision, 5000)
   return <div className="space-y-2">
-    <h3 className="font-semibold">Журнал помилок</h3>
+    {!plans && <h3 className="font-semibold">Журнал помилок</h3>}
     <Feedback result={result} />
     {result.data && !result.data.length && <p className="text-sm text-gray-400">Записів немає.</p>}
-    <ul className="space-y-1 text-sm text-gray-300">
+    <ul className="mailing-error-log space-y-1 text-sm text-gray-300">
       {result.data?.map(entry => <li key={`${entry.plan_id}:${entry.attempt}`}>
-        {dateLabel(entry.occurred_at)} · запуск #{entry.run_id} · план #{entry.plan_id} · {errors[entry.category] ?? 'Помилка виконання'}
+        {dateLabel(entry.occurred_at)} · {plans?.has(entry.plan_id) ? `${plans.get(entry.plan_id).account} · ${plans.get(entry.plan_id).group}`
+          : `запуск #${entry.run_id} · план #${entry.plan_id}`} · {errors[entry.category] ?? 'Помилка виконання'}
         {entry.attempt ? ` · спроба ${entry.attempt}` : ''}
       </li>)}
     </ul>
@@ -209,7 +199,7 @@ function Statistics({ request, revision, filters, chats, accounts }) {
   </div>
 }
 
-export function Counts({ counts }) {
+function Counts({ counts }) {
   const attempts = (counts.published ?? 0) + (counts.failed ?? 0) + (counts.review ?? 0)
   const success = attempts ? new Intl.NumberFormat('uk-UA', { style: 'percent', maximumFractionDigits: 1 })
     .format((counts.published ?? 0) / attempts) : '—'

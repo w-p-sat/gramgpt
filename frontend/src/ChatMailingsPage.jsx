@@ -3,10 +3,10 @@ import ActionButton, { ActionForm } from './ActionButton'
 import { actionFetch as fetch, cancelledAction, failedAction } from './buttonActions'
 import AccountPicker from './AccountPicker'
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { Activity, BarChart3, Ban, CalendarClock, Eye, FileText, History as HistoryIcon, Link2, ListChecks, MessageSquare, OctagonX,
+import { Activity, BarChart3, Ban, Eye, FileText, Link2, ListChecks, MessageSquare,
   Play, Radio, Save, ShieldCheck, SlidersHorizontal, X } from 'lucide-react'
 import { uiError } from './uk'
-import { button, primary, grid, input, root, route, json, useData, statuses, errors, languageReasons, dateLabel, mediaNames,
+import { button, primary, grid, input, root, route, json, useData, errors, languageReasons, dateLabel, mediaNames,
   groupLanguages, materialLanguages, materialCurrent, profileValidationError, today } from './mailingData'
 import { CatalogPicker, Field, Check, Feedback, PanePages } from './MailingControls'
 import { Block, Fold, Metrics, Section } from './MailingLayout'
@@ -16,7 +16,8 @@ import MailingAccountState from './MailingAccountState.jsx'
 import MailingGroupTree from './MailingGroupTree'
 import MailingSchedule, { DetailedHours } from './MailingSchedule'
 import { Media, Sources } from './MailingEditor'
-import { AccountJournal, Counts, History, RunJournal } from './MailingHistory'
+import { History } from './MailingHistory'
+import MailingRun from './MailingRun'
 import MailingExclusions from './MailingExclusions'
 import { undoableDelete } from './undo'
 import MailingStatistics from './MailingStatistics'
@@ -679,54 +680,6 @@ function Launch({ profile, dirty, request, perform, accounts, busy, coordinator,
   </>
 }
 
-/** Вкладка «Поточна розсилка»: стан, керування й журнали останнього запуску вибраної кампанії. */
-function CurrentRun({ profile, current, history, request, revision, perform, busy, stopped, onStop, stopReason, onHistory, historyProps }) {
-  function control(command) {
-    if (command === 'stop' && !window.confirm('Зупинити цей запуск і скасувати його заплановані завдання?')) return cancelledAction
-    return perform(async () => {
-      const result = await request(`${root}/runs/${current.id}/${command}`, { method: 'POST' })
-      const check = result?.resume_check
-      if (!check) return 'Стан запуску оновлено.'
-      // Після паузи невиконані публікації зсунуто на тривалість паузи; умови перевірено повторно.
-      const minutes = Math.round(check.shifted_seconds / 60)
-      return `Кампанію відновлено. Невиконаних публікацій — ${check.planned}${minutes ? `, графік зсунуто на ${minutes} хв` : ''}.`
-        + (check.not_current ? ` Не пройдуть перевірку актуальності чи погодження — ${check.not_current}.` : '')
-        + (check.account_blocked ? ` Чекають через обмеження акаунта — ${check.account_blocked}.` : '')
-    })
-  }
-  const counts = current?.counts ?? {}
-  return <>
-    <Block title="Поточна розсилка" Icon={Radio} actions={<>
-      <ActionButton type="button" className={button + ' mailing-icon-button'} onClick={onHistory}>
-        <HistoryIcon aria-hidden="true" className="mailing-inline-icon" />Історія розсилок</ActionButton>
-      <ActionButton type="button" className={button + ' mailing-icon-button text-red-200'} disabled={Boolean(stopReason)} disabledReason={stopReason} onClick={onStop}>
-        <OctagonX aria-hidden="true" className="mailing-inline-icon" />Аварійна зупинка</ActionButton>
-    </>}>
-      <Feedback result={history} />
-      {stopped && <p role="alert" className="mailing-reason">Діє аварійна зупинка. Скинути її можна у вкладці «Стан акаунтів».</p>}
-      {current ? <>
-        <p>{profile.name} · {statuses[current.status]} · запуск #{current.id} · оброблено {current.processed} із {current.total}</p>
-        <p className="mailing-state">Створено {dateLabel(current.created_at)}
-          {current.finished_at && ` · Завершено ${dateLabel(current.finished_at)}`}</p>
-        <progress aria-label="Прогрес кампанії" className="mailing-progress" value={current.processed} max={Math.max(current.total, 1)} />
-        <Metrics items={[['Цілі', current.total ?? 0], ['Доставлено', counts.published ?? 0],
-          ['Видалено після публікації', counts.confirmed_deleted ?? 0], ['Помилки', counts.failed ?? 0]]} />
-        <Counts counts={current.counts} />
-        {active.includes(current.status) && <div className="flex flex-wrap gap-2">
-          {current.status === 'running' ? <ActionButton type="button" className={button} disabled={busy} disabledReason={busyReason} onClick={() => control('pause')}>Пауза кампанії</ActionButton>
-            : <ActionButton type="button" className={button} disabled={busy} disabledReason={busyReason} onClick={() => control('resume')}>Відновити кампанію</ActionButton>}
-          <ActionButton type="button" className={button} disabled={busy} disabledReason={busyReason} onClick={() => control('stop')}>Зупинити кампанію</ActionButton>
-        </div>}
-      </> : <p className="mailing-state">{profile ? 'Запусків цієї кампанії ще немає.' : 'Виберіть або збережіть кампанію.'}</p>}
-    </Block>
-    {current && <Block title="Журнал виконання" Icon={Activity}>
-      <AccountJournal key={`journal-${current.id}`} runId={current.id} request={request} revision={revision} perform={perform} />
-      <RunJournal key={current.id} request={request} revision={revision} runId={current.id} />
-    </Block>}
-    <Fold id="mailing-tasks" title="Календар публікацій" Icon={CalendarClock}><History {...historyProps} calendar /></Fold>
-  </>
-}
-
 function HistoryDialog({ onClose, historyProps }) {
   const ref = useRef(null)
   useEffect(() => { ref.current.showModal() }, [])
@@ -1154,8 +1107,8 @@ export default function ChatMailingsPage({ SourceImportPanel, apiUrl, openCandid
         </>}
       </Block>
     </>}
-    {tab === 'run' && <CurrentRun profile={profile} current={currentRun} history={history} request={request} revision={revision}
-      perform={perform} busy={busy} stopped={status?.automation.emergency_stopped} stopReason={stopReason} onHistory={() => setShowHistory(true)} historyProps={historyProps}
+    {tab === 'run' && <MailingRun key={profile?.id ?? 'none'} profile={profile} current={currentRun} history={history} coordinator={status} request={request} revision={revision}
+      perform={perform} busy={busy} busyReason={busyReason} stopReason={stopReason} onHistory={() => setShowHistory(true)} historyProps={historyProps}
       onStop={() => dispatch('emergency-stop', 'Глобальну аварійну зупинку активовано.', 'Аварійно зупинити автоматизацію всього GramGPT?')} />}
     {tab === 'stats' && <MailingStatistics apiUrl={apiUrl} request={request} revision={revision} perform={perform} busy={busy} onImport={importGroups} />}
     </div>
