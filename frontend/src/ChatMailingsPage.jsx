@@ -12,7 +12,7 @@ import { CatalogPicker, Field, Check, Feedback, PanePages } from './MailingContr
 import { Block, Fold, Metrics, Section } from './MailingLayout'
 import MailingCampaigns from './MailingCampaigns'
 import MailingAccounts from './MailingAccounts'
-import MailingAccountState from './MailingAccountState'
+import MailingAccountState from './MailingAccountState.jsx'
 import MailingGroupTree from './MailingGroupTree'
 import MailingSchedule, { DetailedHours } from './MailingSchedule'
 import { Media, Sources } from './MailingEditor'
