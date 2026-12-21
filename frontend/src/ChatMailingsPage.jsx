@@ -14,6 +14,8 @@ import MailingCampaigns from './MailingCampaigns'
 import MailingAccounts from './MailingAccounts'
 import MailingAccountState from './MailingAccountState.jsx'
 import MailingGroupTree from './MailingGroupTree'
+import { GroupRefreshButton, GroupRefreshPanel } from './MailingGroupRefresh'
+import { useGroupRefresh } from './groupRefresh'
 import MailingSchedule, { DetailedHours } from './MailingSchedule'
 import { Media, Sources } from './MailingEditor'
 import { History } from './MailingHistory'
@@ -897,20 +899,8 @@ export default function ChatMailingsPage({ SourceImportPanel, apiUrl, openCandid
     const timer = setTimeout(() => { void save(true) }, 1000)
     return () => clearTimeout(timer)
   }, [accountsReady, busy, dirty, form, missingReason, restoring, save])
-  // Лише читання списку діалогів вибраних акаунтів: без вступу до груп і без повідомлень.
-  function refreshGroups() {
-    return perform(async () => {
-      const row = profile && !dirty ? profile : await persist()
-      const outcome = await request(`${root}/profiles/${row.id}/preparation/sync`, { method: 'POST' })
-      const failed = outcome.sync.filter(item => !item.synced)
-      return `Групи оновлено для акаунтів: ${outcome.sync.length - failed.length}`
-        + (failed.length ? ` · пропущено: ${failed.map(item => `${item.name} — ${errors[item.reason] ?? item.reason}`).join(', ')}` : '')
-    })
-  }
-  const refreshReason = why([[busy, busyReason], [!form.account_ids.length, 'Недоступно: спочатку виберіть акаунти.'],
-    [!form.name.trim(), 'Вкажіть назву кампанії: групи оновлюються для збереженої кампанії.'],
-    [dirty && missingReason, missingReason],
-    [dirty && !profilePayload(form), 'Завершіть незаповнені матеріали, щоб зберегти кампанію.']])
+  // Лише читання діалогів усіх підключених акаунтів: без кампанії, вступу до груп і повідомлень.
+  const groupRefresh = useGroupRefresh({ accounts: recruiters, request, onChange: () => setRevision(current => current + 1) })
   const saveReason = why([[busy, busyReason], [!dirty, 'Змін немає: кампанію вже збережено.'], [!form.name.trim(), 'Вкажіть назву кампанії.'],
     [missingReason, missingReason]])
   function dispatch(path, message, confirm) {
@@ -982,7 +972,9 @@ export default function ChatMailingsPage({ SourceImportPanel, apiUrl, openCandid
         counts={groupCounts.data} onPicker={() => setAccountPicker(true)} />
       <MailingGroupTree accounts={recruiters} accountIds={form.account_ids} selected={form.chat_ids} setSelected={ids => edit('chat_ids', ids)}
         extraCount={form.extra_materials.length} request={request} perform={perform} revision={revision} busy={busy} mediaKind={media.data?.kind}
-        onRefresh={refreshGroups} refreshReason={refreshReason} onAdvanced={() => goTo('mailing-catalog')} />
+        onAdvanced={() => goTo('mailing-catalog')}
+        refreshButton={<GroupRefreshButton accounts={recruiters} refresh={groupRefresh} busy={busy} busyReason={busyReason} />}
+        refreshPanel={<GroupRefreshPanel accounts={recruiters} counts={groupCounts.data} refresh={groupRefresh} />} />
       <Block id="mailing-editor" title="Що надсилати" Icon={FileText} count={library ? enabledMaterials.length : null}>
         <fieldset className="mailing-mode" aria-label="Джерело публікацій">
           <label><input type="radio" name="mailing-material-mode" checked={library}

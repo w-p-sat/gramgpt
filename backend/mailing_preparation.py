@@ -39,7 +39,7 @@ from mailing_models import (
 from mailing_service import MailingOptions, account_pace, get_options, imported_group_ids
 from models import (
     CoordinatorRestriction, RecruitingSourcePolicy, TelegramAccount, TelegramAccountAvailability, TelegramAccountChat,
-    TelegramChat, TelegramSourcePermission,
+    TelegramChat, TelegramChatSyncState, TelegramSourcePermission,
 )
 from parser_api import stamp
 from parser_exports import MEDIA_TYPES, csv_line, stream_xlsx
@@ -924,6 +924,37 @@ class PreparationExport(PreparationFilters):
     limit: int = Field(200, ge=1, le=200)
 
 
+async def sync_account_groups(db, account_id, now):
+    """Лише читає діалоги акаунта в Telegram і зберігає групи, у яких він перебуває. `None` — акаунта немає.
+
+    Вимкнений, відключений чи обмежений акаунт не звертається до Telegram; FloodWait і паузи читання
+    враховує спільний шлюз `guarded_telegram_read`, тож повтор під час паузи до Telegram не доходить.
+    """
+    account = await db.get(TelegramAccount, account_id, populate_existing=True)
+    if account is None:
+        return None
+    enabled, status = account.enabled, account.status
+    item = {"account_id": account_id, "name": account.name, "synced": False, "reason": None}
+    restricted = await db.scalar(select(account_restricted(account_id, now)))
+    await db.rollback()
+    if not enabled or status != "connected":
+        item["reason"] = "disabled" if not enabled else "disconnected"
+    elif restricted:
+        item["reason"] = "account_restricted"
+    else:
+        try:
+            account = await db.get(TelegramAccount, account_id, populate_existing=True)
+            snapshot = await sync_account_chats(db, account)
+            item.update(synced=True, chats=len(snapshot.chats))
+        except DialogSyncError as error:
+            await db.rollback()
+            item["reason"] = "flood_wait" if error.category == "rate_limit" else error.category
+        except ChatSyncConflict:
+            await db.rollback()
+            item["reason"] = "sync_conflict"
+    return item
+
+
 def add_preparation_routes(router, DB, *, required, save_profile, profile_data):
 
     async def no_active_run(db, profile_id):
@@ -1137,6 +1168,24 @@ def add_preparation_routes(router, DB, *, required, save_profile, profile_data):
         return {"added": len(added), "already": already, "pending": pending, "invalid": invalid,
                 "overflow": len(overflow), "profile": profile_data(row)}
 
+    @router.post("/accounts/{account_id}/groups/sync")
+    async def sync_one_account(account_id: int, db: DB):
+        """Оновлення груп одного акаунта без кампанії: вибрані групи кампаній не змінюються."""
+        item = await sync_account_groups(db, account_id, utc_now())
+        if item is None:
+            raise HTTPException(404, "Акаунт не знайдено")
+        await write_transaction(db)
+        if item["synced"]:
+            await reconcile_memberships(db, [account_id], utc_now())
+        await db.commit()
+        groups = await db.scalar(select(func.count()).select_from(TelegramAccountChat).join(
+            TelegramChat, TelegramChat.telegram_chat_id == TelegramAccountChat.telegram_chat_id,
+        ).where(TelegramAccountChat.account_id == account_id, TelegramAccountChat.active.is_(True),
+                TelegramChat.chat_type.in_(GROUPS)))
+        synced = await db.scalar(select(TelegramChatSyncState.last_synced_at).where(
+            TelegramChatSyncState.account_id == account_id))
+        return {**item, "groups": groups, "synced_at": stamp(synced)}
+
     @router.post("/profiles/{profile_id}/preparation/sync")
     async def sync_memberships(profile_id: int, db: DB):
         row = await required(db, MailingProfile, profile_id)
@@ -1144,29 +1193,9 @@ def add_preparation_routes(router, DB, *, required, save_profile, profile_data):
         now = utc_now()
         report = []
         for account_id in options.account_ids:
-            account = await db.get(TelegramAccount, account_id, populate_existing=True)
-            if account is None:
-                continue
-            enabled, status = account.enabled, account.status
-            item = {"account_id": account_id, "name": account.name, "synced": False, "reason": None}
-            restricted = await db.scalar(select(account_restricted(account_id, now)))
-            await db.rollback()
-            if not enabled or status != "connected":
-                item["reason"] = "disabled" if not enabled else "disconnected"
-            elif restricted:
-                item["reason"] = "account_restricted"
-            else:
-                try:
-                    account = await db.get(TelegramAccount, account_id, populate_existing=True)
-                    snapshot = await sync_account_chats(db, account)
-                    item.update(synced=True, chats=len(snapshot.chats))
-                except DialogSyncError as error:
-                    await db.rollback()
-                    item["reason"] = "flood_wait" if error.category == "rate_limit" else error.category
-                except ChatSyncConflict:
-                    await db.rollback()
-                    item["reason"] = "sync_conflict"
-            report.append(item)
+            item = await sync_account_groups(db, account_id, now)
+            if item is not None:
+                report.append(item)
         await write_transaction(db)
         await reconcile_memberships(db, [item["account_id"] for item in report if item["synced"]], utc_now())
         await db.commit()

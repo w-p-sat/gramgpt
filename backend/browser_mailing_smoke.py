@@ -2139,7 +2139,7 @@ async def no_page_scroll(page, stage):
 async def exercise_mailing_campaign(page, base, fixture, client):
     """Вкладка «Кампанія»: групи за акаунтами, причини недоступності, копія матеріалу, графік і вузький екран."""
     from sqlalchemy import update
-    from models import TelegramAccountChat, TelegramChatTopic
+    from models import TelegramAccount, TelegramAccountChat, TelegramChatTopic
     await fixture.approve(client)
     now = fixture.aware_now().replace(tzinfo=None)
     good, muted, pending, forum = (-100000030000 - index for index in range(4))
@@ -2164,7 +2164,9 @@ async def exercise_mailing_campaign(page, base, fixture, client):
     await page.click("Розсилки в чати")
     await page.contains("Виберіть акаунти, щоб побачити їхні групи.")
     reason = "[...document.querySelectorAll('button')].find(e => e.innerText.trim() === {}).dataset.disabledReason"
-    assert "виберіть акаунти" in await page.evaluate(reason.format("'Оновити групи з Telegram'"))
+    # Оновлення груп не залежить від кампанії: кнопка доступна ще до вибору акаунтів.
+    refresh = "[...document.querySelectorAll('button')].find(e => e.innerText.trim() === 'Оновити групи всіх акаунтів')"
+    await page.wait(f"{refresh}?.disabled === false")
     # Вибір акаунтів просто у вкладці: пошук, стан і кількість груп.
     await page.fill_named("Пошук акаунта за назвою", "Recruiter 1")
     row = "[...document.querySelectorAll('#mailing-step-accounts li')].find(e => e.querySelector('strong').textContent === '{}')"
@@ -2203,11 +2205,33 @@ async def exercise_mailing_campaign(page, base, fixture, client):
     await page.click("Правила групи Без погодження")
     await page.contains("Рекламні публікації не погоджено")
     await page.click("Правила групи Без погодження")
-    # Оновлення груп зберігає чернетку й лише читає діалоги підмінним клієнтом.
+    # Оновлення груп усіх акаунтів лише читає діалоги підмінним клієнтом і не змінює вибрані групи кампанії.
     await page.fill("Назва кампанії", "Нова вкладка")
-    await page.click("Оновити групи з Telegram")
-    await page.contains("Групи оновлено для акаунтів: 2")
     await page.wait(saved)
+    selected = await page.evaluate("document.querySelector('.mailing-list-tools [aria-live]').textContent")
+    # Сто з гаком акаунтів фікстури з паузою між ними не вмістяться в час сценарію: лишаємо підключеними перші три.
+    async with fixture.sessions() as db:
+        await db.execute(update(TelegramAccount).where(TelegramAccount.id > 3).values(enabled=False))
+        await db.commit()
+    await page.click("Розсилки в чати")
+    await page.wait(f"{refresh}?.disabled === false")
+    before = await page.request("chat-mailings/profiles")
+    connected = await page.evaluate("fetch('/api/accounts').then(r => r.json()).then(rows => rows.filter(a => a.status === 'connected' && a.enabled !== false).length)")
+    await page.click("Оновити групи всіх акаунтів")
+    await page.wait(f"document.querySelector('.mailing-refresh-head')?.innerText.includes('Перевірено {connected} із {connected}')")
+    await page.contains("Оновлення завершено.")
+    await page.wait("document.querySelectorAll('[data-refresh-account]').length > 0")
+    # Кожен оновлений акаунт показує час оновлення й нову кількість груп (підмінний клієнт повертає одну групу).
+    await page.wait("""(rows => rows.length === 3 && rows.every(row => row.cells[2].innerText !== 'Ще не оновлювалося' && row.cells[1].innerText === '1'))(
+        [...document.querySelectorAll('[data-refresh-account]')].filter(row => row.cells[3].innerText === 'Оновлено'))""")
+    await page.evaluate("document.querySelector('.mailing-refresh').scrollIntoView()")
+    await page.capture("group-refresh")
+    after = await page.request("chat-mailings/profiles")
+    assert [row["chat_ids"] for row in after] == [row["chat_ids"] for row in before], (before, after)
+    assert await page.evaluate("document.querySelector('.mailing-list-tools [aria-live]').textContent") == selected
+    async with fixture.sessions() as db:
+        await db.execute(update(TelegramAccount).where(TelegramAccount.id > 3).values(enabled=True))
+        await db.commit()
     # Група, з якої акаунт вийшов, лишається в кампанії з причиною.
     await page.contains("Поза вибраними акаунтами")
     async with fixture.sessions() as db:
@@ -2269,7 +2293,7 @@ async def exercise_mailing_campaign(page, base, fixture, client):
     await page.wait("document.querySelector('.mailing-profile-state')?.textContent.includes('Незбережені зміни')")
     await asyncio.sleep(2.5)
     assert await page.evaluate("window.profileWrites") == 0
-    assert "видалені акаунти (ID 999)" in await page.evaluate(reason.format("'Оновити групи з Telegram'"))
+    await page.wait(f"{refresh}?.disabled === false")  # оновлення груп не потребує збереження кампанії
     await page.click("Прибрати з кампанії")
     await page.wait(f"""fetch('/api/chat-mailings/profiles/{row['id']}').then(r => r.json()).then(
         value => JSON.stringify(value.account_ids) === '[1,2]' && value.name === 'Після видалення')""")

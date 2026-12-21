@@ -1,5 +1,5 @@
 import { useCallback, useMemo, useState } from 'react'
-import { ChevronDown, ChevronRight, Hash, RefreshCw, Search } from 'lucide-react'
+import { ChevronDown, ChevronRight, Hash, Search } from 'lucide-react'
 import ActionButton from './ActionButton'
 import { AccountStatusBadge } from './AccountStatusBadge'
 import { useAccountDirectory } from './accountStatus'
@@ -7,7 +7,7 @@ import { Feedback } from './MailingControls'
 import { BulkApproval, GroupDetails } from './MailingEditor'
 import { Block } from './MailingLayout'
 import { mediaLabels, reasonsFor } from './accountStateRules'
-import { button, dateLabel, input, json, primary, root, useData } from './mailingData'
+import { button, dateLabel, input, json, root, useData } from './mailingData'
 
 const step = 60
 const empty = []
@@ -79,7 +79,7 @@ function AccountGroups({ title, status, meta, items, selected, capacity, onSelec
 
 /** Куди надсилати: групи, у яких уже перебувають вибрані акаунти, згруповані за акаунтами. */
 export default function MailingGroupTree({ accounts, accountIds, selected, setSelected, extraCount, request, perform, revision, busy,
-  mediaKind, onRefresh, refreshReason, onAdvanced }) {
+  mediaKind, refreshButton, refreshPanel, onAdvanced }) {
   const directory = useAccountDirectory()
   const [query, setQuery] = useState('')
   const [filter, setFilter] = useState('all')
@@ -134,8 +134,8 @@ export default function MailingGroupTree({ accounts, accountIds, selected, setSe
   const shared = { selected: chosen, capacity, onSelect, focus, setFocus, renderDetails: id => <GroupDetails chatId={id} request={request}
     revision={revision} perform={perform} accountIds={accountIds} mediaKind={mediaKind} busy={busy} /> }
   return <Block id="mailing-sources" title="Куди надсилати повідомлення" Icon={Hash} count={selected.length}
-    actions={<ActionButton type="button" className={primary + ' mailing-icon-button'} disabled={Boolean(refreshReason)} disabledReason={refreshReason}
-      onClick={onRefresh}><RefreshCw aria-hidden="true" className="mailing-inline-icon" />Оновити групи з Telegram</ActionButton>}>
+    actions={refreshButton}>
+    {refreshPanel}
     <div className="mailing-tree-tools">
       <div className="mailing-search"><Search aria-hidden="true" className="mailing-inline-icon" />
         <input className={input} type="search" aria-label="Пошук групи за назвою" placeholder="Пошук за назвою групи" maxLength={120}
