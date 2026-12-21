@@ -1121,7 +1121,7 @@ export default function ChatMailingsPage({ SourceImportPanel, apiUrl, openCandid
     {tab === 'run' && <MailingRun key={profile?.id ?? 'none'} profile={profile} current={currentRun} history={history} coordinator={status} request={request} revision={revision}
       perform={perform} busy={busy} busyReason={busyReason} stopReason={stopReason} onHistory={() => setShowHistory(true)} historyProps={historyProps}
       onStop={() => dispatch('emergency-stop', 'Глобальну аварійну зупинку активовано.', 'Аварійно зупинити автоматизацію всього GramGPT?')} />}
-    {tab === 'stats' && <MailingStatistics apiUrl={apiUrl} request={request} revision={revision} perform={perform} busy={busy} onImport={importGroups} />}
+    {tab === 'stats' && <MailingStatistics apiUrl={apiUrl} request={request} revision={revision} perform={perform} busy={busy} onImport={importGroups} onHistory={() => setShowHistory(true)} />}
     </div>
     {showHistory && <HistoryDialog historyProps={historyProps} onClose={() => setShowHistory(false)} />}
   </div>

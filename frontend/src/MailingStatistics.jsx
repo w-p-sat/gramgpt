@@ -8,6 +8,8 @@ import { MembershipList, PreparationMetrics } from './MailingPreparation'
 import { MaterialImage } from './MailingLibrary'
 import { AccountStatusBadge } from './AccountStatusBadge'
 import { useAccountDirectory } from './accountStatus'
+import MailingDashboard from './MailingDashboard'
+import { useStatsFilters } from './statsPeriod'
 
 const size = 25
 const groupCategories = {
@@ -30,7 +32,7 @@ function Summary({ data }) {
   const states = data.states
   return <dl className="mailing-metrics mailing-stats-metrics">
     <Metric label="Усього груп" value={data.groups} />
-    <Metric label="Успішно опубліковано" value={data.successful} tone="ok" />
+    <Metric label="Опубліковано й доступно" value={data.successful} tone="ok" />
     <Metric label="Невдалі публікації" value={data.failed} tone="bad" />
     <Metric label="Видалені повідомлення" value={states.deleted} tone="bad" />
     <Metric label="Не знайдено, без підтвердження" value={states.absent} tone="warn" />
@@ -38,7 +40,7 @@ function Summary({ data }) {
     <Metric label="Публікації заборонені" value={states.forbidden} tone="bad" />
     <Metric label="Не перевірені групи" value={data.unchecked_groups} />
     <Metric label="Акаунти: активні / обмежені" value={`${data.accounts.active} / ${data.accounts.restricted}`} />
-    <Metric label="Відсоток успішних" value={data.success_rate == null ? '—' : `${data.success_rate}%`} tone="ok" />
+    <Metric label="Частка доступних серед спроб" value={data.success_rate == null ? '—' : `${data.success_rate}%`} tone="ok" />
     <Metric label="Резерв нерозподілених" value={states.reserve} />
     <Metric label="У черзі" value={states.planned + states.processing} />
     <Metric label="Невідомий результат" value={states.review} tone="warn" />
@@ -182,9 +184,8 @@ function LanguageReport({ request, revision, scope }) {
   </details>
 }
 
-function MaterialPerformance({ apiUrl, request, revision, campaigns }) {
+function MaterialPerformance({ apiUrl, request, revision, profile }) {
   const [sort, setSort] = useState('successful')
-  const [profile, setProfile] = useState('')
   const [page, setPage] = useState(0)
   const [language, setLanguage] = useState('')
   const [groupLanguage, setGroupLanguage] = useState('')
@@ -193,11 +194,6 @@ function MaterialPerformance({ apiUrl, request, revision, campaigns }) {
       limit: size, offset: page * size }), revision)
   return <>
     <div className="mailing-stats-filters">
-      <Field label="Кампанія"><select className={input} value={profile}
-        onChange={event => { setProfile(event.target.value); setPage(0) }}>
-        <option value="">Усі кампанії</option>
-        {campaigns?.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}
-      </select></Field>
       <LanguageSelect label="Мова опублікованого матеріалу" value={language} languages={materialLanguages}
         onChange={value => { setLanguage(value); setPage(0) }} />
       <LanguageSelect label="Мова групи" value={groupLanguage} languages={groupLanguages}
@@ -361,21 +357,20 @@ function Groups({ request, revision, perform, busy, selected, toggle }) {
   </div>
 }
 
-export default function MailingStatistics({ apiUrl, request, revision, perform, busy, onImport }) {
+export default function MailingStatistics({ apiUrl, request, revision, perform, busy, onImport, onHistory }) {
   const [view, setView] = useState('publications')
-  const [filters, setFilters] = useState({ q: '', state: '', category: '', account_id: '', profile_id: '', chat_id: '',
-    material_id: '', material_format: '', group_language: '', material_language: '',
-    date_from: '', date_until: '', sort: 'date', order: 'desc' })
+  const [filters, setFilters] = useState({ q: '', state: '', category: '', material_format: '', group_language: '', material_language: '',
+    sort: 'date', order: 'desc' })
+  // Період, кампанія, акаунт, група й матеріал спільні для дашборда, таблиць нижче та експорту.
+  const shared = useStatsFilters()
+  const sharedKey = JSON.stringify(shared.values)
+  const [pagedKey, setPagedKey] = useState(sharedKey)
   const [page, setPage] = useState(0)
   const [selected, setSelected] = useState([])
   const [format, setFormat] = useState('csv')
-  const iso = value => value ? new Date(value).toISOString() : ''
-  const scope = { q: filters.q, category: filters.category, account_id: filters.account_id, profile_id: filters.profile_id,
-    chat_id: /^-[1-9]\d*$/.test(filters.chat_id) ? filters.chat_id : '',
-    material_id: filters.material_id.length === 32 ? filters.material_id : '',
-    material_format: filters.material_format,
-    group_language: filters.group_language, material_language: filters.material_language,
-    date_from: iso(filters.date_from), date_until: iso(filters.date_until) }
+  if (pagedKey !== sharedKey) { setPagedKey(sharedKey); setPage(0) }
+  const scope = { ...shared.scope, q: filters.q, category: filters.category, material_format: filters.material_format,
+    group_language: filters.group_language, material_language: filters.material_language }
   const summary = useData(request, route(root + '/stats/summary', scope), revision, 5000)
   const publications = useData(request, route(root + '/stats/publications', {
     ...scope, state: filters.state, sort: filters.sort, order: filters.order, limit: size, offset: page * size,
@@ -403,9 +398,9 @@ export default function MailingStatistics({ apiUrl, request, revision, perform, 
     })
   }
   return <div className="mailing-stack">
+    <MailingDashboard filters={shared} request={request} revision={revision} perform={perform} onHistory={onHistory} />
     <section className="mailing-card">
-      <header className="mailing-card-header"><h2 className="mailing-heading">Статистика розсилки</h2>
-        <span className="mailing-state">Оновлюється автоматично{summary.data ? ` · ${dateLabel(summary.data.updated_at)}` : ''}</span></header>
+      <header className="mailing-card-header"><h2 className="mailing-heading">Додаткові показники</h2></header>
       <div className="mailing-card-body">
         <Feedback result={summary} />
         <Summary data={summary.data} />
@@ -430,25 +425,11 @@ export default function MailingStatistics({ apiUrl, request, revision, perform, 
               <option value="">Усі категорії</option>
               {Object.entries(groupCategories).map(([key, label]) => <option key={key} value={key}>{label}</option>)}
             </select></Field>
-            <Field label="Акаунт"><select className={input} value={filters.account_id} onChange={e => filter('account_id', e.target.value)}>
-              <option value="">Усі акаунти</option>
-              {accounts.data?.map(item => <option key={item.account_id} value={item.account_id}>{item.name}</option>)}
-            </select></Field>
-            <Field label="Кампанія"><select className={input} value={filters.profile_id} onChange={e => filter('profile_id', e.target.value)}>
-              <option value="">Усі кампанії</option>
-              {profiles.data?.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}
-            </select></Field>
-            <Field label="Від"><input className={input} type="datetime-local" value={filters.date_from} onChange={e => filter('date_from', e.target.value)} /></Field>
-            <Field label="До"><input className={input} type="datetime-local" value={filters.date_until} onChange={e => filter('date_until', e.target.value)} /></Field>
-            <Field label="ID матеріалу"><input className={input} maxLength={32} value={filters.material_id}
-              onChange={e => filter('material_id', e.target.value.toLowerCase().replace(/[^0-9a-f]/g, ''))} /></Field>
             <Field label="Формат матеріалу"><select className={input} value={filters.material_format}
               onChange={e => filter('material_format', e.target.value)}>
               <option value="">Усі формати</option>
               {Object.entries(materialFormats).map(([id, title]) => <option key={id} value={id}>{title}</option>)}
             </select></Field>
-            <Field label="ID групи"><input className={input} value={filters.chat_id}
-              onChange={e => filter('chat_id', e.target.value)} /></Field>
             <LanguageSelect label="Мова групи" value={filters.group_language} languages={groupLanguages}
               onChange={value => filter('group_language', value)} />
             <LanguageSelect label="Мова публікації" value={filters.material_language} languages={materialLanguages}
@@ -460,7 +441,7 @@ export default function MailingStatistics({ apiUrl, request, revision, perform, 
             request={request} perform={perform} busy={busy} />
           <PanePages page={page} size={size} length={publications.data?.rows.length ?? 0} onPage={setPage} />
           {publications.data && <p className="mailing-state">Записів {publications.data.total}</p>}
-        </> : view === 'materials' ? <MaterialPerformance apiUrl={apiUrl} request={request} revision={revision} campaigns={profiles.data} />
+        </> : view === 'materials' ? <MaterialPerformance key={scope.profile_id} apiUrl={apiUrl} request={request} revision={revision} profile={scope.profile_id} />
           : view === 'groups' ? <Groups request={request} revision={revision} perform={perform} busy={busy} selected={selected} toggle={toggle} />
           : <Preparation apiUrl={apiUrl} request={request} revision={revision} accounts={accounts.data} profiles={profiles.data} format={format} />}
       </div>

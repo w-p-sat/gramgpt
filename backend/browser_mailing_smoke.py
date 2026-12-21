@@ -1621,7 +1621,7 @@ async def exercise_mailing_stats(page, base, fixture, client):
     await page.contains("Збережені кампанії")
     await page.click("Статистика")
     await page.contains("Статистика розсилки")
-    for text in ("Успішно опубліковано", "Відсоток успішних", "100%", f"Fixture {CHAT}",
+    for text in ("Успішно опубліковано", "Відсоток успішності", "100%", f"Fixture {CHAT}",
                  "Опубліковано, очікує перевірки", "4242", "https://t.me/fixture_group", "Recruiter 1"):
         await page.contains(text)
     await page.capture("stats-01-publications")
@@ -1730,6 +1730,156 @@ async def exercise_mailing_stats(page, base, fixture, client):
         statuses = list(await db.scalars(select(PublicationPlan.status)))
     assert statuses == ["published"], statuses
     fixture.sender.assert_awaited_once()
+
+
+async def exercise_mailing_dashboard(page, base, fixture, client):
+    """Дашборд «Статистика» на синтетичній історії: картки, 8 графіків, фільтри, підказки, журнали й ширини екрана."""
+    from sqlalchemy import update as sql_update
+
+    from mailing_models import MailingProfile, MailingPublicationMaterial, MailingRun, MailingSlot
+    from models import PublicationPlan, TelegramChat
+
+    def clone(row, **changes):
+        return type(row)(**{column.key: getattr(row, column.key) for column in row.__table__.columns} | changes)
+
+    async def card(key, value):
+        await page.wait(f"document.querySelector('[data-kpi=\"{key}\"] dd')?.textContent === {json.dumps(value)}")
+
+    await page.call("Page.enable")
+    await page.call("Emulation.setDeviceMetricsOverride", width=1536, height=1000, deviceScaleFactor=1, mobile=False)
+    await page.call("Page.navigate", url=base + "/index.html")
+    await page.click("Розсилки в чати")
+    await page.click("Статистика")
+    # Порожня історія: жодного вигаданого значення й жодного порожнього графіка.
+    await card("runs", "0")
+    await card("rate", "—")
+    await page.wait("document.querySelectorAll('.mailing-chart-empty').length === 8")
+    assert await page.evaluate("[...document.querySelectorAll('.mailing-chart-empty')].every(e => e.textContent === 'Недостатньо даних')")
+
+    await fixture.approve(client)
+    await fixture.request(client, "PUT", "/coordinator/automation", base="/api", json={"enabled": True})
+    _, live = await fixture.live(client, account_ids=[1, 2])
+    now = fixture.aware_now().replace(tzinfo=None)
+    async with fixture.sessions() as db:
+        plan, slot = await db.scalar(select(PublicationPlan)), await db.scalar(select(MailingSlot))
+        first = await db.get(MailingRun, live["id"])
+        profile = await db.get(MailingProfile, first.profile_id)
+        other = clone(profile, id=None, name="Друга кампанія")
+        db.add(other)
+        await db.flush()
+        await db.execute(sql_update(MailingRun).values(status="completed", created_at=now - timedelta(days=20), finished_at=now))
+        await db.execute(sql_update(PublicationPlan).values(status="cancelled", started_at=None))
+        second = clone(first, id=None, profile_id=other.id, status="completed", created_at=now - timedelta(days=5))
+        test = clone(first, id=None, status="completed", dry_run=True, created_at=now - timedelta(days=21))
+        db.add_all([second, test])
+        db.add_all(TelegramChat(telegram_chat_id=-500 - i, title=f"Робота за кордоном: вакансії та оголошення №{i}",
+                                chat_type="supergroup", observed_at=now) for i in range(40))
+        await db.flush()
+        pattern = ("published", "published", "published", "failed", "review", "skipped", "published", "skipped")
+        reasons = ("account_banned", "slow_mode", "spam_block")
+        for i in range(40):
+            kind, run = pattern[i % 8], first if i < 28 else second
+            started = None if kind == "skipped" else now - timedelta(days=i % 18, hours=i % 7)
+            row = clone(plan, id=None, chat_id=-500 - i, status="failed" if kind == "skipped" else kind, account_id=1 + i % 2,
+                        started_at=started, scheduled_at=started or now - timedelta(days=i % 18), finished_at=started)
+            db.add(row)
+            await db.flush()
+            reason = reasons[i // 8 % 3] if kind == "failed" else "not_sent_expired" if i % 16 == 5 else None
+            db.add(clone(slot, plan_id=row.id, run_id=run.id, failure_reason=reason))
+            await db.flush()
+            db.add(MailingPublicationMaterial(plan_id=row.id, material_id=f"{i % 3:032x}", name=f"Текст {i % 3 + 1}", body="Synthetic",
+                                              format="text"))
+        simulated = clone(plan, id=None, status="simulated", dry_run=True, started_at=now, finished_at=now)
+        db.add(simulated)
+        await db.flush()
+        db.add(clone(slot, plan_id=simulated.id, run_id=test.id))
+        await db.commit()
+        other_id, banned = str(other.id), "SpamBlock у групах"
+    await page.call("Page.reload")
+    await page.click("Розсилки в чати")
+    await page.click("Статистика")
+    for key, value in (("runs", "3"), ("processed", "41"), ("published", "20"), ("failed", "5"), ("skipped", "10"), ("review", "5"),
+                       ("rate", "66,7%"), ("groups", "20")):
+        await card(key, value)
+    await page.contains("із них тестових 1")
+    await page.wait("document.querySelectorAll('[data-chart] svg.recharts-surface').length >= 8")
+    assert not await page.evaluate("document.querySelectorAll('.mailing-chart-empty').length")
+    colors = await page.evaluate("[...document.querySelectorAll('[data-chart=outcomes] .recharts-pie-sector path')].map(e => e.getAttribute('fill'))")
+    assert colors == ["#81D8D0", "#f87171", "#facc15", "#9ca3af", "#6b7280"], colors
+    await page.evaluate("window.scrollTo(0, 0)")
+    await page.capture("dashboard-01-top")
+    # Підказка під курсором на кожному графіку.
+    for chart in ("outcomes", "days", "hours", "accounts", "groups", "materials", "failures", "campaigns"):
+        box = await page.evaluate(f"""(() => {{
+          const root = document.querySelector('[data-chart={chart}]');
+          root.scrollIntoView({{ block: 'center' }});
+          const mark = root.querySelector('.recharts-pie-sector path, .recharts-line-dot, .recharts-bar-rectangle path') ?? root.querySelector('.recharts-line');
+          const box = mark.getBoundingClientRect();
+          return {{ x: {'box.x + box.width * .93' if chart == 'outcomes' else 'box.x + box.width / 2'}, y: box.y + box.height / 2 }};
+        }})()""")
+        await page.call("Input.dispatchMouseEvent", type="mouseMoved", x=box["x"], y=box["y"] - 1)
+        await page.call("Input.dispatchMouseEvent", type="mouseMoved", x=box["x"], y=box["y"])
+        await page.wait(f"document.querySelector('[data-chart={chart}] .mailing-chart-tip strong')?.textContent")
+        if chart in ("days", "groups", "failures"):
+            await page.capture(f"dashboard-tip-{chart}")
+    await page.evaluate("document.querySelector('[data-chart=groups]').scrollIntoView()")
+    await page.capture("dashboard-02-charts")
+    await page.click("Показати таблицею: Причини невдалих публікацій")
+    await page.contains(banned)
+    await page.click("Показати графіком: Причини невдалих публікацій")
+    # Фільтри синхронно змінюють картки, графіки й таблиці.
+    await page.fill("Кампанія", other_id)
+    await card("runs", "1")
+    await card("processed", "12")
+    await page.wait("document.querySelectorAll('[data-stats-run]').length === 1 && !document.querySelector('[data-refreshing]')")
+    summed = await page.evaluate("""Number(document.querySelector('.mailing-donut-plot strong').textContent)""")
+    assert summed == 12, summed
+    await page.contains("Записів 12")
+    await page.fill("Акаунт", "1")
+    await card("processed", "6")
+    await page.contains("Записів 6")
+    await page.fill("Матеріал", f"{0:032x}")
+    await card("processed", "2")
+    await page.click("Сьогодні")
+    # Вибір зберігається після повторного відкриття.
+    await page.call("Page.reload")
+    await page.click("Розсилки в чати")
+    await page.click("Статистика")
+    await page.wait("[...document.querySelectorAll('.mailing-period button')].find(b => b.textContent === 'Сьогодні')?.getAttribute('aria-pressed') === 'true'")
+    await page.click("Скинути фільтри")
+    await card("processed", "41")
+    await page.click("Власний період")
+    await page.fill("Початок", (now - timedelta(days=60)).date().isoformat())
+    await page.fill("Кінець включно", (now - timedelta(days=50)).date().isoformat())
+    await card("processed", "0")
+    await page.wait("document.querySelectorAll('.mailing-chart-empty').length === 8")
+    await page.click("Останні 30 днів")
+    await card("processed", "41")
+    await page.fill("Група", "-503")
+    await card("failed", "1")
+    await card("processed", "1")
+    await page.click("Скинути фільтри")
+    await card("processed", "41")
+    # Історія, результати запуску, журнал помилок і причини пропусків.
+    await page.click(f"Результати запуску #{live['id']}")
+    await page.contains(f"Детальні результати запуску #{live['id']}")
+    await page.wait("document.querySelectorAll('#mailing-stats-run [data-journal-account]').length === 2")
+    for text in ("Журнал помилок", "Причини пропущених публікацій", "Невідомо: причину не збережено", "Деталізація за акаунтами",
+                 "Деталізація за групами", "Додаткові показники", "Експорт та імпорт"):
+        await page.contains(text)
+    await page.evaluate("document.querySelector('#mailing-stats-runs').scrollIntoView()")
+    await page.capture("dashboard-03-details")
+    await page.click("Повна історія й звіти")
+    await page.wait("document.querySelector('dialog[open]')?.innerText.includes('Історія запусків')")
+    await page.click("Закрити історію розсилок")
+    for width in (1536, 1024, 768, 390):
+        await page.call("Emulation.setDeviceMetricsOverride", width=width, height=1000, deviceScaleFactor=1, mobile=width < 500)
+        await asyncio.sleep(.5)
+        await no_page_scroll(page, f"dashboard {width}")
+        await page.evaluate("document.querySelector('[data-chart=outcomes]').scrollIntoView()")
+        await asyncio.sleep(.2)
+        await page.capture(f"dashboard-{width}")
+    fixture.sender.assert_not_awaited()
 
 
 async def exercise_mailing_draft(page, base, fixture):
@@ -3231,6 +3381,8 @@ async def run(dist, fixture):
                             await exercise_account_folders(page, base, fixture, client)
                         elif "--mailing-language" in sys.argv:
                             await exercise_mailing_language(page, base, fixture, client)
+                        elif "--mailing-dashboard" in sys.argv:
+                            await exercise_mailing_dashboard(page, base, fixture, client)
                         elif "--mailing-stats" in sys.argv:
                             await exercise_mailing_stats(page, base, fixture, client)
                         elif "--priming-picker" in sys.argv:

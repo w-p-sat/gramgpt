@@ -375,3 +375,52 @@ label.mailing-list-row:hover { background: rgba(255, 255, 255, .04); }
 @media (max-width: 32rem) {
   .mailing-run-facts { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
+
+/* Статистика: дашборд */
+.mailing-period { display: flex; flex-wrap: wrap; gap: .35rem; }
+.mailing-workspace .mailing-period button { padding: .35rem .7rem; font-size: .8rem; }
+.mailing-kpi { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: .5rem; margin: 0; }
+.mailing-kpi > div { display: grid; align-content: start; gap: .1rem; min-width: 0; padding: .55rem .7rem; border: 1px solid var(--mailing-line); border-radius: .5rem; background: var(--mailing-inset); }
+.mailing-kpi dt { display: flex; align-items: center; gap: .35rem; color: var(--mailing-muted); font-size: .76rem; }
+.mailing-kpi dt > svg { color: var(--mailing-accent); }
+.mailing-kpi [data-kpi="failed"] svg { color: #f87171; }
+.mailing-kpi [data-kpi="review"] svg { color: #facc15; }
+.mailing-kpi [data-kpi="skipped"] svg { color: #9ca3af; }
+.mailing-kpi dd { margin: 0; color: #f1f5fa; font-size: 1.5rem; font-weight: 650; line-height: 1.25; }
+.mailing-kpi .mailing-kpi-note { color: var(--mailing-muted); font-size: .72rem; font-weight: 400; }
+[data-refreshing] { opacity: .55; }
+.mailing-chart-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .5rem; }
+.mailing-chart { display: grid; grid-template-rows: auto 1fr; min-width: 0; }
+.mailing-chart .mailing-card-body { align-content: start; grid-template-columns: minmax(0, 1fr); }
+.mailing-chart-body { height: 15rem; min-width: 0; }
+.mailing-chart-scroll { overflow: auto; }
+.mailing-chart-empty { display: grid; place-items: center; height: 15rem; color: var(--mailing-muted); font-size: .85rem; }
+.mailing-chart-switch { display: inline-flex; padding: .3rem; border: 1px solid transparent; border-radius: .35rem; color: var(--mailing-muted); }
+.mailing-chart-switch:hover { color: var(--mailing-accent); }
+.mailing-chart-switch > svg { width: 1rem; height: 1rem; }
+.mailing-chart-legend { display: flex; flex-wrap: wrap; gap: .25rem .9rem; margin: 0; padding: 0; list-style: none; color: #d7e1ec; font-size: .76rem; }
+.mailing-chart-legend > li { display: inline-flex; align-items: center; gap: .4rem; }
+.mailing-chart-legend i { width: .65rem; height: .65rem; flex: none; border-radius: .15rem; }
+.mailing-chart-tip { max-width: 20rem; padding: .45rem .6rem; border: 1px solid var(--mailing-line); border-radius: .45rem; background: var(--mailing-inset);
+  box-shadow: 0 .4rem 1.2rem rgba(0,0,0,.45); font-size: .78rem; white-space: normal; }
+.mailing-chart-tip > p { margin-bottom: .2rem; color: #f1f5fa; overflow-wrap: anywhere; }
+.mailing-chart-tip > div { display: flex; align-items: center; gap: .4rem; color: var(--mailing-muted); }
+.mailing-chart-tip strong { color: #f1f5fa; }
+.mailing-chart-tip i { width: .8rem; height: 2px; flex: none; }
+.mailing-donut { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); align-items: center; gap: 1rem; min-height: 15rem; }
+.mailing-donut-plot { position: relative; height: 13.5rem; }
+.mailing-donut-plot > p { position: absolute; inset: 0; display: grid; place-content: center; justify-items: center; color: var(--mailing-muted); font-size: .76rem; pointer-events: none; }
+.mailing-donut-plot > p > strong { color: #f1f5fa; font-size: 1.6rem; line-height: 1.2; }
+.mailing-donut-legend { display: grid; gap: .45rem; }
+.mailing-donut-legend > li { display: grid; grid-template-columns: auto minmax(0, 1fr) auto 3.2rem; column-gap: .5rem; font-variant-numeric: tabular-nums; }
+.mailing-donut-legend span { color: var(--mailing-muted); text-align: right; }
+.mailing-stats-filters > label, .mailing-stats-filters :is(select, input) { width: 100%; min-width: 0; }
+.mailing-details-scroll { max-height: 24rem; overflow-y: auto; }
+
+@media (max-width: 62rem) {
+  .mailing-chart-grid { grid-template-columns: minmax(0, 1fr); }
+}
+@media (max-width: 40rem) {
+  .mailing-kpi { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .mailing-donut { grid-template-columns: minmax(0, 1fr); }
+}
