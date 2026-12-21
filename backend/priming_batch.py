@@ -28,6 +28,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 import priming
 import priming_verify
+from priming_consent import recipient_records, verify_recipient_consent
 from account_antispam import antispam_blocked
 from account_operations import AccountOperationEvent, AccountOperationItem, AccountOperationJob, block_reason, \
     create_job, record_flood, stamp, utc_now
@@ -225,14 +226,6 @@ class ParseInput(BaseModel):
 
 
 # ---------------------------------------------------------------- перевірка налаштувань
-
-async def recipient_records(db, usernames):
-    if not usernames:
-        return {}
-    rows = await db.scalars(select(PrimingRecipient).where(
-        PrimingRecipient.username.in_(usernames), PrimingRecipient.revoked_at.is_(None)))
-    return {row.username: row for row in rows}
-
 
 async def owned_accounts(db, usernames):
     """Підключені власні акаунти GramGPT, чий username (прочитаний з їхньої сесії) збігається з отримувачем.
@@ -638,11 +631,9 @@ class PrimingScheduler:
             record = await db.get(PrimingRecipient, data["recipient_record_id"])
             linked = await db.get(TelegramAccount, record.account_id) if record and record.account_id else None
             blocked = await db.scalar(select(antispam_blocked(item.account_id)))
-        if record is None or record.revoked_at is not None:
-            await self.save(job_id, item_id, "skipped", "verification_revoked")
-            return
-        if record.username != data["recipient"]:
-            await self.save(job_id, item_id, "skipped", "verification_changed")
+        if not verify_recipient_consent(record, data["recipient"]):
+            revoked = record is None or record.revoked_at is not None
+            await self.save(job_id, item_id, "skipped", "verification_revoked" if revoked else "verification_changed")
             return
         if blocked:
             await self.pause_account(job_id, item.account_id, "sender_antispam")
