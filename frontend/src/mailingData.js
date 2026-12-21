@@ -167,6 +167,12 @@ export const errors = {
   no_available_account: 'Немає акаунта без обмежень для вступу', not_in_campaign: 'Групи немає в кампанії',
   sync_conflict: 'Синхронізацію перервано змінами акаунта', rate_limited: 'Обмеження Telegram, повторіть пізніше',
 }
+// Стан гілки форумної групи, який потребує рішення оператора.
+export const topicStates = {
+  source_not_approved: 'спершу погодьте групу', forum_topics_unknown: 'перелік гілок не отримано — оновіть статус груп',
+  forum_topic_missing: 'немає гілки для вакансій', forum_topic_ambiguous: 'кілька можливих гілок — виберіть вручну',
+  forum_topic_closed: 'гілку закрито адміністраторами',
+}
 export const preparationStates = {
   ready: 'Готова до розсилки', posting_allowed: 'Публікації дозволені', posting_forbidden: 'Публікації заборонені',
   member: 'Уже є учасником', not_member: 'Не є учасником', join_queued: 'У черзі на вступ', joined: 'Вступ виконано',

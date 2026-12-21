@@ -68,17 +68,17 @@ function WeekQuick({ value, onChange }) {
   </div>
 }
 
-export function Hours({ title, value, onChange, quick = false, label = 'Власні робочі години' }) {
+export function Hours({ title, value, onChange, quick = false, label = 'Власні робочі години', windowsOnly = false }) {
   function edit(index, field, next) {
     onChange({ ...value, windows: value.windows.map((entry, i) => i === index ? { ...entry, [field]: next } : entry) })
   }
   return <fieldset className="space-y-2">
     <legend className="text-sm text-gray-300">{title}</legend>
-    <Check label={label} checked={Boolean(value)}
-      onChange={checked => onChange(checked ? { timezone: 'Europe/Kyiv', windows: [] } : null)} />
+    {!windowsOnly && <Check label={label} checked={Boolean(value)}
+      onChange={checked => onChange(checked ? { timezone: 'Europe/Kyiv', windows: [] } : null)} />}
     {value && <>
-      <Field label="Часовий пояс графіка"><input className={input} required value={value.timezone}
-        onChange={event => onChange({ ...value, timezone: event.target.value })} /></Field>
+      {!windowsOnly && <Field label="Часовий пояс графіка"><input className={input} required value={value.timezone}
+        onChange={event => onChange({ ...value, timezone: event.target.value })} /></Field>}
       {quick && <WeekQuick value={value} onChange={onChange} />}
       {!value.windows.length && <p className="text-xs text-amber-300">Порожній графік блокує публікації.</p>}
       {value.windows.map((entry, index) => <div className="flex flex-wrap gap-2" key={index}>

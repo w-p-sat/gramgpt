@@ -3,25 +3,30 @@ import ActionButton, { ActionForm } from './ActionButton'
 import { actionFetch as fetch, cancelledAction, failedAction } from './buttonActions'
 import AccountPicker from './AccountPicker'
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { BarChart3, Ban, CalendarClock, Hash, MessageSquare, Play, ShieldCheck, SlidersHorizontal, Users, X } from 'lucide-react'
+import { Activity, BarChart3, Ban, CalendarClock, Eye, FileText, History as HistoryIcon, Link2, ListChecks, MessageSquare, OctagonX,
+  Play, Radio, Save, ShieldCheck, SlidersHorizontal, X } from 'lucide-react'
 import { uiError } from './uk'
 import { button, primary, grid, input, root, route, json, useData, statuses, errors, languageReasons, dateLabel, mediaNames,
   groupLanguages, materialLanguages, materialCurrent, profileValidationError, today } from './mailingData'
-import { CatalogPicker, Field, Check, Feedback, Hours, PanePages } from './MailingControls'
-import { BulkApproval, Media, Sources } from './MailingEditor'
+import { CatalogPicker, Field, Check, Feedback, PanePages } from './MailingControls'
+import { Block, Fold, Metrics, Section } from './MailingLayout'
+import MailingCampaigns from './MailingCampaigns'
+import MailingAccounts, { AccountsState } from './MailingAccounts'
+import MailingGroupTree from './MailingGroupTree'
+import MailingSchedule, { DetailedHours } from './MailingSchedule'
+import { Media, Sources } from './MailingEditor'
 import { AccountJournal, Counts, History, RunJournal } from './MailingHistory'
 import MailingExclusions from './MailingExclusions'
 import { undoableDelete } from './undo'
 import MailingStatistics from './MailingStatistics'
 import MailingLibrary from './MailingLibrary'
 import MailingPreparation from './MailingPreparation'
-import { SaveState } from './StatusBadge'
 import { useUnsavedWarning } from './uiHooks'
 import MailingPace, { Duration } from './MailingPace'
 import { intervalSeconds, paceForPayload } from './mailingPaceUtils'
 import './chatMailings.css'
 
-const size = 20
+const busyReason = 'Недоступно: виконується інша операція, зачекайте.'
 const active = ['running', 'paused']
 const defaultProfile = {
   name: '', account_ids: [], account_group_sources: {}, chat_ids: [], vacancy_id: '', template_id: '', chat_templates: [], media_id: null,
@@ -37,30 +42,10 @@ const defaultProfile = {
   dialogue: { mode: 'off', text: '', preset: 'recruiter', custom_preset_id: null, instruction: '' },
 }
 const empty = []
+const pageTabs = [['campaign', 'Кампанія', SlidersHorizontal], ['accounts', 'Стан акаунтів', ShieldCheck],
+  ['run', 'Поточна розсилка', Radio], ['stats', 'Статистика', BarChart3]]
 const newDraftKey = () => Array.from(crypto.getRandomValues(new Uint8Array(16)),
   byte => byte.toString(16).padStart(2, '0')).join('')
-function Section({ title, Icon, children }) {
-  return <section className="mailing-card">
-    <header className="mailing-card-header"><h2 className="mailing-heading">{Icon && <Icon aria-hidden="true" />}{title}</h2></header>
-    {children && <div className="mailing-card-body">{children}</div>}
-  </section>
-}
-
-function Fold({ id, title, Icon, children, defaultOpen = false, action }) {
-  const [opened, setOpened] = useState(defaultOpen)
-  const panel = <details id={id} className="mailing-card mailing-fold" open={defaultOpen || undefined}
-    onToggle={event => {
-      if (!event.currentTarget.open) return
-      setOpened(true)
-      // Відкритий вкладений блок (зокрема в «Розширених налаштуваннях») завжди видно.
-      const parent = event.currentTarget.parentElement?.closest('details')
-      if (parent && !parent.open) parent.open = true
-    }}>
-    <summary className="mailing-card-header"><span className="mailing-heading">{Icon && <Icon aria-hidden="true" />}{title}</span></summary>
-    {opened && <div className="mailing-card-body">{children}</div>}
-  </details>
-  return action ? <div className="mailing-fold-with-action">{panel}{action}</div> : panel
-}
 const localTime = value => {
   if (!value) return ''
   const date = new Date(value)
@@ -132,7 +117,6 @@ function AccountGroupSources({ ids, accounts, modes, onChange }) {
   const pageIndex = Math.min(page, Math.max(0, Math.ceil(ids.length / pageSize) - 1))
   const visible = ids.slice(pageIndex * pageSize, (pageIndex + 1) * pageSize)
   return <div className="space-y-2">
-    <p className="text-sm text-gray-400">Виберіть групи кампанії нижче. Синхронізація в «Підготовці груп» оновлює членство. Дозвіл на публікації погоджується окремо.</p>
     <div className="flex flex-wrap items-end gap-2">
       <Field label="Режим для позначених акаунтів"><select className={input} value={mode} onChange={event => setMode(event.target.value)}>
         {Object.entries(groupSourceModes).map(([key, label]) => <option key={key} value={key}>{label}</option>)}
@@ -162,66 +146,6 @@ function AccountGroupSources({ ids, accounts, modes, onChange }) {
     </div>
     <PanePages page={pageIndex} size={pageSize} length={visible.length} onPage={setPage} />
   </div>
-}
-
-function Profiles({ Section, request, revision, profile, onSelect, perform, dirty, busy }) {
-  const [search, setSearch] = useState('')
-  const [state, setState] = useState('')
-  const [page, setPage] = useState(0)
-  const [copyName, setCopyName] = useState('')
-  const list = useData(request, route(root + '/profiles', { q: search, state, offset: page * size, limit: size }), revision, 5000)
-  function choose(row) {
-    if (!dirty || window.confirm('Відкинути незбережені зміни кампанії?')) onSelect(row)
-  }
-  return <Section title="Заготовки запуску">
-    <div className={grid}>
-      <Field label="Пошук кампаній"><input className={input} value={search} maxLength={120} onChange={e => { setSearch(e.target.value); setPage(0) }} /></Field>
-      <Field label="Стан кампанії"><select className={input} value={state} onChange={e => { setState(e.target.value); setPage(0) }}>
-        <option value="">Усі</option><option value="enabled">Увімкнені</option><option value="disabled">Вимкнені</option>
-        <option value="running">Виконуються</option><option value="paused">На паузі</option>
-      </select></Field>
-    </div>
-    <Feedback result={list} />
-    <div className="my-3 grid gap-2 sm:grid-cols-2">
-      {list.data?.map(row => <ActionButton type="button" key={row.id} disabled={busy} onClick={() => choose(row)}
-        className={(profile?.id === row.id ? primary : button) + ' text-left'}>
-        <strong className="block">{row.name}</strong>
-        <small className="text-gray-300">{row.enabled ? 'Увімкнено' : 'Вимкнено'} · {row.dry_run ? 'Тестовий режим' : 'Реальний режим'}
-          {row.run_status ? ` · ${statuses[row.run_status]}` : ''}</small>
-        <small className="block text-gray-400">
-          Створено {dateLabel(row.created_at)} · Змінено {dateLabel(row.updated_at)}
-        </small>
-      </ActionButton>)}
-    </div>
-    {!list.data?.length && <p className="text-sm text-gray-400">Кампаній за цими умовами немає.</p>}
-    <PanePages page={page} size={size} length={list.data?.length ?? 0} onPage={setPage} />
-    <div className="mt-3 flex flex-wrap items-end gap-2">
-      <ActionButton type="button" className={primary} disabled={busy} onClick={() => choose(null)}>Новий профіль</ActionButton>
-      {profile && <>
-        <Field label="Назва копії"><input className={input} value={copyName} maxLength={120} onChange={e => setCopyName(e.target.value)} /></Field>
-        <ActionButton type="button" className={button} disabled={busy || !copyName.trim()} onClick={() => {
-          if (dirty && !window.confirm('Відкинути незбережені зміни й скопіювати збережений профіль?')) return
-          return perform(async () => {
-            onSelect(await request(`${root}/profiles/${profile.id}/copy`, json('POST', { name: copyName.trim() })))
-            setCopyName('')
-            return 'Вимкнену тестову копію створено.'
-          })
-        }}>Копіювати профіль</ActionButton>
-        <ActionButton type="button" className={button} disabled={busy}
-          disabledReason={why([[busy, 'Недоступно: виконується інша операція, зачекайте.']])} onClick={() => {
-          if (dirty && !window.confirm('Профіль має незбережені зміни. Архівувати збережену версію?')) return cancelledAction
-          const archived = profile
-          undoableDelete({
-            title: 'Профіль архівовано.', message: `«${archived.name}»: історію збережено.`,
-            apply: () => onSelect(null),
-            restore: () => onSelect(archived),
-            commit: () => request(`${root}/profiles/${archived.id}`, { method: 'DELETE' }),
-            done: () => perform(async () => '', { quiet: true }),
-          })
-        }}>Архівувати профіль</ActionButton>
-      </>}
-    </div>
-  </Section>
 }
 
 function Templates({ request, perform, revision, selected, onSelect, vacancyId, busy, vacancyPicker, children }) {
@@ -265,7 +189,7 @@ function Templates({ request, perform, revision, selected, onSelect, vacancyId, 
         request={request} perform={perform} onSelect={id => { onSelect(id); setMode('template') }} />}
     </div>}
     <details className="mailing-subpanel">
-    <summary>Вакансія, шаблон і вкладення</summary>
+    <summary>Вакансія, шаблон, фото та файли</summary>
     {vacancyPicker}
     <CatalogPicker request={request} revision={revision} path="publication-templates" label="Текстовий шаблон"
       placeholder="Вибрати шаблон" value={selected} selected={current} onChange={id => onSelect(Number(id) || '')}
@@ -320,7 +244,7 @@ function FormattedText({ source, fallback }) {
 
 function FormatSelect({ value, onChange, inherited = false }) {
   return <Field label="Формат тексту"><select className={input} value={value ?? ''} onChange={e => onChange(e.target.value || null)}>
-    {inherited && <option value="">Формат профілю</option>}
+    {inherited && <option value="">Формат кампанії</option>}
     <option value="plain">Звичайний текст</option><option value="markdown">Форматований текст Telegram (Markdown)</option>
   </select></Field>
 }
@@ -334,7 +258,7 @@ function LanguageDetection({ profileId, sources, request, perform, busy, onDone 
   const path = `${root}/profiles/${profileId}/languages/detect`
   const running = detectionActive(job)
   const unknown = sources.filter(source => source.reserve === 'group_language_unknown')
-  // Історію читаємо лише для погоджених груп; решта спершу потребує погодження в кроці 2.
+  // Історію читаємо лише для погоджених груп; решта спершу потребує погодження.
   const unapproved = unknown.filter(source => source.errors.some(error => sourceBlocks.includes(error)))
   const readable = unknown.filter(source => !unapproved.includes(source))
   const pending = readable.filter(source => source.language_reason !== 'language_no_reader')
@@ -367,7 +291,7 @@ function LanguageDetection({ profileId, sources, request, perform, busy, onDone 
     {counts.length > 0 && <ul className="list-inside list-disc text-gray-400">
       {counts.map(([key, items]) => <li key={key}>Мову не визначено: {languageReasons[key] ?? key} — {items.length}</li>)}
     </ul>}
-    {unapproved.length > 0 && <p className="text-gray-400">Груп без чинного погодження: {unapproved.length}. Мову визначимо після погодження в кроці 2.</p>}
+    {unapproved.length > 0 && <p className="text-gray-400">Груп без чинного погодження: {unapproved.length}. Мову визначимо після погодження.</p>}
     <ActionButton type="button" className={button} disabled={Boolean(reason)} disabledReason={reason} onClick={detect}>
       Визначити мову з історії Telegram ({pending.length})</ActionButton>
     {job && <p role="status">{running ? `Читання історії: ${job.checked} з ${job.total}`
@@ -396,7 +320,7 @@ function Preview({ value, accounts, apiUrl, extra = null }) {
         Публікації розподілено з {dateLabel(value.schedule_start)} до {dateLabel(value.schedule_end)} з урахуванням інтервалів, робочих годин і правил груп.</p>}
       {extra}
     </div>}
-    {value.missing_fields?.length > 0 && <p className="text-sm text-gray-400">Заповніть поля зі списку «Перед запуском».</p>}
+    {value.missing_fields?.length > 0 && <p className="text-sm text-gray-400">Заповніть поля зі списку «До запуску залишилося».</p>}
     {value.scheduled_at && <p className="text-sm text-gray-400">{dateLabel(value.scheduled_at)}{value.media ? ' · З вкладенням' : ''}</p>}
     {value.sources?.length <= 1 && <FormattedText source={value.sources?.[0]} fallback={value.text} />}
     {value.sources?.length === 1 && <AttachmentPreview media={value.media} apiUrl={apiUrl} />}
@@ -443,7 +367,7 @@ function ChatTemplates({ chats, selected, values, onChange, request, revision })
   return <div className="space-y-3">
     <Field label="Чат для індивідуального тексту"><select className={input} value={chat ?? ''}
       onChange={event => setId(event.target.value)}>
-      <option value="">Вибрати групу профілю</option>
+      <option value="">Вибрати групу кампанії</option>
       {selected.map(id => <option key={id} value={id}>{chats.find(item => item.telegram_chat_id === id)?.title ?? id}</option>)}
     </select></Field>
     {chat && <CatalogPicker key={chat} request={request} revision={revision} path="publication-templates"
@@ -685,7 +609,7 @@ function EditorPreview({ profile, form, chats, request, dirty, accounts, apiUrl,
   </div>
 }
 
-function Control({ Section, profile, dirty, request, revision, perform, accounts, busy, coordinator, apiUrl, history }) {
+function Launch({ profile, dirty, request, perform, accounts, busy, coordinator, apiUrl, history, saveReason, onSave, onStarted }) {
   const [simulation, setSimulation] = useState(null)
   const [confirmed, setConfirmed] = useState(false)
   const [recruiters, setRecruiters] = useState(false)
@@ -694,15 +618,15 @@ function Control({ Section, profile, dirty, request, revision, perform, accounts
   const live = profile && !profile.dry_run
   const separateApprovals = Boolean(profile?.extra_materials?.length)
   const startReason = why([
-    [busy, 'Недоступно: виконується інша операція, зачекайте.'], [dirty, 'Зачекайте збереження змін кампанії.'],
-    [!profile?.enabled, 'Увімкніть кампанію в кроці 4.'],
+    [busy, busyReason], [!profile, 'Спочатку збережіть кампанію.'], [dirty, 'Зачекайте збереження змін кампанії.'],
+    [!profile?.enabled, 'Позначте «Кампанію увімкнено».'],
     [active.includes(current?.status), 'Кампанія вже має активний запуск.'],
     [coordinator?.automation?.emergency_stopped, 'Діє аварійна зупинка.'],
-    [!simulation, 'Спочатку симулюйте кампанію.'],
+    [!simulation, 'Спочатку натисніть «Перевірити готовність».'],
     [simulation?.sources?.length > 0 && simulation.sources.every(source => source.reserve),
-      'Усі групи в резерві: причини наведено в підсумку симуляції.'],
-    [simulation && !simulation.eligible, 'Симуляція знайшла перешкоди: виправте їх і повторіть симуляцію.'],
-    [live && !coordinator?.automation?.enabled, 'Увімкніть спільну автоматизацію в розширених налаштуваннях.'],
+      'Усі групи в резерві: причини наведено в підсумку перевірки.'],
+    [simulation && !simulation.eligible, 'Перевірка знайшла перешкоди: виправте їх і повторіть.'],
+    [live && !coordinator?.automation?.enabled, 'Увімкніть спільну автоматизацію у вкладці «Стан акаунтів».'],
     [live && coordinator?.paused, 'Координатор на паузі.'],
     [live && (!confirmed || !recruiters), 'Підтвердьте матеріал, групи й рекрутерів нижче.'],
     [live && separateApprovals && approvedMaterials.length !== simulation?.sources.length, 'Погодьте кожен додатковий матеріал.'],
@@ -714,22 +638,50 @@ function Control({ Section, profile, dirty, request, revision, perform, accounts
     setApprovedMaterials([])
     return perform(async () => {
       setSimulation(await request(`${root}/profiles/${profile.id}/simulate`, { method: 'POST' }))
-      return 'Симуляцію завершено.'
+      return 'Перевірку готовності завершено.'
     })
   }
   function start() {
-    if (!window.confirm(live ? 'Підтвердити погоджену публікацію для вибраних груп?' : 'Запланувати тестовий запуск без надсилання?')) return
+    if (!window.confirm(live ? 'Підтвердити погоджену публікацію для вибраних груп?' : 'Запланувати тестовий запуск без надсилання?')) return cancelledAction
     return perform(async () => {
       await request(`${root}/profiles/${profile.id}/start`, json('POST', live ? {
         confirm_publish: confirmed, confirm_recruiters: recruiters, approval_token: simulation.approval_token,
         approved_materials: approvedMaterials,
       } : {}))
       setSimulation(null)
+      onStarted()
       return 'Запуск додано до спільного календаря.'
     })
   }
+  return <>
+    <div className="mailing-launch">
+      <ActionButton type="button" className={button + ' mailing-icon-button'} disabled={!profile || dirty || busy} onClick={simulate}
+        disabledReason={why([[busy, busyReason], [!profile, 'Спочатку збережіть кампанію.'], [dirty, 'Зачекайте збереження змін кампанії.']])}>
+        <ListChecks aria-hidden="true" className="mailing-inline-icon" />Перевірити готовність</ActionButton>
+      <ActionButton type="button" className={button + ' mailing-icon-button'} onClick={onSave} disabled={Boolean(saveReason)} disabledReason={saveReason}>
+        <Save aria-hidden="true" className="mailing-inline-icon" />Зберегти кампанію</ActionButton>
+      <ActionButton type="button" className={primary + ' mailing-icon-button mailing-start'} disabled={Boolean(startReason)} disabledReason={startReason} onClick={start}>
+        <Play aria-hidden="true" className="mailing-inline-icon" />Запустити розсилку</ActionButton>
+    </div>
+    {!busy && startReason && <p className="mailing-state">{startReason}</p>}
+    {!dirty && live && simulation?.eligible && <div className="space-y-2">
+      <Check label="Підтверджую цей матеріал, групи й час публікації" checked={confirmed} onChange={setConfirmed} />
+      <Check label="Підтверджую, що вибрані акаунти належать справжнім рекрутерам" checked={recruiters} onChange={setRecruiters} />
+      {separateApprovals && simulation.sources.map((source, index) => <Check key={source.material_token}
+        label={`Погоджую матеріал ${index + 1} · ${source.title ?? source.chat_id} · ${dateLabel(source.scheduled_at)}`}
+        checked={approvedMaterials.includes(source.material_token)}
+        onChange={checked => setApprovedMaterials(current => checked ? [...current, source.material_token]
+          : current.filter(token => token !== source.material_token))} />)}
+    </div>}
+    {!dirty && <Preview value={simulation} accounts={accounts} apiUrl={apiUrl} extra={simulation?.sources && <LanguageDetection
+      profileId={profile.id} sources={simulation.sources} request={request} perform={perform} busy={busy} onDone={simulate} />} />}
+  </>
+}
+
+/** Вкладка «Поточна розсилка»: стан, керування й журнали останнього запуску вибраної кампанії. */
+function CurrentRun({ profile, current, history, request, revision, perform, busy, stopped, onStop, stopReason, onHistory, historyProps }) {
   function control(command) {
-    if (command === 'stop' && !window.confirm('Зупинити цей запуск і скасувати його заплановані завдання?')) return
+    if (command === 'stop' && !window.confirm('Зупинити цей запуск і скасувати його заплановані завдання?')) return cancelledAction
     return perform(async () => {
       const result = await request(`${root}/runs/${current.id}/${command}`, { method: 'POST' })
       const check = result?.resume_check
@@ -741,48 +693,37 @@ function Control({ Section, profile, dirty, request, revision, perform, accounts
         + (check.account_blocked ? ` Чекають через обмеження акаунта — ${check.account_blocked}.` : '')
     })
   }
-  return <div className="space-y-4">
-    <Fold id="mailing-new-run" title="Новий запуск" defaultOpen>
-      {!profile ? <p>Виберіть або збережіть профіль кампанії.</p> : <>
-        <p className="text-sm text-gray-300">{profile.name} · {profile.enabled ? 'Увімкнено' : 'Вимкнено'} · {live ? 'Реальний режим' : 'Тестовий режим'}</p>
-        <div className="flex flex-wrap gap-2">
-          <ActionButton type="button" className={button} disabled={dirty || busy} onClick={simulate}
-            disabledReason={why([[busy, 'Недоступно: виконується інша операція, зачекайте.'], [dirty, 'Зачекайте збереження змін кампанії.']])}>Симулювати кампанію</ActionButton>
-          <ActionButton type="button" className={primary} disabled={Boolean(startReason)} disabledReason={startReason} onClick={start}>
-            {live ? 'Запланувати підтверджену публікацію' : 'Запланувати тестовий запуск'}
-          </ActionButton>
-        </div>
-        {!dirty && <Preview value={simulation} accounts={accounts} apiUrl={apiUrl} extra={simulation?.sources && <LanguageDetection
-          profileId={profile.id} sources={simulation.sources} request={request} perform={perform} busy={busy} onDone={simulate} />} />}
-        {!dirty && live && simulation?.eligible && <div className="space-y-2">
-          <Check label="Підтверджую цей матеріал, групи й час публікації" checked={confirmed} onChange={setConfirmed} />
-          <Check label="Підтверджую, що вибрані акаунти належать справжнім рекрутерам" checked={recruiters} onChange={setRecruiters} />
-          {separateApprovals && simulation.sources.map((source, index) => <Check key={source.material_token}
-            label={`Погоджую матеріал ${index + 1} · ${source.title ?? source.chat_id} · ${dateLabel(source.scheduled_at)}`}
-            checked={approvedMaterials.includes(source.material_token)}
-            onChange={checked => setApprovedMaterials(current => checked ? [...current, source.material_token]
-              : current.filter(token => token !== source.material_token))} />)}
-        </div>}
-      </>}
-    </Fold>
-    <Section title="Стан і журнал виконання">
+  const counts = current?.counts ?? {}
+  return <>
+    <Block title="Поточна розсилка" Icon={Radio} actions={<>
+      <ActionButton type="button" className={button + ' mailing-icon-button'} onClick={onHistory}>
+        <HistoryIcon aria-hidden="true" className="mailing-inline-icon" />Історія розсилок</ActionButton>
+      <ActionButton type="button" className={button + ' mailing-icon-button text-red-200'} disabled={Boolean(stopReason)} disabledReason={stopReason} onClick={onStop}>
+        <OctagonX aria-hidden="true" className="mailing-inline-icon" />Аварійна зупинка</ActionButton>
+    </>}>
       <Feedback result={history} />
-      {current ? <div className="space-y-3">
-        <p>{statuses[current.status]} · запуск #{current.id} · оброблено {current.processed} із {current.total}</p>
+      {stopped && <p role="alert" className="mailing-reason">Діє аварійна зупинка. Скинути її можна у вкладці «Стан акаунтів».</p>}
+      {current ? <>
+        <p>{profile.name} · {statuses[current.status]} · запуск #{current.id} · оброблено {current.processed} із {current.total}</p>
         <p className="mailing-state">Створено {dateLabel(current.created_at)}
           {current.finished_at && ` · Завершено ${dateLabel(current.finished_at)}`}</p>
-        <progress aria-label="Прогрес кампанії" className="w-full accent-[#a3ff12]" value={current.processed} max={Math.max(current.total, 1)} />
+        <progress aria-label="Прогрес кампанії" className="mailing-progress" value={current.processed} max={Math.max(current.total, 1)} />
+        <Metrics items={[['Цілі', current.total ?? 0], ['Доставлено', counts.published ?? 0],
+          ['Видалено після публікації', counts.confirmed_deleted ?? 0], ['Помилки', counts.failed ?? 0]]} />
         <Counts counts={current.counts} />
         {active.includes(current.status) && <div className="flex flex-wrap gap-2">
-          {current.status === 'running' ? <ActionButton type="button" className={button} disabled={busy} onClick={() => control('pause')}>Пауза кампанії</ActionButton>
-            : <ActionButton type="button" className={button} disabled={busy} onClick={() => control('resume')}>Відновити кампанію</ActionButton>}
-          <ActionButton type="button" className={button} disabled={busy} onClick={() => control('stop')}>Зупинити кампанію</ActionButton>
+          {current.status === 'running' ? <ActionButton type="button" className={button} disabled={busy} disabledReason={busyReason} onClick={() => control('pause')}>Пауза кампанії</ActionButton>
+            : <ActionButton type="button" className={button} disabled={busy} disabledReason={busyReason} onClick={() => control('resume')}>Відновити кампанію</ActionButton>}
+          <ActionButton type="button" className={button} disabled={busy} disabledReason={busyReason} onClick={() => control('stop')}>Зупинити кампанію</ActionButton>
         </div>}
-        <AccountJournal key={`journal-${current.id}`} runId={current.id} request={request} revision={revision} perform={perform} />
-        <RunJournal key={current.id} request={request} revision={revision} runId={current.id} />
-      </div> : <p className="mailing-state">Зупинено · запусків кампанії ще немає</p>}
-    </Section>
-  </div>
+      </> : <p className="mailing-state">{profile ? 'Запусків цієї кампанії ще немає.' : 'Виберіть або збережіть кампанію.'}</p>}
+    </Block>
+    {current && <Block title="Журнал виконання" Icon={Activity}>
+      <AccountJournal key={`journal-${current.id}`} runId={current.id} request={request} revision={revision} perform={perform} />
+      <RunJournal key={current.id} request={request} revision={revision} runId={current.id} />
+    </Block>}
+    <Fold id="mailing-tasks" title="Календар публікацій" Icon={CalendarClock}><History {...historyProps} calendar /></Fold>
+  </>
 }
 
 function HistoryDialog({ onClose, historyProps }) {
@@ -837,6 +778,7 @@ export default function ChatMailingsPage({ SourceImportPanel, apiUrl, openCandid
   const vacancy = useData(request, form.vacancy_id ? `vacancies/${form.vacancy_id}` : null, revision)
   const media = useData(request, form.media_id ? `${root}/media/${form.media_id}/metadata` : null, revision)
   const coordinator = useData(request, 'coordinator/status', revision, 3000)
+  const groupCounts = useData(request, root + '/accounts/group-counts', revision)
   const history = useData(request, profile && route(root + '/runs', { profile_id: profile.id, limit: 10 }), revision, 3000)
   const currentRun = history.data?.find(run => active.includes(run.status)) ?? history.data?.[0]
   const recruiters = accounts.data ?? empty
@@ -947,42 +889,44 @@ export default function ChatMailingsPage({ SourceImportPanel, apiUrl, openCandid
       setRevision(current => current + 1)
     }
   }, [])
-  const save = useCallback(async (automatic = false) => {
-    return perform(async () => {
-      const payload = profilePayload(form)
-      if (!payload) throw new Error('Перевірте назву кампанії, незаповнені матеріали, додаткові повідомлення та введений час. Незавершені зміни зберігаються в цьому браузері.')
-      const version = editVersion.current
-      failedDraft.current = form
-      const previousWrite = pendingWrite.current
-      const submitted = payloadKey(form)
-      pendingWrite.current = submitted
-      keepDraft(profile, draftKey, form)
-      setSaveInfo({ state: 'saving', at: null, error: null })
-      let row
-      try {
-        row = await request(profile
-          ? route(`${root}/profiles/${profile.id}`, { revision: profile.revision })
-          : root + '/profiles', json(profile ? 'PUT' : 'POST', { ...payload, draft_key: draftKey }))
-      } catch (error) {
-        setSaveInfo({ state: 'error', at: null, error: uiError(error.message) })
-        throw error
-      }
-      // «Збережено» показується лише після відповіді backend.
-      setSaveInfo({ state: 'saved', at: Date.now(), error: null, profileId: row.id })
-      const stored = payloadKey(profileForm(row))
-      if (!profile && stored !== submitted && stored !== previousWrite) {
-        throw new Error('Цю чернетку вже збережено з іншими даними. Відкрийте її актуальну версію зі списку кампаній.')
-      }
-      if (version === editVersion.current && (profile || stored === submitted)) {
-        select(row)
-      } else {
-        pendingWrite.current = null
-        setProfile(row)
-        failedDraft.current = null
-      }
-      return automatic ? 'Чернетку збережено автоматично.' : 'Профіль кампанії збережено.'
-    }, { quiet: automatic })
-  }, [draftKey, form, keepDraft, perform, profile, request, select])
+  const persist = useCallback(async () => {
+    const payload = profilePayload(form)
+    if (!payload) throw new Error('Перевірте назву кампанії, незаповнені матеріали, додаткові повідомлення та введений час. Незавершені зміни зберігаються в цьому браузері.')
+    const version = editVersion.current
+    failedDraft.current = form
+    const previousWrite = pendingWrite.current
+    const submitted = payloadKey(form)
+    pendingWrite.current = submitted
+    keepDraft(profile, draftKey, form)
+    setSaveInfo({ state: 'saving', at: null, error: null })
+    let row
+    try {
+      row = await request(profile
+        ? route(`${root}/profiles/${profile.id}`, { revision: profile.revision })
+        : root + '/profiles', json(profile ? 'PUT' : 'POST', { ...payload, draft_key: draftKey }))
+    } catch (error) {
+      setSaveInfo({ state: 'error', at: null, error: uiError(error.message) })
+      throw error
+    }
+    // «Збережено» показується лише після відповіді backend.
+    setSaveInfo({ state: 'saved', at: Date.now(), error: null, profileId: row.id })
+    const stored = payloadKey(profileForm(row))
+    if (!profile && stored !== submitted && stored !== previousWrite) {
+      throw new Error('Цю чернетку вже збережено з іншими даними. Відкрийте її актуальну версію зі списку кампаній.')
+    }
+    if (version === editVersion.current && (profile || stored === submitted)) {
+      select(row)
+    } else {
+      pendingWrite.current = null
+      setProfile(row)
+      failedDraft.current = null
+    }
+    return row
+  }, [draftKey, form, keepDraft, profile, request, select])
+  const save = useCallback((automatic = false) => perform(async () => {
+    await persist()
+    return automatic ? 'Чернетку збережено автоматично.' : 'Кампанію збережено.'
+  }, { quiet: automatic }), [perform, persist])
   // Чернетка зберігається й у браузері, але браузер попереджає, доки SQLite не підтвердила збереження.
   useUnsavedWarning(dirty)
   useEffect(() => {
@@ -990,12 +934,26 @@ export default function ChatMailingsPage({ SourceImportPanel, apiUrl, openCandid
     const timer = setTimeout(() => { void save(true) }, 1000)
     return () => clearTimeout(timer)
   }, [busy, dirty, form, restoring, save])
+  // Лише читання списку діалогів вибраних акаунтів: без вступу до груп і без повідомлень.
+  function refreshGroups() {
+    return perform(async () => {
+      const row = profile && !dirty ? profile : await persist()
+      const outcome = await request(`${root}/profiles/${row.id}/preparation/sync`, { method: 'POST' })
+      const failed = outcome.sync.filter(item => !item.synced)
+      return `Групи оновлено для акаунтів: ${outcome.sync.length - failed.length}`
+        + (failed.length ? ` · пропущено: ${failed.map(item => `${item.name} — ${errors[item.reason] ?? item.reason}`).join(', ')}` : '')
+    })
+  }
+  const refreshReason = why([[busy, busyReason], [!form.account_ids.length, 'Недоступно: спочатку виберіть акаунти.'],
+    [!form.name.trim(), 'Вкажіть назву кампанії: групи оновлюються для збереженої кампанії.'],
+    [dirty && !profilePayload(form), 'Завершіть незаповнені матеріали, щоб зберегти кампанію.']])
+  const saveReason = why([[busy, busyReason], [!dirty, 'Змін немає: кампанію вже збережено.'], [!form.name.trim(), 'Вкажіть назву кампанії.']])
   function dispatch(path, message, confirm) {
-    if (confirm && !window.confirm(confirm)) return
+    if (confirm && !window.confirm(confirm)) return cancelledAction
     return perform(async () => { await request(`coordinator/${path}`, { method: 'POST' }); return message })
   }
   const status = coordinator.data
-  // Перелік того, що бракує до запуску; кожен пункт веде до потрібного кроку.
+  // Перелік того, що бракує до запуску; кожен пункт веде до потрібного блоку.
   const library = libraryMode(form)
   const enabledMaterials = form.library_materials.filter(item => item.enabled)
   const publicationDay = form.scheduled_at ? form.scheduled_at.slice(0, 10) : today()
@@ -1023,10 +981,12 @@ export default function ChatMailingsPage({ SourceImportPanel, apiUrl, openCandid
   if (form.dialogue.mode === 'text' && !form.dialogue.text.trim()) {
     missing.push(['dialogue', 'Додайте текст стандартної відповіді або вимкніть цей режим', 'mailing-dialogues'])
   }
-  if (!form.enabled) missing.push(['enabled', 'Увімкніть кампанію', 'mailing-schedule'])
+  if (!form.enabled) missing.push(['enabled', 'Увімкніть кампанію', 'mailing-control'])
   function goTo(id) {
     const panel = document.getElementById(id)
     if (!panel) return
+    const advanced = panel.closest('#mailing-advanced')
+    if (advanced) advanced.open = true
     if (panel.tagName === 'DETAILS') panel.open = true
     panel.scrollIntoView({ block: 'start', behavior: 'smooth' })
   }
@@ -1037,186 +997,91 @@ export default function ChatMailingsPage({ SourceImportPanel, apiUrl, openCandid
     setForm({ ...defaultProfile, name: 'Перевірені групи', chat_ids: ids })
     setDirty(true)
   }
-  const tabs = <div className="mailing-tabs" role="tablist" aria-label="Розділи чат-розсилок">
-    {[['campaign', 'Кампанія', SlidersHorizontal], ['stats', 'Статистика', BarChart3]].map(([key, label, Icon]) =>
-      <button key={key} type="button" role="tab" aria-selected={tab === key} aria-pressed={tab === key}
-        className={button} onClick={() => setTab(key)}><Icon aria-hidden="true" className="mailing-inline-icon" />{label}</button>)}
-  </div>
+  const stopReason = why([[busy, busyReason], [!status, 'Недоступно: стан координатора ще завантажується.'],
+    [status?.automation.emergency_stopped, 'Недоступно: аварійну зупинку вже виконано.']])
   if (restoring) return <p className="mailing-state" role="status">Відновлюємо кампанію…</p>
-  if (tab === 'stats') return <div className="mailing-workspace">
-    {tabs}
-    <Feedback result={result} />
-    <MailingStatistics apiUrl={apiUrl} request={request} revision={revision} perform={perform} busy={busy} onImport={importGroups} />
-  </div>
-  const materialsTitle = library ? `3. Готові матеріали · ${enabledMaterials.length}` : '3. Матеріали · шаблон вакансії'
   return <div className="mailing-workspace">
-    {tabs}
-    <div className="mailing-card mailing-account-strip">
-      <div className="mailing-profile-strip">
-        <Fold id="mailing-profiles" title="Заготовки запуску" Icon={CalendarClock}>
-          <Profiles Section={Section} request={request} revision={revision} profile={profile} onSelect={select} perform={perform} dirty={dirty} busy={busy} />
-          <Section title="Налаштування профілю">
-            <Field label="Назва кампанії"><input className={input} maxLength={120} value={form.name} onChange={e => edit('name', e.target.value)} /></Field>
-          </Section>
-        </Fold>
-        <ActionButton type="button" className={primary} onClick={() => save()} disabled={busy || !dirty}
-          disabledReason={why([[busy, 'Недоступно: виконується інша операція, зачекайте.'], [!dirty, 'Змін немає: профіль уже збережено.']])}>Зберегти профіль</ActionButton>
-      </div>
-      {(profile || dirty) && <p className="mailing-profile-state">{profile?.name ?? 'Нова заготовка'}{dirty ? ' · Незбережені зміни' : ''}</p>}
-      <SaveState state={saveInfo.state === 'saving' ? 'saving' : saveInfo.state === 'error' && dirty ? 'error'
-        : dirty ? 'dirty' : profile ? 'saved' : null}
-        savedAt={saveInfo.state === 'saved' && saveInfo.profileId === profile?.id ? saveInfo.at : profile?.updated_at} error={saveInfo.error} />
+    <div className="mailing-tabs" role="tablist" aria-label="Розділи розсилок у чати">
+      {pageTabs.map(([key, label, Icon]) => <button key={key} type="button" role="tab" id={`mailing-tab-${key}`} aria-selected={tab === key}
+        aria-controls="mailing-tabpanel" onClick={() => setTab(key)}><Icon aria-hidden="true" className="mailing-inline-icon" />{label}</button>)}
     </div>
     <Feedback result={result} />
-    <ol className="mailing-steps" aria-label="Етапи підготовки кампанії">
-      {[['mailing-step-accounts', 'Акаунти', !form.account_ids.length], ['mailing-sources', 'Групи', !form.chat_ids.length],
-        ['mailing-editor', 'Матеріали', missing.some(([, , target]) => target === 'mailing-editor')],
-        ['mailing-schedule', 'Графік і запуск', missing.some(([, , target]) => target === 'mailing-schedule')],
-        ['mailing-control', 'Перевірка готовності', Boolean(missing.length)], ['mailing-control', 'Запуск', Boolean(missing.length) || dirty]]
-        .map(([target, label, pending], index) => <li key={label} className={pending ? 'pending' : 'done'}>
-          <button type="button" className="mailing-step-link" onClick={() => goTo(target)}
-            aria-label={`Крок ${index + 1}: ${label} — ${pending ? 'потребує дій' : 'готово'}`}>
-            <span aria-hidden="true">{index + 1}</span>{label}</button></li>)}
-    </ol>
-    {accountPicker && <AccountPicker accounts={recruiters} selected={form.account_ids}
-      onClose={() => setAccountPicker(false)} onConfirm={ids => edit('account_ids', ids)} />}
-    <section id="mailing-step-accounts" className="mailing-card">
-      <header className="mailing-card-header">
-        <h2 className="mailing-heading"><Users aria-hidden="true" />1. Акаунти <span className="mailing-count">{form.account_ids.length}</span></h2>
-        <ActionButton className={button} type="button" onClick={() => setAccountPicker(true)}>Вибрати акаунти</ActionButton>
-      </header>
-      <div className="mailing-card-body">
-        <p className="text-sm text-gray-300">{form.account_ids.length
-          ? form.account_ids.map(id => recruiters.find(account => account.id === id)?.name ?? `#${id}`).join(', ')
-          : 'Акаунти ще не вибрано.'}</p>
-      </div>
-    </section>
-    <Fold id="mailing-sources" title={<>2. Групи <span className="mailing-count">{form.chat_ids.length}</span></>} Icon={Hash} defaultOpen>
-      <p className="text-sm text-gray-400">Групи без чинного погодження, прав акаунта чи дозволу на вкладення не блокують кампанію: вони лишаються в резерві з причиною й не отримують публікацій.</p>
-      <AccountGroupSources ids={form.account_ids} accounts={recruiters} modes={form.account_group_sources}
-        onChange={modes => edit('account_group_sources', modes)} />
-      <BulkApproval selected={form.chat_ids} request={request} perform={perform} revision={revision} busy={busy} />
-      <Feedback result={chats} /><Feedback result={selectedChats} /><Sources
-      chats={catalog} accountIds={form.account_ids} selected={form.chat_ids}
-      setSelected={ids => edit('chat_ids', ids)} request={request} perform={perform} revision={revision} SourceImportPanel={SourceImportPanel}
-      mediaKind={media.data?.kind} vacancyId={form.vacancy_id} busy={busy} extraCount={form.extra_materials.length} /></Fold>
-    <Fold id="mailing-editor" title={materialsTitle} Icon={SlidersHorizontal} defaultOpen>
-      <fieldset className="mailing-mode">
-        <legend>Джерело публікацій</legend>
-        <label><input type="radio" name="mailing-material-mode" checked={library}
-          onChange={() => edit('material_selection', 'ordered')} /> Готові матеріали з бібліотеки</label>
-        <label><input type="radio" name="mailing-material-mode" checked={!library}
-          onChange={() => edit('material_selection', 'legacy')} /> Шаблон і вакансія з каталогу</label>
-      </fieldset>
-      {library ? <>
-        <p className="text-sm text-gray-400">Тексти, зображення й зображення з підписами публікуються як є. Окремий текстовий шаблон і запис у каталозі вакансій не потрібні.</p>
-        <MailingLibrary apiUrl={apiUrl} form={form} edit={edit} request={request} perform={perform} busy={busy} />
-      </> : <>
-        <Templates request={request} perform={perform} revision={revision} selected={form.template_id}
-          onSelect={id => edit('template_id', id)} vacancyId={form.vacancy_id} busy={busy}
-          vacancyPicker={<><Feedback result={vacancy} /><CatalogPicker request={request} revision={revision} path="vacancies" params={{ status: 'verified' }}
-          label="Перевірена вакансія" placeholder="Вибрати вакансію" value={form.vacancy_id} selected={vacancy.data}
-          onChange={id => edit('vacancy_id', Number(id) || '')} accept={item => item.current}
-          describe={item => `${item.title} · ${item.country}${item.current ? '' : ' · втратила чинність'}`} /></>}>
-          <FormatSelect value={form.text_format} onChange={value => edit('text_format', value)} />
-          <Media apiUrl={apiUrl} request={request} perform={perform} revision={revision} value={form.media_id} onChange={id => edit('media_id', id)} />
-        </Templates>
-      </>}
-      {(!library || form.extra_materials.length > 0) && <details className="mailing-subpanel">
-        <summary>Ланцюжок повідомлень ({form.extra_materials.length})</summary>
-        <ExtraMaterials form={form} chats={catalog} request={request} revision={revision} profile={profile}
-          dirty={dirty} accounts={recruiters} apiUrl={apiUrl}
-          onChange={items => edit('extra_materials', items)} />
-      </details>}
-      {(!library || form.chat_templates.length > 0) && <details className="mailing-subpanel"><summary>Індивідуальні тексти для чатів ({form.chat_templates.length})</summary>
-        {library && <p className="text-sm text-amber-300">Ці групи отримають індивідуальний шаблон замість матеріалу бібліотеки.</p>}
-        <ChatTemplates chats={catalog} selected={form.chat_ids} values={form.chat_templates}
-          onChange={value => edit('chat_templates', value)} request={request} revision={revision} />
-      </details>}
-    </Fold>
-    <section id="mailing-schedule" className="mailing-card">
-      <header className="mailing-card-header"><h2 className="mailing-heading"><CalendarClock aria-hidden="true" />4. Графік і параметри запуску</h2></header>
-      <div className="mailing-card-body space-y-3">
-        <p className="text-sm text-gray-400">Усі обов’язкові налаштування запуску зібрано тут.</p>
-        <div className={grid}>
-          <Field label={`Погоджена дата й час (${Intl.DateTimeFormat().resolvedOptions().timeZone})`}><input className={input} type="datetime-local" value={form.scheduled_at} onChange={e => edit('scheduled_at', e.target.value)} /></Field>
-          <Field label="Максимум груп на один акаунт"><input className={input} type="number" min="1" max="100" required
-            value={form.max_groups_per_account ?? ''} onChange={e => edit('max_groups_per_account', e.target.value)} /></Field>
-          <Field label="Публікацій на один акаунт за добу"><input className={input} type="number" min="1" max="100" required
-            value={form.daily_posts_per_account ?? ''} onChange={e => edit('daily_posts_per_account', e.target.value)} /></Field>
-        </div>
-        <Hours title="Робочий графік кампанії" value={form.hours} onChange={value => edit('hours', value)} quick />
-        <Check label="Кампанію увімкнено" checked={form.enabled} onChange={value => edit('enabled', value)} />
-        <Check label="Тестовий режим без надсилання" checked={form.dry_run} onChange={value => {
-          if (value || window.confirm('Перевести профіль у режим реальних публікацій? Кожен запуск потребуватиме окремого погодження.')) edit('dry_run', value)
-        }} />
-      </div>
-    </section>
-    <Fold id="mailing-control" title="5–6. Перевірка готовності й запуск" Icon={Play} defaultOpen>
-      <div className="mailing-readiness"><h3>До запуску залишилося</h3>
-        {missing.length
-          ? <ul className="list-inside list-disc space-y-1 text-sm text-amber-300">
-              {missing.map(([field, label, target]) => <li key={field}>
-                <button type="button" className="mailing-text-action" onClick={() => goTo(target)}>{label}</button></li>)}
-            </ul>
-          : <p className="text-sm text-gray-300">{dirty ? 'Зачекайте автозбереження, потім симулюйте кампанію.' : 'Симулюйте кампанію: вона перевірить погодження груп, актуальність матеріалів і ліміти Telegram.'}</p>}
-        {library && staleMaterials.length > 0 && staleMaterials.length < enabledMaterials.length &&
-          <p className="text-sm text-gray-400">Неактуальні на дату публікації матеріали ({staleMaterials.length}) буде пропущено.</p>}
-      </div>
-      <dl className="mailing-metrics">
-        {[['Акаунти', form.account_ids.length], ['Групи', form.chat_ids.length],
-          ['Матеріали', library ? `${enabledMaterials.length - staleMaterials.length} із ${enabledMaterials.length}` : '—'],
-          ['Ліміт на акаунт', form.max_groups_per_account ? `${form.max_groups_per_account} груп · ${form.daily_posts_per_account || '—'}/добу` : '—']]
-          .map(([label, value]) => <div key={label}><dt>{label}</dt><dd>{value}</dd></div>)}
-      </dl>
-      <Control key={`${profile?.id}:${profile?.revision}`} {...historyProps} profile={profile} dirty={dirty} busy={busy} coordinator={status} history={history} />
-      <details className="mailing-subpanel">
-        <summary>Попередній перегляд для окремої групи</summary>
-        <EditorPreview key={profile?.id} profile={profile} form={form} chats={catalog} request={request}
-          dirty={dirty} accounts={recruiters} apiUrl={apiUrl} revision={revision} />
-      </details>
-      <div className="flex flex-wrap gap-2">
-        <ActionButton type="button" className={button + ' text-red-200'} disabled={busy || !status || status.automation.emergency_stopped} disabledReason={why([[busy, 'Недоступно: виконується інша операція, зачекайте.'], [!status, 'Недоступно: стан координатора ще завантажується.'], [status?.automation.emergency_stopped, 'Недоступно: аварійну зупинку вже виконано.']])}
-          onClick={() => dispatch('emergency-stop', 'Глобальну аварійну зупинку активовано.', 'Аварійно зупинити автоматизацію всього GramGPT?')}>Аварійна зупинка</ActionButton>
-      </div>
-    </Fold>
-    <Fold id="mailing-history" title="Підсумок запуску" Icon={BarChart3}
-      action={<ActionButton type="button" className={button + ' mailing-fold-action'} onClick={() => setShowHistory(true)}>Історія розсилок</ActionButton>}>
-      <p className="text-sm text-gray-400">{currentRun ? `Запуск №${currentRun.id} · ${statuses[currentRun.status]}` : 'Статистика вибраного профілю з’явиться після запуску.'}</p>
-      <dl className="mailing-metrics">
-        {[['Цілі', currentRun?.total], ['Доставлено', currentRun?.counts.published],
-          ['Видалено після публікації', currentRun?.counts.confirmed_deleted], ['Помилки', currentRun?.counts.failed]]
-          .map(([label, value]) => <div key={label}><dt>{label}</dt><dd>{value ?? 0}</dd></div>)}
-      </dl>
-      {currentRun && <Counts counts={currentRun.counts} />}
-    </Fold>
-    {showHistory && <HistoryDialog historyProps={historyProps} onClose={() => setShowHistory(false)} />}
-    <details id="mailing-advanced" className="mailing-advanced">
-      <summary>Розширені налаштування</summary>
-      <div className="mailing-stack">
-        <Fold id="mailing-calendar" title="Темп і режим роботи" Icon={SlidersHorizontal}>
-          <div className="mailing-stack">
-          <Section title="Темп і ліміти">
-            <p className="text-sm text-gray-300">У черзі {status?.tasks?.pending ?? '—'} · У роботі {status?.tasks?.running ?? '—'}</p>
+    <div role="tabpanel" id="mailing-tabpanel" aria-labelledby={`mailing-tab-${tab}`} className="mailing-stack">
+    {/* «Кампанія» лишається змонтованою, щоб перехід між вкладками не скидав пошук, фільтри й результат перевірки. */}
+    <div className="mailing-stack" hidden={tab !== 'campaign'}>
+      {accountPicker && <AccountPicker accounts={recruiters} selected={form.account_ids}
+        onClose={() => setAccountPicker(false)} onConfirm={ids => edit('account_ids', ids)} />}
+      <MailingCampaigns request={request} revision={revision} profile={profile} name={form.name} onName={value => edit('name', value)}
+        onSelect={select} perform={perform} dirty={dirty} busy={busy} onSave={() => save()} saveReason={saveReason} saveInfo={saveInfo} />
+      <MailingAccounts accounts={recruiters} selected={form.account_ids} onChange={ids => edit('account_ids', ids)}
+        counts={groupCounts.data} onPicker={() => setAccountPicker(true)} />
+      <MailingGroupTree accounts={recruiters} accountIds={form.account_ids} selected={form.chat_ids} setSelected={ids => edit('chat_ids', ids)}
+        extraCount={form.extra_materials.length} request={request} perform={perform} revision={revision} busy={busy} mediaKind={media.data?.kind}
+        onRefresh={refreshGroups} refreshReason={refreshReason} onAdvanced={() => goTo('mailing-catalog')} />
+      <Block id="mailing-editor" title="Що надсилати" Icon={FileText} count={library ? enabledMaterials.length : null}>
+        <fieldset className="mailing-mode" aria-label="Джерело публікацій">
+          <label><input type="radio" name="mailing-material-mode" checked={library}
+            onChange={() => edit('material_selection', 'ordered')} /> Готові матеріали з бібліотеки</label>
+          <label><input type="radio" name="mailing-material-mode" checked={!library}
+            onChange={() => edit('material_selection', 'legacy')} /> Шаблон і вакансія з каталогу</label>
+        </fieldset>
+        {library ? <MailingLibrary apiUrl={apiUrl} form={form} edit={edit} request={request} perform={perform} busy={busy} />
+          : <Templates request={request} perform={perform} revision={revision} selected={form.template_id}
+            onSelect={id => edit('template_id', id)} vacancyId={form.vacancy_id} busy={busy}
+            vacancyPicker={<><Feedback result={vacancy} /><CatalogPicker request={request} revision={revision} path="vacancies" params={{ status: 'verified' }}
+              label="Перевірена вакансія" placeholder="Вибрати вакансію" value={form.vacancy_id} selected={vacancy.data}
+              onChange={id => edit('vacancy_id', Number(id) || '')} accept={item => item.current}
+              describe={item => `${item.title} · ${item.country}${item.current ? '' : ' · втратила чинність'}`} /></>}>
+            <FormatSelect value={form.text_format} onChange={value => edit('text_format', value)} />
+            <Media apiUrl={apiUrl} request={request} perform={perform} revision={revision} value={form.media_id} onChange={id => edit('media_id', id)} />
+          </Templates>}
+        {(!library || form.extra_materials.length > 0) && <details className="mailing-subpanel">
+          <summary>Ланцюжок повідомлень ({form.extra_materials.length})</summary>
+          <ExtraMaterials form={form} chats={catalog} request={request} revision={revision} profile={profile}
+            dirty={dirty} accounts={recruiters} apiUrl={apiUrl}
+            onChange={items => edit('extra_materials', items)} />
+        </details>}
+        {(!library || form.chat_templates.length > 0) && <details className="mailing-subpanel"><summary>Індивідуальні тексти для чатів ({form.chat_templates.length})</summary>
+          {library && <p className="text-sm text-amber-300">Ці групи отримають індивідуальний шаблон замість матеріалу бібліотеки.</p>}
+          <ChatTemplates chats={catalog} selected={form.chat_ids} values={form.chat_templates}
+            onChange={value => edit('chat_templates', value)} request={request} revision={revision} />
+        </details>}
+      </Block>
+      <MailingSchedule form={form} edit={edit} />
+      <details id="mailing-advanced" className="mailing-advanced">
+        <summary>Додаткові налаштування</summary>
+        <div className="mailing-stack">
+          <Fold id="mailing-catalog" title="Групи за посиланням, імпорт і каталог" Icon={Link2}>
+            <Feedback result={chats} /><Feedback result={selectedChats} />
+            <Sources chats={catalog} accountIds={form.account_ids} selected={form.chat_ids}
+              setSelected={ids => edit('chat_ids', ids)} request={request} perform={perform} revision={revision} SourceImportPanel={SourceImportPanel}
+              mediaKind={media.data?.kind} vacancyId={form.vacancy_id} busy={busy} extraCount={form.extra_materials.length} />
+            <details className="mailing-subpanel">
+              <summary>Джерело груп для кожного акаунта</summary>
+              <AccountGroupSources ids={form.account_ids} accounts={recruiters} modes={form.account_group_sources}
+                onChange={modes => edit('account_group_sources', modes)} />
+            </details>
+          </Fold>
+          <Fold id="mailing-preparation" title="Підготовка груп і членство акаунтів" Icon={ShieldCheck}>
+            <MailingPreparation profile={profile} dirty={dirty} request={request} perform={perform} busy={busy}
+              revision={revision} onProfile={select} />
+          </Fold>
+          <Fold id="mailing-calendar" title="Темп, ліміти й розклад" Icon={SlidersHorizontal}>
             <MailingPace form={form} edit={edit} accounts={recruiters} campaignFields={<div className="space-y-3">
-              <Duration label="Мінімальний інтервал в одній групі" min={60} value={intervalSeconds(form, 'min_interval')}
+              <Duration label="Скільки чекати між повідомленнями в одній групі?" min={60} value={intervalSeconds(form, 'min_interval')}
                 onChange={value => edit('min_interval_seconds', value)} />
-              <Duration label="Інтервал одного акаунта між різними групами (0 — вимкнено)"
-                value={intervalSeconds(form, 'account_min_interval')} onChange={value => edit('account_min_interval_seconds', value)} />
               <div className={grid}>
-                <Field label="Максимум погоджених публікацій"><input className={input} type="number" min="1" max="100"
+                <Field label="Скільки повідомлень надіслати за весь запуск?"><input className={input} type="number" min="1" max="100"
                   value={form.max_publications} onChange={e => edit('max_publications', e.target.value)} /></Field>
-                <Field label="Максимум одночасних завдань профілю"><input className={input} type="number" min="1" max="8"
+                <Field label="Скільки завдань виконувати одночасно?"><input className={input} type="number" min="1" max="8"
                   value={form.task_concurrency} onChange={e => edit('task_concurrency', e.target.value)} /></Field>
+                <Field label="На скільки хвилин можна запізнитися?"><input className={input} type="number" min="1" max="120"
+                  value={form.grace_minutes} onChange={e => edit('grace_minutes', e.target.value)} /></Field>
               </div>
-              <p className="text-sm text-gray-400">Ліміти груп і публікацій на акаунт задаються в кроці 4. Кожна група закріплюється за одним акаунтом. Групи понад ліміти потрапляють у резерв і не публікуються.</p>
             </div>} />
-          </Section>
-          <Section title="Розклад і вікна">
-            <Field label="Допустиме запізнення у хвилинах"><input className={input} type="number" min="1" max="120" value={form.grace_minutes} onChange={e => edit('grace_minutes', e.target.value)} /></Field>
+            <DetailedHours value={form.hours} onChange={value => edit('hours', value)} />
             {!!form.chat_ids.length && <details className="mailing-subpanel">
               <summary>Окремий час публікації для груп</summary>
-              <p className="text-sm text-gray-400">Порожнє поле використовує погоджений час кампанії.</p>
               <div className={grid}>{form.chat_ids.map(id => <Field key={id}
                 label={catalog.find(chat => chat.telegram_chat_id === id)?.title ?? String(id)}>
                 <input className={input} type="datetime-local" value={form.group_schedule[id] ?? ''} onChange={event => {
@@ -1229,45 +1094,70 @@ export default function ChatMailingsPage({ SourceImportPanel, apiUrl, openCandid
             </details>}
             <Check label="Пропускати некритичні помилки" checked={form.skip_noncritical_errors}
               onChange={value => edit('skip_noncritical_errors', value)} />
-          </Section>
+          </Fold>
+          <Fold id="mailing-dialogues" title="Нейродіалоги" Icon={MessageSquare}>
+            <NeuroDialogues value={form.dialogue} onChange={value => edit('dialogue', value)} request={request}
+              revision={revision} profile={profile} dirty={dirty} openCandidates={openCandidates} perform={perform} />
+          </Fold>
+          <Fold id="mailing-blacklist" title="Чорний список груп" Icon={Ban}>
+            <MailingExclusions apiUrl={apiUrl} request={request} perform={perform} revision={revision} busy={busy} />
+          </Fold>
+        </div>
+      </details>
+      <Block id="mailing-control" title="Запуск розсилки" Icon={Play}>
+        <Metrics items={[['Акаунти', form.account_ids.length], ['Групи', form.chat_ids.length],
+          ['Матеріали', library ? `${enabledMaterials.length - staleMaterials.length} із ${enabledMaterials.length}` : form.template_id ? 1 + form.extra_materials.length : 0]]} />
+        <div className="mailing-readiness" data-ready={!missing.length || undefined}><h3>{missing.length ? 'До запуску залишилося' : 'Усі поля заповнено'}</h3>
+          {missing.length > 0 && <ul>
+            {missing.map(([field, label, target]) => <li key={field}>
+              <button type="button" className="mailing-text-action" onClick={() => goTo(target)}>{label}</button></li>)}
+          </ul>}
+          {library && staleMaterials.length > 0 && staleMaterials.length < enabledMaterials.length &&
+            <p className="mailing-state">Неактуальні на дату публікації матеріали ({staleMaterials.length}) буде пропущено.</p>}
+        </div>
+        <div className="mailing-switches">
+          <Check label="Кампанію увімкнено" checked={form.enabled} onChange={value => edit('enabled', value)} />
+          <Check label="Тестовий режим без надсилання" checked={form.dry_run} onChange={value => {
+            if (value || window.confirm('Перевести кампанію в режим реальних публікацій? Кожен запуск потребуватиме окремого погодження.')) edit('dry_run', value)
+          }} />
+        </div>
+        <Launch key={`${profile?.id}:${profile?.revision}`} profile={profile} dirty={dirty} request={request} perform={perform} accounts={recruiters}
+          busy={busy} coordinator={status} apiUrl={apiUrl} history={history} saveReason={saveReason} onSave={() => save()}
+          onStarted={() => setTab('run')} />
+        <details className="mailing-subpanel">
+            <summary><Eye aria-hidden="true" className="mailing-inline-icon" />Попередній перегляд</summary>
+            <EditorPreview key={profile?.id} profile={profile} form={form} chats={catalog} request={request}
+              dirty={dirty} accounts={recruiters} apiUrl={apiUrl} revision={revision} />
+        </details>
+      </Block>
+    </div>
+    {tab === 'accounts' && <>
+      <Block id="mailing-diagnostics" title="Автоматизація й черга" Icon={Activity}>
+        <Feedback result={coordinator} />
+        <p className="text-sm text-gray-300">Підключені акаунти {recruiters.filter(account => account.status === 'connected').length}
+          {' · '}У черзі {status?.tasks?.pending ?? '—'} · У роботі {status?.tasks?.running ?? '—'}</p>
+        {status && <>
+          <p className="text-sm text-gray-300">{status.automation.emergency_stopped ? 'Діє аварійна зупинка'
+            : status.paused ? (status.pause_reason === 'rate_limit' ? `Обмеження Telegram до ${dateLabel(status.paused_until)}` : 'Координатор на паузі')
+              : status.running ? 'Координатор працює' : 'Координатор зупинено'} · {status.automation.enabled ? 'Автоматизація увімкнена' : 'Автоматизація вимкнена'}</p>
+          <div className="flex flex-wrap gap-2">
+            {status.automation.emergency_stopped && <ActionButton type="button" className={button} disabled={busy} disabledReason={busyReason} onClick={() => dispatch('reset-emergency', 'Аварійне блокування скинуто.', 'Скинути глобальне аварійне блокування?')}>Скинути аварійне блокування</ActionButton>}
+            {!status.automation.emergency_stopped && !status.automation.enabled && <ActionButton type="button" className={button} disabled={busy} disabledReason={busyReason} onClick={() => {
+              if (!window.confirm('Увімкнути спільну автоматизацію GramGPT? Раніше погоджені завдання можуть відновитися після запуску координатора.')) return cancelledAction
+              return perform(async () => { await request('coordinator/automation', json('PUT', { enabled: true })); return 'Спільну автоматизацію увімкнено.' })
+            }}>Увімкнути спільну автоматизацію</ActionButton>}
+            {!status.running && status.automation.enabled && <ActionButton type="button" className={button} disabled={busy} disabledReason={busyReason} onClick={() => dispatch('start', 'Координатор запущено.', 'Запустити спільний координатор GramGPT?')}>Запустити координатор</ActionButton>}
+            {status.paused && <ActionButton type="button" className={button} disabled={busy} disabledReason={busyReason} onClick={() => dispatch('resume', 'Координатор відновлено.')}>Відновити координатор</ActionButton>}
           </div>
-          <details className="mailing-subpanel">
-            <summary>Особливі налаштування й календар</summary>
-            <p className="text-sm text-gray-400">Частоту налаштовують у правилах групи. Симуляція перевіряє робочі години, квоти й мінімальний інтервал. Координатор враховує Slow Mode і FloodWait.</p>
-            <History {...historyProps} calendar />
-          </details>
-        </Fold>
-        <Fold id="mailing-preparation" title="Підготовка груп і членство акаунтів" Icon={ShieldCheck}>
-          <MailingPreparation profile={profile} dirty={dirty} request={request} perform={perform} busy={busy}
-            revision={revision} onProfile={select} />
-        </Fold>
-        <Fold id="mailing-dialogues" title="Нейродіалоги" Icon={MessageSquare}>
-          <NeuroDialogues value={form.dialogue} onChange={value => edit('dialogue', value)} request={request}
-            revision={revision} profile={profile} dirty={dirty} openCandidates={openCandidates} perform={perform} />
-        </Fold>
-        <Fold id="mailing-diagnostics" title="Діагностика акаунтів і черги" Icon={ShieldCheck}>
-          <Feedback result={coordinator} />
-          <p className="text-sm text-gray-300">Підключені акаунти {recruiters.filter(account => account.status === 'connected').length}
-            {' · '}У черзі {status?.tasks?.pending ?? '—'} · У роботі {status?.tasks?.running ?? '—'}</p>
-          {status && <>
-            <p className="text-sm text-gray-300">{status.automation.emergency_stopped ? 'Діє аварійна зупинка'
-              : status.paused ? (status.pause_reason === 'rate_limit' ? `Обмеження Telegram до ${dateLabel(status.paused_until)}` : 'Координатор на паузі')
-                : status.running ? 'Координатор працює' : 'Координатор зупинено'} · {status.automation.enabled ? 'Автоматизація увімкнена' : 'Автоматизація вимкнена'}</p>
-            <div className="mt-2 flex flex-wrap gap-2">
-              {status.automation.emergency_stopped && <ActionButton type="button" className={button} disabled={busy} onClick={() => dispatch('reset-emergency', 'Аварійне блокування скинуто.', 'Скинути глобальне аварійне блокування?')}>Скинути аварійне блокування</ActionButton>}
-              {!status.automation.emergency_stopped && !status.automation.enabled && <ActionButton type="button" className={button} disabled={busy} onClick={() => {
-                if (!window.confirm('Увімкнути спільну автоматизацію GramGPT? Раніше погоджені завдання можуть відновитися після запуску координатора.')) return
-                return perform(async () => { await request('coordinator/automation', json('PUT', { enabled: true })); return 'Спільну автоматизацію увімкнено.' })
-              }}>Увімкнути спільну автоматизацію</ActionButton>}
-              {!status.running && status.automation.enabled && <ActionButton type="button" className={button} disabled={busy} onClick={() => dispatch('start', 'Координатор запущено.', 'Запустити спільний координатор GramGPT?')}>Запустити координатор</ActionButton>}
-              {status.paused && <ActionButton type="button" className={button} disabled={busy} onClick={() => dispatch('resume', 'Координатор відновлено.')}>Відновити координатор</ActionButton>}
-            </div>
-          </>}
-        </Fold>
-        <Fold id="mailing-blacklist" title="Чорний список груп" Icon={Ban}>
-          <MailingExclusions apiUrl={apiUrl} request={request} perform={perform} revision={revision} busy={busy} />
-        </Fold>
-      </div>
-    </details>
+        </>}
+      </Block>
+      <AccountsState accounts={recruiters} selected={form.account_ids} counts={groupCounts.data} />
+    </>}
+    {tab === 'run' && <CurrentRun profile={profile} current={currentRun} history={history} request={request} revision={revision}
+      perform={perform} busy={busy} stopped={status?.automation.emergency_stopped} stopReason={stopReason} onHistory={() => setShowHistory(true)} historyProps={historyProps}
+      onStop={() => dispatch('emergency-stop', 'Глобальну аварійну зупинку активовано.', 'Аварійно зупинити автоматизацію всього GramGPT?')} />}
+    {tab === 'stats' && <MailingStatistics apiUrl={apiUrl} request={request} revision={revision} perform={perform} busy={busy} onImport={importGroups} />}
+    </div>
+    {showHistory && <HistoryDialog historyProps={historyProps} onClose={() => setShowHistory(false)} />}
   </div>
 }

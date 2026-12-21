@@ -4,7 +4,8 @@ import { useEffect, useRef, useState } from 'react'
 import { undoableDelete } from './undo'
 import ActionButton from './ActionButton'
 import { Check, Field, PanePages } from './MailingControls'
-import { button, grid, input, materialCurrency, materialCurrent, materialFormats, materialLanguages, groupLanguages, json, root, route, today } from './mailingData'
+import { CheckCheck, Copy, Eye, FileText, ImagePlus, Plus, Trash2 } from 'lucide-react'
+import { button, grid, input, materialCurrency, materialCurrent, materialFormats, materialLanguages, groupLanguages, json, primary, root, route, today } from './mailingData'
 
 export function MaterialImage({ apiUrl, id, alt }) {
   return id ? <img className="max-h-24 max-w-32 rounded object-contain" loading="lazy"
@@ -15,6 +16,18 @@ const createMaterial = (name, text = '', media_id = null) => ({
   id: crypto.randomUUID().replaceAll('-', ''), name: name.slice(0, 160), text, media_id, enabled: true,
 })
 const pageSize = 25
+const busyReason = 'Недоступно: виконується інша операція, зачекайте.'
+
+function FileButton({ label, Icon, onFiles, disabled, ...props }) {
+  return <label className={button + ' mailing-icon-button mailing-file'} data-disabled={disabled || undefined}>
+    <Icon aria-hidden="true" className="mailing-inline-icon" />{label}
+    <input className="sr-only" type="file" disabled={disabled} {...props} onChange={event => {
+      const files = Array.from(event.target.files)
+      event.target.value = ''
+      if (files.length) onFiles(files)
+    }} />
+  </label>
+}
 // Зміна змісту скасовує підтвердження актуальності, як редагування вакансії в каталозі.
 const contentFields = ['name', 'text', 'media_id', 'valid_until']
 const confirmReason = (item, busy) => why([[busy, 'Недоступно: виконується інша операція, зачекайте.'],
@@ -80,6 +93,12 @@ export default function MailingLibrary({ apiUrl, form, edit, request, perform, b
       requestAnimationFrame(() => document.querySelector(`[data-material-id="${items[0].id}"] input`)?.focus({ preventScroll: true }))
     })
     if (message !== '') notify({ type: 'success', title: 'Бібліотека матеріалів', message: message ?? `Додано матеріалів: ${items.length}. Зміни збережуться автоматично.` })
+  }
+
+  // Копія — новий матеріал чернетки; актуальність для неї підтверджують окремо.
+  function duplicate(item) {
+    append([{ ...item, id: createMaterial('').id, name: `${item.name} (копія)`.slice(0, 160), verified_at: null }],
+      `Створено копію матеріалу «${item.name}». Зміни збережуться автоматично.`)
   }
 
   function importText(value) {
@@ -154,44 +173,27 @@ export default function MailingLibrary({ apiUrl, form, edit, request, perform, b
     notify({ type: 'success', title: 'Актуальність підтверджено', message: `Матеріалів: ${enabledMaterials.length}. Зміни збережуться автоматично.` })
   }
 
-  return <details className="mailing-subpanel" open>
-    <summary>Бібліотека матеріалів ({materials.length})</summary>
-    <div className="mailing-currency" role="group" aria-label="Актуальність вакансій у матеріалах">
-      <p className={currentCount === enabledMaterials.length && enabledMaterials.length ? 'text-sm text-[#a3ff12]' : 'text-sm text-amber-300'}>
-        Актуальні матеріали: {currentCount} із {enabledMaterials.length} увімкнених
-      </p>
-      <p className="text-sm text-gray-400">Актуальність вакансії перевіряється тут, без окремого запису в каталозі вакансій. Зміна тексту, зображення чи дати потребує нового підтвердження.</p>
-      <div className={grid}>
-        <Field label="Актуально до (для всіх увімкнених)"><input className={input} type="date" min={today()} value={bulkUntil}
-          onChange={event => setBulkUntil(event.target.value)} /></Field>
-        <div className="self-end">
-          <ActionButton type="button" className={button} disabled={busy || !enabledMaterials.length || Boolean(bulkError)}
-            disabledReason={why([[busy, 'Недоступно: виконується інша операція, зачекайте.'],
-              [!enabledMaterials.length, 'У бібліотеці немає увімкнених матеріалів.'], [bulkError, bulkError]])}
-            onClick={confirmAll}>Підтвердити актуальність усіх</ActionButton>
-        </div>
-      </div>
+  const markedMedia = materials.some(item => checked.includes(item.id) && (!item.media_id || item.text.trim()))
+  return <div className="mailing-library" aria-label="Бібліотека матеріалів" role="group">
+    <div className="mailing-toolbar">
+      <ActionButton type="button" className={primary + ' mailing-icon-button'} disabled={busy} disabledReason={busyReason}
+        onClick={() => append([createMaterial('Новий матеріал')], 'Створено матеріал «Новий матеріал». Заповніть текст — зміни збережуться автоматично.')}>
+        <Plus aria-hidden="true" className="mailing-inline-icon" />Створити матеріал</ActionButton>
+      <FileButton label="Завантажити фото" Icon={ImagePlus} accept="image/jpeg,image/png" multiple disabled={busy} onFiles={files => upload(files)} />
+      <span className="mailing-state">Бібліотека матеріалів ({materials.length})</span>
     </div>
-    <div className={grid}>
-      <Check label="Автоматичний вибір мови публікації" checked={form.auto_publication_language}
-        onChange={value => edit('auto_publication_language', value)} />
-      {form.auto_publication_language && <Field label="Мова публікації для змішаних груп">
-        <select className={input} value={form.mixed_group_language} onChange={event => edit('mixed_group_language', event.target.value)}>
-          {['uk', 'ru', 'pl', 'other'].map(id => <option key={id} value={id}>{groupLanguages[id]}</option>)}
-        </select>
-      </Field>}
-      {form.auto_publication_language && <Field label="Мова для груп із невизначеною мовою">
-        <select className={input} value={form.unknown_group_language ?? 'reserve'} onChange={event => edit('unknown_group_language', event.target.value)}>
-          <option value="reserve">Не публікувати — залишити в резерві</option>
-          {['uk', 'ru', 'pl', 'other'].map(id => <option key={id} value={id}>{groupLanguages[id]}</option>)}
-        </select>
-      </Field>}
-      <Field label="Фільтр бібліотеки за мовою"><select className={input} value={languageFilter}
-        onChange={event => { setLanguageFilter(event.target.value); setPage(0) }}>
-        <option value="">Усі мови</option>
-        {Object.entries(materialLanguages).map(([id, label]) => <option key={id} value={id}>{label}</option>)}
-      </select></Field>
-      <Field label="Вибір матеріалу"><select className={input} value={form.material_selection}
+    <details className="mailing-subpanel">
+      <summary><FileText aria-hidden="true" className="mailing-inline-icon" />Імпорт текстів</summary>
+      <Field label="Список текстів, один матеріал у рядку"><textarea className={input} rows={4} value={lines}
+        onChange={event => setLines(event.target.value)} /></Field>
+      <div className="mailing-toolbar">
+        <ActionButton type="button" className={button} disabled={busy || !lines.trim()} disabledReason={why([[busy, busyReason], [!lines.trim(), 'Недоступно: введіть хоча б один текст.']])} onClick={() => importText(lines)}>Додати тексти</ActionButton>
+        <FileButton label="Імпортувати тексти з файлу" Icon={FileText} accept=".txt,text/plain" disabled={busy}
+          onFiles={([file]) => perform(async () => { importText(await file.text()); return 'Тексти додано до чернетки' })} />
+      </div>
+    </details>
+    <div className="mailing-options-grid">
+      <Field label="Порядок використання матеріалів"><select className={input} value={form.material_selection}
         onChange={event => edit('material_selection', event.target.value)}>
         <option value="single">Один матеріал</option>
         <option value="ordered">Послідовно за списком</option><option value="ab">A/B-тестування</option>
@@ -203,81 +205,98 @@ export default function MailingLibrary({ apiUrl, form, edit, request, perform, b
           {materials.filter(item => item.enabled).map(item => <option key={item.id} value={item.id}>{item.name}</option>)}
         </select>
       </Field>}
-      <Field label="Завантажити зображення"><input type="file" accept="image/jpeg,image/png" multiple disabled={busy}
-        onChange={event => { const files = Array.from(event.target.files); event.target.value = ''; if (files.length) upload(files) }} /></Field>
-      <Field label="Імпортувати тексти з файлу"><input type="file" accept=".txt,text/plain" disabled={busy}
-        onChange={event => {
-          const file = event.target.files[0]
-          event.target.value = ''
-          if (file) perform(async () => { importText(await file.text()); return 'Тексти додано до чернетки' })
-        }} /></Field>
+      <Field label="Показати матеріали мовою"><select className={input} value={languageFilter}
+        onChange={event => { setLanguageFilter(event.target.value); setPage(0) }}>
+        <option value="">Усі мови</option>
+        {Object.entries(materialLanguages).map(([id, label]) => <option key={id} value={id}>{label}</option>)}
+      </select></Field>
+      {form.auto_publication_language && <Field label="Мова для змішаних груп">
+        <select className={input} value={form.mixed_group_language} onChange={event => edit('mixed_group_language', event.target.value)}>
+          {['uk', 'ru', 'pl', 'other'].map(id => <option key={id} value={id}>{groupLanguages[id]}</option>)}
+        </select>
+      </Field>}
+      {form.auto_publication_language && <Field label="Мова для груп із невизначеною мовою">
+        <select className={input} value={form.unknown_group_language ?? 'reserve'} onChange={event => edit('unknown_group_language', event.target.value)}>
+          <option value="reserve">Не публікувати — залишити в резерві</option>
+          {['uk', 'ru', 'pl', 'other'].map(id => <option key={id} value={id}>{groupLanguages[id]}</option>)}
+        </select>
+      </Field>}
     </div>
+    <Check label="Автоматично вибирати мову повідомлення для групи" checked={form.auto_publication_language}
+      onChange={value => edit('auto_publication_language', value)} />
     {detectionError && <p role="status" className="text-sm text-amber-300">{detectionError}</p>}
-    <Field label="Список текстів, один матеріал у рядку"><textarea className={input} value={lines}
-      onChange={event => setLines(event.target.value)} /></Field>
-    <div className="my-2 flex flex-wrap gap-2">
-      <ActionButton type="button" className={button} disabled={busy || !lines.trim()} disabledReason={why([[busy, 'Недоступно: виконується інша операція, зачекайте.'], [!lines.trim(), 'Недоступно: введіть хоча б один текст.']])} onClick={() => importText(lines)}>Додати тексти</ActionButton>
-      <ActionButton type="button" className={button} disabled={busy}
-        onClick={() => append([createMaterial('Новий матеріал')], 'Створено матеріал «Новий матеріал». Заповніть текст — зміни збережуться автоматично.')}>Створити матеріал</ActionButton>
-      <ActionButton type="button" className={button} disabled={busy || !checked.length}
-        onClick={() => remove(checked)}>Видалити вибрані ({checked.length})</ActionButton>
-    </div>
-    {checked.length > 0 && <div className={grid}>
+    {materials.length > 0 && <div className="mailing-currency" role="group" aria-label="Актуальність вакансій у матеріалах">
+      <p className={currentCount === enabledMaterials.length && enabledMaterials.length ? 'mailing-ok text-sm' : 'text-sm text-amber-300'}>
+        Актуальні матеріали: {currentCount} із {enabledMaterials.length} увімкнених</p>
+      <Field label="Актуально до (для всіх увімкнених)"><input className={input} type="date" min={today()} value={bulkUntil}
+        onChange={event => setBulkUntil(event.target.value)} /></Field>
+      <ActionButton type="button" className={button + ' mailing-icon-button'} disabled={busy || !enabledMaterials.length || Boolean(bulkError)}
+        disabledReason={why([[busy, busyReason], [!enabledMaterials.length, 'У бібліотеці немає увімкнених матеріалів.'], [bulkError, bulkError]])}
+        onClick={confirmAll}><CheckCheck aria-hidden="true" className="mailing-inline-icon" />Підтвердити актуальність усіх</ActionButton>
+    </div>}
+    {checked.length > 0 && <div className="mailing-toolbar">
       <Field label="Мова для вибраних матеріалів"><select className={input} value={bulkLanguage}
         onChange={event => setBulkLanguage(event.target.value)}>
         <option value="auto">Автоматично</option>
         {Object.entries(materialLanguages).map(([id, label]) =>
-          <option key={id} value={id} disabled={id === 'universal' && materials.some(item =>
-            checked.includes(item.id) && (!item.media_id || item.text.trim()))}>{label}</option>)}
+          <option key={id} value={id} disabled={id === 'universal' && markedMedia}>{label}</option>)}
       </select></Field>
-      <ActionButton type="button" className={button} disabled={busy || (bulkLanguage === 'universal' && materials.some(item =>
-        checked.includes(item.id) && (!item.media_id || item.text.trim())))}
+      <ActionButton type="button" className={button} disabled={busy || (bulkLanguage === 'universal' && markedMedia)}
+        disabledReason={busy ? busyReason : 'Недоступно: «Універсальний» підходить лише зображенням без тексту.'}
         onClick={() => edit('library_materials', materials.map(item => checked.includes(item.id)
           ? { ...item, language: bulkLanguage } : item))}>Призначити мову вибраним</ActionButton>
+      <ActionButton type="button" className={button + ' mailing-icon-button'} disabled={busy} disabledReason={busyReason}
+        onClick={() => remove(checked)}><Trash2 aria-hidden="true" className="mailing-inline-icon" />Видалити вибрані ({checked.length})</ActionButton>
     </div>}
-    {shown.map(item => <details className="mailing-subpanel" key={item.id} data-material-id={item.id}>
-      <summary>{item.name} · {materialFormats[item.media_id ? (item.text.trim() ? 'captioned_photo' : 'photo') : 'text']}
-        {' · '}<span className={materialCurrent(item) ? 'text-[#a3ff12]' : 'text-amber-300'}>{materialCurrency(item)}</span></summary>
-      <p className="text-sm text-gray-400">Мова матеріалу — {materialLanguages[languageOf(item)]}</p>
-      <div className={grid}>
-        <Field label="Актуально до"><input className={input} type="date" value={item.valid_until ?? ''} disabled={busy}
-          onChange={event => update(item.id, { valid_until: event.target.value || null })} /></Field>
-        <div className="self-end">
-          <ActionButton type="button" className={button} disabled={Boolean(confirmReason(item, busy))}
-            disabledReason={confirmReason(item, busy)}
+    {!materials.length && <p className="mailing-state">Матеріалів ще немає.</p>}
+    {materials.length > 0 && !filtered.length && <p className="mailing-state">Матеріалів цією мовою немає.</p>}
+    {shown.length > 0 && <div className="mailing-materials">{shown.map(item => <div className="mailing-material" key={item.id} data-off={!item.enabled || undefined}>
+      <input type="checkbox" aria-label={`Позначити матеріал ${item.name}`} checked={checked.includes(item.id)}
+        onChange={event => setChecked(current => event.target.checked ? [...current, item.id] : current.filter(id => id !== item.id))} />
+      <details data-material-id={item.id}>
+        <summary>{item.name} · {materialFormats[item.media_id ? (item.text.trim() ? 'captioned_photo' : 'photo') : 'text']}
+          {' · '}{materialLanguages[languageOf(item)]} · <span className={materialCurrent(item) ? 'mailing-ok' : 'text-amber-300'}>{materialCurrency(item)}</span>
+          {!item.enabled && ' · вимкнено'}</summary>
+        <div className="mailing-material-body">
+          <div className="mailing-material-fields">
+            <Field label="Назва матеріалу"><input className={input} value={item.name} maxLength={160} disabled={busy}
+              onChange={event => update(item.id, { name: event.target.value })} /></Field>
+            <Field label="Текст повідомлення"><textarea className={input} rows={6} value={item.text} maxLength={item.media_id ? 1024 : 4096} disabled={busy}
+              onChange={event => update(item.id, { text: event.target.value,
+                language: item.language === 'universal' && event.target.value.trim() ? 'auto' : item.language })} /></Field>
+            <div className={grid}>
+              <Field label="Мова публікації"><select className={input} value={item.language ?? 'auto'} disabled={busy}
+                onChange={event => update(item.id, { language: event.target.value })}>
+                <option value="auto">Автоматично · {materialLanguages[languageOf(item)]}</option>
+                {Object.entries(materialLanguages).map(([id, label]) => <option key={id} value={id}
+                  disabled={id === 'universal' && (!item.media_id || Boolean(item.text.trim()))}>{label}</option>)}
+              </select></Field>
+              <Field label="Актуально до"><input className={input} type="date" value={item.valid_until ?? ''} disabled={busy}
+                onChange={event => update(item.id, { valid_until: event.target.value || null })} /></Field>
+            </div>
+            <Check label="Увімкнено" checked={item.enabled} disabled={busy} onChange={value => update(item.id, { enabled: value })} />
+          </div>
+          <div className="mailing-material-preview" role="group" aria-label="Попередній перегляд публікації">
+            <span className="mailing-state"><Eye aria-hidden="true" className="mailing-inline-icon" />Попередній перегляд</span>
+            <MaterialImage apiUrl={apiUrl} id={item.media_id} alt={item.name} />
+            <div className="whitespace-pre-wrap break-words">{item.text || (item.media_id ? '' : 'Текст ще не введено.')}</div>
+          </div>
+        </div>
+        <div className="mailing-toolbar">
+          <ActionButton type="button" className={button} disabled={Boolean(confirmReason(item, busy))} disabledReason={confirmReason(item, busy)}
             onClick={() => update(item.id, { verified_at: new Date().toISOString() })}>Підтвердити актуальність</ActionButton>
+          <FileButton label={item.media_id ? 'Замінити фото' : 'Додати фото'} Icon={ImagePlus} accept="image/jpeg,image/png" disabled={busy}
+            onFiles={files => upload(files.slice(0, 1), item.id)} />
+          {item.media_id && <ActionButton type="button" className={button} disabled={busy} disabledReason={busyReason}
+            onClick={() => update(item.id, { media_id: null, language: item.language === 'universal' ? 'auto' : item.language })}>Відкріпити фото</ActionButton>}
+          <ActionButton type="button" className={button + ' mailing-icon-button'} disabled={busy} disabledReason={busyReason} onClick={() => duplicate(item)}>
+            <Copy aria-hidden="true" className="mailing-inline-icon" />Дублювати</ActionButton>
+          <ActionButton type="button" className={button + ' mailing-icon-button'} disabled={busy} disabledReason={busyReason} onClick={() => remove([item.id])}>
+            <Trash2 aria-hidden="true" className="mailing-inline-icon" />Видалити матеріал</ActionButton>
         </div>
-        <Field label="Назва"><input className={input} value={item.name} maxLength={160} disabled={busy}
-          onChange={event => update(item.id, { name: event.target.value })} /></Field>
-        <Field label="Текст або підпис"><textarea className={input} value={item.text} maxLength={item.media_id ? 1024 : 4096} disabled={busy}
-          onChange={event => update(item.id, { text: event.target.value,
-            language: item.language === 'universal' && event.target.value.trim() ? 'auto' : item.language })} /></Field>
-        <Field label="Мова публікації"><select className={input} value={item.language ?? 'auto'} disabled={busy}
-          onChange={event => update(item.id, { language: event.target.value })}>
-          <option value="auto">Автоматично · {materialLanguages[languageOf(item)]}</option>
-          {Object.entries(materialLanguages).map(([id, label]) => <option key={id} value={id}
-            disabled={id === 'universal' && (!item.media_id || Boolean(item.text.trim()))}>{label}</option>)}
-        </select></Field>
-        <Field label="Зображення для матеріалу"><input type="file" accept="image/jpeg,image/png" disabled={busy}
-          onChange={event => { const file = event.target.files[0]; event.target.value = ''; if (file) upload([file], item.id) }} /></Field>
-        <div>
-          <label className="mr-3"><input type="checkbox" checked={item.enabled} disabled={busy}
-            onChange={event => update(item.id, { enabled: event.target.checked })} /> Увімкнено</label>
-          <label><input type="checkbox" checked={checked.includes(item.id)}
-            onChange={event => setChecked(current => event.target.checked ? [...current, item.id] : current.filter(id => id !== item.id))} /> Позначити</label>
-        </div>
-      </div>
-      <small>ID {item.id}</small>
-      <div className="my-2 rounded border border-white/15 p-2" aria-label="Попередній перегляд публікації">
-        <MaterialImage apiUrl={apiUrl} id={item.media_id} alt={item.name} />
-        <div className="whitespace-pre-wrap break-words">{item.text}</div>
-      </div>
-      <div className="flex flex-wrap gap-2">
-        {item.media_id && <ActionButton type="button" className={button} disabled={busy}
-          onClick={() => update(item.id, { media_id: null, language: item.language === 'universal' ? 'auto' : item.language })}>Відкріпити зображення</ActionButton>}
-        <ActionButton type="button" className={button} disabled={busy} onClick={() => remove([item.id])}>Видалити матеріал</ActionButton>
-      </div>
-    </details>)}
-    <PanePages page={pageIndex} size={pageSize} length={shown.length} onPage={setPage} />
-  </details>
+        <small className="mailing-state">ID {item.id}</small>
+      </details>
+    </div>)}</div>}
+    {filtered.length > pageSize && <PanePages page={pageIndex} size={pageSize} length={shown.length} onPage={setPage} />}
+  </div>
 }

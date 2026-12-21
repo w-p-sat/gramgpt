@@ -1,7 +1,7 @@
 import { why } from './uiState'
 import ActionButton, { ActionForm } from './ActionButton'
 import { useCallback, useRef, useState } from 'react'
-import { button, primary, grid, input, root, route, json, useData, mediaNames, groupLanguages, dateLabel, errors } from './mailingData'
+import { button, primary, grid, input, root, route, json, useData, mediaNames, groupLanguages, dateLabel, errors, topicStates } from './mailingData'
 import { CatalogPicker, Field, Check, Feedback, Hours, PanePages } from './MailingControls'
 
 const mediaRights = { photo: 'can_send_photos', video: 'can_send_videos', document: 'can_send_docs', sticker: 'can_send_stickers' }
@@ -148,6 +148,17 @@ function SourceDetails({ chat, request, revision, perform, accountIds, mediaKind
   </div>
 }
 
+/** Правила, погодження, мова й гілка форуму однієї групи; запис каталогу завантажується окремо. */
+export function GroupDetails({ chatId, request, revision, ...props }) {
+  const result = useData(request, route(root + '/sources/page', { chat_ids: [chatId] }), revision)
+  const chat = result.data?.[0]
+  return <>
+    <Feedback result={result} />
+    {chat ? <SourceDetails chat={chat} request={request} revision={revision} {...props} />
+      : !result.error && <p className="mailing-state" role="status">{result.data ? 'Групи немає в каталозі.' : 'Завантаження правил…'}</p>}
+  </>
+}
+
 const blockedNames = {
   source_excluded: 'у чорному списку', source_rejected: 'відхилені', ads_forbidden: 'правила забороняють рекламу',
   not_group: 'не групи', unknown_group: 'не знайдені в каталозі',
@@ -184,8 +195,6 @@ export function BulkApproval({ selected, request, perform, revision, busy }) {
     <p className="text-sm text-gray-300" role="status">{!selected.length ? 'Групи ще не вибрано.' : !data ? 'Завантаження стану погоджень…'
       : `Погоджено — ${data.approved} з ${data.total}. Очікують погодження — ${data.pending}.`
         + (blocked.length ? ` Не можна погодити: ${blocked.map(([key, count]) => `${blockedNames[key] ?? key} — ${count}`).join(', ')}.` : '')}</p>
-    <p className="text-xs text-gray-400">Якщо ви вже вручну перевірили правила груп, погодьте їх однією дією. Ліміти й права акаунтів, інтервали, робочі години,
-      а також FloodWait, SpamBlock і CAPTCHA перевіряються як і раніше. Групи з чорного списку, відхилені та з правилами, що забороняють рекламу, не погоджуються.</p>
     <Check label="Підтверджую, що правила вибраних груп дозволяють публікації вакансій" checked={confirmed} onChange={setConfirmed} />
     <Check label="Правила також дозволяють публікації з фото" checked={photo} onChange={setPhoto} />
     <div><ActionButton type="button" className={primary} disabled={Boolean(reason)} disabledReason={reason} onClick={approve}>
@@ -193,12 +202,6 @@ export function BulkApproval({ selected, request, perform, revision, busy }) {
     <Feedback result={state} />
     <BulkTopics selected={selected} request={request} perform={perform} revision={revision} busy={busy} />
   </section>
-}
-
-const topicStates = {
-  source_not_approved: 'спершу погодьте групу', forum_topics_unknown: 'перелік гілок не отримано — оновіть статус груп',
-  forum_topic_missing: 'немає гілки для вакансій', forum_topic_ambiguous: 'кілька можливих гілок — виберіть вручну',
-  forum_topic_closed: 'гілку закрито адміністраторами',
 }
 
 /** Гілки форумних груп: однозначні пропозиції погоджених груп підтверджуються однією дією, решта — вручну. */

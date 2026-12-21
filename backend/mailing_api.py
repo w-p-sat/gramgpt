@@ -29,6 +29,7 @@ from mailing_rules import exclude_mailing_sources, finish_mailing_runs, mailing_
 from publication_rules import current_publication
 from mailing_groups import schedule_check, set_category
 from mailing_library import review_verifications, sync_library_vacancies
+from mailing_account_groups import add_account_group_routes
 from mailing_approvals import add_approval_routes
 from mailing_group_language import add_language_routes
 from mailing_preparation import CAMPAIGN_LIMIT, add_preparation_routes, source_reasons
@@ -1344,6 +1345,7 @@ def mailing_router(get_db):
 
     add_preparation_routes(router, DB, required=required, save_profile=save_profile, profile_data=profile_data)
     add_approval_routes(router, DB)
+    add_account_group_routes(router, DB)
     mailing_topics.add_topic_routes(router, DB)
     add_language_routes(router, DB, required=required)
     return add_stats_routes(router, DB)
