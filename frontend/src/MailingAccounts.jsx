@@ -37,7 +37,7 @@ export default function MailingAccounts({ accounts, selected, onChange, counts, 
       {selected.length > 0 && <button type="button" className="mailing-text-action" onClick={() => onChange([])}>Очистити вибір</button>}
     </div>
     {missing.length > 0 && <div role="alert" className="mailing-list-tools mailing-reason">
-      <span>Акаунтів кампанії вже немає у GramGPT: {missing.length}. Без них кампанія не збережеться.</span>
+      <span>Акаунтів кампанії вже немає у GramGPT: {missing.length} (ID {missing.join(', ')}). Поки вони у списку, кампанія не зберігається.</span>
       <button type="button" className="mailing-text-action" onClick={() => onChange(selected.filter(id => !missing.includes(id)))}>Прибрати з кампанії</button>
     </div>}
     <ul className="mailing-list" aria-label="Акаунти">

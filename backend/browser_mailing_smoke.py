@@ -2109,7 +2109,7 @@ async def exercise_mailing_campaign(page, base, fixture, client):
         db.execute("UPDATE mailing_profiles SET options=? WHERE id=?", (json.dumps({**options, "account_ids": [1, 2, 999]}), row["id"]))
     await page.call("Page.reload")
     await page.click("Розсилки в чати")
-    await page.contains("Акаунтів кампанії вже немає у GramGPT: 1.")
+    await page.contains("Акаунтів кампанії вже немає у GramGPT: 1 (ID 999).")
     await page.click("Прибрати з кампанії")
     await page.wait(f"""fetch('/api/chat-mailings/profiles/{row['id']}').then(r => r.json()).then(
         value => JSON.stringify(value.account_ids) === '[1,2]')""")
