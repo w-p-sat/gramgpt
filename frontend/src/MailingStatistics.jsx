@@ -2,7 +2,7 @@ import ActionButton from './ActionButton'
 import { useState } from 'react'
 import { Download, RotateCcw, Upload } from 'lucide-react'
 import { button, input, root, route, json, useData, errors, dateLabel, preparationStates, membershipStates,
-  materialFormats, materialLanguages, groupLanguages } from './mailingData'
+  materialFormats, materialLanguages, groupLanguages, publicationStates } from './mailingData'
 import { Field, Feedback, PanePages } from './MailingControls'
 import { MembershipList, PreparationMetrics } from './MailingPreparation'
 import { MaterialImage } from './MailingLibrary'
@@ -10,12 +10,6 @@ import { AccountStatusBadge } from './AccountStatusBadge'
 import { useAccountDirectory } from './accountStatus'
 
 const size = 25
-const publicationStates = {
-  published: 'Опубліковано й підтверджено', sent: 'Опубліковано, очікує перевірки', unverifiable: 'Не вдалося перевірити',
-  moderation: 'Очікує модерації', absent: 'Не знайдено, потребує підтвердження', deleted: 'Видалено (підтверджено)', forbidden: 'Публікації заборонені', failed: 'Помилка',
-  review: 'Невідомий результат', planned: 'Заплановано', processing: 'В обробці', expired: 'Прострочено', not_sent: 'Не надсилалося (пропущено без спроби)',
-  cancelled: 'Скасовано', simulated: 'Симуляція', reserve: 'Резерв (не розподілено)',
-}
 const groupCategories = {
   verified: 'Перевірені', rejected: 'Відхилені', moderation: 'На модерації', unchecked: 'Не перевірені',
   manual_review: 'Потребують ручної перевірки', blacklist: 'Чорний список',

@@ -302,3 +302,48 @@ label.mailing-list-row:hover { background: rgba(255, 255, 255, .04); }
   .mailing-tree-tools, .mailing-material-body { grid-template-columns: minmax(0, 1fr); }
   .mailing-tree-actions { margin-inline-start: 0; }
 }
+
+/* Стан акаунтів. Тіффані — без обмежень, жовтий — очікування, червоний — блокування або помилка, сірий — невідомо. */
+.mailing-tone[data-tone="clear"] { color: var(--mailing-accent); }
+.mailing-tone[data-tone="wait"] { color: #facc15; }
+.mailing-tone[data-tone="error"] { color: #f87171; }
+.mailing-tone[data-tone="unknown"] { color: #9ca3af; }
+.mailing-state-cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(8.5rem, 1fr)); gap: .5rem; }
+.mailing-state-cards > button { display: grid; gap: .15rem; min-width: 0; padding: .45rem .6rem; border: 1px solid var(--mailing-line); border-radius: .5rem;
+  background: var(--mailing-surface); text-align: left; }
+.mailing-state-cards > button:hover { border-color: var(--mailing-accent); }
+.mailing-state-cards span { display: flex; align-items: center; gap: .35rem; color: var(--mailing-muted); font-size: .74rem; }
+.mailing-state-cards strong { color: #f1f5fa; font-size: 1.15rem; font-variant-numeric: tabular-nums; }
+.mailing-state-cards :is([data-kind="connected"], [data-kind="clear"]) :is(svg, strong) { color: var(--mailing-accent); }
+.mailing-state-cards [data-kind="limited"] :is(svg, strong) { color: #facc15; }
+.mailing-state-cards :is([data-kind="spam"], [data-kind="unavailable"]) :is(svg, strong) { color: #f87171; }
+.mailing-state-cards [data-kind="unknown"] :is(svg, strong) { color: #9ca3af; }
+.mailing-state-tools { display: grid; grid-template-columns: minmax(12rem, 1fr) repeat(3, minmax(0, 11rem)); gap: .5rem; }
+.mailing-state-table { min-width: 70rem; }
+.mailing-state-table thead th { position: sticky; top: 0; z-index: 2; background: var(--mailing-surface); vertical-align: bottom; white-space: normal; }
+.mailing-state-table :is(th, td):first-child { position: sticky; left: 0; z-index: 1; min-width: 7.5rem; background: var(--mailing-surface); }
+.mailing-state-table thead th:first-child { z-index: 3; }
+.mailing-state-table td { font-variant-numeric: tabular-nums; }
+.mailing-state-table :is(th, td):nth-child(n + 5):nth-child(-n + 9) { width: 6.4rem; }
+.mailing-state-table tbody tr { cursor: pointer; }
+.mailing-state-table tbody tr:is(:hover, [data-opened]) td { background: color-mix(in srgb, var(--mailing-accent) 8%, var(--mailing-surface)); }
+.mailing-account-open { color: #f1f5fa; font-weight: 600; text-align: left; }
+.mailing-account-open:hover { color: var(--mailing-accent); }
+.mailing-detail-title { display: flex; align-items: center; gap: .35rem; font-size: .85rem; font-weight: 650; }
+.mailing-detail-title > svg { width: 1rem; height: 1rem; color: var(--mailing-accent); }
+.mailing-facts { display: grid; gap: .2rem; font-size: .8rem; }
+.mailing-facts > div { display: grid; grid-template-columns: 9rem minmax(0, 1fr); gap: .5rem; }
+.mailing-facts dt { color: var(--mailing-muted); }
+.mailing-facts dd { margin: 0; overflow-wrap: anywhere; }
+.mailing-plain-list { display: grid; gap: .35rem; margin: 0; padding: 0; list-style: none; font-size: .8rem; }
+.mailing-plain-list > li { display: flex; align-items: flex-start; gap: .5rem; min-width: 0; overflow-wrap: anywhere; }
+.mailing-plain-list > li > .mailing-state { flex: none; }
+.mailing-workspace .mailing-narrow { width: auto; max-width: 18rem; }
+.mailing-history-table { min-width: 42rem; }
+
+@media (max-width: 48rem) {
+  .mailing-state-tools { grid-template-columns: minmax(0, 1fr); }
+}
+@media (max-width: 32rem) {
+  .mailing-state-cards { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}

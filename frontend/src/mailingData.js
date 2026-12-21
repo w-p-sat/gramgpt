@@ -98,6 +98,13 @@ export const statuses = {
   planned: 'Заплановано', processing: 'В обробці', published: 'Опубліковано', simulated: 'Симуляцію виконано',
   cancelled: 'Скасовано', failed: 'Помилка', review: 'Потребує звірки',
 }
+// Стани публікацій у статистиці та в історії акаунта.
+export const publicationStates = {
+  published: 'Опубліковано й підтверджено', sent: 'Опубліковано, очікує перевірки', unverifiable: 'Не вдалося перевірити',
+  moderation: 'Очікує модерації', absent: 'Не знайдено, потребує підтвердження', deleted: 'Видалено (підтверджено)', forbidden: 'Публікації заборонені', failed: 'Помилка',
+  review: 'Невідомий результат', planned: 'Заплановано', processing: 'В обробці', expired: 'Прострочено', not_sent: 'Не надсилалося (пропущено без спроби)',
+  cancelled: 'Скасовано', simulated: 'Симуляція', reserve: 'Резерв (не розподілено)',
+}
 // Чому мову групи не визначено: показується в симуляції для кожної групи.
 export const languageReasons = {
   language_not_analyzed: 'історію групи ще не прочитано',

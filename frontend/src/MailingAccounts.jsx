@@ -1,9 +1,9 @@
 import { useMemo, useState } from 'react'
 import { Search, SlidersHorizontal, Users } from 'lucide-react'
 import ActionButton from './ActionButton'
-import { AccountStatusBadge, StatusLiveNote } from './AccountStatusBadge'
+import { AccountStatusBadge } from './AccountStatusBadge'
 import { useAccountDirectory } from './accountStatus'
-import { matchAccount, workLabels } from './accountStates'
+import { matchAccount } from './accountStates'
 import { Block } from './MailingLayout'
 import { button, dateLabel, input } from './mailingData'
 
@@ -57,24 +57,5 @@ export default function MailingAccounts({ accounts, selected, onChange, counts, 
     {!rows.length && <p className="mailing-state">{accounts.length ? 'Акаунтів не знайдено.' : 'Акаунтів ще немає.'}</p>}
     {rows.length > limit && <button type="button" className="mailing-text-action" onClick={() => setLimit(value => value + step)}>
       Показати ще ({rows.length - limit})</button>}
-  </Block>
-}
-
-/** Вкладка «Стан акаунтів»: фактичні статуси вибраних акаунтів кампанії. */
-export function AccountsState({ accounts, selected, counts }) {
-  const directory = useAccountDirectory()
-  const rows = accounts.filter(account => selected.includes(account.id)).sort(byName)
-  return <Block title="Акаунти кампанії" Icon={Users} count={rows.length}>
-    <StatusLiveNote directory={directory} />
-    {rows.length ? <div className="mailing-scroll mailing-scroll-tall"><table className="mailing-stats-table">
-      <thead><tr><th>Акаунт</th><th>Стан</th><th>Зайнятість</th><th>Груп</th><th>Групи оновлено</th></tr></thead>
-      <tbody>{rows.map(account => <tr key={account.id}>
-        <td><strong>{account.name}</strong>{account.enabled === false && <small className="mailing-bad block">Вимкнено</small>}</td>
-        <td><AccountStatusBadge status={directory.statuses.get(account.id)} details /></td>
-        <td>{workLabels[account.workload ?? 'idle']}{account.retry_at && <small className="block text-amber-300">до {dateLabel(account.retry_at)}</small>}</td>
-        <td>{counts?.[account.id]?.groups ?? '—'}</td>
-        <td>{dateLabel(counts?.[account.id]?.synced_at)}</td>
-      </tr>)}</tbody>
-    </table></div> : <p className="mailing-state">Виберіть акаунти у вкладці «Кампанія».</p>}
   </Block>
 }

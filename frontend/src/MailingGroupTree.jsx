@@ -6,30 +6,13 @@ import { useAccountDirectory } from './accountStatus'
 import { Feedback } from './MailingControls'
 import { BulkApproval, GroupDetails } from './MailingEditor'
 import { Block } from './MailingLayout'
-import { button, dateLabel, input, json, primary, root, topicStates, useData } from './mailingData'
+import { mediaLabels, reasonsFor } from './accountStateRules'
+import { button, dateLabel, input, json, primary, root, useData } from './mailingData'
 
 const step = 60
 const empty = []
-const mediaLabels = { photo: 'фото', video: 'відео', document: 'файли', sticker: 'стікери' }
-const approvalReasons = {
-  pending: 'групу не погоджено', source_excluded: 'група в чорному списку', source_rejected: 'групу відхилено',
-  ads_forbidden: 'правила забороняють рекламу', not_group: 'це не група', unknown_group: 'групи немає в каталозі',
-}
 const filters = [['all', 'Усі групи'], ['available', 'Доступні'], ['selected', 'Вибрані'], ['blocked', 'Недоступні']]
 const kindNames = kinds => kinds.map(kind => mediaLabels[kind]).join(', ')
-
-/** Причини, з яких група зараз не отримає публікацію цього акаунта. Остаточно умови перевіряє сервер. */
-function reasonsFor(group, rights) {
-  const reasons = []
-  if (!rights) reasons.push('жоден вибраний акаунт не є учасником')
-  else if (!rights.includes('read')) reasons.push('акаунт не має права читання')
-  else if (!rights.includes('text')) reasons.push('акаунт не може писати в групі')
-  if (group.approval !== 'approved') reasons.push(approvalReasons[group.approval] ?? 'групу не погоджено')
-  else if (group.topic && group.topic.state !== 'confirmed') {
-    reasons.push(group.topic.state === 'ready' ? 'підтвердьте гілку форуму' : topicStates[group.topic.state] ?? 'гілку форуму не підтверджено')
-  }
-  return reasons
-}
 
 function GroupRow({ item, checked, disabled, onToggle, opened, onOpen, details }) {
   const { group, rights, reasons } = item

@@ -346,7 +346,8 @@ async def exercise(page, fixture, base_url, downloads, video):
     runs = await page.request("chat-mailings/runs")
     await fixture.make_due(runs[0]["id"])
     await page.click("Стан акаунтів")
-    await page.contains("Групи оновлено")
+    await page.contains("Завершення обмеження")
+    await page.wait("document.querySelectorAll('[data-account-row]').length > 0")
     await page.capture("10-accounts-state")
     await page.click("Увімкнути спільну автоматизацію")
     await page.click("Запустити координатор")
@@ -2117,6 +2118,123 @@ async def exercise_mailing_campaign(page, base, fixture, client):
     print("Chrome: campaign tab, account group tree, reasons, topics, duplicate material, schedule, narrow widths.", flush=True)
 
 
+async def exercise_mailing_accounts(page, base, fixture, client):
+    """Вкладка «Стан акаунтів»: картки, таблиця, фільтри, деталі та оновлення через підмінний @SpamBot."""
+    from datetime import timedelta
+    from unittest.mock import AsyncMock, patch
+    from sqlalchemy import delete, update
+    from account_antispam import record_antispam
+    from mailing_models import MailingSlot
+    from models import CoordinatorRestriction, PublicationPlan, TelegramAccount, TelegramAccountChat, TelegramChatSyncState
+    await fixture.approve(client)
+    now = fixture.aware_now().replace(tzinfo=None)
+    until = now + timedelta(days=9)
+    muted = -100000040001
+    async with fixture.sessions() as db:
+        await db.execute(delete(TelegramAccount).where(TelegramAccount.id > 6))
+        await db.execute(update(TelegramAccount).where(TelegramAccount.id == 5).values(status="not_connected"))
+        db.add(TelegramChat(telegram_chat_id=muted, title="Лише читання", chat_type="supergroup", observed_at=now))
+        await db.flush()
+        db.add(TelegramAccountChat(account_id=1, telegram_chat_id=muted, active=True, last_seen_at=now,
+                                   rights={"can_read": True, "can_send_text": False, "can_send_photos": True}))
+        db.add(TelegramChatSyncState(account_id=1, started_at=now, last_synced_at=now))
+        await record_antispam(db, 1, "clear", "spambot", now=now)
+        await record_antispam(db, 2, "spam_block", "spambot", until=until, reason="user_reports", now=now)
+        await record_antispam(db, 3, "clear", "spambot", now=now)
+        await record_antispam(db, 4, "spam_block", "spambot", now=now)
+        db.add(CoordinatorRestriction(scope="account", subject_id=3, operation="", reason="rate_limit", retry_at=now + timedelta(hours=2)))
+        await db.commit()
+    await fixture.request(client, "PUT", "/coordinator/automation", base="/api", json={"enabled": True})
+    await fixture.live(client, account_ids=[1])
+    async with fixture.sessions() as db:
+        plan, slot = await db.scalar(select(PublicationPlan)), await db.scalar(select(MailingSlot))
+        values = {column.key: getattr(plan, column.key) for column in PublicationPlan.__table__.columns}
+        failed = PublicationPlan(**{**values, "id": None, "status": "failed", "dry_run": False, "account_id": 1,
+                                    "started_at": now, "finished_at": now})
+        db.add(failed)
+        await db.flush()
+        values = {column.key: getattr(slot, column.key) for column in MailingSlot.__table__.columns}
+        db.add(MailingSlot(**{**values, "plan_id": failed.id, "failure_reason": "slow_mode"}))
+        await db.execute(update(PublicationPlan).where(PublicationPlan.id == plan.id).values(
+            status="published", dry_run=False, account_id=1, started_at=now, finished_at=now, telegram_message_id=77))
+        await db.commit()
+    await page.call("Page.enable")
+    await page.call("Runtime.enable")
+    await page.call("Emulation.setDeviceMetricsOverride", width=1536, height=1000, deviceScaleFactor=1, mobile=False)
+    await page.call("Page.navigate", url=base + "/index.html")
+    await page.click("Розсилки в чати")
+    await page.contains("Збережені кампанії")
+    await page.click("Стан акаунтів")
+    count = "document.querySelector('.mailing-state-cards [data-kind=\"{}\"] strong').textContent"
+    for kind, value in (("all", 6), ("connected", 5), ("clear", 1), ("limited", 1), ("spam", 2), ("unavailable", 1), ("unknown", 1)):
+        await page.wait(f"{count.format(kind)} === '{value}'")
+    cells = "[...document.querySelector('[data-account-row=\"{}\"]').cells].map(cell => cell.innerText.trim())"
+    await page.wait(f"{cells.format(1)}[7] === '1'")
+    row = await page.evaluate(cells.format(1))
+    assert len(row) == 11 and row[1:4] == ["Підключений", "Без обмежень\nобмеження в групах: 1", "—"], row
+    assert row[4] == "2" and row[6:10] == ["1", "1", "1", "Без завдань"], row
+    row = await page.evaluate(cells.format(2))
+    assert row[2] == "SpamBlock" and str(until.year) in row[3], row
+    assert (await page.evaluate(cells.format(3)))[2] == "FloodWait"
+    assert (await page.evaluate(cells.format(4)))[2:4] == ["SpamBlock", "Невідомо"], "невідомий час не вигадується"
+    assert (await page.evaluate(cells.format(5)))[1:3] == ["Не підключений", "Невідомо"]
+    row = await page.evaluate(cells.format(6))
+    assert row[2] == "Не перевірено" and row[10] == "Ще не оновлювався", row
+    colour = "getComputedStyle(document.querySelector('[data-account-row=\"{}\"]').cells[2].querySelector('.mailing-tone')).color"
+    assert [await page.evaluate(colour.format(item)) for item in (1, 3, 2, 6)] == [
+        "rgb(129, 216, 208)", "rgb(250, 204, 21)", "rgb(248, 113, 113)", "rgb(156, 163, 175)"]
+    await page.capture("accounts-state-table")
+    # Картка, пошук і фільтри звужують той самий список.
+    rows = "[...document.querySelectorAll('[data-account-row]')].map(row => Number(row.dataset.accountRow))"
+    await page.evaluate("document.querySelector('.mailing-state-cards [data-kind=spam]').click()")
+    await page.wait(f"JSON.stringify({rows}) === '[2,4]'")
+    await page.fill_named("Пошук у стані акаунтів", "Recruiter 4")
+    await page.wait(f"JSON.stringify({rows}) === '[4]'")
+    await page.fill_named("Стан акаунта", "all")
+    await page.fill_named("Пошук у стані акаунтів", "")
+    await page.fill_named("Дія та помилки", "failed")
+    await page.wait(f"JSON.stringify({rows}) === '[1]'")
+    await page.fill_named("Дія та помилки", "all")
+    # Деталі: групи з правами, причини помилок, обмеження та історія.
+    await page.evaluate("document.querySelector('[data-account-row=\"1\"]').cells[6].click()")
+    details = "document.getElementById('mailing-account-details')"
+    for text in ("Лише читання", "акаунт не може писати в групі", "Повільний режим Telegram (Slow Mode)",
+                 "Опубліковано, очікує перевірки", "@SpamBot"):
+        await page.wait(f"{details}?.innerText.includes({json.dumps(text)})")
+    assert await page.evaluate("document.querySelectorAll('[data-account-group]').length") == 2
+    await page.fill_named("Доступність груп", "available")
+    await page.wait("document.querySelectorAll('[data-account-group]').length === 1")
+    await page.fill_named("Стан публікації", "failed")
+    await page.contains("Записів: 1")
+    await page.capture("accounts-state-details")
+    await page.click("Закрити деталі акаунта")
+    await page.wait(f"!{details}")
+    await page.click("Recruiter 2")
+    await page.wait(f"{details}?.innerText.includes('скарги користувачів')")
+    await page.click("Історія обмежень")
+    await page.wait(f"document.querySelectorAll('#mailing-account-details .mailing-subpanel li').length === 1")
+    # Оновлення лише показаних акаунтів через наявну перевірку; Telegram замінено.
+    spambot = fixture.enterContext(patch("account_antispam.ask_spambot", AsyncMock(
+        return_value="Good news, no limits are currently applied to your account. You're free as a bird!")))
+    fixture.enterContext(patch("account_antispam.CHECK_PAUSE", 0))
+    await page.fill_named("Стан акаунта", "unknown")
+    await page.wait(f"JSON.stringify({rows}) === '[6]'")
+    await page.click("Оновити стан акаунтів")
+    await page.wait(f"{count.format('unknown')} === '0' && {count.format('clear')} === '2'")
+    await page.contains("Останнє оновлення стану: 1 із 1 · без обмежень: 1")
+    assert spambot.await_count == 1
+    await page.fill_named("Стан акаунта", "all")
+    await page.click("Recruiter 1")
+    await page.wait("document.querySelectorAll('[data-account-group]').length === 2")
+    for width in (1024, 768, 390):
+        await page.call("Emulation.setDeviceMetricsOverride", width=width, height=900, deviceScaleFactor=1, mobile=width < 500)
+        await no_page_scroll(page, f"accounts {width}")
+        await page.capture(f"accounts-state-{width}")
+    assert not page.exceptions, page.exceptions
+    fixture.sender.assert_not_awaited()
+    print("Chrome: account state cards, colours, filters, details, history and restricted refresh.", flush=True)
+
+
 async def exercise_account_folders(page, base, fixture, client):
     """Папки акаунтів, антиспам-статуси з підмінним @SpamBot і журнал запуску, згрупований за акаунтами."""
     from unittest.mock import AsyncMock, patch
@@ -2988,6 +3106,8 @@ async def run(dist, fixture):
                         elif "--mailing-draft" in sys.argv:
                             stored_draft = await exercise_mailing_draft(page, base, fixture)
                             await socket.send(json.dumps({"id": 1000000, "method": "Browser.close"}))
+                        elif "--mailing-accounts" in sys.argv:
+                            await exercise_mailing_accounts(page, base, fixture, client)
                         elif "--mailing-campaign" in sys.argv:
                             await exercise_mailing_campaign(page, base, fixture, client)
                         elif "--mailing-bulk" in sys.argv:

@@ -11,7 +11,8 @@ import { button, primary, grid, input, root, route, json, useData, statuses, err
 import { CatalogPicker, Field, Check, Feedback, PanePages } from './MailingControls'
 import { Block, Fold, Metrics, Section } from './MailingLayout'
 import MailingCampaigns from './MailingCampaigns'
-import MailingAccounts, { AccountsState } from './MailingAccounts'
+import MailingAccounts from './MailingAccounts'
+import MailingAccountState from './MailingAccountState'
 import MailingGroupTree from './MailingGroupTree'
 import MailingSchedule, { DetailedHours } from './MailingSchedule'
 import { Media, Sources } from './MailingEditor'
@@ -1132,6 +1133,7 @@ export default function ChatMailingsPage({ SourceImportPanel, apiUrl, openCandid
       </Block>
     </div>
     {tab === 'accounts' && <>
+      <MailingAccountState accounts={recruiters} accountsResult={accounts} selected={form.account_ids} chatIds={form.chat_ids} request={request} revision={revision} />
       <Block id="mailing-diagnostics" title="Автоматизація й черга" Icon={Activity}>
         <Feedback result={coordinator} />
         <p className="text-sm text-gray-300">Підключені акаунти {recruiters.filter(account => account.status === 'connected').length}
@@ -1151,7 +1153,6 @@ export default function ChatMailingsPage({ SourceImportPanel, apiUrl, openCandid
           </div>
         </>}
       </Block>
-      <AccountsState accounts={recruiters} selected={form.account_ids} counts={groupCounts.data} />
     </>}
     {tab === 'run' && <CurrentRun profile={profile} current={currentRun} history={history} request={request} revision={revision}
       perform={perform} busy={busy} stopped={status?.automation.emergency_stopped} stopReason={stopReason} onHistory={() => setShowHistory(true)} historyProps={historyProps}
