@@ -4,7 +4,7 @@ import { actionFetch as fetch, cancelledAction, failedAction } from './buttonAct
 import AccountPicker from './AccountPicker'
 import AccountDashboard from './AccountDashboard'
 import { FolderManager, FolderMove, FolderTabs, StatusChecks, StatusDialog } from './AccountFolders'
-import { accountStatusLabels, inFolder, statusText, useAccountDirectory, useStoredState } from './accountStatus'
+import { accountStatusLabels, inFolder, statusText, useAccountDirectory } from './accountStatus'
 import { AccountStatusBadge } from './AccountStatusBadge'
 
 import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react'
@@ -812,6 +812,16 @@ function ChatCatalogPage() {
   )
 }
 
+// Фільтри списку акаунтів живуть лише до перезавантаження сторінки: після перезапуску GramGPT
+// список завжди відкривається з усіма акаунтами, а збережений раніше фільтр не приховує нові записи.
+const accountFilters = { role: 'all', activity: 'all', antispam: 'all', folder: 'all' }
+
+function useAccountFilter(key) {
+  const [value, setValue] = useState(accountFilters[key])
+  const update = next => { accountFilters[key] = next; setValue(next) }
+  return [value, update]
+}
+
 function AccountsPage() {
   const [accounts, setAccounts] = useState([])
   const [loading, setLoading] = useState(true)
@@ -824,10 +834,13 @@ function AccountsPage() {
   const [accountErrors, setAccountErrors] = useState({})
   const [saving, setSaving] = useState(false)
   const [selectedIds, setSelectedIds] = useState([])
-  const [roleFilter, setRoleFilter] = useStoredState('accounts.role', 'all')
-  const [activityFilter, setActivityFilter] = useStoredState('accounts.activity', 'all')
-  const [statusFilter, setStatusFilter] = useStoredState('accounts.antispam', 'all')
-  const [folder, setFolder] = useStoredState('accounts.folder', 'all')
+  const [roleFilter, setRoleFilter] = useAccountFilter('role')
+  const [activityFilter, setActivityFilter] = useAccountFilter('activity')
+  const [statusFilter, setStatusFilter] = useAccountFilter('antispam')
+  const [folder, setFolder] = useAccountFilter('folder')
+  // Акаунти, видалення яких ще можна скасувати: їх не повертає звірка зі станом бази.
+  const pendingDeletes = useRef(new Set())
+  const syncedDirectory = useRef('')
   // Масове оформлення має власний вибір акаунтів і не змінює вибір таблиці нижче.
   const [profilesOpen, setProfilesOpen] = useState(false)
   const [statusAccountId, setStatusAccountId] = useState(null)
@@ -867,6 +880,29 @@ function AccountsPage() {
   useEffect(() => {
     queueMicrotask(loadAccounts)
   }, [])
+
+  // Потік статусів відстежує таблицю акаунтів: якщо акаунт додано, видалено або вимкнено поза цією
+  // сторінкою (інша вкладка, інший модуль), список перечитується з бази без ручного оновлення.
+  const directoryKey = directory.loaded
+    ? [...directory.statuses.values()].map(row => `${row.id}:${row.enabled}`).sort().join(',') : ''
+  useEffect(() => {
+    if (!directoryKey || loading || syncedDirectory.current === directoryKey) return
+    const skip = pendingDeletes.current
+    const listed = new Map(accounts.filter(account => !skip.has(account.id)).map(account => [account.id, account]))
+    const rows = [...directory.statuses.values()].filter(row => !skip.has(row.id))
+    const stale = rows.length !== listed.size
+      || rows.some(row => !listed.has(row.id) || (listed.get(row.id).enabled !== false) !== (row.enabled !== false))
+    syncedDirectory.current = directoryKey
+    if (stale) queueMicrotask(loadAccounts)
+  }, [directoryKey, loading, accounts, directory.statuses])
+
+  function resetFilters() {
+    setRoleFilter('all')
+    setActivityFilter('all')
+    setStatusFilter('all')
+    setFolder('all')
+    setSelectedIds([])
+  }
 
   async function updateAccounts(path, body) {
     setEditingAccounts(true)
@@ -961,6 +997,8 @@ function AccountsPage() {
 
       accountDraft.clear({ name: '', phone: '' })
       setModalOpen(false)
+      // Новий акаунт ще не має папки й перевіреного статусу: активні фільтри не повинні його приховати.
+      resetFilters()
       await loadAccounts()
       revealCreated(`[data-account-id="${data.id}"]`)
     } catch (err) {
@@ -977,14 +1015,17 @@ function AccountsPage() {
     setError('')
     undoableDelete({
       title: `Акаунт «${account?.name ?? id}» видалено`,
-      apply: () => setAccounts(current => current.filter(item => item.id !== id)),
-      restore: () => loadAccounts(),
+      apply: () => {
+        pendingDeletes.current.add(id)
+        setAccounts(current => current.filter(item => item.id !== id))
+      },
+      restore: () => { pendingDeletes.current.delete(id); return loadAccounts() },
       commit: async () => {
         const response = await fetch(`${API_URL}/api/accounts/${id}`, { method: 'DELETE' })
         const data = await response.json().catch(() => ({}))
         if (!response.ok) throw new Error(uiError(data.detail, 'Не вдалося видалити акаунт'))
       },
-      done: () => loadAccounts(),
+      done: () => { pendingDeletes.current.delete(id); return loadAccounts() },
     })
   }
 
@@ -1120,14 +1161,25 @@ function AccountsPage() {
   const connected = accounts.filter(
     account => account.status === 'connected'
   ).length
+  // Папку могли видалити: тоді фільтр за нею не діє і показуються всі акаунти.
+  const activeFolder = folder === 'all' || folder === 'none' || !directory.loaded
+    || directory.folders.some(item => String(item.id) === String(folder)) ? folder : 'all'
+  const activeFilters = [
+    activeFolder !== 'all' && ['Папка', activeFolder === 'none' ? 'Без папки'
+      : directory.folders.find(item => String(item.id) === String(activeFolder))?.name ?? activeFolder],
+    statusFilter !== 'all' && ['Антиспам-статус', accountStatusLabels[statusFilter] ?? statusFilter],
+    roleFilter !== 'all' && ['Роль', accountRoleOptions.find(([role]) => role === roleFilter)?.[1] ?? roleFilter],
+    activityFilter !== 'all' && ['Активність', activityFilter === 'enabled' ? 'Увімкнені' : 'Вимкнені'],
+  ].filter(Boolean)
   const visibleAccounts = accounts.filter(account =>
     (roleFilter === 'all' || (account.role ?? 'none') === roleFilter) &&
     (activityFilter === 'all' || (account.enabled !== false) === (activityFilter === 'enabled')) &&
-    inFolder(directory.statuses.get(account.id), folder) &&
+    inFolder(directory.statuses.get(account.id), activeFolder) &&
     (statusFilter === 'all' || (directory.statuses.get(account.id)?.status ?? 'unchecked') === statusFilter),
   )
   const statusAccount = accounts.find(account => account.id === statusAccountId)
-  const statusCounts = [...directory.statuses.values()].reduce((counts, row) => {
+  // Лічильники рахуються за тим самим списком із бази, що й таблиця; акаунт без статусу — «Не перевірено».
+  const statusCounts = accounts.map(account => directory.statuses.get(account.id) ?? {}).reduce((counts, row) => {
     const key = ['spam_block', 'spam_block_until', 'banned'].includes(row.status) ? 'red'
       : row.tone === 'orange' ? 'orange' : row.status === 'clear' ? 'green' : 'grey'
     counts[key] += 1
@@ -1136,6 +1188,7 @@ function AccountsPage() {
   const controlsDisabled = loading || editingAccounts
   const chatAccount = accounts.find(account => account.id === chatAccountId)
   const filterClass = 'rounded-xl border border-white/10 bg-[#111512] px-3 py-2 text-xs text-gray-200 disabled:opacity-50'
+  const activeFilterClass = 'rounded-xl border border-[#a3ff12]/60 bg-[#a3ff12]/[0.06] px-3 py-2 text-xs text-[#a3ff12] disabled:opacity-50'
   const selectionButton = 'rounded-xl border border-white/10 px-3 py-2 text-xs text-gray-200 hover:bg-white/5 disabled:opacity-40'
 
   return (
@@ -1226,40 +1279,52 @@ function AccountsPage() {
         </Suspense></div>}
 
         <div className="mt-5 space-y-3 rounded-xl border border-white/[0.07] p-3">
-          <FolderTabs directory={directory} folder={folder} setFolder={value => { setFolder(value); setSelectedIds([]) }} />
-          <FolderManager directory={directory} folder={folder} setFolder={setFolder} busy={controlsDisabled} />
+          <FolderTabs directory={directory} folder={activeFolder} setFolder={value => { setFolder(value); setSelectedIds([]) }} />
+          <FolderManager directory={directory} folder={activeFolder} setFolder={setFolder} busy={controlsDisabled} />
           {directory.error && <p role="alert" className="text-xs text-red-300">{directory.error}</p>}
         </div>
 
         <div className="mt-5 flex flex-wrap items-end gap-3">
           <label className="grid gap-1 text-xs text-gray-400">
             Антиспам-статус
-            <select className={filterClass} value={statusFilter} onChange={event => setStatusFilter(event.target.value)}>
+            <select className={statusFilter === 'all' ? filterClass : activeFilterClass} data-active={statusFilter !== 'all'}
+              value={statusFilter} onChange={event => setStatusFilter(event.target.value)}>
               <option value="all">Усі статуси</option>
               {Object.entries(accountStatusLabels).map(([key, label]) => <option key={key} value={key}>{label}</option>)}
             </select>
           </label>
           <label className="grid gap-1 text-xs text-gray-400">
             Роль
-            <select className={filterClass} value={roleFilter} onChange={event => setRoleFilter(event.target.value)}>
+            <select className={roleFilter === 'all' ? filterClass : activeFilterClass} data-active={roleFilter !== 'all'}
+              value={roleFilter} onChange={event => setRoleFilter(event.target.value)}>
               <option value="all">Усі ролі</option>
               <AccountRoleOptions />
             </select>
           </label>
           <label className="grid gap-1 text-xs text-gray-400">
             Активність
-            <select className={filterClass} value={activityFilter} onChange={event => setActivityFilter(event.target.value)}>
+            <select className={activityFilter === 'all' ? filterClass : activeFilterClass} data-active={activityFilter !== 'all'}
+              value={activityFilter} onChange={event => setActivityFilter(event.target.value)}>
               <option value="all">Усі акаунти</option>
               <option value="enabled">Увімкнені</option>
               <option value="disabled">Вимкнені</option>
             </select>
           </label>
+          <ActionButton type="button" className={selectionButton} disabled={!activeFilters.length}
+            disabledReason={why([[!activeFilters.length, 'Фільтри не застосовано: показано всі акаунти.']])}
+            onClick={resetFilters}>Скинути всі фільтри</ActionButton>
         </div>
+        {activeFilters.length > 0 && (
+          <p role="status" data-active-filters className="mt-3 rounded-xl border border-[#a3ff12]/30 bg-[#a3ff12]/[0.05] px-3 py-2 text-xs text-[#a3ff12]">
+            Діють фільтри: {activeFilters.map(([label, value]) => `${label} — ${value}`).join('; ')}.
+            {' '}Показано {visibleAccounts.length} із {accounts.length} акаунтів.
+          </p>
+        )}
 
         <div className="mt-4 flex flex-wrap items-center gap-2 rounded-xl border border-white/[0.07] p-3">
           <ActionButton type="button" className={selectionButton} disabled={controlsDisabled || !accounts.length}
             onClick={() => setSelectedIds(visibleAccounts.map(account => account.id))}>
-            {folder === 'all' ? 'Вибрати всі показані' : 'Вибрати всю папку'}</ActionButton>
+            {activeFolder === 'all' ? 'Вибрати всі показані' : 'Вибрати всю папку'}</ActionButton>
           <ActionButton type="button" className={selectionButton} disabled={controlsDisabled || !selectedIds.length}
             onClick={() => setSelectedIds([])}>Скасувати вибір</ActionButton>
           <span className="mr-auto text-xs text-gray-400" aria-live="polite">Вибрано: {selectedIds.length}</span>
@@ -1302,7 +1367,9 @@ function AccountsPage() {
               ) : visibleAccounts.length === 0 ? (
                 <tr>
                   <td colSpan="8" className="py-12 text-center text-sm text-gray-500">
-                    {accounts.length ? 'Немає акаунтів за цими фільтрами.' : 'Акаунтів поки немає. Додайте перший акаунт.'}
+                    {accounts.length ? <>Немає акаунтів за цими фільтрами.{' '}
+                      <button type="button" className="text-[#a3ff12] underline" onClick={resetFilters}>Показати всі акаунти</button></>
+                      : 'Акаунтів поки немає. Додайте перший акаунт.'}
                   </td>
                 </tr>
               ) : (

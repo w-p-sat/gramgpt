@@ -2518,6 +2518,113 @@ async def exercise_mailing_accounts(page, base, fixture, client):
     print("Chrome: account state cards, colours, filters, details, history and restricted refresh.", flush=True)
 
 
+async def exercise_accounts_list(page, base, fixture, client):
+    """Загальний список акаунтів: усі акаунти за замовчуванням, видимі фільтри, поява нових акаунтів."""
+    from sqlalchemy import delete, update
+    from models import TelegramAccount
+
+    rows = "document.querySelectorAll('tr[data-account-id]').length"
+    total = ("([...document.querySelectorAll('div')].find(e => e.firstElementChild?.textContent === 'Усього акаунтів')"
+             "?.parentElement?.textContent ?? '')")
+    disabled = ("[...document.querySelectorAll('dl div')].find(e => e.firstElementChild?.textContent === 'Вимкнені')"
+                "?.lastElementChild.textContent")
+    await page.call("Page.enable")  # Підтвердження window.confirm приймає обробник діалогів.
+    await page.call("Emulation.setDeviceMetricsOverride", width=1536, height=1000, deviceScaleFactor=1, mobile=False)
+    await page.call("Page.navigate", url=base + "/index.html")
+    await page.click("Акаунти")
+    folder = await page.evaluate("fetch('/api/account-folders', {method: 'POST', headers: {'Content-Type': 'application/json'},"
+                                 " body: JSON.stringify({name: 'Архів'})}).then(r => r.json())")
+    # Фільтри, збережені попередніми версіями в браузері, більше не приховують акаунти після перезапуску.
+    await page.evaluate(f"""(() => {{
+      localStorage.setItem('gramgpt.accounts.folder', JSON.stringify('{folder["id"]}'))
+      localStorage.setItem('gramgpt.accounts.antispam', JSON.stringify('clear'))
+      localStorage.setItem('gramgpt.accounts.role', JSON.stringify('monitoring'))
+      localStorage.setItem('gramgpt.accounts.activity', JSON.stringify('disabled'))
+      return true
+    }})()""")
+    await page.call("Page.reload")
+    await page.click("Акаунти")
+    await page.wait(f"{rows} === 101")
+    await page.contains("Показано 101 із 101 акаунтів")
+    assert await page.evaluate("!document.querySelector('[data-active-filters]') && "
+                               "document.querySelector('[data-folder][aria-selected=true]')?.dataset.folder === 'all'")
+    await page.wait(f"{total}.includes('Усього акаунтів101')")
+    assert await page.evaluate("[...document.querySelectorAll('button')].find(b => b.textContent === 'Скинути всі фільтри')?.disabled === true")
+
+    # Активні фільтри помітні: виділене поле, перелік умов і кнопка скидання.
+    await page.fill("Антиспам-статус", "clear")
+    await page.fill("Активність", "disabled")
+    await page.wait("document.querySelector('[data-active-filters]')?.textContent.includes('Активність — Вимкнені')")
+    assert await page.evaluate("document.querySelectorAll('select[data-active=true]').length === 2")
+    await page.contains("Немає акаунтів за цими фільтрами.")
+    await page.capture("accounts-filters-active")
+    await page.click("Показати всі акаунти")
+    await page.wait(f"{rows} === 101 && !document.querySelector('[data-active-filters]')")
+    assert await page.evaluate("document.querySelectorAll('select[data-active=true]').length === 0")
+    await page.click("Архів (0)")
+    await page.wait(f"{rows} === 0 && document.querySelector('[data-active-filters]')?.textContent.includes('Папка — Архів')")
+    await page.click("Скинути всі фільтри")
+    await page.wait(f"{rows} === 101 && document.querySelector('[data-folder][aria-selected=true]')?.dataset.folder === 'all'")
+
+    # Перехід між розділами зберігає вибір у межах сеансу, але фільтр лишається помітним.
+    await page.fill("Роль", "monitoring")
+    await page.click("Головна")
+    await page.click("Акаунти")
+    await page.wait("document.querySelector('[data-active-filters]')?.textContent.includes('Роль — ')")
+
+    # Додавання акаунта під активними фільтрами: фільтри скидаються, новий рядок видно одразу.
+    await page.click("Архів (0)")
+    await page.wait(f"{rows} === 0")
+    await page.click("Додати акаунт")
+    await page.fill("Назва акаунта", "Новий акаунт")
+    await page.fill("Номер телефону", "+48000000777")
+    await page.click("Зберегти акаунт")
+    await page.wait("Boolean([...document.querySelectorAll('tr[data-account-id]')].find(r => r.textContent.includes('Новий акаунт')))")
+    await page.wait(f"{rows} === 102 && !document.querySelector('[data-active-filters]')")
+    await page.contains("Усі акаунти (102)")
+    await page.contains("Показано 102 із 102 акаунтів")
+    await page.wait(f"{total}.includes('Усього акаунтів102')")
+    created = next(row for row in await page.request("accounts") if row["name"] == "Новий акаунт")
+    await page.capture("accounts-created")
+
+    # Акаунт, доданий поза сторінкою (інша вкладка або модуль), з'являється без ручного оновлення.
+    await page.evaluate("window.__noReload = true")
+    async with fixture.sessions() as db:
+        db.add(TelegramAccount(name="Акаунт з іншої вкладки", phone="+48000000778", status="not_connected"))
+        await db.commit()
+    await page.wait("Boolean([...document.querySelectorAll('tr[data-account-id]')].find(r => r.textContent.includes('Акаунт з іншої вкладки')))")
+    await page.wait(f"{rows} === 103")
+    await page.contains("Показано 103 із 103 акаунтів")
+    before = await page.evaluate(disabled)
+    # Редагування поза сторінкою: вимкнений акаунт оновлюється в списку й лічильниках.
+    async with fixture.sessions() as db:
+        await db.execute(update(TelegramAccount).where(TelegramAccount.phone == "+48000000778").values(enabled=False))
+        await db.commit()
+    await page.wait(f"{disabled} === '{int(before) + 1}'")
+    # Видалення поза сторінкою прибирає рядок.
+    async with fixture.sessions() as db:
+        await db.execute(delete(TelegramAccount).where(TelegramAccount.phone == "+48000000778"))
+        await db.commit()
+    await page.wait(f"{rows} === 102")
+    assert await page.evaluate("window.__noReload === true"), "Сторінку перезавантажено"
+
+    # Видалення на сторінці: рядок зникає й не повертається звіркою під час вікна скасування.
+    await page.evaluate(f"document.querySelector('tr[data-account-id=\"{created['id']}\"] button[title=\"Видалити акаунт\"]').click()")
+    await page.wait(f"{rows} === 101")
+    await page.wait("fetch('/api/accounts').then(r => r.json()).then(rows => rows.length === 101)")
+    await page.contains("Усі акаунти (101)")
+    assert await page.evaluate(f"{rows} === 101")
+
+    # Після перезавантаження (перезапуску) жоден збережений акаунт не зникає.
+    await page.call("Page.reload")
+    await page.click("Акаунти")
+    await page.wait(f"{rows} === 101")
+    await page.contains("Показано 101 із 101 акаунтів")
+    count = len(await page.request("accounts"))
+    assert count == 101, count
+    print("Accounts list: default all, visible filters, reset, create, external add/edit/delete, reload.", flush=True)
+
+
 async def exercise_account_folders(page, base, fixture, client):
     """Папки акаунтів, антиспам-статуси з підмінним @SpamBot і журнал запуску, згрупований за акаунтами."""
     from unittest.mock import AsyncMock, patch
@@ -2652,7 +2759,9 @@ async def exercise_account_folders(page, base, fixture, client):
     await page.click("Польща (3)")
     await page.wait("document.querySelectorAll('tr[data-account-id]').length === 3")
     await page.call("Page.reload")
-    await page.wait("document.querySelector('[data-folder][aria-selected=true]')?.textContent === 'Польща (3)'")
+    await page.wait("document.querySelector('[data-folder][aria-selected=true]')?.textContent === 'Усі акаунти (101)'")
+    await page.wait("document.querySelectorAll('tr[data-account-id]').length === 101")
+    await page.click("Польща (3)")
     await page.wait("document.querySelectorAll('tr[data-account-id]').length === 3")
     await page.fill("Нова назва папки «Польща»", "Резерв")
     await page.click("Перейменувати папку")
@@ -3401,6 +3510,8 @@ async def run(dist, fixture):
                             await exercise_ui_audit(page, base, fixture, client)
                         elif "--mailing-preparation" in sys.argv:
                             await exercise_mailing_preparation(page, base, fixture, client)
+                        elif "--accounts-list" in sys.argv:
+                            await exercise_accounts_list(page, base, fixture, client)
                         elif "--account-folders" in sys.argv:
                             await exercise_account_folders(page, base, fixture, client)
                         elif "--mailing-language" in sys.argv:
